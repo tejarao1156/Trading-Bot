@@ -184,3 +184,21 @@ def test_a_proposal_row_drew_a_setting_value_unescaped(tmp_path):
     for where, html in out.items():
         assert not raw(html), f"{where}: a setting value reached the markup as a tag"
         assert shown_as_text(html), f"{where}: the value is not on the page as text"
+
+
+def test_a_proposal_row_drew_a_null_value_as_nothing(tmp_path):
+    """F6 of the review. `esc(null)` is "" where the code before P3-1 drew the word "null": a `proposed` row with no
+    current value read ` -> 0.5`, which is an unknown drawn as a blank. A dash is the honest word (`lcProposalRowHtml`
+    already drew one)."""
+    proposal = {"strategy": "macd_rsi", "key": "macd_rsi_rsi_low", "status": "proposed", "current_value": None,
+                "proposed_value": None, "measured_target": None, "independent_n": None}
+    promo = {"strategy": "macd_rsi", "key": "macd_rsi_rsi_low", "old_value": None, "new_value": None,
+             "independent_n": None, "applied_at": None}
+    out = _draw(tmp_path, f"""__out={{
+      proposals: parameterProposalsHtml({js({"available": True, "proposals": [proposal]})}),
+      promotions: shadowAutoPromotionsHtml({js({"available": True, "promotions": [promo]})}),
+      change: changeRowHtml({js(proposal)})}};""")
+    for where, html in out.items():
+        assert "—" in html and "&rarr;" in html, f"{where}: an unknown value was drawn as a blank: {html}"
+        assert "null" not in html and "undefined" not in html, (where, html)
+        assert "— &rarr; <b>—</b>" in html, f"{where}: both values should be dashes: {html}"

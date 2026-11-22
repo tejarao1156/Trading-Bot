@@ -59,6 +59,7 @@ NUMBER_HELPERS = (
 
 _COMPARISON = re.compile(r"""\.\w+\s*(?:===?|!==?)\s*(?:"[^"]*"|'[^']*')""")
 _EXPR = re.compile(r"\$\{([^}]{0,80})\}")
+_ESCAPED = re.compile(r"\besc(?:OrDash)?\(")
 _STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
 
 
@@ -91,7 +92,7 @@ def unescaped_whylist_values(code: str) -> list[str]:
         for chunk in re.split(r'(?m)^\s*\[\s*"', block.group(1))[1:]:
             label, _, rest = chunk.partition('",')
             value = re.sub(r"\],?\s*$", "", rest.strip())
-            if "esc(" in value or value.strip() == "null":
+            if _ESCAPED.search(value) or value.strip() == "null":
                 continue
             left = _STRING.sub("", strip_calls(value))
             if re.search(r"\b[A-Za-z_]\w*\.[A-Za-z_]\w*", left):
@@ -110,7 +111,7 @@ def unescaped_server_strings(script: str) -> list[str]:
             before = line[:m.start()]
             if re.search(r"textContent\s*\+?=", before) and "innerHTML" not in before:
                 continue                   # a string assigned to textContent is never parsed as markup
-            if "esc(" in expr or re.search(r"\.toFixed\([^)]*\)\s*$", expr):
+            if _ESCAPED.search(expr) or re.search(r"\.toFixed\([^)]*\)\s*$", expr):
                 continue
             if expr.strip() == "why" and "whyList" in code:
                 continue                   # a whyList fragment; its values are checked above

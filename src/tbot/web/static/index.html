@@ -3783,6 +3783,12 @@ function esc(t){
     c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 }
 
+// P3-1 fix round (F6): a value that may be missing, escaped, with a dash for the unknown. `esc(null)` is a blank,
+// and a blank in "{current} -> {proposed}" reads as a value that is empty, not one that is not known.
+function escOrDash(v){
+  return v==null?"—":esc(v);
+}
+
 // P3-1 (W3-PAGE, 21 Nov 2026): the data-accuracy notes of /api/confidence, one line each, every note escaped. It was
 // `a.notes.map(x=>`...${x}...`)` inline in refresh(): an unescaped sink (the verifier's note N4) that also threw a
 // TypeError on an answer with no `notes` and took every panel drawn after it down. A non-list is no notes.
@@ -5658,7 +5664,7 @@ function changeRowHtml(p){
   const date=p.proposed_at?etStamp(p.proposed_at):"—";
   if(p.status==="proposed"){
     return `<div class="muted" style="font-size:9.5px;margin-bottom:3px">${esc(p.key)}<br>`
-      +`${esc(p.current_value)} &rarr; <b>${esc(p.proposed_value)}</b><br>`
+      +`${escOrDash(p.current_value)} &rarr; <b>${escOrDash(p.proposed_value)}</b><br>`
       +`<span class="muted">${date} · proposed</span></div>`;
   }
   return `<div class="muted" style="font-size:9.5px;margin-bottom:3px">${esc(p.key)}<br>`
@@ -5814,7 +5820,7 @@ function parameterProposalsHtml(d){
   const demoRows=Object.keys(demotions).sort().map(name=>{
     const row=demotions[name];
     return `<div class="muted" style="font-size:10.5px">${esc(name)}: ${verdictTag(row.verdict)} `
-      +`<span class="muted">(${esc(row.independent_n)} independent trade(s))</span>`
+      +`<span class="muted">(${escOrDash(row.independent_n)} independent trade(s))</span>`
       +(row.reasons&&row.reasons.length?` -- ${esc(row.reasons.join("; "))}`:"")
       +`</div>`;
   }).join("");
@@ -5822,8 +5828,8 @@ function parameterProposalsHtml(d){
   const propRows=proposals.length
     ?proposals.map(p=>`<div class="muted" style="font-size:10.5px">${esc(p.strategy)}/${esc(p.key)}: `
       +(p.status==="proposed"
-        ?`${esc(p.current_value)} &rarr; <b>${esc(p.proposed_value)}</b> (target ${esc(p.measured_target)}, `
-          +`${esc(p.independent_n)} independent trade(s))`
+        ?`${escOrDash(p.current_value)} &rarr; <b>${escOrDash(p.proposed_value)}</b> (target ${escOrDash(p.measured_target)}, `
+          +`${escOrDash(p.independent_n)} independent trade(s))`
         :`insufficient -- ${esc(p.reason||"")}`)+`</div>`).join("")
     :'<span class="muted">no proposals yet -- the scheduled proposer is not wired in yet</span>';
   // F-UI2 (20 Nov 2026): rows of a removed strategy are not listed (the API serves their count).
@@ -5849,8 +5855,8 @@ function shadowAutoPromotionsHtml(d){
   return `<div style="max-height:${TRADE_LIST_MAX_HEIGHT};overflow-y:auto">`
     +rows.map(p=>`<div class="muted" style="font-size:10.5px;margin-bottom:3px">`
       +`${p.applied_at?etStamp(p.applied_at):"—"} &middot; ${esc(p.strategy)}/${esc(p.key)}: `
-      +`${esc(p.old_value)} &rarr; <b>${esc(p.new_value)}</b> `
-      +`<span class="muted">(${esc(p.independent_n)} independent trade(s), no human approved this write)</span>`
+      +`${escOrDash(p.old_value)} &rarr; <b>${escOrDash(p.new_value)}</b> `
+      +`<span class="muted">(${escOrDash(p.independent_n)} independent trade(s), no human approved this write)</span>`
       +`</div>`).join("")+`</div>`;
 }
 // opening_drive earn-back readiness (DRIVE-EARN-BACK, 11 Nov 2026): read straight from
