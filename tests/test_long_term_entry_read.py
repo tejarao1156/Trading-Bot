@@ -366,6 +366,28 @@ def test_a_repriced_entry_bypassed_the_lost_order_block():
     assert any("outcome is unknown" in e for e in result.errors), result.errors
 
 
+def test_a_lost_order_that_appeared_during_the_read_was_not_seen():
+    """The lost-order block is asked AGAIN on the re-struck limit, after the read: a read can take seconds, and
+    what will be sent is not what the first question was asked about. The venue's register is empty at the first
+    question and holds the contract when the read returns; the entry is held with the old words."""
+
+    class Venue(ScriptedVenue):
+        lost = False
+
+        def unsettled_legs(self):
+            return frozenset({(OCC, Side.BUY)}) if self.lost else frozenset()
+
+    venue = Venue()
+
+    def read_and_lose(_reads):
+        venue.lost = True
+        return FRESH
+
+    _eng, _venue, _pf, reads, result = _tick(Reads([read_and_lose]), venue=venue)
+    assert len(reads.calls) == 1 and venue.submitted == [], "an order went out beside a lost one"
+    assert any("outcome is unknown" in e for e in result.errors), result.errors
+
+
 def test_the_fresh_limit_changed_the_key_and_a_second_candidate_bought_the_same_contract():
     """Two candidates on one contract in one cycle used to collide on one key. A fresh limit makes the second
     candidate's key differ from a cancelled first one's, so the key alone no longer says "the same contract"."""

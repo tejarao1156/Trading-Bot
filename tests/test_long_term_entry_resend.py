@@ -233,6 +233,7 @@ def test_a_host_that_slept_between_the_attempts_sent_the_resend():
     eng.begin_cycle(OPEN)
     eng.tick(OPEN)
     assert len(venue.submitted) == 1, "a second order went out after the host slept"
+    assert len(eng.entry_reads.calls) == 1, "a read was sent for a re-send that a slept host could not send"
 
 
 # ================================================================ room, the deadline and the venue's window
@@ -269,6 +270,47 @@ def test_the_resend_exhausted_the_order_detail_window(monkeypatch):
     assert len(venue.submitted) == 2 and venue.budgets[-1] == 4.0, venue.budgets
     venue, _reads, result = _timed(["cancel", "fill"], step_s=8.0, detail_room=(30, 0), monkeypatch=monkeypatch)
     assert len(venue.submitted) == 2 and venue.budgets[-1] == 8.0
+
+
+def test_the_window_was_checked_only_before_the_resend_read(monkeypatch):
+    """The order-detail window is read before the read AND after it: the first look can say yes and the room can
+    be gone when the answer is back (another call used it). With 5 calls left after the read nothing is sent."""
+    ft = FakeTime()
+    venue = ScriptedVenue(["cancel", "fill"], fake_time=ft, step_s=8.0)
+
+    def read_and_spend_the_window(_reads):
+        venue.detail_room = (5, 0)
+        return SECOND
+
+    eng, venue, _pf = build(reads=Reads([FIRST, read_and_spend_the_window], fake_time=ft), venue=venue,
+                            fake_time=ft, monkeypatch=monkeypatch)
+    result = eng.tick(OPEN)
+    assert len(venue.submitted) == 1, "a re-send went out with no room left in the order-detail window"
+    assert _notes(result, "long_term: re-send not sent: " + OCC + ": the venue's order-detail window has room for 5")
+
+
+def test_a_second_resend_was_queued_for_a_resend():
+    """One re-send only. The loop does not queue one for a re-send, and the queueing itself refuses a candidate
+    that carries the marker: two locks, the second tested on its own."""
+    from types import SimpleNamespace
+
+    from tbot.broker.base import PlacedOrder
+
+    eng, venue, _pf, _reads, _result = _run(["fill"])
+    book = candidate()
+    order = PlacedOrder(order_id="x1", idempotency_key="k1", status=OrderStatus.CANCELLED, intent=book,
+                        submitted_at=OPEN, fills=[], reject_reason=None, venue=venue.venue)
+    venue.placed["x1"] = order
+    record = {"used": True, "usable": True}
+    note = SimpleNamespace(errors=[])
+    queued = eng._queue_entry_resend(order, book, book, record, engine_module.time.monotonic(), note,
+                                     mode="read_resend")
+    assert queued is not None and queued.meta["entry_resend"]["of"] == "x1", note.errors
+    again = eng._queue_entry_resend(order, queued, queued, record, engine_module.time.monotonic(), note,
+                                    mode="read_resend")
+    assert again is None, "a re-send was queued for a re-send"
+    assert eng._queue_entry_resend(order, book, book, record, engine_module.time.monotonic(), note,
+                                   mode="read") is None, "a re-send was queued outside read_resend"
 
 
 def test_the_entry_read_cost_one_request_per_attempt():
