@@ -2855,8 +2855,17 @@ class Engine:
                     f"for the same contract; not submitted a second time")
                 continue
             if entry_mode != "off":
+                def judge_fresh(fresh, _at=now, _marks=marks, _snap=snapshot, _term=term, _blocked=tier_blocked):
+                    # The rules on the FRESH price, on an account state built NOW for this candidate (never the
+                    # one the chain row's verdict was struck on). It sits here, inside the candidate loop, on
+                    # purpose: `tests/test_a_per_contract_cap_that_only_capped_one_order.py` fails the build for
+                    # a rule context built outside a loop. The loop variables are bound as defaults (B023).
+                    fresh_ctx = self._rule_context(_at, _marks, _snap, term=_term, intent=fresh,
+                                                   tier_blocked=_blocked)
+                    return evaluate(fresh, fresh_ctx), fresh_ctx
+
                 entry_read = self._entry_read(
-                    intent, snapshot, now, marks, term, tier_blocked, started, mode=entry_mode,
+                    intent, snapshot, now, judge_fresh, started, mode=entry_mode,
                     resend=resend, was_reread=self._entry_is_a_reread(key))
                 if entry_read.fault:
                     result.errors.append(entry_read.fault)
@@ -9346,7 +9355,7 @@ class Engine:
             return True
 
     def _entry_read(self, intent: OrderIntent, snapshot: ChainSnapshot, now: dt.datetime,
-                    marks: dict[str, float], term, tier_blocked: bool | None, started: float, *,
+                    judge: Callable[[OrderIntent], tuple[RiskDecision, RuleContext]], started: float, *,
                     mode: str, resend: bool, was_reread: bool) -> _EntryRead:
         """LONG-TERM-ENTRY-READ (wave 3, plan row 16, L-C1): read the picked contract once and price the entry
         off the answer, or say why not. Called by :meth:`tick` for a ``long_term`` candidate that every rule
@@ -9473,9 +9482,7 @@ class Engine:
                 profit_target=take_profit_fraction(self.config) * fq.ask * 100.0,
                 quote_age_s=float(verdict.age_s),
                 meta={**meta, "long_term": {**new_lt, "entry_read": record}})
-            ctx2 = self._rule_context(now, marks, snapshot, term=term, intent=fresh_intent,
-                                      tier_blocked=tier_blocked)
-            decision2 = evaluate(fresh_intent, ctx2)
+            decision2, ctx2 = judge(fresh_intent)
             codes = ";".join(decision2.reason_codes)
             if mode == "shadow":
                 record["fresh_allowed"] = bool(decision2.allowed)
