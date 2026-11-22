@@ -59,6 +59,30 @@ def test_a_refused_marker_write_did_not_fail_the_test_that_made_it(tmp_path):
         patcher.undo()
 
 
+def test_the_guard_fixture_was_not_autouse(request):
+    """N-c of the second verification of W2-RECORDS (mutant N5g survived): nothing pinned that the guard fixture is
+    ``autouse=True``. The tests above request it BY NAME, so dropping ``autouse`` left them all green while every
+    OTHER test in the suite ran unguarded, which is the exact case the fixture exists for (the marker that reached
+    the live ``~/.trading-bot`` at 14:29 ET on 21 Nov 2026). This test asks for neither the guard nor anything that
+    names it: it takes only ``request``. If the guard is in the fixture closure of a plain test, it is autouse.
+
+    Two views of the same fact, so one cannot hide a change of the other: the fixture names pytest resolved for THIS
+    test, and the decorator in ``tests/conftest.py`` read from its syntax tree."""
+    import ast
+    import inspect
+
+    name = "_no_test_writes_the_pd2_marker_under_the_real_data_dir"
+    assert name in request.fixturenames, f"{name} is not in the fixture closure of a test that did not ask for it"
+
+    tree = ast.parse(inspect.getsource(suite))
+    found = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name]
+    assert len(found) == 1, f"{name} must be defined once, at module level, in tests/conftest.py"
+    autouse = [kw.value for deco in found[0].decorator_list if isinstance(deco, ast.Call)
+               for kw in deco.keywords if kw.arg == "autouse"]
+    assert len(autouse) == 1 and isinstance(autouse[0], ast.Constant) and autouse[0].value is True, \
+        f"the decorator of {name} must carry autouse=True"
+
+
 def test_the_guard_names_the_real_folder_from_the_password_database_not_from_home(tmp_path, monkeypatch):
     """A guarded run sets HOME to a temporary folder; the real folder must not follow it."""
     import os
