@@ -209,7 +209,7 @@ to five minutes after that day's own close, from the exchange calendar):
    words: `./.venv/bin/python scripts/review_freeze.py freeze <strategy> --words "..."` (add `--apply` to write; `status` shows every
    strategy's progress toward the bar).
 4. Copy the files into the repo when he says so: `./.venv/bin/python scripts/daily_rule_review.py --export-to docs/rules-daily` (it
-   copies the day files and `ledger.jsonl`), then commit and push with the night's docs.
+   copies the day files and `ledger.jsonl`, and `promotion_freeze.json` when there is one), then commit and push with the night's docs.
 5. On a Friday (or the last session of a week by the exchange calendar) the same run adds the week.
 6. The next run's section 2 checks what happened after each earlier change.
 

@@ -257,3 +257,19 @@ def test_the_freeze_command_status_said_nothing_when_nothing_was_frozen(tmp_path
     out = capsys.readouterr().out
     assert "Nothing is frozen" in out and "trades of 30" in out
     assert _at(MON, 1, 1).year == 2026
+
+
+def test_the_freeze_file_was_left_behind_by_the_export(data, tmp_path):
+    """`--export-to` copies the day files and the ledger into the repo's folder; the freeze file goes with them (a copy: the original stays)."""
+    from tests.test_daily_review_fix_round_script import _script
+
+    _write_freeze(data, ("macd_rsi",))
+    dest = tmp_path / "docs-rules-daily"
+    log = tmp_path / "fixture.err.log"
+    log.write_text("2026-11-18 10:00:00 ET INFO    mirrored 4 local rows to Postgres\n", encoding="utf-8")
+    code = _script().main(["--data-dir", str(data), "--log", str(log), "--date", FRI.isoformat(), "--export-to", str(dest)], now=_at(FRI, 17, 20))
+    assert code == 0
+    copied = dest / pf.FREEZE_NAME
+    assert copied.is_file() and json.loads(copied.read_text())["frozen"].keys() == {"macd_rsi"}
+    assert (data / "rules-daily" / pf.FREEZE_NAME).is_file(), "the original stays where the review reads it"
+    assert (dest / f"{FRI}.md").is_file() and (dest / "ledger.jsonl").is_file()

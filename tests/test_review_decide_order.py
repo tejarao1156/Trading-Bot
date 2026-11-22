@@ -345,3 +345,23 @@ def test_a_losing_desk_zone_stepped_the_rsi_line_through_the_script(tmp_path, ca
     text = (root / "rules-daily" / f"{TUE}.md").read_text()
     assert "split:S7" in text and "K = 3 split(s) tested for `signal_desk`" in text and "S7 tighter" in text
     assert not (root / door.LEDGER_NAME).exists(), "--no-propose wrote a ledger row"
+
+
+def test_a_step_from_a_split_was_written_to_the_ledger_without_its_split(tmp_path):
+    """The change row the script writes BEFORE any change keeps the split (`condition` `split:<id>`) and its evidence, so that the next run
+    judges it by the window rule and the day file can say where it came from. The evidence is strict JSON (no infinity, no object)."""
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("daily_rule_review_propose", Path(__file__).resolve().parents[1] / "scripts" / "daily_rule_review.py")
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    step = rr.decide("macd_rsi", today=today(), conditions=[], ctx=ctx_for(result(t=float("inf"))))
+    assert isinstance(step, rr.StepProposal) and step.condition == "split:S2"
+    cid = script._propose(tmp_path, DAY, dt.datetime(2026, 11, 23, 17, 20, tzinfo=er.ET), step, [])
+    row = door.read_ledger(tmp_path).by_id[cid]
+    assert row.condition == "split:S2" and row.intent == "tighter" and row.kind == "setting" and row.state == "proposed"
+    assert row.evidence["split"] == "S2" and row.evidence["t"] is None, "an infinite t is stored as null"
+    assert rr._is_split_tighten(row), "the next run judges it by the window rule"
+    text = (tmp_path / door.LEDGER_NAME).read_text()
+    assert "Infinity" not in text and "NaN" not in text

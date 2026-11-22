@@ -535,7 +535,11 @@ def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -
             if path.suffix in (".md", ".json") and not path.name.startswith("not_final"):
                 _write_atomic(dest / path.name, path.read_text(encoding="utf-8"))
         copied = ledger.export_copy(data_dir, dest / "ledger.jsonl")
-        print(f"copied the day files and {copied} ledger line(s) into {dest}; commit them when he says so")
+        freeze_file = pf.freeze_path(data_dir)
+        if freeze_file.is_file():                          # the freeze travels with the day files (DR-LEARN): a copy, never the original
+            _write_atomic(dest / pf.FREEZE_NAME, freeze_file.read_text(encoding="utf-8"))
+        print(f"copied the day files and {copied} ledger line(s){' and the freeze file' if freeze_file.is_file() else ''} into {dest}; "
+              "commit them when he says so")
     return code
 
 
