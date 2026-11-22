@@ -35,7 +35,8 @@ def _macd(values, *, money=True):
         else:
             wins = 1 if net > 0 else 0
             out[("macd_rsi", day)] = rr.DayPractice("macd_rsi", day, 1, wins, net, 0, 0, 0.0,
-                                                    money=rr.DayMoney("macd_rsi", day, 1, wins, net, 0, 0, 0.0) if money else None)
+                                                    money=rr.DayMoney("macd_rsi", day, 1, wins, net, 0, 0, 0.0, own_raw_n=1,
+                                                                      own_raw_net=net) if money else None)
     return out
 
 
@@ -106,7 +107,8 @@ def test_the_lock_read_a_session_after_the_run_day_as_the_look_back():
     practice = _macd(LOCKED)
     later = dt.date(2026, 11, 24)
     practice[("macd_rsi", later)] = rr.DayPractice("macd_rsi", later, 1, 1, 900.0, 0, 0, 0.0,
-                                                   money=rr.DayMoney("macd_rsi", later, 1, 1, 900.0, 0, 0, 0.0))
+                                                   money=rr.DayMoney("macd_rsi", later, 1, 1, 900.0, 0, 0, 0.0, own_raw_n=1,
+                                                                     own_raw_net=900.0))
     ctx = rr.StepContext(day=DAY, settings=MACD_SETTINGS, ledger=[], verdicts={}, window=[*WINDOW, later], practice=practice)
     out = rr.decide("macd_rsi", today=practice[("macd_rsi", DAY)], conditions=[], ctx=ctx, marker="P")
     assert isinstance(out, rr.NoStep) and out.profit_lock is not None
@@ -120,7 +122,8 @@ def _desk_profit():
     for i, day in enumerate(WINDOW):
         n, net = (1, 20.0) if i in (2, 3) else (0, 0.0)
         out[("signal_desk", day)] = rr.DayPractice("signal_desk", day, 0, 0, 0.0, n, 1 if n else 0, net,
-                                                   money=rr.DayMoney("signal_desk", day, 0, 0, 0.0, n, 1 if n else 0, net))
+                                                   money=rr.DayMoney("signal_desk", day, 0, 0, 0.0, n, 1 if n else 0, net,
+                                                                     what_if_raw_n=n, what_if_raw_net=net))
     return out
 
 

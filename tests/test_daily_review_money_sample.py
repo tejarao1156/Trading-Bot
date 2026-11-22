@@ -165,18 +165,23 @@ def test_an_unknown_money_sample_was_read_as_a_sample_of_zero():
 # ---------------------------------------------------------------------------------------------------- what a figure says
 def test_a_money_figure_said_nothing_about_fees_or_its_basis():
     """Every figure names its basis, says "before fees" (no modelled row holds a fee), carries n and the noise label, and says
-    what was left out."""
+    what was left out. Both bases are always shown (fix round 1, F-2): a figure that hides the other basis is not honest."""
     early = _early(_drive_row(WINDOW[-2], 10, pnl=50.0, rid=1))
     rows = [early, _drive_row(WINDOW[-2], 13, pnl=-20.0, rid=2, signal="opening_drive_arm_N0"),
             _drive_row(WINDOW[-1], 10, pnl=-30.0, rid=3), _drive_row(WINDOW[-1], 13, pnl=10.0, rid=4)]
     practice = rr.window_practice(rows, WINDOW)
     text = rr.money_text(rr.window_money(practice, "opening_drive", WINDOW))
     for words in ("what-if", "modelled", "before fees", "n=2 independent", "1 wins", "net -$20.00", "noisy",
-                  "1 window(s) graded by the old rule left out", "1 experiment row(s)"):
+                  "1 row(s) graded by the old rule left out", "1 experiment row(s)",
+                  "own shadow trades: no independent trade"):
         assert words in text, (words, text)
     own = rr.window_practice([_drive_row(DAY, 10, pnl=-5.0, rid=1, signal="opening_drive", risk_allowed=True)], [DAY])
-    own_text = rr.money_text(rr.window_money(own, "opening_drive", [DAY]))
-    assert "own shadow" in own_text and "before fees" in own_text and "what-if" not in own_text
+    both = rr.money_text(rr.window_money(own, "opening_drive", [DAY]))
+    assert "own shadow trades: n=1" in both and "what-if windows (modelled): no independent trade" in both, both
+    macd = rr.window_practice([prediction(at=at(DAY, 10, 0), rid=1, signal="macd_rsi", risk_allowed=True, pnl=-5.0, resolution="LOSS")],
+                              [DAY])
+    macd_text = rr.money_text(rr.window_money(macd, "macd_rsi", [DAY]))
+    assert "own shadow" in macd_text and "before fees" in macd_text and "what-if" not in macd_text, "macd_rsi has no what-if basis"
 
 
 def test_a_two_sided_noise_label_used_the_larger_side():

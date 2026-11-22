@@ -31,7 +31,10 @@ def _none(strategy, days):
 
 
 def _lost(strategy, day, net=-10.0):
-    return rr.DayPractice(strategy, day, 1, 0, net, 0, 0, 0.0)
+    """One own trade that lost. It carries its money record: since fix round 1 of the money build (22 Nov 2026) the losing streak
+    reads the money sample, and a `DayPractice` with no money record is unknown, not a loss."""
+    return rr.DayPractice(strategy, day, 1, 0, net, 0, 0, 0.0,
+                          money=rr.DayMoney(strategy, day, 1, 0, net, 0, 0, 0.0, own_raw_n=1, own_raw_net=net))
 
 
 # ------------------------------------------------------------------------------------------------------ B1

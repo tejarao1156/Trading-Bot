@@ -284,3 +284,33 @@ def test_the_money_record_changed_the_first_verdict_counts(macd):
     s = _strategy(day, "macd_rsi")
     assert s["practice_today"] == "own" and s["own_n"] == 1
     assert dataclasses.is_dataclass(rr.DayPractice) and "money" in {f.name for f in dataclasses.fields(rr.DayPractice)}
+
+
+# ------------------------------------------------------------------------------------------------------ fix round 1 (review of 22 Nov 2026)
+def test_the_day_file_hid_the_rollback_line_of_a_money_lost_step(drive):
+    """F-4 (mutant A). README and CLAUDE.md say the day file shows the rollback line of a `money_lost` step and says the review never
+    undoes a step. Nothing rendered it in a test."""
+    step = _step_and_next_change(drive)
+    _run(drive, TUE)
+    md = (drive / "rules-daily" / "2026-11-24.md").read_text()
+    assert f"`{step.change_id}` is `money_lost`" in md
+    assert "The review never undoes a step" in md and "undoing it is his decision" in md
+    assert f"`python -m tbot.storage.config_sync --set {step.key}=0.0015`" in md, "the rollback line of the step"
+
+
+def test_the_week_lines_hid_the_money_verdict(tmp_path):
+    """F-4 (mutant W). On the last session of a week the run prints each change of the week with its verdicts. The money verdict is
+    one of them."""
+    from tests.test_daily_review_money_verdict import _story
+
+    per_day = {d: (2, 0, -30.0) for d in (dt.date(2026, 11, 17), dt.date(2026, 11, 18), dt.date(2026, 11, 19), FRI, dt.date(2026, 11, 23))}
+    rows, practice, _sessions, verdicts, money = _story(tmp_path, per_day, changes=[_change(day="2026-11-16")])
+    assert money[rows[0].change_id].verdict == "money_lost"
+    script = importlib.util.spec_from_file_location("daily_rule_review_week", ROOT / "scripts" / "daily_rule_review.py")
+    module = importlib.util.module_from_spec(script)
+    script.loader.exec_module(module)
+    lines = module._week_lines(FRI, practice, rows, verdicts, money)
+    mine = [ln for ln in lines if f"`{rows[0].change_id}`" in ln]
+    assert len(mine) == 1 and "worked (" in mine[0] and "; money: money_lost (" in mine[0], lines
+    without = module._week_lines(FRI, practice, rows, verdicts, {})
+    assert "money:" not in " ".join(without), "no money verdict, no money text"

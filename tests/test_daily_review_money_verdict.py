@@ -272,3 +272,59 @@ def test_a_tightening_verdict_with_no_money_record_was_read_as_zero(tmp_path):
     practice = {("opening_drive", d): rr.DayPractice("opening_drive", d, 0, 0, 0.0, 2, 0, -20.0) for d in SESS}
     verdict = rr.judge_changes(rows, practice, SESS, DAY)[rows[0].change_id]
     assert verdict.verdict == "insufficient" and "not computed" in verdict.note, verdict
+
+
+# ------------------------------------------------------------------------------------------------------ fix round 1 (review of 22 Nov 2026)
+def test_an_equal_loss_per_trade_was_called_worse_than_before(tmp_path):
+    """N-1 and F-4 (mutant J). The operator was told "did worse than before". An equal loss per trade is not worse: `money_ok`.
+    A slightly bigger loss per trade is."""
+    before = {d: (1, 0, -10.0) for d in (D(2026, 11, 10), D(2026, 11, 11))}
+    equal = {d: (2, 0, -20.0) for d in (MON, TUE, WED)}
+    rows, _p, _s, _v, money = _story(tmp_path / "equal", {**before, **equal})
+    mv = money[rows[0].change_id]
+    assert mv.verdict == "money_ok", mv
+    assert mv.detail["net_before"] / mv.detail["n_before"] == mv.detail["net_after"] / mv.detail["n_after"] == -10.0
+    worse = {d: (2, 0, -20.2) for d in (MON, TUE, WED)}
+    rows, _p, _s, _v, money = _story(tmp_path / "worse", {**before, **worse})
+    assert money[rows[0].change_id].verdict == "money_lost"
+
+
+def test_two_changes_live_at_once_were_each_judged_alone(tmp_path):
+    """F-4 (mutant B). Two steps of one strategy that go live at the same boot cannot be told apart: each is the "next change" of
+    the other, the window of each is empty and the verdict is `insufficient`: nothing is written and no key is held."""
+    other = _change(key="signal_desk_mean_reversion_rsi_low", old=44.0, new=44.5, day=CHANGE_DAY)
+    per_day = {d: (2, 0, -30.0) for d in (MON, TUE, WED, THU, FRI)}
+    _rows, _p, _s, verdicts, money = _story(tmp_path, per_day, changes=[_change(day=CHANGE_DAY), other])
+    assert {v.verdict for v in verdicts.values()} == {"worked"}
+    assert len(money) == 2
+    for mv in money.values():
+        assert mv.verdict == "insufficient" and mv.window == (), mv
+    assert not any(mv.verdict in rr.MONEY_TERMINAL for mv in money.values())
+
+
+def test_a_second_money_event_replaced_the_first(tmp_path):
+    """F-4 (mutant L). A money verdict is written once and the FIRST stands. A ledger that holds two money events (a hand edit, a
+    second writer) is read by the first."""
+    rows = _ledger_rows(tmp_path, _change(day=CHANGE_DAY))
+    cid = rows[0].change_id
+    for word, when in (("money_ok", at(D(2026, 11, 23), 17, 20)), ("money_lost", at(D(2026, 11, 24), 17, 20))):
+        ledger.append_event(tmp_path, cid, "verdict", when,
+                            {"verdict": word, "basis": "money", "note": f"the {word} event", "session": "2026-11-20",
+                             "n_before": 0, "n_after": 3})
+    rows = list(door.read_ledger(tmp_path).rows)
+    stored = rr._stored_money(rows[0])
+    assert stored is not None and stored.verdict == "money_ok" and stored.note == "the money_ok event"
+    verdicts = rr.judge_changes(rows, _practice({MON: (2, 2, 99.0)}), SESS, DAY)
+    assert rr.judge_money(rows, _practice({MON: (2, 2, 99.0)}), SESS, DAY, verdicts)[cid].verdict == "money_ok"
+
+
+def test_a_step_with_no_session_before_it_was_judged_against_nothing(tmp_path):
+    """N-5. When the look-back holds no session before the step, "the before side" is not "no trade": it is unknown. The loss alone
+    does not decide: `insufficient`, nothing written. (With sessions before it and no trade there, the loss alone still decides.)"""
+    sessions = [d for d in SESS if d >= MON]
+    rows = _ledger_rows(tmp_path, _change(day=CHANGE_DAY))
+    practice = _practice({d: (2, 0, -30.0) for d in sessions}, sessions)
+    verdicts = rr.judge_changes(rows, practice, sessions, DAY)
+    assert verdicts[rows[0].change_id].verdict == "worked" and verdicts[rows[0].change_id].session == MON == sessions[0]
+    mv = rr.judge_money(rows, practice, sessions, DAY, verdicts)[rows[0].change_id]
+    assert mv.verdict == "insufficient" and "no session of the look-back before it" in mv.note, mv

@@ -363,9 +363,16 @@ def test_a_shadow_strategy_was_switched_off_by_the_review():
     assert isinstance(out, rr.NoStep) and "never switches a strategy off" in out.reason
 
 
+def _own_day(day, n, wins, net):
+    """One own session of `macd_rsi`. It carries its money record: since fix round 1 of the money build (22 Nov 2026) the losing
+    streak reads the money sample, and a `DayPractice` with no money record is unknown, not a loss."""
+    return rr.DayPractice("macd_rsi", day, n, wins, net, 0, 0, 0.0,
+                          money=rr.DayMoney("macd_rsi", day, n, wins, net, 0, 0, 0.0, own_raw_n=n, own_raw_net=net))
+
+
 def test_three_losing_days_switched_the_strategy_off_instead_of_a_step():
     days = WINDOW[-3:]                                    # the streak is completed TODAY (a no-trade day loosens: fix round B2)
-    practice = {("macd_rsi", d): rr.DayPractice("macd_rsi", d, 1, 0, -10.0, 0, 0, 0.0) for d in days}
+    practice = {("macd_rsi", d): _own_day(d, 1, 0, -10.0) for d in days}
     today = practice[("macd_rsi", DAY)]
     assert rr.losing_streak(practice, "macd_rsi", WINDOW) == days
     settings = {**LIVE, "macd_rsi_rsi_high": 60.0}                     # not his value of 18 Nov (55.0), so not protected
@@ -379,9 +386,9 @@ def test_three_losing_days_switched_the_strategy_off_instead_of_a_step():
 
 def test_a_flat_session_between_losses_counted_as_a_streak():
     d = WINDOW[-4:-1]
-    practice = {("macd_rsi", d[0]): rr.DayPractice("macd_rsi", d[0], 1, 0, -10.0, 0, 0, 0.0),
-                ("macd_rsi", d[1]): rr.DayPractice("macd_rsi", d[1], 0, 0, 0.0, 0, 0, 0.0),        # no trade: skipped
-                ("macd_rsi", d[2]): rr.DayPractice("macd_rsi", d[2], 1, 1, 4.0, 0, 0, 0.0)}
+    practice = {("macd_rsi", d[0]): _own_day(d[0], 1, 0, -10.0),
+                ("macd_rsi", d[1]): _own_day(d[1], 0, 0, 0.0),                                    # no trade: skipped
+                ("macd_rsi", d[2]): _own_day(d[2], 1, 1, 4.0)}
     assert rr.losing_streak(practice, "macd_rsi", WINDOW) == []
 
 

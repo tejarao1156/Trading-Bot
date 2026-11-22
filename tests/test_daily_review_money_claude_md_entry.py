@@ -31,7 +31,7 @@ POINTER = '*Amended 22 Nov 2026 (DR-MONEY; the entry "The daily review judges a 
 BASE = "973d15e3"
 TEST_FILES = ("tests/test_daily_review_money_sample.py", "tests/test_daily_review_money_verdict.py",
               "tests/test_daily_review_profit_lock.py", "tests/test_daily_review_money_script.py",
-              "tests/test_daily_review_money_claude_md_entry.py")
+              "tests/test_daily_review_money_fix_round.py", "tests/test_daily_review_money_claude_md_entry.py")
 
 # His whole messages, with the Eastern time of each (copied from the session transcript on 22 Nov 2026).
 QUOTES = {
@@ -172,7 +172,7 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
     found = re.search(r"`git revert --no-commit ((?:[0-9a-f]{8} ?)+)`", entry)
     assert found, "the entry states no `git revert --no-commit ...` order"
     shas = found.group(1).split()
-    assert len(shas) == 6, shas
+    assert len(shas) >= 6, shas
     if not (ROOT / ".git").exists():
         pytest.skip("not a git checkout (no .git)")
     head = _git(ROOT, "rev-parse", "HEAD")
@@ -190,8 +190,47 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
     done = _git(clone, "revert", "--no-commit", *shas)
     assert done.returncode == 0, f"git revert --no-commit {' '.join(shas)} failed: {done.stdout[-200:]} {done.stderr[-200:]}"
     for path in ("src/tbot/research/rule_review.py", "src/tbot/research/rule_review_record.py", "scripts/daily_rule_review.py",
-                 "docs/rules-daily/README.md", "hunks/daily-review-SKILL.md", "tests/test_learn_rich_shadow.py"):
+                 "docs/rules-daily/README.md", "hunks/daily-review-SKILL.md", "tests/test_learn_rich_shadow.py",
+                 "tests/test_daily_rule_review_rules.py", "tests/test_daily_review_fix_round.py"):
         same = _git(clone, "diff", "--quiet", BASE, "--", path)
         assert same.returncode == 0, f"{path} is not the text of {BASE} after the revert order"
     for path in TEST_FILES[:-1]:
         assert not (clone / path).exists(), f"{path} is still there after the revert order"
+
+
+# ---------------------------------------------------------------------------------------------- fix round 1 (review of 22 Nov 2026)
+def test_the_texts_said_no_better_when_the_code_says_worse():
+    """N-1. The operator was told "did worse than before". The code is `after < before` per trade: an equal loss is not worse. Every
+    text that states the rule says "worse than"."""
+    skill = (ROOT / "hunks" / "daily-review-SKILL.md").read_text()
+    sources = "\n".join((ROOT / p).read_text() for p in ("src/tbot/research/rule_review.py", "src/tbot/research/rule_review_record.py",
+                                                        "scripts/daily_rule_review.py", "tests/test_daily_review_money_verdict.py"))
+    for name, text in (("README", README), ("skill", skill), ("the entry", _entry()), ("the code", sources)):
+        assert "no better" not in text, f"{name} still says 'no better'"
+    assert "AND did WORSE per trade than" in README or "AND worse per trade than" in _entry() or "worse per trade than" in _entry()
+    assert "worse per trade than" in README and "worse per trade than before" in _entry()
+
+
+def test_the_texts_said_the_last_ten_when_the_lock_reads_the_clean_sessions():
+    """N-4. The lock and the money verdict read the CLEAN sessions of the last 10, and the day file says how many. README, the skill
+    and the entry say it, not "the last 10 sessions"."""
+    skill = (ROOT / "hunks" / "daily-review-SKILL.md").read_text()
+    for name, text in (("README", _flat(README)), ("skill", _flat(skill)), ("the entry", _entry())):
+        assert "clean sessions of its last 10" in text, name
+    assert "in profit over its last 10 sessions" not in _flat(README) and "in profit over its last 10 sessions" not in _entry()
+
+
+def test_the_entry_printed_the_two_figures_as_if_they_were_stable():
+    """The review: -$371 and -$62 are arithmetic, not stable figures. The entry gives them with their fragility."""
+    entry = _entry()
+    for words in ("-$371", "-$62", "one regime", "9 to 20 Nov", "7 flagged rows of 94", "$270", "-$3,077", "only the sign",
+                  "cut the old-window rows, THEN sweep"):
+        assert words in entry, words
+
+
+def test_the_entry_left_out_a_fix_of_the_review():
+    """F-2, F-3, N-3 and N-5, said in the entry."""
+    entry = _entry()
+    for words in ("every basis that has data", "raw rows", "the rule-6 losing streak reads the same money sample",
+                  "no session of the look-back before it", "REVIEW-1"):
+        assert words in entry, words
