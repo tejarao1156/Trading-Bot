@@ -118,7 +118,8 @@ def test_the_dead_feed_text_said_a_pause_stops_the_held_read():
     # neutral: true whatever the constant says, and it names the reasons that still stop the read
     assert PAGE_MARK in block
     for must in ("its own pause is open", "rate limit (HTTP 429)", "a server error", "a 401",
-                 "a connection error", "Whether a pause that timeouts alone opened also stops it"):
+                 "an unclassified error", "a connection error",
+                 "Whether a pause that timeouts alone opened also stops it"):
         assert must in block, must
     assert "does not stop that request" not in block, "the page text is static and false after a rollback"
     # the pins of tests/test_p21_fix_round.py stay true
