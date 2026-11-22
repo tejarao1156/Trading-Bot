@@ -104,6 +104,31 @@ def test_a_row_that_changed_value_is_named_again(caplog, tmp_path):
     assert len(warned) == 1 and "Clear it with" in warned[0], "a tuned row is a stale row again"
 
 
+def test_a_deliberate_row_that_changed_value_was_not_named_again_at_info(caplog, tmp_path):
+    """G4 verifier note 6 (21 Nov 2026). The test above pins the WARNING path (a tuned row is a stale
+    row again). The once-per-boot memory is keyed by ``(kind, key, value)``, and a memory keyed by the
+    key alone passed every test, because none of the ten rows can change value and stay at INFO.
+    ``chart_gate_mode`` can: any legal mode that is not the built-in default is a kept row
+    (``standing_rollback_rows`` keeps it at "veto" and at "off"), so a second value is a different
+    deliberate row, named again once, and never a warning."""
+    key = "chart_gate_mode"
+    assert DEFAULTS[key] not in ("veto", "off"), "the premise: both values differ from the default"
+    with caplog.at_level(logging.DEBUG):
+        _overlay({key: "veto"}, tmp_path)
+        _overlay({key: "veto"}, tmp_path)
+        after_one_value = [ln for ln in _lines(caplog, logging.INFO) if ln.startswith(f"{key}:")]
+        _overlay({key: "off"}, tmp_path)
+        _overlay({key: "off"}, tmp_path)
+    named = [ln for ln in _lines(caplog, logging.INFO) if ln.startswith(f"{key}:")]
+    assert len(after_one_value) == 1, "the same value was named on every read, not once per boot"
+    assert len(named) == 2, (
+        "a row whose value changed is a different row and is named again: the memory was keyed by "
+        f"the key alone ({named})")
+    assert named[0] != named[1], "the two lines must name their own values"
+    assert not [ln for ln in _lines(caplog, logging.WARNING) if ln.startswith(f"{key}:")], (
+        "a kept row at another legal value was warned about as stale")
+
+
 @pytest.mark.parametrize("key", SHADOW_DIALS)
 @pytest.mark.parametrize("mode", ["act", "off", "Shadow"])
 def test_a_shadow_dial_stayed_deliberate_when_its_strategy_was_set_to_act(key, mode):

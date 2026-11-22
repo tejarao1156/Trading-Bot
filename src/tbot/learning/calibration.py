@@ -466,11 +466,35 @@ def _independent(rows: list[Reflection]) -> list[Reflection]:
     ``Reflection`` itself carries rather than to a ``PredictionRow``'s
     ``cycle_at``/``resolve_after``: ``outcome.holding_s`` is the REALISED hold
     -- ``loop.py``'s ``(ended_at - entry["at"]).total_seconds()`` -- and
-    ``resolved_at`` is the record time closest to that exit this dataclass
-    keeps, so ``[resolved_at - holding_s, resolved_at)`` is the trade's own
-    observed window, exact rather than assumed. Sort by end, keep a window
-    only when it starts at or after the last KEPT window's end -- deterministic,
+    ``resolved_at`` is the instant the lesson was RESOLVED, so
+    ``[resolved_at - holding_s, resolved_at)`` has the right LENGTH and is
+    placed at the lesson's resolution time. Sort by end, keep a window only
+    when it starts at or after the last KEPT window's end -- deterministic,
     because ``sorted`` is stable and the key is values, never the rows.
+
+    **The window is not exact (LEARN-2, 21 Nov 2026).** An earlier version of
+    this text called it the trade's own observed window and said it was exact,
+    not assumed. That holds only for a lot still open at its horizon. A lot
+    SOLD before the horizon (60 minutes after the entry, ``DEFAULT_HORIZON_MIN``
+    in ``loop.py``) is resolved at the horizon, not at the sale, so its window
+    sits up to 57 minutes after the hold it measures: a lot sold after 3
+    minutes keeps a 3-minute window that ends at the horizon. The lesson's own
+    ``entry["closed_at"]`` (kept in ``lessons.json``) is the instant of the
+    sale, and nothing here reads it. Measured by the gap hunt on the live
+    lessons on 20 Nov 2026 (read only, not repeated here): 11 of the 16 usable
+    ``long_term`` lots were sold under the horizon; with each lesson's own
+    window the same sweep gives 11 independent windows and 9 wins for
+    ``long_term`` (9 and 7 as placed) and 30 for ``opening_drive`` (31 as
+    placed).
+
+    No count moves with this text. Whether to place the window from
+    ``closed_at`` is the operator's decision: ``earned_confidence`` reads this
+    ``n`` against ``MIN_INDEPENDENT`` (30), and ``opening_drive``'s earned
+    confidence is 0.186 at 31 windows, 0.167 at 30 and the prior 0.55 at 29 or
+    fewer, which would let the drive pass the shared acting bar. The same rule
+    sets :func:`_independent_count` (the source, event-class and band floors).
+    ``tests/test_the_independent_window_docstring_claimed_an_exact_window.py``
+    pins today's counting.
     """
     ordered = sorted(
         rows,

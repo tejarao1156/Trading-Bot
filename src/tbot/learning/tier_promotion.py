@@ -78,6 +78,7 @@ __all__ = [
     "promoted_strategies",
     "strategy_group_of",
     "strategy_outcomes_since_version",
+    "strategy_unfilled_what_if_since_version",
     "tier_from_mode",
 ]
 
@@ -356,6 +357,27 @@ def strategy_outcomes_since_version(conn: sqlite3.Connection,
         raise ValueError(f"{strategy!r} is not a known strategy ({sorted(STRATEGY_TAGS)})")
     _, started_at = current_parameter_version(conn, strategy)
     return _graded_rows(conn, strategy, window_start=started_at)
+
+
+def strategy_unfilled_what_if_since_version(conn: sqlite3.Connection,
+                                            strategy: str) -> int | None:
+    """How many resolved, risk-allowed rows of ``strategy``'s CURRENT window had NO filled entry
+    order, and so are not in :func:`strategy_outcomes_since_version` (LEARN-3; L-5 (a), 21 Nov 2026).
+
+    The same window and the same rows as that function, split the other way, so a reader that says
+    "N independent trades" can say beside it how many what-if rows were left out. A count of ROWS,
+    never of trades or windows. ``0`` for a strategy that places no order from a prediction row
+    (its rows are what-ifs by design: there is nothing to leave out). ``None`` when the order
+    ledger cannot be read: unknown is not zero, and the rows are then not KNOWN to be unfilled.
+    Record only: nothing that gates anything reads it."""
+    if strategy not in STRATEGY_TAGS:
+        raise ValueError(f"{strategy!r} is not a known strategy ({sorted(STRATEGY_TAGS)})")
+    if strategy not in ORDER_PLACING_STRATEGIES:
+        return 0                # no entry order exists for its rows: nothing to leave out, no read
+    if _filled_entry_orders(conn, strategy) is None:
+        return None
+    _, started_at = current_parameter_version(conn, strategy)
+    return len(_split_graded_rows(conn, strategy, window_start=started_at)[1])
 
 
 ENTRY_MATCH_TOLERANCE_S = 2.0

@@ -28,9 +28,9 @@ degraded-period exclusion. What it reads instead, directly off
 maps its tag onto its own name one-for-one; there is no second tag to mirror),
 ``resolved = 1`` and ``risk_allowed = 1``, with ``cycle_at`` at or before this
 proposal's own ``proposed_at`` (point-in-time: CLAUDE.md section 5) -- the count
-of DISTINCT ``market_date`` values among those rows. It does not cut at the
-strategy's current parameter-version start and does not exclude degraded
-periods, so on a strategy that has been tuned before this number can run a
+of DISTINCT ``market_date`` values among those rows. Apart from ``long_term``
+(below), it does not cut at the strategy's current parameter-version start, and it
+does not exclude degraded periods, so on a strategy that has been tuned before this number can run a
 little wide of the tuner's own window. It is informational only (CLAUDE.md
 section 3/5: a council verdict here never applies anything), so this gap is
 disclosed rather than closed by re-deriving logic this module is not allowed to
@@ -38,6 +38,17 @@ import. ``None`` -- never a guessed 0 -- when ``shadow_prediction`` or its
 required columns cannot be read; a true zero (the table reads fine and finds no
 matching row) is reported as ``0``, never folded into "unknown" (CLAUDE.md
 section 2).
+
+**``long_term`` is the one strategy read more narrowly (L-5 (b), 21 Nov 2026).** Its rows
+count only when a filled entry order of that strategy exists for the same contract within
+:data:`ENTRY_MATCH_TOLERANCE_S` of the row's ``cycle_at`` (LEARN-3: the tuner's own sample from
+Mon 23 Nov 2026 16:00 ET, the first tuner pass after the 20/21 Nov go-live restart, as
+``tbot.learning.tier_promotion`` dates it; this reader's own cut starts at the sidecar restart that loads
+it, which is a different instant), and only from the strategy's current ``strategy_parameter_version`` start
+when it has one (the cut ``strategy_outcomes_since_version`` makes, and the one the
+19 Nov 2026 break rests on, GR-5). Both cuts are this module's own read-only SQL, written
+beside the tuner's rather than imported from it. Rows exist but the order ledger cannot be
+read: ``None``, never a count (unknown is not zero). A missing version table is no cut.
 
 WRITER / CYCLE: ``tbot.learning.parameter_tuner``, on its own nightly cycle (not
 this process's); ``shadow_prediction`` is written by every live/shadow proposer's
@@ -61,7 +72,9 @@ from pathlib import Path
 from tbot.llm.jev_inputs import Unreadable
 
 __all__ = [
+    "ENTRY_MATCH_TOLERANCE_S",
     "LONG_TERM_SHADOW_TABLE",
+    "PARAMETER_VERSION_TABLE",
     "PROPOSED_STATUS",
     "REQUIRED_COLUMNS",
     "SHADOW_REQUIRED_COLUMNS",
@@ -91,6 +104,12 @@ identically shaped to :data:`SHADOW_TABLE`. Mirrors
 ``tbot.storage.shadow.LONG_TERM_PREDICTION_TABLE`` (``tbot.llm`` may not import
 ``tbot.storage``); ``tests/test_long_term_prediction_readers.py`` holds the two equal."""
 _LONG_TERM = "long_term"
+PARAMETER_VERSION_TABLE = "strategy_parameter_version"
+ENTRY_MATCH_TOLERANCE_S = 2.0
+"""How far apart, in seconds, a ``long_term`` row and its entry order may be and still be one fire.
+Mirrors ``tbot.learning.tier_promotion.ENTRY_MATCH_TOLERANCE_S`` (``tbot.llm`` may not import
+``tbot.learning``); ``tests/test_the_council_counted_a_day_with_only_unfilled_rows_as_evidence.py``
+holds the two equal."""
 
 
 def _aware(text: object) -> dt.datetime | None:
@@ -233,18 +252,83 @@ class ProposalDoor:
                     have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
                     if not have >= SHADOW_REQUIRED_COLUMNS:
                         continue
+                    long_term = table == LONG_TERM_SHADOW_TABLE
+                    has_contract = "occ_symbol" in have
                     placeholders = ",".join("?" for _ in strategies)
+                    columns = "signal, market_date, cycle_at" + (
+                        ", occ_symbol" if long_term and has_contract else "")
                     shadow_rows = conn.execute(
-                        f"SELECT signal, market_date, cycle_at FROM {table} "
+                        f"SELECT {columns} FROM {table} "
                         f"WHERE resolved = 1 AND risk_allowed = 1 "
                         f"AND signal IN ({placeholders})", tuple(strategies)).fetchall()
                     out.update({s: [] for s in strategies})
-                    for signal, market_date_text, cycle_at_text in shadow_rows:
+                    if long_term and shadow_rows:
+                        # Rows exist: they count only as trades. With no contract column to match an
+                        # order to, or an unreadable order ledger, the answer is unknown, not a count.
+                        kept = (self._long_term_trades(conn, shadow_rows) if has_contract
+                                else None)
+                        if kept is None:
+                            for s in strategies:
+                                out.pop(s, None)        # the order ledger is unreadable: unknown
+                            continue
+                        shadow_rows = kept
+                    for signal, market_date_text, cycle_at_text, *_ in shadow_rows:
                         if signal in out:
                             out[signal].append((market_date_text, cycle_at_text))
         except sqlite3.Error:
             return {}
         return out
+
+    @staticmethod
+    def _long_term_trades(conn: sqlite3.Connection, rows: list[tuple]) -> list[tuple] | None:
+        """The ``long_term`` rows (``signal, market_date, cycle_at, occ_symbol``) that are TRADES, from
+        the strategy's current parameter version on (L-5 (b)): a row whose entry order filled, as
+        ``tbot.learning.tier_promotion`` counts one (same contract, within
+        :data:`ENTRY_MATCH_TOLERANCE_S`, one order the entry of one row, the nearest first). ``None``
+        when the order ledger cannot be read."""
+        try:
+            found = conn.execute(
+                "SELECT e.order_id, c.occ_symbol, e.occurred_at "
+                "  FROM fill f "
+                "  JOIN order_events e ON e.order_id = f.order_id AND e.seq = 0 "
+                "  JOIN option_contract c ON c.contract_id = f.contract_id "
+                " WHERE f.qty > 0 AND json_valid(e.payload_json) "
+                "   AND json_extract(e.payload_json, '$.meta.strategy') = ?",
+                (_LONG_TERM,)).fetchall()
+        except sqlite3.Error:
+            return None
+        orders: dict[str, list[dt.datetime]] = {}
+        seen: set[object] = set()
+        for order_id, occ, occurred_at in found:
+            if order_id in seen:
+                continue
+            seen.add(order_id)
+            at = _aware(occurred_at)
+            if at is not None:
+                orders.setdefault(occ, []).append(at)
+        started_at: dt.datetime | None = None
+        try:
+            version = conn.execute(
+                f"SELECT started_at FROM {PARAMETER_VERSION_TABLE} WHERE strategy = ? "
+                "ORDER BY version DESC LIMIT 1", (_LONG_TERM,)).fetchone()
+            started_at = _aware(version[0]) if version is not None else None
+        except sqlite3.Error:
+            started_at = None           # no version table: no cut, as a ledger never bumped reads
+        dated = [(row, _aware(row[2])) for row in rows]
+        kept: list[tuple] = []
+        for row, at in sorted((d for d in dated if d[1] is not None), key=lambda d: d[1]):
+            if started_at is not None and at < started_at:
+                continue
+            candidates = orders.get(row[3], [])
+            best: tuple[float, int] | None = None
+            for index, order_at in enumerate(candidates):
+                gap = abs((order_at - at).total_seconds())
+                if gap <= ENTRY_MATCH_TOLERANCE_S and (best is None or gap < best[0]):
+                    best = (gap, index)
+            if best is not None:
+                del candidates[best[1]]
+                kept.append(row)
+        return kept
 
     @staticmethod
     def _count_distinct_days(raw_rows: list[tuple[object, object]] | None, *,

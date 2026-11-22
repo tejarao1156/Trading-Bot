@@ -406,6 +406,32 @@ def _the_listing_breaker_starts_closed():
 
 
 @pytest.fixture(autouse=True)
+def _the_once_per_boot_memory_of_the_settings_overlay_lasts_one_test():
+    """`tbot.storage.config_sync._NAMED_ONCE` is one process's memory of which deliberate settings
+    rows `apply_overlay` has already named at INFO (S-C11: once per boot, not once per cycle). The
+    suite is many boots in one process, so a row named by one test is silent in the next, and a test
+    that asserts its INFO line passes or fails by the order it runs in.
+
+    Measured 21 Nov 2026 (W2-LEARN): the 34 files that touch `apply_overlay` and read the log, run in
+    reverse order, failed once:
+    `test_a_row_the_shadow_mechanism_itself_wrote_is_not_reported_stale.py::
+    test_the_boot_told_the_operator_to_clear_a_row_shadow_auto_promotion_wrote` (the test after it in
+    the file names the same key at the same value first). Cleared before and after every test; the two
+    S-C11 files keep their own fixtures, which now only repeat this one. Looked up in `sys.modules`
+    so a test that never imports `config_sync` does not start importing it."""
+    import sys
+
+    def forget() -> None:
+        memory = getattr(sys.modules.get("tbot.storage.config_sync"), "_NAMED_ONCE", None)
+        if memory is not None:
+            memory.clear()
+
+    forget()
+    yield
+    forget()
+
+
+@pytest.fixture(autouse=True)
 def _the_suite_never_shares_a_request_window_with_the_live_bot(
     monkeypatch, tmp_path_factory,
 ):

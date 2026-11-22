@@ -158,3 +158,99 @@ def test_the_exit_reason_comes_from_the_exit_orders_own_meta(tmp_path):
 
 def test_an_unreadable_ledger_gives_no_reasons_not_an_empty_map():
     assert LearningLoop.exit_reasons(None) is None
+
+
+# ----------------------------- the two production wires (G4 verifier note 4, 21 Nov 2026)
+# `LearningLoop.recalibrate` and `LearningLoop.restate_path_performance` each pass
+# `exit_reason_of=self.exit_reasons(ledger)` to the grader. Deleting either left every test above
+# green (the verifier removed each in a copy: 11 and 20 tests passed), and the live row then reads
+# `manual` None: the "built, tested, never called" shape. These two run the real methods on a real
+# ledger holding a manual Sell and a rule's own exit, and read the row the page reads.
+def _loop_with_a_manual_sell(tmp_path):
+    from tbot.storage.db import connect, migrate
+    from tests.test_readiness_reads_the_ledger import OCC
+
+    base = dt.datetime(2026, 11, 20, 15, 0, tzinfo=dt.UTC)
+    conn = connect(tmp_path / "tbot.sqlite3")
+    migrate(conn)
+    did_manual = f"entry|2026-11-20|{OCC}:buy:1|1|1.00#0"
+    did_rule = f"entry|2026-11-20|{OCC}:buy:1|2|1.10#0"
+    _write(conn, key=did_manual, occ=OCC, qty=1, price=1.0, at=base)
+    _write(conn, key="exit|manual", occ=OCC, qty=-1, price=1.5, at=base + dt.timedelta(minutes=30),
+           meta={"exit": True, "reason": MANUAL_EXIT_REASON, "detail": "the operator asked"},
+           sell=True)
+    _write(conn, key=did_rule, occ=OCC, qty=1, price=1.1, at=base + dt.timedelta(hours=2))
+    _write(conn, key="exit|rule", occ=OCC, qty=-1, price=1.6, at=base + dt.timedelta(hours=3),
+           meta={"exit": True, "reason": "long_term_target", "detail": "+15%"}, sell=True)
+    loop = LearningLoop(path=tmp_path / "lessons.json", conn=conn)
+    for n, did in enumerate((did_manual, did_rule)):
+        at = base + dt.timedelta(hours=2 * n + 1)
+        loop.reflections.resolved.append(Reflection(
+            decision_id=did, resolved_at=at, direction="up", event_class="STRUCTURAL",
+            sources=("long_term",), venue="webull",
+            outcome=Outcome(realised_pnl=50.0, friction=6.0, fees=0.1, holding_s=3600.0,
+                            benchmark_move=0.01),
+            lesson="", carried_by="long_term"))
+    return loop, conn, (did_manual, did_rule)
+
+
+def test_recalibrate_did_not_pass_the_exit_reasons(tmp_path):
+    loop, conn, _ = _loop_with_a_manual_sell(tmp_path)
+    cal = loop.recalibrate(NOW, band_floors={}, source_weights={}, class_direction={}, conn=conn)
+    assert cal is not None
+    row = cal.path_performance["long_term"]
+    assert row["lots"] == 2, "fixture: both lots must reach the graded tier"
+    assert row["manual"] == 1, "recalibrate did not hand the exit reasons to the grader"
+    assert row["exit_unknown"] == 0
+    assert row["manual_net"] is not None and row["manual_net"] > 0
+    conn.close()
+
+
+def test_restate_path_performance_did_not_pass_the_exit_reasons(tmp_path):
+    """The record AT REST: a stored row with no exit-cause counters (written before LEARN-4) is
+    brought up to date at boot from the same ledger, by the same reasons."""
+    loop, conn, _ = _loop_with_a_manual_sell(tmp_path)
+    stored = calibrate(loop.reflections.resolved, prior_band_floors={}, prior_source_weights={},
+                       prior_class_direction={}, now=NOW,
+                       round_trip_net=loop.round_trip_net(conn),
+                       venue_of=loop.recorded_venues(conn),
+                       ledger_tier_of=loop.ledger_tiers(conn))
+    assert [stored.path_performance["long_term"][k] for k in MANUAL_KEYS] == [None, None, None], (
+        "fixture: the stored row must carry no exit cause")
+    loop.calibration = stored
+    report = loop.restate_path_performance(conn)
+    assert report["ran"] is True, report
+    row = loop.calibration.path_performance["long_term"]
+    assert row["manual"] == 1, "restate_path_performance did not hand the exit reasons to the grader"
+    assert row["exit_unknown"] == 0
+    conn.close()
+
+
+def test_an_unknown_exit_reason_was_kept_as_a_reason(tmp_path):
+    """G4 verifier note 5 (a): a sell whose order carries no reason joins as ``unknown``. It is
+    left OUT of the map (unknown is not a reason), so ``exit_unknown`` counts it. With ``unknown``
+    kept as a word the lot would read as a known, non-manual exit and ``exit_unknown`` would fall."""
+    from tbot.storage.db import connect, migrate
+    from tests.test_readiness_reads_the_ledger import OCC
+
+    base = dt.datetime(2026, 11, 20, 15, 0, tzinfo=dt.UTC)
+    conn = connect(tmp_path / "tbot.sqlite3")
+    migrate(conn)
+    did = f"entry|2026-11-20|{OCC}:buy:1|1|1.00#0"
+    _write(conn, key=did, occ=OCC, qty=1, price=1.0, at=base)
+    _write(conn, key="exit|bare", occ=OCC, qty=-1, price=1.5, at=base + dt.timedelta(hours=1),
+           meta=None, sell=True)                 # an exit order that says nothing about why
+    reasons = LearningLoop.exit_reasons(conn)
+    assert reasons == {}, f"an exit with no reason was filed under a reason word: {reasons}"
+    lesson = Reflection(
+        decision_id=did, resolved_at=base + dt.timedelta(hours=2), direction="up",
+        event_class="STRUCTURAL", sources=("long_term",), venue="webull",
+        outcome=Outcome(realised_pnl=50.0, friction=6.0, fees=0.1, holding_s=3600.0,
+                        benchmark_move=0.01),
+        lesson="", carried_by="long_term")
+    row = calibrate([lesson], prior_band_floors={}, prior_source_weights={},
+                    prior_class_direction={}, now=NOW,
+                    round_trip_net=LearningLoop.round_trip_net(conn),
+                    exit_reason_of=reasons).path_performance["long_term"]
+    assert (row["manual"], row["exit_unknown"]) == (0, 1)
+    conn.close()
