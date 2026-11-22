@@ -819,6 +819,13 @@ def _failures(tests) -> dict[str, str]:
     for name, fn in tests:
         try:
             fn()
+        except pytest.skip.Exception:
+            # A test that SKIPS is not red (wave-3 join fix M, 22 Nov 2026). Since the wave-3 CLAUDE.md step,
+            # tests/test_night_21_nov_claude_md_entries.py types the Q4 report's date, so this file runs its tests
+            # without arguments too; in a git-archive export two of them skip ("the session transcript is not on this
+            # machine", "git cannot show db886661 here") by raising pytest's Skipped, which this BaseException catch
+            # counted as a failure. A skip says the test could not look, not that the January edit turned it red.
+            continue
         except BaseException as exc:                        # an assertion, or an error
             out[name] = f"{type(exc).__name__}: {str(exc)[:200]}"
     return out
@@ -911,3 +918,23 @@ def test_the_tests_the_january_edit_turns_red_are_the_ones_the_procedure_names()
             assert not unlisted, (
                 f"the January edit turns tests of {module_name} red that "
                 f"JANUARY_EDIT_TURNS_RED and the TSLA_SCHEDULE docstring do not name: {unlisted}")
+
+
+def test_a_skipped_test_was_counted_as_turned_red_by_the_january_edit():
+    """Wave-3 join fix M (22 Nov 2026): `_failures` counted pytest's Skipped (a BaseException) as red, so a test that
+    cannot look in an export (no transcript, no git history) made the January-edit meta test fail there. A skip is not
+    red; an assertion and an error still are."""
+    def skips():
+        pytest.skip("the session transcript is not on this machine")
+
+    def fails():
+        raise AssertionError("red")
+
+    def raises():
+        raise ValueError("an error")
+
+    def passes():
+        return None
+
+    assert _failures([("skips", skips), ("fails", fails), ("raises", raises), ("passes", passes)]) == {
+        "fails": "AssertionError: red", "raises": "ValueError: an error"}
