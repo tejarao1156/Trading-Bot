@@ -65,11 +65,18 @@ from tbot.compute.repricer import reprice
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.risk.cost_gate import cost_gate, passes_cost_gate
 from tbot.risk.order import Leg, OrderIntent, Side
-from tbot.shadow_learning.research.lab_signals import SIGNALS, reading_for
+from tbot.shadow_learning.research.lab_signals import (
+    SIGNALS,
+    SILENCE_ERROR,
+    SILENCE_OFF,
+    SILENCE_READ,
+    reading_for,
+    silence_reason,
+)
 
 log = logging.getLogger(__name__)
 
-__all__ = ["LIVE_SIGNALS", "SIGNAL_CONFIG_KEYS", "DeskShadowFault", "DeskShadowView",
+__all__ = ["LIVE_SIGNALS", "SIGNAL_CONFIG_KEYS", "DeskShadowFault", "DeskShadowView", "DeskSilence",
            "propose_signal_desk"]
 
 
@@ -155,6 +162,19 @@ class DeskShadowFault:
     cause: str
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class DeskSilence:
+    """Why one desk SIGNAL read nothing this cycle, or that it did read (S-C7, 21 Nov 2026). A plain record, staged in the
+    same out-list as the what-if views and read by attribute: it has no leg, no side, no quantity and no contract, it is
+    never returned by :func:`propose_signal_desk` and nothing that trades reads it. ``tag`` is the signal's own name
+    (never a mirror's: a mirror is silent exactly when its parent is). ``silence_code`` is one of
+    ``lab_signals.SILENCE_*`` / a reason code; ``silence_text`` carries the figure that said no."""
+
+    tag: str
+    silence_code: str
+    silence_text: str
+
+
 def propose_signal_desk(
     *,
     view: MarketView,
@@ -221,6 +241,11 @@ def propose_signal_desk(
     and staged as a :class:`DeskShadowFault`, its traceback logged once per cause. Both
     parameters default to ``None``, which stages nothing. The bar is read by the caller, not here: a config
     key named in this module would join the strategy fingerprints (``promotion.PATH_KEYS``).
+
+    **Why silent (S-C7, record only).** With ``shadow_out`` given, ONE :class:`DeskSilence` per signal per cycle is staged
+    after the views (so the views keep their order): ``read`` when the signal had a reading, ``off`` when its switch is
+    off, ``error`` when it raised, otherwise ``lab_signals.silence_reason``'s code and text for why it read nothing. A
+    fault in the reason is caught and staged as an ``error`` entry; it never changes a reading, an intent or the note.
     """
     if not bool(config.get("signal_desk_enabled", True)):
         return [], None
@@ -234,10 +259,12 @@ def propose_signal_desk(
     intents: list[OrderIntent] = []
     reports: list[str] = []
     staged_from = len(shadow_out) if shadow_out is not None else 0
+    silence: list[DeskSilence] = []
 
     for name in LIVE_SIGNALS:
         if not bool(config.get(SIGNAL_CONFIG_KEYS[name], True)):
             reports.append(f"{name}: off")
+            silence.append(DeskSilence(name, SILENCE_OFF, f"switched off ({SIGNAL_CONFIG_KEYS[name]})"))
             continue
         for tag, invert in ((name, False), (f"{name}_inverted", True)):
             try:
@@ -258,10 +285,16 @@ def propose_signal_desk(
                 log.exception("signal desk: %s raised; treated as no reading",
                              tag)
                 reports.append(f"{tag}: error ({type(exc).__name__})")
+                if not invert:
+                    silence.append(DeskSilence(name, SILENCE_ERROR, f"the signal raised {type(exc).__name__}"))
                 continue
             if reading is None:
                 reports.append(f"{tag}: no view")
+                if not invert and shadow_out is not None:
+                    silence.append(_silence_entry(view, name, config=config, chart_cap=chart_cap))
                 continue
+            if not invert:
+                silence.append(DeskSilence(name, SILENCE_READ, f"a {reading.direction} reading"))
             if reading.direction not in ("up", "down"):
                 # `mean_reversion` and `macd_cross` cannot return this --
                 # `opposite` maps every direction they emit onto its
@@ -368,6 +401,8 @@ def propose_signal_desk(
     intents = _rotated(intents, now=view.now)
     if shadow_out is not None:
         _rotate_staged(shadow_out, staged_from, now=view.now)
+        if gate_refusal is None:
+            _stage_silence(shadow_out, silence)
     prefix = "signal desk"
     if gate_refusal is not None:
         prefix += f" (paper-only, money-gated: {gate_refusal})"
@@ -496,6 +531,27 @@ _logged_shadow_causes: set[str] = set()
 """Fault causes the what-if branch has already logged a traceback for, in this process: once per
 cause (the type of the exception), like the recorder's own ``_logged_causes``. A persistent fault
 logged one traceback per failing view per cycle, about three a minute all day."""
+
+
+def _silence_entry(view: MarketView, name: str, *, config: dict, chart_cap: float) -> DeskSilence:
+    """The reason one signal read nothing. Never raises: a fault in the reason is logged once per cause and staged as
+    an ``error`` entry (a fault in the record is not the rule saying no) and costs nothing the desk decides."""
+    try:
+        code, text = silence_reason(
+            view, name, chart_cap=chart_cap,
+            mean_reversion_rsi_low=float(config.get("signal_desk_mean_reversion_rsi_low", 30.0)),
+            mean_reversion_rsi_high=float(config.get("signal_desk_mean_reversion_rsi_high", 70.0)))
+    except Exception as exc:
+        _log_shadow_fault("silence " + name, exc, kind="silence")
+        return DeskSilence(name, SILENCE_ERROR, f"the reason could not be read: {type(exc).__name__}")
+    return DeskSilence(name, code, text)
+
+
+def _stage_silence(into: list, silence: list[DeskSilence]) -> None:
+    """Stage this cycle's silence entries after the what-if views. Never raises: a list that cannot grow costs the
+    record only."""
+    with contextlib.suppress(Exception):
+        into.extend(silence)
 
 
 def _rotate_staged(shadow_out: list, start: int, *, now: dt.datetime) -> None:

@@ -424,6 +424,53 @@ def _the_suite_never_shares_a_request_window_with_the_live_bot(
         str(tmp_path_factory.mktemp("webull-rate")))
 
 
+def real_data_dir() -> Path:
+    """The live bot's data folder, taken from the password database and not from HOME (a test, or a guarded run, may change
+    HOME): ``<home of the user>/.trading-bot``."""
+    import pwd
+
+    return Path(pwd.getpwuid(os.getuid()).pw_dir) / ".trading-bot"
+
+
+@pytest.fixture()
+def _pd2_real_data_dir() -> Path:
+    """The folder the guard below calls the real one. A fixture and not a bare call, so the test of the guard can point it at a
+    temporary folder with a fixture of the same name in its own module (this ``conftest`` is imported by pytest as ``conftest``
+    and by ``from tests.conftest import ...`` as ``tests.conftest``: two module objects, so patching an attribute of one does not
+    reach the other)."""
+    return real_data_dir()
+
+
+@pytest.fixture(autouse=True)
+def _no_test_writes_the_pd2_marker_under_the_real_data_dir(monkeypatch, _pd2_real_data_dir):
+    """No test writes the PD-2 once-a-day marker (``big_moves_nightly.json``) into the live bot's data folder (N5 of the second
+    verification of W2-RECORDS, 21 Nov 2026: the file appeared in the live ``~/.trading-bot`` at 14:29 ET).
+
+    ``tbot.research.big_moves`` has no fallback to the real data folder (a config with no ``data_dir`` covers nothing), but a
+    test that builds an application with the default configuration, with hunk H9 applied, points ``data_dir`` at it. The marker's
+    one writer, ``_write_state``, is wrapped: a write whose directory is the real data folder is refused, recorded, and fails
+    the test at teardown, so the test that did it is the one named. The fixture yields the refusals so the guard can be tested
+    (``tests/test_the_suite_never_writes_the_pd2_marker_to_the_real_data_dir.py``)."""
+    from tbot.research import big_moves
+
+    refused: list[str] = []
+    real_write = big_moves._write_state
+
+    def guarded(data_dir, state):
+        try:
+            inside = Path(data_dir).expanduser().resolve().is_relative_to(Path(_pd2_real_data_dir).resolve())
+        except (OSError, ValueError, RuntimeError):
+            inside = False
+        if inside:
+            refused.append(str(data_dir))
+            return False
+        return real_write(data_dir, state)
+
+    monkeypatch.setattr(big_moves, "_write_state", guarded)
+    yield refused
+    assert not refused, f"a test wrote the PD-2 marker under the real data folder: {refused}"
+
+
 @pytest.fixture(autouse=True)
 def _the_suite_never_reaches_a_real_venue(monkeypatch):
     """No test arms the Webull adapter, whatever this machine's ``.env`` says.

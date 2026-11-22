@@ -77,7 +77,7 @@ def test_the_engine_does_not_import_the_recorder():
 def test_the_staged_what_if_is_not_an_order_intent():
     tree = _tree("shadow_learning/compute/signal_desk.py")
     for cls in (n for n in tree.body if isinstance(n, ast.ClassDef)):
-        assert cls.name in {"DeskShadowView", "DeskShadowFault"}, cls.name
+        assert cls.name in {"DeskShadowView", "DeskShadowFault", "DeskSilence"}, cls.name
         assert not [b for b in cls.bases], "the staged record subclasses something"
         fields = {s.target.id for s in cls.body if isinstance(s, ast.AnnAssign)}
         assert not (fields & {"legs", "side", "quantity", "limit_price_for_order", "meta"}), fields
@@ -122,3 +122,17 @@ def test_the_proposer_wrapped_the_staging_in_its_own_guard():
                                           for h in t.handlers for x in ast.walk(h))
             guarded = True
     assert guarded, "stage_desk_shadow is called outside a try/except"
+
+
+def test_the_silence_record_is_a_plain_reason_and_never_touches_the_intent_list():
+    """S-C7 (21 Nov 2026): ``DeskSilence`` names a signal, a reason code and a sentence and nothing a trade needs; the
+    helpers that build and stage it are functions of their own that are not handed ``intents`` and name no order type."""
+    tree = _tree("shadow_learning/compute/signal_desk.py")
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "DeskSilence")
+    fields = {s.target.id for s in cls.body if isinstance(s, ast.AnnAssign)}
+    assert fields == {"tag", "silence_code", "silence_text"}, fields
+    for name in ("_silence_entry", "_stage_silence"):
+        fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
+        assert "intents" not in {a.arg for a in fn.args.args + fn.args.kwonlyargs}
+        assert "intents" not in {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)}
+        assert not (_referenced(fn) & FORBIDDEN_NAMES), (name, _referenced(fn) & FORBIDDEN_NAMES)
