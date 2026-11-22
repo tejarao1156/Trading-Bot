@@ -305,12 +305,26 @@ def one_side_lines(rows: Sequence[Any] | None, lots: Sequence[Lot] | None) -> li
 
 
 # ------------------------------------------------------------------------------------------- (c) row 17
+def _aware(value: object) -> dt.datetime | None:
+    """An aware instant from a datetime or an ISO text, else ``None`` (a naive stamp is unknown, never a guessed
+    zone: CLAUDE.md section 1)."""
+    if isinstance(value, str):
+        try:
+            value = dt.datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    if isinstance(value, dt.datetime) and value.tzinfo is not None:
+        return value
+    return None
+
+
 def gate_first_lines(records: Sequence[Mapping[str, Any]] | None,
                      book: Mapping[str, Sequence[BookRow]], flatten_at: dt.datetime) -> list[str]:
     """The gate-first shadow record (row 17). ``records`` are the day's ``long_term_gate_first`` rows (one a
     cycle); ``book`` holds recorded option-book rows by contract; ``flatten_at`` is the day's flatten instant
     from the exchange calendar. **A hindsight grade, not a trade:** the alternative's ask against the last bid
-    on or before the flatten, from rows that are not carried copies."""
+    at or after the cycle that picked it and on or before the flatten, from rows that are not carried copies.
+    A bid from before the pick is not hindsight (22 Nov review, S3) and is left out, counted and said."""
     head = "Gate-first picker (shadow)"
     if records is None:
         return [f"{head}: the gate-first rows could not be read, so no figure is shown."]
@@ -321,35 +335,55 @@ def gate_first_lines(records: Sequence[Mapping[str, Any]] | None,
     later = [r for r in refused if r.get("first_allowed_occ")]
     out = [f"{head}: {_plural(len(records), 'cycle')} recorded; live pick refused in {len(refused)}; a later ranked "
            f"contract was allowed in {len(later)}."]
-    alternatives: dict[str, float | None] = {}
-    for rec in later:
-        alternatives.setdefault(rec["first_allowed_occ"], _num(rec.get("first_allowed_ask")))
+    # One alternative per contract: its EARLIEST cycle (the input order is not the clock), whose pick instant, ask
+    # and carried flag are the ones graded. A cycle whose time cannot be read sorts last and is never "earliest".
+    alternatives: dict[str, tuple[dt.datetime | None, float | None, Any]] = {}
+    far = dt.datetime.max.replace(tzinfo=dt.UTC)
+    for rec in sorted(later, key=lambda r: _aware(r.get("cycle_at")) or far):
+        alternatives.setdefault(rec["first_allowed_occ"], (
+            _aware(rec.get("cycle_at")), _num(rec.get("first_allowed_ask")), rec.get("first_allowed_carried")))
     if not alternatives:
         return out
     out.append(f"  - {_plural(len(alternatives), 'distinct alternative')} (contract, day) over "
                f"{_plural(len(later), 'cycle')}. Hindsight, not a trade: the ask the shadow would have paid "
-               "against the last bid on or before the flatten, from recorded rows that are not carried copies.")
-    total, graded, carried_out, unstated = 0.0, 0, 0, 0
-    for occ, ask in sorted(alternatives.items()):
+               "against the last bid from the pick to the flatten, from recorded rows that are not carried copies.")
+    total, graded, carried_out, unstated, before_pick, ask_carried = 0.0, 0, 0, 0, 0, 0
+    for occ, (picked_at, ask, ask_flag) in sorted(alternatives.items()):
+        if ask_flag is True or ask_flag == 1:
+            ask_carried += 1
         rows = [r for r in book.get(occ, ()) if r.at <= flatten_at]
+        if picked_at is not None:
+            before_pick += sum(1 for r in rows if r.at < picked_at)
+            rows = [r for r in rows if r.at >= picked_at]
         carried_out += sum(1 for r in rows if r.carried is True)
         unstated += sum(1 for r in rows if r.carried is None)
         usable = sorted((r for r in rows if r.carried is False and r.bid is not None and r.bid > 0.0),
                         key=lambda r: r.at)
+        if picked_at is None:
+            out.append(f"  - {occ}: grade unknown (the cycle that picked it has no readable time, so no bid can be "
+                       "called later than the pick).")
+            continue
         if ask is None or not usable:
-            out.append(f"  - {occ}: grade unknown (no usable recorded bid on or before the flatten).")
+            out.append(f"  - {occ}: grade unknown (no usable recorded bid from the pick to the flatten).")
             continue
         diff = (usable[-1].bid - ask) * 100.0
         total += diff
         graded += 1
+        note = " The ask was a carried copy." if ask_flag is True or ask_flag == 1 else ""
         out.append(f"  - {occ}: ask {ask:.2f}, last bid {usable[-1].bid:.2f} at "
-                   f"{usable[-1].at.astimezone(ET):%H:%M} ET: {_signed(diff)} a contract (hindsight, not a trade).")
+                   f"{usable[-1].at.astimezone(ET):%H:%M} ET: {_signed(diff)} a contract (hindsight, not a trade).{note}")
     if graded:
         out.append(f"  - Graded {graded} of {len(alternatives)}: {_signed(total)} in all, one contract each "
                    "(hindsight, not a trade).")
     if carried_out or unstated:
         out.append(f"  - Book rows left out of the grade: {_plural(carried_out, 'carried row')} left out, "
                    f"{_plural(unstated, 'row')} with carried not stated (not read as fresh).")
+    if before_pick:
+        out.append(f"  - {_plural(before_pick, 'book row')} before the pick left out (a bid from before the "
+                   "decision is not hindsight).")
+    if ask_carried:
+        out.append(f"  - {_plural(ask_carried, 'alternative')} priced off an ask the record marks as a carried copy "
+                   "(the price may be older than the pick).")
     return out
 
 

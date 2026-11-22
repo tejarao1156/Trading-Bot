@@ -210,6 +210,10 @@ def _gf(cycle: int, live_ok: int, first: str | None, ask: float | None = 8.0) ->
             "first_allowed_ask": ask, "first_allowed_quote_age_s": 12.0}
 
 
+def pick_time(record: dict) -> dt.datetime:
+    return dt.datetime.fromisoformat(record["cycle_at"])
+
+
 def _book(occ: str, minute_before_flatten: int, bid: float, carried: bool | None) -> rows_mod.BookRow:
     return rows_mod.BookRow(occ=occ, at=FLATTEN - dt.timedelta(minutes=minute_before_flatten), bid=bid,
                             carried=carried)
@@ -231,6 +235,56 @@ def test_the_hindsight_grade_took_a_carried_copy_for_a_bid():
     text = _joined(rows_mod.gate_first_lines(gf, book, FLATTEN))
     assert "+$100" in text, "the carried 12.00 and the not-stated 11.00 must not be the bid"
     assert "1 carried row left out" in text and "1 row with carried not stated" in text
+
+
+def test_the_hindsight_grade_used_a_bid_from_before_the_pick():
+    """S3 of the 22 Nov review. A bid four hours before the alternative was picked is not hindsight: the grade
+    took the LAST non-carried row on or before the flatten and never asked whether it came after the pick. With
+    the rows after the pick carried copies (about 44% of session rows on 19 Nov) the early bid was the grade."""
+    occ = "TSLA261204C00410000"
+    pick = {**_gf(0, 0, occ, 8.00), "cycle_at": (FLATTEN - dt.timedelta(hours=1, minutes=40)).isoformat()}
+    early = rows_mod.BookRow(occ=occ, at=pick_time(pick) - dt.timedelta(hours=4), bid=11.00, carried=False)
+    book = {occ: [early, _book(occ, 10, 12.00, True), _book(occ, 2, 12.50, True)]}
+    text = _joined(rows_mod.gate_first_lines([pick], book, FLATTEN))
+    assert "+$300" not in text and "11.00" not in text, text
+    assert "grade unknown" in text, text
+    assert "before the pick" in text, "the rows left out say why"
+    # control: a bid at or after the pick instant is the grade
+    after = rows_mod.BookRow(occ=occ, at=pick_time(pick), bid=9.00, carried=False)
+    text = _joined(rows_mod.gate_first_lines([pick], {occ: [early, after]}, FLATTEN))
+    assert "+$100" in text and "11.00" not in text, text
+
+
+def test_the_hindsight_grade_took_the_first_record_in_the_list_for_the_first_cycle():
+    """The alternative of a contract was the first record in the input order, whatever its time: with the later
+    cycle listed first the grade used that cycle's ask and a later pick instant."""
+    occ = "TSLA261204C00410000"
+    early = {**_gf(0, 0, occ, 8.00), "cycle_at": (BASE + dt.timedelta(minutes=10)).isoformat()}
+    late = {**_gf(0, 0, occ, 9.50), "cycle_at": (BASE + dt.timedelta(minutes=200)).isoformat()}
+    book = {occ: [rows_mod.BookRow(occ=occ, at=BASE + dt.timedelta(minutes=60), bid=10.00, carried=False)]}
+    text = _joined(rows_mod.gate_first_lines([late, early], book, FLATTEN))
+    assert "ask 8.00" in text and "+$200" in text, text
+    assert "ask 9.50" not in text, text
+
+
+def test_the_hindsight_grade_hid_that_its_ask_was_a_carried_copy():
+    """The record marks ``first_allowed_carried``; the grade used the ask without saying so."""
+    occ = "TSLA261204C00410000"
+    rec = {**_gf(0, 0, occ, 8.00), "first_allowed_carried": 1}
+    text = _joined(rows_mod.gate_first_lines([rec], {occ: [_book(occ, 3, 9.50, False)]}, FLATTEN))
+    assert "ask was a carried copy" in text, text
+    fresh = {**_gf(0, 0, occ, 8.00), "first_allowed_carried": 0}
+    text = _joined(rows_mod.gate_first_lines([fresh], {occ: [_book(occ, 3, 9.50, False)]}, FLATTEN))
+    assert "carried copy" not in text, text
+
+
+def test_a_pick_whose_time_could_not_be_read_was_graded():
+    """Unknown is not zero: with no readable pick instant no bid can be called "after" it."""
+    occ = "TSLA261204C00410000"
+    for bad in (None, "", "not a time", "2026-11-18T09:40:00"):          # the last is naive
+        rec = {**_gf(0, 0, occ, 8.00), "cycle_at": bad}
+        text = _joined(rows_mod.gate_first_lines([rec], {occ: [_book(occ, 3, 9.50, False)]}, FLATTEN))
+        assert "grade unknown" in text and "+$150" not in text, (bad, text)
 
 
 def test_a_grade_with_no_usable_row_said_zero():
