@@ -30,11 +30,28 @@ run the checks you have to run it"). There is no startup job. These are two comm
      review tries a different step. The review never undoes a step: show the rollback line the file gives and leave the decision to him.
    - Say what a figure is. Every money figure is modelled and before fees. Under 10 trades is "noisy", under 30 "still noisy". A
      money verdict is a hypothesis, not a finding. Own and what-if rows are never added together; the desk's mirror rows are not counted.
+   - **Every trade and why no trade (his words, 22 Nov 2026: 14:02:51 "... decrease wrong trades yyou look at previous trades and chanegs adn
+     do based on it. main goal it to make it better"; 14:04:48 "yes, if no trades it have to look why no trades and try enhcing how and better
+     we can do"; 14:07:37 "all the trades have to be looked by every day eod"; 14:07:58 "this rule applies to all stargtegies").** Read section 1c
+     (the trade book: a card for every paper lot and every practice window of all four strategies, paper AFTER fees, practice BEFORE fees,
+     one sentence of what the recorded prices show went right or wrong) and, for each strategy, the block "Why no trade (or why few)":
+     what refused it, the nearest miss, the data gaps. A no-trade day is stepped only when the refusing rule has a dial with room and at
+     least one recorded near-miss that the step would let through (reach >= 1); never step for a data refusal, a re-fire block or a data gap.
+   - **The fixed split list (S1 to S9).** Each strategy's section 3 prints every split with its n, sessions, means, t and first failed
+     condition, and "K = n splits tested". A step from the list needs 5 independent windows on 3 sessions a side, t >= 2.0, the sign held with
+     any one session removed and in both halves; the first pass of the fixed order wins, one step a day. Say that a step is a hypothesis, "better"
+     is fewer wrong trades on the recorded evidence and not more money, and the constants were set by a simulation of noise.
+   - **Frozen for promotion.** A frozen strategy gets no step (the file says "frozen for promotion"); its progress toward the bar (30 trades, 5
+     days, 80% wins, an average of $0 or better) is in every strategy's block, and "FREEZE BROKEN" means its parameter version moved. Only
+     `./.venv/bin/python scripts/review_freeze.py freeze <strategy> --words "<his words>"` (dry run, then `--apply`) writes the freeze, and only
+     when he says so. Never write the freeze file by hand. List `shadow_auto_promotion_enabled` false for his one-row yes while any strategy is frozen.
 4. For each proposed step: `./.venv/bin/python scripts/apply_shadow_step.py <change id> --dry-run`, then the same without `--dry-run`.
    This is the ONE applier. It takes a change id and no value. It refuses a prod profile, a paper or denied key, a `*_mode` or
    `*_enabled` key, a strategy whose mode is not `shadow`, and a stale proposal. The row takes effect at the next start of the bot.
    Never switch a shadow strategy off (his 19:44:20 words: "Not stopping it").
-5. List every proposed PAPER (`long_term`) change by name for his one-word yes. Never apply one, never write one as a ledger row.
+5. List every proposed PAPER (`long_term`) change by name for his one-word yes: section 5 of the day file prints each proposal (only
+   `long_term_stop_fraction` and `long_term_target_dte` can appear) with its evidence, its replay (hindsight on recorded bids: not a fill model),
+   its rollback and the `config_sync` command to run if he says yes. Never apply one, never write one as a ledger row.
    The rows he holds (20, 46, 49, Q12, VIX, 52) are not proposed again until he raises them.
 6. Copy the record into the repo, and commit and push with the night's docs only when he says so:
    `./.venv/bin/python scripts/daily_rule_review.py --export-to docs/rules-daily` (copies the day files and `ledger.jsonl`).

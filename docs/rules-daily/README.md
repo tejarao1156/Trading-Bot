@@ -39,6 +39,15 @@ His decisions of 21 Nov 2026 (times ET, from the transcript; the record is in `d
    starting with the condition that refused most of that day's signals (from the refusal records), never a failed step from the
    last 10 days, every setting inside its allowed range (`config_table.BOUNDS`); still no trade the next day -> keep that change,
    mark it "did not work", and loosen a DIFFERENT rule; once it trades -> judge its last 10 days and loosen, tighten or keep.
+   **Amended 22 Nov 2026 (DR-LEARN; his words of 14:04:48 ET: "yes, if no trades it have to look why no trades and try enhcing how and
+   better we can do").** A no-trade day says WHY first, then steps. The day file's block "Why no trade (or why few)" names, for every
+   strategy, what refused it with a count, the nearest miss (the closest approach to the line, in the line's own units), the data gaps
+   (no chain, a data refusal, notes cut short, a capability level) and the step or the reason for none. **A no-trade day loosens a dial
+   only when** the refusing rule has a shadow dial, the dial has room, and the step's **reach is at least one**: at least one RECORDED
+   near-miss (a move inside the trigger, a bar past an RSI line, an ignored ADX) that the one-step move would let through. A reach that is
+   "not counted" is not a reach: no step. When the evidence says a limit should be wider than its grid, the review lists "widen the limit of
+   X, because Y" in section 4 for his word and never widens it. A data refusal, a re-fire block and a data gap have no dial and are never a
+   reason for a step.
    *A step is live from the FIRST start of the bot after it was applied, not from the time the review ran and not from the bot's latest
    start. The bot writes a durable record of each start (the first `capability_event` row of a process says `process start;`), and the
    review reads it, so a later restart, a day that was not final, an evening with no run, a run made on a Saturday or a gap of many
@@ -133,12 +142,49 @@ His decisions of 21 Nov 2026 (times ET, from the transcript; the record is in `d
    about once in ten sessions, and one lucky winner would stop its loosening for good. The day file and the JSON show the lock for every
    strategy, with its figures. The older report `scripts/eod_review.py` prints its own tighten line after any losing day and does not know
    the lock: this review decides.
+   **Amended 22 Nov 2026 (DR-LEARN; his words of 14:02:51 ET: "... decrease wrong trades yyou look at previous trades and chanegs adn do based
+   on it. main goal it to make it better"; 14:27:47 ET: "advice on all").** Besides rule 6's losing streak, each evening the review tests a
+   FIXED list of splits (S1 to S9 for the shadow strategies, written down before the data is read: `tbot.research.practice_splits.SPLITS`).
+   A split names a reading a dial gates (the move from the open, an RSI, an ADX, a minute), a ZONE (the marginal windows the dial's next
+   three steps would cut) and a NEAR-MISS stream (what the dial refuses today). **A split acts only when** each side has at least 5 independent
+   windows on at least 3 sessions, the one-sided Welch t is at least 2.0 (a tighter step: the zone loses and does worse than the rest; a
+   looser step: the near-miss stream would have won), the sign holds with any one session removed and in both halves of the 10-session
+   look-back, and the step's reach is at least one. The first split of the fixed order that passes wins (the review does not pick the
+   biggest gap of many); one step a day for a strategy; the day file prints K (how many splits were tested), n, sessions, means, t and the
+   first failed condition for each. The profit lock stops both kinds of evidence step, and a failed or money-lost step blocks its key and
+   direction for 10 sessions (the next split is tried). A step from the list is judged by money after the same 5 clean sessions as a
+   loosening step, never on one trade. These steps are shadow only and judged by money; "better" means fewer wrong trades on the recorded
+   evidence, not "more profitable". **A strategy that is FROZEN FOR PROMOTION (rule 10) gets no step.**
 7. **Paper is never changed by the review**: each proposed paper (`long_term`) change is listed by name for his one-word yes (CLAUDE.md
    section 5). Held by him, do not propose again until he raises them: rows 20, 46, 49, Q12, VIX, row 52.
+   **Amended 22 Nov 2026 (DR-LEARN; his 14:07:58 ET words: "this rule applies to all stargtegies").** `long_term` gets the SAME analysis
+   (the same trade book, the same "why no trade" block, splits S10 and S11 on its lots since the same-day regime began on 19 Nov 2026) and
+   only NAMED PROPOSALS. **Only two keys may be proposed: `long_term_stop_fraction` and `long_term_target_dte`.** A proposal is one step, with its
+   evidence (n, sessions, noise label, a replay on the recorded fresh bids: hindsight, not a fill model), its rollback command and the hand
+   command for his one-word yes (`python -m tbot.storage.config_sync --set <key>=<value>`, dry run first). It is never a ledger row, never a
+   `change_id` and never applied by the review or by `scripts/apply_shadow_step.py` (which refuses every `long_term_*` key). The take-profit
+   (row 46), the cost cap and the capital (row 20) and the give-back rung (Q12) are held by him and never proposed.
 8. **Where the record goes** (line 6): the run's files go to the data folder; the day's file `docs/rules-daily/<date>.md` and the
    change log are copied into this folder, committed, and pushed with the night's docs.
 
-Not claimed: that looser rules give good trades. Practice trades from looser rules are judged by their 10-day results.
+9. **Every trade is looked at, every day, for all four strategies** (14:07:37 and 14:07:58 ET, 22 Nov 2026). The day file's section 1c is the
+   trade book: a card for every paper lot and every independent practice window, with the contract, the entry and exit, the money (paper
+   AFTER fees, practice BEFORE fees: always said), the readings it went in on, the path and the cost split where they were recorded, and
+   one sentence of what the recorded prices show went right or wrong (a fixed vocabulary of 12 clauses written by code, never by a model).
+   The JSON holds every card. A repeat row is counted in its window, never listed as a trade; a degraded row is listed and marked.
+10. **Frozen for promotion** (14:13:07 ET, 22 Nov 2026: "yes"). Promotion needs 30 trades over 5 days on ONE parameter version, and every
+    step of this review bumps the version. To promote a shadow strategy, it is frozen first: `./.venv/bin/python scripts/review_freeze.py
+    freeze <strategy> --words "<his words>"` (dry run first; `--apply` writes `<data_dir>/rules-daily/promotion_freeze.json`). Only that
+    command writes the file; the review and the applier only read it. A frozen strategy gets no step from the review and none from
+    `scripts/apply_shadow_step.py`; its evidence is still computed. A freeze file that cannot be read freezes every shadow strategy. The
+    day file shows, for every shadow strategy, how far it is from the bar (30 trades, 5 days, 80% wins, an average of $0 or better) and says
+    FREEZE BROKEN when its parameter version moved after the freeze. While any strategy is frozen the file lists
+    `shadow_auto_promotion_enabled` false for his one-row yes (that row can write a tuned value and restart the clock after 5 trades); the review
+    never writes it. The review never freezes by itself and never promotes.
+
+Not claimed: that looser rules give good trades. Practice trades from looser rules are judged by their 10-day results. That a split that
+passes is an edge: the numbers (5 windows on 3 sessions, t of 2.0) were set by a simulation of noise, not by the data; on pure noise the rule
+still steps a strategy on some days (about 3% for the drive, 8.5% for the desk, 2.6% for `macd_rsi`).
 
 ## Procedure ("run the checks": the session runs these, after the close)
 
@@ -156,8 +202,12 @@ to five minutes after that day's own close, from the exchange calendar):
    `config_sync --set` (dry run first). The row takes effect at the next start of the bot (the 06:00 restart), never mid-session.
    The day file also shows the money of the last 10 sessions (section 1b), the money verdict of each step (section 2, with the rollback
    line of a `money_lost` step: his decision, never run by the review) and the profit lock of each strategy (section 3).
-3. Paper (`long_term`) changes are listed in section 5 of the day file for his one-word yes, one setting at a time. The review never
-   applies one, and never writes one as a ledger row. The rows he holds (20, 46, 49, Q12, VIX, 52) are not proposed again until he raises them.
+3. Paper (`long_term`) changes are listed in section 5 of the day file for his one-word yes, one setting at a time (only
+   `long_term_stop_fraction` and `long_term_target_dte` can be named). The review never applies one, and never writes one as a ledger row.
+   The rows he holds (20, 46, 49, Q12, VIX, 52) are not proposed again until he raises them. Read section 1c (every trade of the day) and
+   the "Why no trade" block of each strategy before any step. To freeze a shadow strategy for promotion, only when he says so, with his
+   words: `./.venv/bin/python scripts/review_freeze.py freeze <strategy> --words "..."` (add `--apply` to write; `status` shows every
+   strategy's progress toward the bar).
 4. Copy the files into the repo when he says so: `./.venv/bin/python scripts/daily_rule_review.py --export-to docs/rules-daily` (it
    copies the day files and `ledger.jsonl`), then commit and push with the night's docs.
 5. On a Friday (or the last session of a week by the exchange calendar) the same run adds the week.
