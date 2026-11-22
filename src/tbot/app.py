@@ -215,6 +215,7 @@ from tbot.paper_trading.compute.long_term import read_direction as long_term_rea
 from tbot.paper_trading.learning.long_term_giveback_shadow import record_giveback_shadow_reading
 from tbot.paper_trading.learning.long_term_trend_shadow import record_trend_shadow_reading
 from tbot.paper_trading.storage.long_term_log import LongTermLog
+from tbot.research.big_moves import maybe_run_nightly as _maybe_run_big_moves
 from tbot.research.trials import TrialRegistry
 from tbot.risk.cost_gate import (
     CAP_KEYS,
@@ -2587,6 +2588,17 @@ class Application:
         except Exception:
             log.exception("drive-earn-back nightly pass failed; trading unaffected")
 
+        # PD-2 (21 Nov 2026): once a trading day, after the close, record the day's big fast moves of
+        # the underlying from the stored 1-minute tape. Record only: it reads the tape and the ledger
+        # and writes `big_move_record` and its own once-a-day marker, never an order or a setting.
+        try:
+            with self._step("big_moves_nightly"):
+                if self._tail_may_run("big_moves_nightly", tail_started,
+                                      need=TAIL_LOCAL_MIN_ROOM_S, resumable=True):
+                    self._run_big_moves_nightly(at)
+        except Exception:
+            log.exception("big-moves nightly pass failed; trading unaffected")
+
         if self.dashboard is not None:
             # LEARNING-LOOP T3.5, R3a-F4: the LIVE strategy tier for the page's global strip.
             # Its own try, ahead of the block below, so neither can skip the other. It reads
@@ -4210,6 +4222,22 @@ class Application:
         else:
             log.info("drive-earn-back: opening_drive not yet eligible -- %s",
                      "; ".join(snapshot.reasons) or "no reason given")
+
+    def _run_big_moves_nightly(self, now: dt.datetime) -> None:
+        """PD-2 (21 Nov 2026): once a trading day, after the close, record the day's big fast moves of the
+        underlying (a 3-sigma 5-minute move, a 5% move in 30 minutes) with the next 30 minutes and what
+        `long_term` did.
+
+        A thin wrapper, the same shape as `_run_drive_earn_back_nightly`: `big_moves.maybe_run_nightly`
+        owns the once-a-day gate and the whole pass; this method supplies this process's own connection
+        and config and says the one-line note it returns. Writes nothing but `big_move_record` and the
+        pass's own marker; no order, no setting, nothing a learner reads.
+        """
+        if self.conn is None:
+            return
+        note = _maybe_run_big_moves(self.conn, self.config, now=now)
+        if note:
+            log.info("big moves: %s", note)
 
     def _record_history(self, result: CycleResult | None = None, *, mirror: bool = True,
                         resolve: bool = True) -> None:
