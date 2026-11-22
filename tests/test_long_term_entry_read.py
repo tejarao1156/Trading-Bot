@@ -408,17 +408,21 @@ def test_the_prediction_pair_of_an_allowed_fresh_entry_matches_the_order():
 # ======================================================================= structure: no new order site
 def test_the_second_evaluate_ran_after_the_fresh_quote_and_before_the_submit():
     """The strengthened guard of ``test_an_entry_was_submitted_before_the_risk_rules_ran``: the entry loop still
-    holds its two texts in the old order, calls the entry read BEFORE the submit, and the entry read runs
-    ``evaluate`` on the fresh intent."""
+    holds its two texts in the old order; the loop defines the judge of the fresh price (a rule context built
+    inside the candidate loop, then ``evaluate``) BEFORE it calls the entry read; the read calls the judge on the
+    fresh intent before it returns one to send; and all of it is before the submit."""
     src = (SRC / "engine.py").read_text()
     tick = src[src.index("    def tick("):src.index("    def _clear_to_send(")]
     evaluate_at = tick.index("decision = evaluate(intent, ctx)")
     refused_at = tick.index("if not decision.allowed:", evaluate_at)
+    judge_at = tick.index("def judge_fresh(", evaluate_at)
+    context_at = tick.index("self._rule_context(", judge_at)
+    judged_at = tick.index("evaluate(fresh, fresh_ctx)", judge_at)
     read_at = tick.index("self._entry_read(", evaluate_at)
     submit_at = tick.index("self.broker.submit(intent, key)", evaluate_at)
-    assert evaluate_at < refused_at < read_at < submit_at
+    assert evaluate_at < refused_at < judge_at < context_at < judged_at < read_at < submit_at
     method = src[src.index("    def _entry_read("):src.index("    def _replace_priced_pair(")]
-    assert method.index("evaluate(fresh_intent, ctx2)") < method.index('return _EntryRead("fresh"')
+    assert method.index("judge(fresh_intent)") < method.index('return _EntryRead("fresh"')
 
 
 def test_the_entry_read_build_added_an_order_site():
