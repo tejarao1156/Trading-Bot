@@ -121,6 +121,30 @@ def test_the_hold_left_the_v24_reconnect_alone(ledger, tmp_path, monkeypatch):
     assert "long_term_gate_first" not in _created_tables(pg)
 
 
+def test_the_column_catch_up_alone_sent_a_held_column(tmp_path, monkeypatch):
+    """The boot test and the reconnect test both run ``_add_missing_columns`` among 100 other statements, and the
+    reconnect test cannot see a leak: the boot has already added the column. This calls the column catch-up ALONE on a
+    live link to a v23-shaped remote, so a missing skip of the held pair fails here (review M11)."""
+    pg = _v23_remote(tmp_path / "pg.sqlite3")
+    _dial(monkeypatch, pg)
+    mirror = _mirror(tmp_path)
+    assert mirror.connect() is True
+    assert mirror._add_missing_columns(_full_schema()) is True
+    assert _alters(pg) == [], "the column catch-up sent a held column"
+    assert "contract" not in pg.columns()["strategy_parameter_candidate"]
+
+
+def test_the_column_catch_up_alone_sent_the_released_column(tmp_path, monkeypatch):
+    """The other half: with the constant emptied (his yes) the same call adds exactly the one column."""
+    monkeypatch.setattr(pgmod, "HELD_BACK_FROM_SHARED_DATABASE", _released_constant())
+    pg = _v23_remote(tmp_path / "pg.sqlite3")
+    _dial(monkeypatch, pg)
+    mirror = _mirror(tmp_path)
+    assert mirror.connect() is True
+    assert mirror._add_missing_columns(_full_schema()) is True
+    assert _alters(pg) == [("strategy_parameter_candidate", "contract")]
+
+
 def test_the_held_boot_stopped_the_trade_record_copy(ledger, tmp_path, monkeypatch):
     """The hold changes DDL only. The trade record still copies to a remote that has the v23 shape, and nothing is
     stalled."""

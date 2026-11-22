@@ -1369,7 +1369,8 @@ def _migrate_v23(conn: sqlite3.Connection) -> None:
     and the one index there (``apply_schema``) and sends nine ``ALTER TABLE ... ADD COLUMN IF NOT EXISTS``
     (``postgres._add_missing_columns``; ``chain_summary`` 2, ``gex_levels`` 2, ``news_item`` 3, ``macd_rsi_bar``
     2; log line "mirror schema caught up: 9 column(s) added"), the way every earlier schema change (v20 to v22)
-    reached it. ``postgres.HELD_BACK_FROM_SHARED_DATABASE`` is empty since that yes; the mechanism that holds
+    reached it. ``postgres.HELD_BACK_FROM_SHARED_DATABASE`` held none of v23 after that yes (it was empty then;
+    since wave 3 it holds schema v24 only: see :func:`_migrate_v24`); the mechanism that held
     :data:`V23_NEW_COLUMNS` and :data:`V23_NEW_TABLES` (defined once, here) stays and is tested with a hold built
     inside the tests. The four new tables' ROWS are not copied (they are off the mirror list), and ``gex_levels``
     rows are not copied at all where Postgres has no unique index on it (RULES-10). A refused ALTER does not
@@ -1463,6 +1464,10 @@ def _migrate_v24(conn: sqlite3.Connection) -> None:
     per handler (``run_tuner_candidates`` catches and logs) until the next boot retries. v3 raises and stops the boot;
     a boot that cannot start because an evidence table would not rebuild is worse than the evidence.
     ``migrate`` records version 24 either way: the column, not the version row, decides the retry.
+
+    After the rename SQLite stores the rebuilt table's own text quoted (``CREATE TABLE "strategy_parameter_candidate"``)
+    and without the comments ``schema.sql`` carries; a ledger built from ``schema.sql`` keeps them. Nothing in ``src``
+    parses that text, and a test compares the two shapes (columns, unique key, indexes) instead.
 
     **No index in ``schema.sql`` may name ``contract``**: ``migrate`` runs that file FIRST on the old ledger, where
     the column does not exist, and the boot would fail before this function runs.

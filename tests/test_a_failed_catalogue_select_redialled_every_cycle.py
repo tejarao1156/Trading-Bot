@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import logging
 import math
+import re
+from collections import Counter
 
 import psycopg
 import pytest
@@ -247,9 +249,16 @@ def test_a_table_identity_probe_failed_every_cycle_forever(ledger, tmp_path, mon
     mirror.apply_schema(_full_schema())
     _cycles(mirror, ledger, clock, cycle_s=10.0, cycles=30)
     assert dials["n"] == 1, f"{dials['n']} dials: a refused identity probe dropped the link"
-    tables = len(pgmod._IDENTITY)
-    assert pg.refused <= tables * (1 + math.ceil(300 / mirror.retry_base_s)), (
-        f"{pg.refused} identity probes in 300 s: not held off per table")
+    # Counted PER PROBED TABLE (review S2): in this fixture only option_contract is ever probed, because the tables
+    # that need it are "waiting on" it, so a bound over every identity table (9 x 6 = 54) let the missing hold
+    # through (mutant M19: 30 probes in 300 s against 5 with the hold).
+    per_table = Counter(m.group(1) for sql in pg.statements
+                        if sql.lstrip().startswith('SELECT "') and (m := re.search(r'FROM "(\w+)" WHERE "', sql)))
+    assert per_table, "premise: no identity probe was sent, so the test cannot show the hold"
+    bound = 1 + math.ceil(300 / mirror.retry_base_s)           # one probe per hold-off, and the first
+    assert all(n <= bound for n in per_table.values()), (
+        f"identity probes per table in 300 s (at most {bound}): {dict(per_table)}: not held off per table")
+    assert sum(per_table.values()) == pg.refused, "a refused statement that is not an identity probe"
     assert mirror.status()["connected"] is True
 
 
