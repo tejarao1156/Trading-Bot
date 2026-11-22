@@ -32,6 +32,7 @@ take wave 3 out first:** first the CLAUDE.md step of wave 3 (the commits after `
 every commit that `git rev-list --no-merges 04a39e66..1f6f7de2` lists, in that order (newest first), then `git checkout
 04a39e66 -- docs/rules-daily/README.md` (the W3-REVIEW merge took its branch's text of that file, which no revert gives
 back); that leaves the tree of `04a39e66`. The wave-3 entries' own orders were tested on the wave-3 join head `1f6f7de2`.
+W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives the order, tried on `729ba67d`).
 `tests/test_night_21_nov_claude_md_entries.py` applies every stated order.
 
 ---
@@ -300,7 +301,8 @@ back); that leaves the tree of `04a39e66`. The wave-3 entries' own orders were t
   *Amended 22 Nov 2026 (wave 3, row 19; the entry "Held read through a timeout-only pause" in section 4).* The held read may
   go through a shared pause that timeouts alone opened; its answers and timeouts never move the shared failure count, the
   deadline, the cut-off or the ladder, so R4's send-order counting is unchanged (a property sweep says so). A held 429, 401 or
-  unclassified error is still counted by the shared reader.
+  unclassified error is still counted by the shared reader. Row 16's entry read (W3-MONEY-B) is counted on the same window,
+  and only its 429 and its 401 or 403 reach the shared breaker.
 
 
 - **Webull chain, 18 Nov 2026: the warm band reads `long_term`'s window first (item 9b) and a 429
@@ -2239,6 +2241,10 @@ back); that leaves the tree of `04a39e66`. The wave-3 entries' own orders were t
   *Amended 22 Nov 2026 (wave 3, row 19; the entry "Held read through a timeout-only pause" below in this section):* the held
   read may now go through a shared pause that timeouts alone opened (`HELD_READ_THROUGH_TIMEOUT_PAUSE`); a pause opened by a
   429, a server error, a 401, a connection error or an unclassified error keeps it shut, as before.
+  *Amended 22 Nov 2026 (wave 3, row 16; the entry "A fresh price before a `long_term` buy" below in this section):* a
+  second `HeldReader` over the same Webull reader and the same request window, `Engine.entry_reads`, reads the one contract
+  of an allowed `long_term` candidate before the buy. It does not follow `held_read_mode` (its own key is
+  `long_term_entry_read_mode`), and it never holds the exit read.
 
 - **`long_term` sells every lot the day it is bought (LONG-TERM-SAME-DAY, 18 Nov 2026), paper
   account only.** For paper `long_term` this supersedes the 27 Oct 2026 hold of "from 2 weeks to 1
@@ -2387,6 +2393,13 @@ back); that leaves the tree of `04a39e66`. The wave-3 entries' own orders were t
   only): bump `long_term`'s version at the 19 Nov restart instant, 06:18:23 ET. It is not code in this
   build, and the go-live record says whether it was done. **Not claimed:** that any reader filters on a
   break.
+
+  *Amended 22 Nov 2026 (wave 3).* The restart that loads wave 3 is one more break for any reader of `long_term` outcomes:
+  R22 can add a refusal to a `long_term_prediction` row, R17-EVERY-REPORT changes `risk_allowed` inside report windows from
+  Sun 24 Jan 2027, and row 16 prices a fresh entry off the read (`entry_price`, `risk_allowed`, `lt_quote_age_s` come from the
+  fresh decision). Line 62 of the plan: `long_term`'s parameter version is bumped once at the wave-3 go-live; the go-live
+  record says whether it was done.
+
 - **No loss-triggered halt on paper, and R7 off for `long_term` buys (PAPER-LOSS-HALTS-OFF,
   18 Nov 2026), paper account only.** On paper the three rules that stop trading after a loss no
   longer halt, and the day's friction budget (R7) no longer refuses a real-tier `long_term` buy.
@@ -2937,6 +2950,13 @@ back); that leaves the tree of `04a39e66`. The wave-3 entries' own orders were t
   other proposers' `trades_today` or marks the day unmeasured (on the restart state of 19 and 20 Nov their
   count goes from 7 to 0). `Engine._charge_discovered_entry` is not changed. The text above stays as the record
   of 21 Nov.
+
+  *Amended 22 Nov 2026 (wave 3, row 16; the entry "A fresh price before a `long_term` buy" in this section).* RD20-4's
+  `quote_age_s`, `quote_stamp` and `carried` (and `meta.long_term` `cost` and `spread_fraction`) describe the FRESH READ for an
+  entry priced off one: the read's age at the decision, the instant the answer arrived, `carried` False. The chain row's own
+  age, bid and ask are in `meta.long_term.entry_read` (`book_quote_age_s`, `book_bid`, `book_ask`); `book_tier` stays the chain
+  row's. An order that fell back to the chain row keeps the old meaning: split the series by `entry_read.used`.
+
 
 - **Five paper-only overrides that stood in force with no dated entry (CHART-GATE, DRIVE-TRIGGER, EXIT-FILL,
   MACD-RSI, SENSITIVITY-1102-NEWS; gap hunt RULES-4, written 21 Nov 2026), paper account only.** The gap
@@ -3681,8 +3701,8 @@ back); that leaves the tree of `04a39e66`. The wave-3 entries' own orders were t
   minutes, the same as before row 19. A held timeout through a pause writes the EXISTING watch-pause line, so the
   data-quality monitor's "held-put watch pause" count rises on timeout days (the N in that line can be `0s`). A held
   request into a struggling host can take up to 5 s (2 s connect, 3 s read) inside the exit stage, and has no total wall
-  (F-N4). M3-3's entry read (row 16) goes through the same gate and inherits this (through `HeldReader`, not a second
-  caller of the gate). A 429 on a held request is an R4 rollback trigger of the board.
+  (F-N4). Row 16's entry read (W3-MONEY-B, the entry below) does NOT inherit this: it has its own strict gate
+  (`entry_hold_reason`), held by any open shared breaker, so it buys off the chain row in such a pause. A 429 on a held request is an R4 rollback trigger of the board.
 
   **What the verifier found.** First verdict VERIFIED WITH NOTES (note 1 a residual: one timeout after a long outage shut
   the held read for a quarter hour; fixed in fix round 2); re-verification at `d6226c9c` found one narrower sequence
@@ -3719,6 +3739,196 @@ back); that leaves the tree of `04a39e66`. The wave-3 entries' own orders were t
   `test_a_stock_only_recovery_then_a_slow_held_request_shut_the_held_read`,
   `test_the_held_line_said_the_held_path_counts_every_outcome`, `test_the_boot_sentence_was_static_and_false_after_the_rollback`,
   `test_the_held_gate_gained_a_second_caller`.
+
+- **A fresh price before a `long_term` buy, and one re-send after a cancel (LONG-TERM-ENTRY-READ; plan row 16, L-C1 and L-C2; 22 Nov 2026, wave 3),
+  paper account only, and enforced.** Group W3-MONEY-B of wave 3, joined after `1f6f7de2` (merge `628190d2`). One key, `long_term_entry_read_mode`: `off`, `shadow`, `read` or `read_resend`; the paper
+  default is `read_resend`; a prod profile, or any real-money venue's credentials, runs `off`.
+
+  **Wave 3 (21-22 Nov 2026).** This group is one of the groups of wave 3, built on 21 and 22 Nov 2026 from the
+  wave-2 join head and joined on `ll/p21-w3-join` at `1f6f7de2` (base `04a39e66`, the wave-2 head that went live on
+  22 Nov 2026 at 02:25 ET). **The operator's words (Eastern time, copied from the session transcript on 22 Nov
+  2026).** 21 Nov 2026, 18:28:57 ET: "Apart from it, whatever you have told, everything is good. You can start on the
+  remaining stuff." 19:54:12 ET: "Whatever I told you, yes, can you start working on it right now? Use max agents."
+  19:55:32 ET: "Before you start building each feature, do a detailed research upstream and downstream." 20:01:05 ET:
+  "once ur confident start until all are done". 23:33:15 ET: "continue and start on items now". 22 Nov 2026,
+  02:29:56 ET: "Try completing bottle. I have approved and everything." **Readings, said plainly.** (1) The 18:28:57
+  ET words answer a table of plan rows; `docs/BUILD-STATUS.md` reads "everything is good" as taking the bot's advice
+  on every row he did not hold (he held rows 20, 46, 49, Q12, the VIX row and row 52). That is a reading, not his word
+  about any one row. (2) 19:54:12 ET is read as "all advice". (3) 19:55:32 and 20:01:05 ET are read as one pipeline per
+  feature: a research brief that ends "confident to build: yes", then the build, an adversarial review, a fix round,
+  an independent verifier and the join. (4) 23:33:15 ET is read as the resume after his safe stop of 21:50 ET, and
+  02:29:56 ET as: keep working through the night with every gate ("bottle" is read as speech to text). No gate was
+  skipped.
+
+  **His words for this row (Eastern time, copied from the session transcript and checked there).** 21 Nov 2026, 18:28:57 ET:
+  "Just hold on to 20th. Don't approve it yet. I'll let you know. I'm not sure on the 46th as well, wait for it. Wait on the
+  49th as well. wait on the q12 aswell. and the paper 2 can we go by default stop loss. So that if it goes down by default it
+  sells. Laptop turns off. Wait on the Vix as well. We can start with 2000 as capital. I think now Mac has enough memory. I'm
+  talking about OPS3. Can you hold on row 52? Apart from it, whatever you have told, everything is good. You can start on the
+  remaining stuff." and "And can you add update the table and start on the remaining things? and what all you need my
+  approval. Once you update everything, have it in this thing and give me line by line so that I can talk and I can approve
+  it. I can understand more on this and approve it." **Readings for this row, said plainly.** (1) He named neither row 16 nor
+  the key. "everything is good", with row 16 not among the rows he held (20, 46, 49, Q12, Q4, row 52), is read as yes to row 16
+  with the advice given him. (2) The bot's own words in `docs/BUILD-STATUS.md` for 19:54:12 ET ("lines 58 to 65 my defaults")
+  make three plan lines the build: line 58 "if the fresh price read fails, buy off the normal price as today", line 59 "one
+  setting with four modes, so a rollback needs no deploy" and line 62 "a second version mark at the wave-3 go-live". Each is the
+  bot's table text, answered "Yes"; none is his sentence. The table text he answered at 18:28 ET is not in the repository.
+
+  **Why (measured, `docs/rules-daily/2026-11-19/A-long-term.md`, `docs/rules-daily/2026-11-20.md`).** 24 of 34 warm-band entry orders
+  were cancelled on 19 and 20 Nov, against 0 of 3 in the hot band; on 20 Nov 16 of 24 entry orders were cancelled, all before 14:03, and
+  four lots waited 11 to 20 minutes for their first order to be replaced. 19 of the 24 cancelled orders carried a chain quote 60 s or older
+  (9 of 13 filled orders carried one under 30 s, p 0.006). **5 of the 24 cancels carried a quote under 15 s old: staleness is not the whole
+  cause.** A "cancel" here is the adapter's own cancel at its 5.5 s poll limit, not a venue act: a marketable limit that did not fill in
+  5.5 s. The chain row of a warm contract is up to minutes old (the vendor-stamp age of the warm priority rows: p50 129 s on 19 Nov and 70 s
+  on 20 Nov, p90 404 s and 248 s).
+
+  **What changes.**
+  1. `Engine.entry_reads` (a SECOND `HeldReader`, built by `app._build_entry_reader` over the same Webull reader and the same
+     option-snapshot window as the exit-side held read; it does not depend on `held_read_mode`). For a `long_term` candidate that every rule
+     allowed on the chain row, after the tier, dry-run, same-key, venue and lost-order checks, the engine reads that ONE contract
+     (`Engine._entry_read`) and judges the answer with `tbot.data.held_read.fresh_entry_quote`: two-sided, stamped, the stamp not ahead of the clock,
+     at most the exits' 30 s old at the instant of the decision, for the same contract, and not older than the chain row's own stamp. A usable
+     read gives a fresh quote (bid, ask, sizes and stamps from the read; open interest, greeks and volume stay the book's) and a fresh intent
+     (limit = the fresh ask, profit target recomputed, `quote_age_s` = the age at the decision, `meta.long_term.entry_read`). **Every risk rule
+     then runs again on a fresh account state.** A refusal there means no order, with the rules' own words. The pair in `priced_candidates`
+     is REPLACED, so the prediction row and the refusal rows say the decision actually taken. The key, the same-tick check and the lost-order
+     check are asked again on what will really be sent (a re-struck limit changes the key; a decision whose retry the adapter would only
+     re-read goes out exactly as before).
+  2. A read that gives nothing (no answer, a breaker, a full window, a stamp too old or in the future, the wrong contract) leaves the order as it
+     was (line 58): one routine note, `long_term: entry read gave nothing, priced off the chain row`. **An answer that is NOT a two-sided market
+     (a published zero or crossed bid or ask) is refused (`R3`) whatever its stamp says**, never priced off the stale ask: the snapshot is the
+     venue's state at the time of the read, and the stamp only says when the quote last changed. (Fix S1: the first build refused only a stamp no
+     older than 30 s, and an older or an unstamped one-sided answer bought at the chain row's ask.) A TWO-sided answer that cannot be shown to be
+     fresh (no stamp, a stamp ahead of the clock, older than 30 s, older than the chain row's own) still falls back to the chain row (line 58):
+     it can cost a fill, never a wrong price.
+  3. `read_resend` only: one re-send, as the loop's own next candidate (no new order site), after a first order the venue finished CANCELLED with
+     no fill and no reject reason, that was priced off a usable fresh read, when the cycle has `EXIT_RETRY_MIN_LEFT_S` (6 s) left before and after
+     the new read, the order-detail window can hold the smallest re-send (`Engine._retry_submit_budget`: the sandbox allows 30 calls per 60 s,
+     a cancelled order uses about 11 to 15), and a second look (`get_order`) still shows it terminal, CANCELLED, with no fill. The new read must be
+     usable (no fallback on a re-send). One re-send only (`LONG_TERM_ENTRY_RESENDS` = 1). **It reverses the engine's "cancelled, not chased" rule
+     (`_cancel_remainder`) for this one case**, because the limit is struck from a fresh read; a re-send at a stale limit is still never sent. A
+     partial fill, a rejection, an expiry and an unconfirmed cancel are never re-sent (`submit` raises for the last, and `_lost_order_on` holds the
+     contract). R16 and R20 count fills, so a cancelled order and a re-send count once. LEARN-3 pairs an order to its prediction row by contract
+     and by the cycle clock within 2 s; both orders keep `submitted_at` = the cycle's `now`.
+  4. **The entry read has its own path on the shared Webull reader** (`entry_hold_reason`, `entry_snapshot`; fix S2). It sends R4's
+     `snapshot_attempt` (the one SDK call site the scan already uses: no new request site) and yields to the exit read: any open shared breaker
+     holds it (the row-19 exemption that lets the HELD read go through a pause that timeouts alone opened does not apply to it), so does the
+     held path's own breaker, and so do three failed entry reads in a row (a 60 s pause of the entry read alone). A timeout, a connection error or a
+     server error of an entry read is counted on the entry path only: it never sets the watch back-off, never climbs the watch ladder, never
+     touches the shared failure count, deadline or cut-off. Before this, one 503 on an entry read (15 to 25 s into cycle N) held the exit read of
+     cycle N+1 (40 to 50 s later) for the 60 s back-off, also in `shadow`, and the stop and target of a held `long_term` lot went back to HOLD.
+     **A 429 and a 401 or 403 on an entry read still reach the shared machinery**: the vendor said stop (the shared breaker opens for 900 s
+     and the exit read is held too, R4's risk, unchanged), or our credentials are refused, which affects every reader. Everything else (a
+     timeout, a connection error, a server error, any other HTTP status, a fault in our own code) is the entry path's own. With row 19 merged,
+     an entry 401 is a failure of the run like the scan's own 401: with no scan answer between it and two scan timeouts, the pause is no longer
+     timeouts-only and the held read is held for it (a scan answer between forgets it). A single 401 never holds the exit read.
+  5. **A lost entry priced off a fresh read is re-read by its own key** (fix B1, the CRITM-1 road). A fresh-priced entry carries the key of the
+     fresh limit. If its `submit` raised "outcome unknown", the next cycle's chain-row candidate has another key and the contract-level hold
+     fired before the lost decision's own key was offered: a lost entry that FILLED and that the reconcile's history read did not list stayed
+     out of the book (no stop, no 15:40 sale, not counted by R21). The engine now remembers the intent and key of such an entry
+     (`Engine._lost_fresh_entries`); a `long_term` BUY that `_lost_order_on` holds offers that lost decision's own intent under its own key
+     instead (the adapter only re-reads it and places nothing), once per cycle, with no new read. No new order site.
+  6. Texts: four routine stems on `ROUTINE_CYCLE_NOTES` (and, in the page hunk, on `NORMAL_CYCLE_NOTES`) and one fault, `ENTRY READ FAILED:`, drawn red
+     and filed `STAGE_ERROR`. One INFO boot line per start with the value, its source, the cost in requests and the way back. The key is on the
+     Switches page (page hunk).
+
+  **The cost per buy in requests.** One option-snapshot request per ALLOWED entry candidate (none for a refused one), one more per re-send, each
+  counted on the scan's own window (240 a minute) BEFORE it is sent and never waited for. The reader shares the breaker: **a 429 opens it for 900 s**,
+  which blinds the scan, the held read and the entry read alike (the R4 risk, unchanged). A read can block the loop up to 5 s; the cycle needs
+  `ENTRY_READ_MIN_LEFT_S` (8 s) left. A re-send's own order polls the order-detail endpoint too (about 11 to 15 calls for a cancelled order, 30 a
+  minute allowed), beside the one `get_order` of the second look.
+
+  **Paper only, and enforced.** `LONG_TERM_ENTRY_READ_PINNED` holds a prod profile at `off` at every door (the environment, the settings table,
+  `enforce_profile` called again), judged by exact string equality. The engine checks the exact profile and the exact lower-case mode again, and
+  `app._build_entry_reader` builds no reader for `off`, a prod profile, a reporting process, no Webull reader, a builder with no window. An unreadable
+  value reads `off`, never the nearest mode. **Not locked to paper in code, said plainly, for the constants:** `ENTRY_READ_MIN_LEFT_S` and
+  `LONG_TERM_ENTRY_RESENDS` are module constants with no row and no pin; they act only while the mode is on, and a prod profile holds the mode off.
+
+  **Rollback needs no deploy and is one row to SET, not clear:** `long_term_entry_read_mode` `off` (or `TBOT_LONG_TERM_ENTRY_READ_MODE=off`), then a
+  restart (the configuration is read once at boot). `read` switches the re-send off alone, and `shadow` records the fresh price and decides nothing:
+  both are step-downs, not the way back. `standing_rollback_rows` keeps an `off`, `shadow` or `read` row through a bare `config_sync --apply`
+  (the built-in default is `read_resend`, so deleting the row re-seeds it). The key is new: nothing is cleared by name. **Deployment:** merge,
+  then restart while flat and the market closed. By commit (each order applied to a clean copy of the join head `729ba67d`), with the join's hunk and fix
+  FIRST: the whole group `git revert --no-commit 729ba67d bc1811c4 e8620a6e 9c7ed8e4 57f842bf 52cd8985 e2e4f294 00fb7330
+  7b3f7247 693efd08 8e63b7ee ada7943c 4478b763 dcf05dbc dd63c921 33d1f219 7c16d72f fc6e4c81`. Without `bc1811c4` (the hunk)
+  it reverts clean for git and leaves `web/api.py` naming `LONG_TERM_ENTRY_READ_MODES`, which the group's commits remove: the
+  page then fails at import. The three commits of fix round 2 alone, `e8620a6e 9c7ed8e4 57f842bf`, revert clean, and bring
+  back B1 (below): never alone on a live book.
+  **The entry read does not follow `held_read_mode`** (it has its own reader): an operator who turns the exit read off because of venue trouble must
+  also set `long_term_entry_read_mode` (`off`, or `shadow` at the least: `shadow` still sends the request and blocks up to 5 s).
+
+  **What the learners and the review read, and what changes (fix S3).** On an entry priced off a fresh read, `meta.long_term` keys `quote_age_s`,
+  `quote_stamp` and `carried` (RD20-4) and `cost` and `spread_fraction` describe the READ, not the chain row: `quote_age_s` is the age of the read at
+  the decision, `quote_stamp` the instant the answer arrived, `carried` False, `cost` the fresh ask times 100, `spread_fraction` the fresh spread.
+  `book_tier` stays the chain row's. The chain row's own age, bid and ask are in `meta.long_term.entry_read` (`book_quote_age_s`, `book_bid`,
+  `book_ask`). An order that fell back to the chain row (a failed read, `shadow`, mode `off`) keeps the old meaning, so one series mixes both:
+  split it by `entry_read.used`. **The end-of-day review's "cancels by quote age" table** (`src/tbot/research/eod_review.py`, the RD20-4 reader)
+  groups orders by `meta.long_term.quote_age_s`: from the go-live a fresh entry falls in the under-30 s bucket whatever the chain row's age was,
+  so the table can no longer show that old chain quotes cancel more (the 19 of 24 cancels with a quote of 60 s or older); read the chain row's age
+  from `entry_read.book_quote_age_s` for any order with `entry_read`. `long_term_decision_features` `lt_cost` and `lt_spread_fraction` change
+  the same way. Tell G3 and W3-LEARN: a reader that pools `long_term` orders before and after the go-live must treat the day as a break.
+
+  **A break in the `long_term_prediction` series.** From the wave-3 go-live a fresh entry's `entry_price`, `risk_allowed` and `lt_quote_age_s` come
+  from the fresh decision. `risk_allowed` can be false for a candidate the chain row allowed. This is the second mark for `long_term` (the first is
+  19 Nov); the integrator bumps `long_term`'s parameter version once at the wave-3 go-live (line 62). Any later reader that pools `long_term` rows
+  must treat that day as a break.
+
+  **The verdict history, said plainly.** The adversarial review: MERGE AFTER FIXES (S1 to S5, fixed). **The first independent
+  verification: NOT VERIFIED**, one blocking finding (B1): a lost entry priced off a fresh read could no longer take the CRITM-1
+  road (the lost decision's own key was never offered again, so a lost entry that FILLED stayed out of the book, with no stop,
+  no 15:40 sale and no R21 count, and a WORKING one was never cancelled). Fix round 2 restored it (item 5 above, `57f842bf`);
+  each CRITM-1 case of `tests/test_lost_entry_not_placed_again.py` was run again over the real adapter with the entry fresh-priced.
+  **The re-verification: VERIFIED WITH NOTES** (53 mutants; the 618-row differential: `off`, `shadow` and no reader identical to
+  the base in every field); its note R2-N1 (after a re-read settled the lost order, a second candidate on the contract could buy
+  another lot) was fixed in `e8620a6e`. **The confirm at `e8620a6e`: VERIFIED** (the duplicate-lot scenarios leave 1 BUY in
+  `read` and `read_resend`; the lost-order variants L1 to L7 place nothing over the real adapter in every mode; order sites as
+  at the base). Verifier notes for this file: N4 (`offered_long_term_occs` also applies in `shadow`; no input the proposer makes
+  differs); N6 (the re-send's only guard against a late fill on the first order is the second look at the same order-detail
+  endpoint; nothing reads BUY-side resting orders or the holdings: known limit 1).
+  **At the join.** Merge `628190d2` (clean). The api hunk (`bc1811c4`): 4 of its 6 hunks applied; the two that failed carried the
+  old `earnings_blackout_mode` texts that W3-R17 replaced, and were resolved by keeping R17's text and adding this key's lines;
+  the `.orig` and `.rej` files patch left were deleted. Join fix L (`729ba67d`): the routine-note pin of
+  `tests/test_the_signal_desk_line_was_hidden.py` names the four row-16 stems after the ten.
+  **Go-live (with the wave-3 restart).** The boot line `long_term: entry read ON, read_resend.`; in the first session with an
+  allowed `long_term` candidate the log line `entry read (read_resend): ... chain row ask ... -> read ask ...` and
+  `meta.long_term.entry_read` on the order. Line 62: bump `long_term`'s parameter version once at the wave-3 go-live (the
+  break below), and record whether it was done.
+
+  **Not claimed.** Any edge. That the fill rate rises: no fill-rate number exists for a fresh limit, and 5 of the 24 cancels had a quote under 15 s
+  old. That the re-send often goes out: the first attempt ends 14 to 26 s into a 30 s cycle (median 23 s), so it will often be refused, and each
+  refusal says why. That a fresh read is a fresh market: the venue's own stamp is judged, nothing else. That the entry read is reachable at the moment it
+  is needed: the held read was skipped by an open breaker in 43 of 49 cycles on 19 and 20 Nov, a figure biased towards the cycles that needed a read; the
+  entry-time rate is not measured. Nothing here has run against the vendor, a live session or a real order. The fresh quote joins two instants
+  (the read's bid, ask and stamp with the book's open interest and greeks), and its `fetched_at` is the moment the answer arrived, not the start of
+  the read.
+
+  **Known limits (said so the reviewer need not look).** (1) The re-send asks the venue nothing about what rests on the contract or what the
+  account holds: the exit retry asks `_resting_on_contract`, which is SELL-side only, and no BUY-side call exists. The only check is the second
+  look at the same order-detail endpoint. With a CONFIRMED cancel that is the brief's accepted risk. (2) A two-sided read 31 s old that is newer
+  than the chain row falls back to the OLDER chain ask (a fill is lost, not money). (3) Shadow mode sends the same order but not at the same time:
+  the read blocks up to 5 s first, shortens the order's submit budget and spends a request on the shared window. (4) R9's relative-lag half can now
+  fire on a fresh quote (its docstring says it cannot); measured on 18 to 20 Nov it did not bind. (5) In-session is judged on the cycle clock, not
+  the wall clock (the 15:29 last-entry buffer comes first). (6) There is no bound on drift between the chain row and the read: a bad print inside
+  R2's cap and R6 sets the limit; a marketable limit normally fills at the best ask, not verified for the paper venue. (7) In `read` mode a read that
+  a 429, an open breaker or a full window skipped buys at the chain row (line 58): a routine note, not drawn red.
+
+  Files: `src/tbot/config.py`, `src/tbot/storage/config_table.py`, `src/tbot/data/held_read.py`, `src/tbot/data/webull_held_read.py`,
+  `src/tbot/data/webull_quotes.py`, `src/tbot/engine.py`, `src/tbot/app.py`,
+  `src/tbot/learning/long_term_entry_boot.py`, `src/tbot/web/api.py` (hunk). Tests: `tests/test_long_term_entry_read.py`,
+  `tests/test_long_term_entry_resend.py`, `tests/test_long_term_entry_read_config.py`, `tests/test_long_term_entry_read_notes.py`, with
+  `tests/test_long_term_entry_read_one_sided_answer.py`, `tests/test_entry_read_never_blocks_the_exit_read.py`,
+  `tests/test_long_term_entry_boot_reporting_process.py`, `tests/test_long_term_entry_resend_guards.py`, with
+  `tests/_entry_read_support.py`. Tests named after the mistake: `test_an_entry_was_priced_off_a_quote_two_minutes_old`,
+  `test_a_failed_read_refused_the_entry_instead_of_falling_back`, `test_a_one_sided_fresh_quote_priced_an_entry_off_the_stale_ask`,
+  `test_the_entry_read_in_shadow_mode_changed_a_decision`, `test_a_prod_profile_ran_the_entry_read`,
+  `test_a_repriced_entry_bypassed_the_lost_order_block`, `test_a_cancelled_entry_was_sent_twice_after_a_partial_fill`,
+  `test_two_orders_filled_for_one_decision`, `test_the_resend_exhausted_the_order_detail_window`,
+  `test_a_host_that_slept_between_the_attempts_sent_the_resend`, `test_an_unreadable_entry_read_mode_was_read_as_the_nearest_mode`,
+  `test_the_entry_read_rollback_row_was_deleted_by_the_remedy_the_sync_tool_prints`,
+  `test_a_row16_routine_note_was_drawn_red`, `test_the_entry_read_build_added_an_order_site`,
+  `test_a_no_bid_or_crossed_answer_was_bought_off_the_stale_chain_row`, `test_a_failed_entry_read_blinded_the_next_cycles_exit_read`,
+  `test_a_second_look_that_accepted_a_filled_order_opened_a_second_lot`, `test_the_resend_did_its_first_room_check`,
+  `test_a_reporting_process_logged_an_error_for_a_reader_it_never_builds`.
 
 - **Account state is recomputed for every candidate, never once per tick.** Cash
   and the day's friction move as orders fill. A single snapshot let six orders
@@ -4897,6 +5107,13 @@ back); that leaves the tree of `04a39e66`. The wave-3 entries' own orders were t
   LEARN-5 window at 900 s, the `.rstrip(")")` of the mirror cause, and the three `note_confidence_no_row` calls
   of H4 through the application. (2) The float miss of `long_term_exits.decide` is fixed (`EDGE_TOLERANCE`): a
   bid exactly at +15% now sells. The text above stays as the record of 21 Nov.
+
+  *Amended 22 Nov 2026 (wave 3, row 16).* The review's "cancels by quote age" table (RD20-4's reader) groups entry orders by
+  `meta.long_term.quote_age_s`. From the wave-3 go-live an entry priced off a fresh read falls in the under-30 s bucket whatever
+  the chain row's age was, so the table no longer shows that old chain quotes cancel more; read the chain row's age from
+  `meta.long_term.entry_read.book_quote_age_s` for an order that has `entry_read`. A reader that pools orders before and after
+  the go-live must treat that day as a break.
+
 
 - **Learner fixes of the 20 Nov 2026 gap hunt (G4 LEARN, built the night of 20-21 Nov), record only except where stated;
   not locked to paper in code.**
