@@ -2,9 +2,9 @@
 
 Each is a file the schema can express, with its stated reason. They are NOT registered by
 anyone yet: this test validates every one and registers them all into an empty store to
-prove the nine controls, two candidates and nine observed rules fit together (no
+prove the nine controls, two candidates and ten observed rules fit together (no
 duplicate hash, no cap exceeded). ``long_term@stop25`` and ``long_term@dte21`` were added on 21 Nov 2026
-(L3-2: the shadow arms of plan rows 41 and 64). ``long_term@flat1540`` was deleted on 18 Nov 2026 (it equals the
+(L3-2) and ``long_term@floor_ride`` (L3-3, vocabulary 2): the shadow arms of plan rows 41, 64 and 65. ``long_term@flat1540`` was deleted on 18 Nov 2026 (it equals the
 base once the same-day rule is the live rule) and ``long_term@overnight``, the rule paper ran
 before, was added as an observed rule. The nine controls are the three strategy copies and the
 ``signal_desk@base`` control's six streams (the desk's three bar-only signals, each as itself and
@@ -39,10 +39,10 @@ SEEDS = sorted(SEED_DIR.glob("*.json"))
 DEAD = real_dead_families()
 
 
-def test_the_seed_folder_holds_the_twenty_files_the_schema_can_express():
+def test_the_seed_folder_holds_the_twenty_one_files_the_schema_can_express():
     assert [p.stem for p in SEEDS] == sorted([
         "long_term@base", "opening_drive@base", "macd_rsi@base", "long_term@overnight",
-        "long_term@target20", "long_term@stop25", "long_term@dte21",
+        "long_term@target20", "long_term@stop25", "long_term@dte21", "long_term@floor_ride",
         "long_term@one_a_day", "long_term@trendhold", "opening_drive@trendhold",
         "macd_rsi@trendhold", "signal_desk_momentum@trendhold",
         "signal_desk_mean_reversion@trendhold", "signal_desk_macd_cross@trendhold",
@@ -78,10 +78,10 @@ def test_only_the_one_a_day_seed_names_a_paper_setting():
     assert all(v is None for v in named.values())
 
 
-def test_the_seed_statuses_are_nine_controls_two_candidates_nine_observed():
+def test_the_seed_statuses_are_nine_controls_two_candidates_ten_observed():
     from collections import Counter
     counts = Counter(json.loads(p.read_text())["status_wanted"] for p in SEEDS)
-    assert counts == {"control": 9, "candidate": 2, "observed": 9}
+    assert counts == {"control": 9, "candidate": 2, "observed": 10}
 
 
 def test_every_seed_registers_into_an_empty_store(tmp_path):
@@ -92,10 +92,10 @@ def test_every_seed_registers_into_an_empty_store(tmp_path):
                                   trials_json=trials, now=NOW)
         assert isinstance(done, store.Registration), (path.stem, getattr(done, "reason", ""))
     status = store.status(root, trials_json=trials)
-    assert (status.candidates, status.observed, status.controls) == (2, 9, 9)
-    assert status.trial_count.loop_trials == 11, "nine controls are not trials"
+    assert (status.candidates, status.observed, status.controls) == (2, 10, 9)
+    assert status.trial_count.loop_trials == 12, "nine controls are not trials"
     assert status.problems == () and status.orphans == ()
-    assert len(store.registered_rules(root)) == 20
+    assert len(store.registered_rules(root)) == 21
 
 
 def test_the_trendhold_seeds_hold_while_the_trend_holds():
@@ -213,7 +213,36 @@ def test_the_stop25_arm_equalled_the_base_after_a_paper_stop_change(tmp_path):
     assert arm.data["exit"] == bases.base_blocks("long_term", freeze)["exit"]
 
 
+def test_the_floor_ride_arm_differs_from_the_base_in_the_rung_only():
+    """``long_term@floor_ride`` (L3-3) is the live same-day rule with the G1 floor and ride: vocabulary 2, a
+    ``floor_ride`` rung beside the ``target`` rung. Every block but ``exit.rungs`` equals the base's."""
+    base = json.loads((SEED_DIR / "long_term@base.json").read_text())
+    raw = json.loads((SEED_DIR / "long_term@floor_ride.json").read_text())
+    assert raw["vocabulary"] == 2 and raw["status_wanted"] == "observed" and raw["paper_setting"] is None
+    assert raw["exit"]["rungs"] == [{"kind": "target", "fraction": "base"}, {"kind": "floor_ride", "profile": "g1"}]
+    for block in ("entry", "instrument", "risk"):
+        assert raw[block] == base[block], block
+    assert {k: v for k, v in raw["exit"].items() if k != "rungs"} == \
+        {k: v for k, v in base["exit"].items() if k != "rungs"}
+    assert "post hoc" in raw["stated_reason"] and "Kill rule (S5, gates.py)" in raw["stated_reason"]
+
+
+@pytest.mark.parametrize("rows", ["defaults", "live"])
+def test_the_floor_ride_arm_was_refused_by_the_validator(rows, tmp_path):
+    freeze = frozen_for_tests(tmp_path, SAME_DAY if rows == "defaults" else live_seed_rows())
+    out = sc.validate_rule(intake.read_rule_file(SEED_DIR / "long_term@floor_ride.json"), frozen=freeze,
+                           dead_families=DEAD)
+    assert isinstance(out, sc.Rule), getattr(out, "reason", "")
+    assert out.data["vocabulary"] == 2
+
+
+def test_the_v1_seeds_all_kept_vocabulary_1():
+    for path in SEEDS:
+        raw = json.loads(path.read_text())
+        assert raw["vocabulary"] == (2 if path.stem == "long_term@floor_ride" else 1), path.stem
+
+
 def test_no_arm_was_given_a_paper_setting():
-    for name in ("long_term@stop25", "long_term@dte21"):
+    for name in ("long_term@stop25", "long_term@dte21", "long_term@floor_ride"):
         raw = json.loads((SEED_DIR / f"{name}.json").read_text())
         assert raw["paper_setting"] is None, name

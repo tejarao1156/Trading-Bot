@@ -251,6 +251,7 @@ class ExitSpec:
     give_back_fraction: float | None
     target: float | str | None          # "base", a fraction, or None when there is no target rung
     hold_while: HoldCondition | None
+    floor_ride: str | None = None       # the profile name of a floor_ride rung (vocabulary 2), or None
 
 
 _HOLD = re.compile(r"^hold_while\(\s*([a-z0-9_]+)\s*(<=|>=|==|!=|<|>)\s*([^\s()]+)\s*\)$")
@@ -293,7 +294,8 @@ def _exit_spec(exit_block: Mapping[str, Any]) -> ExitSpec:
         give_back_fraction=(float(rungs["give_back"]["fraction"]) if "give_back" in rungs
                             else None),
         target=(None if target is None else target["fraction"]),
-        hold_while=None if on_target == "sell" else _parse_hold(on_target))
+        hold_while=None if on_target == "sell" else _parse_hold(on_target),
+        floor_ride=(rungs["floor_ride"]["profile"] if "floor_ride" in rungs else None))
 
 
 @dataclass(frozen=True)
@@ -337,6 +339,27 @@ def unsupported_reason(rule: Rule) -> str | None:
     return None
 
 
+def _check_floor_ride(spec: ExitSpec, base: str, plain: Mapping[str, Any]) -> None:
+    """A ``floor_ride`` rule the replay can run as written, or :class:`NotReplayable` with the reason (the
+    validator already refuses most of these; this is the interpreter's own lock). The profile's numbers ride
+    past a +15% take-profit, the base's own, so the frozen take-profit must be 15%."""
+    from tbot.shadow_learning.rules.research import floor_ride
+
+    if spec.floor_ride not in floor_ride.PROFILES:
+        raise NotReplayable(f"floor_ride profile {spec.floor_ride!r} is not one this code holds "
+                            f"({sorted(floor_ride.PROFILES)})")
+    if base != "long_term":
+        raise NotReplayable(f"floor_ride is a rung of the long_term exit; this rule's base is {base!r}")
+    if spec.overnight or spec.hold_while is not None or spec.target != "base":
+        raise NotReplayable("floor_ride needs overnight false, no hold_while and a target rung of 'base'")
+    take_profit = long_term_profile(plain).take_profit_fraction
+    if abs(take_profit - floor_ride.TARGET_FRACTION) > 1e-9:
+        raise NotReplayable(
+            f"the frozen long_term take-profit is {take_profit:.0%}, and floor_ride's profile rides past "
+            f"{floor_ride.TARGET_FRACTION:.0%} (the 15% target of its numbers): another take-profit makes "
+            "the profile another rule")
+
+
 def plan_for(rule: Rule, *, float_dollars: float | None = None) -> Plan:
     """Resolve ``rule`` against its own frozen config, or raise :class:`NotReplayable`.
 
@@ -372,6 +395,8 @@ def plan_for(rule: Rule, *, float_dollars: float | None = None) -> Plan:
         risk = risk if risk is not None else derived["risk"]
     instrument, risk = dict(instrument), dict(risk)
     spec = _exit_spec(data["exit"])
+    if spec.floor_ride is not None:
+        _check_floor_ride(spec, base, plain)
     if spec.overnight and base != "long_term":
         raise NotReplayable(
             f"exit.overnight is true on a {base_full} rule: the exit ladder flattens at the close "

@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import logging
 import math
 import os
 import tempfile
@@ -84,13 +85,16 @@ from tbot.risk.rules import RULES, RuleContext, evaluate
 from tbot.shadow_learning.compute import macd_rsi as macd_rsi_strategy
 from tbot.shadow_learning.rules import adapters, interpret
 from tbot.shadow_learning.rules.frozen import apply_boot_derivations
-from tbot.shadow_learning.rules.research import controls, inputs
+from tbot.shadow_learning.rules.research import controls, floor_ride, inputs
 
 __all__ = [
     "DATA_END", "OUT_OF_BAND", "SETTLED", "CarryState", "Lot", "ReplayParams", "RuleSession",
     "SessionResult", "StateError", "load_state", "previous_session", "replay_session",
     "rule_key", "save_state",
 ]
+
+log = logging.getLogger(__name__)
+_RIDE_FAULTS_LOGGED: set[str] = set()
 
 SCHEMA = 1
 OUT_OF_BAND_SESSIONS = 3
@@ -370,6 +374,12 @@ class _LotCtx:
         self.row: Any = None
         self.rules: Any = None
         self.giveback: Any = None
+        self.ride_known: bool = False
+        """Whether this lot's peak can be known: True for a lot opened in THIS session (every observation since
+        the fill was seen), False for a lot carried from an earlier night. The peak lives here and not on
+        :class:`Lot`, so the carry-state JSON reads the same under the old and the new code (L3-3)."""
+        self.ride_peak: float | None = None
+        """The highest fresh printed bid since the fill, for a ``floor_ride`` rule; ``None`` while unknown."""
 
 
 @dataclass
@@ -450,6 +460,48 @@ def _replay_config(plan: interpret.Plan) -> ReplayConfig:
 
 
 # ---------------------------------------------------------------------- the exit machinery
+PROFIT_COOLOFF_REASONS = frozenset({str(r) for r in COOLOFF_AFTER_PROFIT}
+                                   | {"long_term_target", "long_term_floor", "long_term_ride"})
+"""The exit reasons after which a profitable sale holds its contract for the re-buy window: the shared ladder's
+profit sales, the live ``long_term`` target, and the two ``floor_ride`` sales (L3-3), which are profit sales of
+the same kind."""
+
+
+def _floor_ride_step(plan: interpret.Plan, ctx: _LotCtx, lot: Lot, decision: ExitDecision, *, now: dt.datetime,
+                     entry_price: float, sellable: float | None, printed_bid: float | None,
+                     quote_age_s: float | None) -> ExitDecision | None:
+    """The ``floor_ride`` rung's reading of one observation, or ``None`` for "the base's decision stands".
+
+    Only the base's TARGET and HOLD are reinterpreted. A stop, an expiry, an event flatten, a max hold, a
+    session end or an unpriceable lot passes through untouched, so no fault and no verdict here can skip the
+    stop. The peak rises only on a FRESH PRINTED bid, and only for a lot whose whole life was seen
+    (``ctx.ride_known``); a carried lot sells at the fixed target."""
+    rules = ctx.rules
+    view = ctx.view
+    if rules is None or view is None:
+        return None
+    reason = str(decision.reason)
+    if decision.should_close and reason != "long_term_target":
+        return None
+    bid = fresh_printed_bid(sellable, printed_bid, quote_age_s, rules)
+    if ctx.ride_known:
+        ctx.ride_peak = floor_ride.next_peak(ctx.ride_peak, bid)
+    verdict = floor_ride.decide(
+        floor_ride.PROFILES[plan.exit.floor_ride or "g1"], entry_price=entry_price, bid=bid,
+        peak=ctx.ride_peak if ctx.ride_known else None, target_hit=reason == "long_term_target",
+        bars5=tuple(view.features.closed_five_minute), opened_at=lot.opened_at, now=now, right=lot.right)
+    if verdict is None:
+        return None
+    if verdict.action == "sell":
+        return ExitDecision(verdict.reason, verdict.detail, urgency="immediate")
+    flat_at = interpret.flatten_at(plan, now, rules)
+    if flat_at is not None and now >= flat_at:              # the ride never passes the 15:40 sale
+        return ExitDecision(ExitReason.SESSION_END,
+                            f"the rule may not stay overnight; flatten from {flat_at.astimezone(ET):%H:%M} ET "
+                            "(the ride does not pass it)", urgency="immediate")
+    return ExitDecision(ExitReason.HOLD, verdict.detail)
+
+
 def _long_term_exit(plan: interpret.Plan, ctx: _LotCtx, lot: Lot, trend_closes) -> Any:
     """The decision hook for a long_term rule's lot: long_term's own exit, then the rule's own
     additions. Arguments to the long_term call: the frozen values, the date function, the
@@ -463,6 +515,17 @@ def _long_term_exit(plan: interpret.Plan, ctx: _LotCtx, lot: Lot, trend_closes) 
         decision = base(now=now, entry_price=entry_price, mark=mark, sellable=sellable,
                         opened_at=opened_at, expiry=expiry, printed_bid=printed_bid,
                         quote_age_s=quote_age_s)
+        if plan.exit.floor_ride is not None:
+            try:
+                ridden = _floor_ride_step(plan, ctx, lot, decision, now=now, entry_price=entry_price,
+                                          sellable=sellable, printed_bid=printed_bid, quote_age_s=quote_age_s)
+            except Exception as exc:                       # a fault in the rung never skips the stop
+                if type(exc).__name__ not in _RIDE_FAULTS_LOGGED:       # once per cause, not once per row
+                    _RIDE_FAULTS_LOGGED.add(type(exc).__name__)
+                    log.exception("floor_ride: the rung raised; the live long_term decision stands")
+                ridden = None
+            if ridden is not None:
+                return ridden
         view = ctx.view
         if decision.should_close:
             if interpret.is_target_reason(decision.reason) and view is not None:
@@ -828,6 +891,7 @@ def _manage_lot(run: _Run, lot: Lot, row, view: interpret.View, trail: SpotTrail
         return
     if ladder is None:
         ctx = _LotCtx()
+        ctx.ride_known = lot.opened_session == run.session
         run.ctxs[lot.lot_no] = ctx
         ladder = ExitLadder(entry_price=lot.entry_ask, opened_at=lot.opened_at,
                             expiry=lot.expiry, occ_symbol=lot.occ, rules=rules)
@@ -900,7 +964,7 @@ def _close_lot(run: _Run, lot: Lot, *, at: dt.datetime, bid: float, reason: str,
     if basis != "recorded":
         return
     run.last_sale_at = at
-    reasons_after_profit = {str(r) for r in COOLOFF_AFTER_PROFIT} | {"long_term_target"}
+    reasons_after_profit = PROFIT_COOLOFF_REASONS
     session_end = session_for(market_date(at))
     window_end = None if session_end is None else session_end.close
     if reason in reasons_after_profit and pnl > 0.0:
