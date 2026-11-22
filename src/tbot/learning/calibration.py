@@ -29,6 +29,7 @@ import logging
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from tbot.learning.earned import valid_judged_record
 from tbot.learning.reflection import Reflection
 from tbot.storage.ledger_join import SIMULATED, SIMULATED_VENUES
 
@@ -177,6 +178,16 @@ class Calibration:
     A lesson filed under five names is five entries in the dict and one lesson,
     and the sentence the operator reads says lessons.
     """
+    judged_at_floor: dict[str, dict] = field(default_factory=dict)
+    """Per path: the last record that reached ``MIN_INDEPENDENT`` independent windows (DRIVE-LOCK, 21 Nov 2026).
+
+    ``{path: {"n", "wins", "floor", "seen_at", "seen_by"}}``. ``floor`` is the floor the record was judged at;
+    ``seen_at`` is the aware UTC instant this process first saw that record and ``seen_by`` is ``recalibrate`` or
+    ``boot``. ``LearningLoop`` writes and carries it (``calibrate`` builds a FRESH ``Calibration`` on every call and
+    knows nothing of it); :func:`tbot.learning.earned.earned_confidence` reads it. It is replaced only by a record that
+    is itself at or over the floor, and it is never lowered or deleted by a re-grade: a path judged at 31 windows and
+    refused is not returned to its prior by a later count of 29. An older file has no key: empty, "never judged".
+    """
 
     @property
     def is_learning(self) -> bool:
@@ -239,6 +250,7 @@ class Calibration:
             "refused_sources": self.refused_sources,
             "legacy_sources": self.legacy_sources,
             "legacy_lessons": self.legacy_lessons,
+            "judged_at_floor": self.judged_at_floor,
         }
 
     def save(self, path: str | Path) -> None:
@@ -280,6 +292,9 @@ class Calibration:
                             if isinstance(raw.get("legacy_sources"), dict)
                             else {}),
             legacy_lessons=_count(raw.get("legacy_lessons")),
+            # Absent in a file written before DRIVE-LOCK: "never judged". A mark that is not a valid record is
+            # dropped and said, one line each: unknown is not a judgement, and a damaged mark must not refuse to boot.
+            judged_at_floor=_restore_judged_at_floor(raw.get("judged_at_floor")),
         )
 
 
@@ -357,6 +372,29 @@ def _count(raw) -> int:
         return max(int(raw), 0)
     except (TypeError, ValueError):
         return 0
+
+
+def _restore_judged_at_floor(raw) -> dict[str, dict]:
+    """The stored ``judged_at_floor``, keeping only the entries that are valid judged records (DRIVE-LOCK).
+
+    Never raises: a section of the wrong type is empty, and each entry that is not a record
+    (:func:`tbot.learning.earned.valid_judged_record`) is dropped with one warning that names the path.
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        log.warning("judged_at_floor is a %s, not an object; no path is held by a judgement from it",
+                    type(raw).__name__)
+        return {}
+    kept: dict[str, dict] = {}
+    for path, entry in raw.items():
+        record = valid_judged_record(entry)
+        if record is None:
+            log.warning("the judged record of %r is not a valid record and is dropped: that path is read as "
+                        "never judged at the floor", path)
+            continue
+        kept[str(path)] = record
+    return kept
 
 
 def _predates(r: Reflection, legacy_before: dt.datetime | None) -> bool:
@@ -490,8 +528,12 @@ def _independent(rows: list[Reflection]) -> list[Reflection]:
     No count moves with this text. Whether to place the window from
     ``closed_at`` is the operator's decision: ``earned_confidence`` reads this
     ``n`` against ``MIN_INDEPENDENT`` (30), and ``opening_drive``'s earned
-    confidence is 0.186 at 31 windows, 0.167 at 30 and the prior 0.55 at 29 or
-    fewer, which would let the drive pass the shared acting bar. The same rule
+    confidence is 0.186 at 31 windows and 0.167 at 30. A count of 29 or fewer
+    gives the prior 0.55 to a path that was never judged at the floor. It no
+    longer does so for a path that WAS judged there and refused (DRIVE-LOCK,
+    21 Nov 2026): the last record judged at the floor is kept
+    (:attr:`Calibration.judged_at_floor`) and held, so a change that moves this
+    count below 30 cannot return the drive to the prior. The same rule
     sets :func:`_independent_count` (the source, event-class and band floors).
     ``tests/test_the_independent_window_docstring_claimed_an_exact_window.py``
     pins today's counting.

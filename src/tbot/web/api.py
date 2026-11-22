@@ -13818,6 +13818,9 @@ def create_app(state: DashboardState) -> FastAPI:
             # page while the number that would have exposed them sat one
             # attribute away. Carried now, with the tier that was being lost.
             "path_performance": getattr(cal, "path_performance", None) or {},
+            # DRIVE-LOCK (21 Nov 2026): the last record each path reached the floor with. The opening drive's gate
+            # holds a path that was judged there and refused when a later change leaves it under the floor.
+            "judged_at_floor": getattr(cal, "judged_at_floor", None) or {},
             # What the startup restatement changed in the PRIMARY store, and
             # when. It happens once, in `LearningLoop.load`, and on the live
             # record it rewrote `mean_reversion` from $710.17 to $228.67 and
