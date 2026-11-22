@@ -66,6 +66,7 @@ from tbot.market_calendar import ET, session_for
 from tbot.risk.exits import ExitRules
 from tbot.risk.order import OrderIntent
 from tbot.storage import shadow as shadow_db
+from tbot.storage import signal_silence
 
 log = logging.getLogger(__name__)
 
@@ -1110,6 +1111,9 @@ class DeskShadowBatch:
     shadow_bar: float
     spot: float | None
     spot_source: str | None
+    silence: tuple[tuple[str, str, str | None], ...] = ()
+    """``(signal, code, text)`` of every desk signal this cycle: why it read nothing, or ``read`` (S-C7). Counted per
+    day by :func:`tbot.storage.signal_silence.record_cycle`; it adds no row to any prediction table."""
 
 
 @dataclass(slots=True)
@@ -1129,6 +1133,8 @@ class DeskShadowStats:
     last_written_at: dt.datetime | None = None
     ceiling_logged_for: dt.date | None = None
     """The market date the day's ceiling was last SAID for (once a date, never every cycle)."""
+    silence_cycles: int = 0
+    """Cycles whose silence entries were counted (S-C7)."""
 
 
 def stage_desk_shadow(views, *, cycle_at: dt.datetime, act_threshold: float,
@@ -1136,17 +1142,24 @@ def stage_desk_shadow(views, *, cycle_at: dt.datetime, act_threshold: float,
                       spot_source: str | None) -> DeskShadowBatch | None:
     """Turn the desk's staged records into one batch, or ``None`` when there is nothing to write.
 
-    ``views`` is the list ``propose_signal_desk(shadow_out=...)`` filled: ``DeskShadowView`` records
-    and ``DeskShadowFault`` records, read by attribute (this module may not import the desk). A
+    ``views`` is the list ``propose_signal_desk(shadow_out=...)`` filled: ``DeskShadowView`` records,
+    ``DeskShadowFault`` records and ``DeskSilence`` records (S-C7: why a signal read nothing, carried on the batch as
+    ``silence`` and never turned into a row), read by attribute (this module may not import the desk). A
     view with no finite positive limit, no quote, or a tag outside the desk's ten is skipped, never
     written with an invented price. Pure and never raises: a record it cannot read is dropped.
     """
     rows: list[DeskShadowRow] = []
     faults: list[str] = []
+    silence: list[tuple[str, str, str | None]] = []
     claimed: set[str] = set()
     try:
         for view in views:
             try:
+                code = getattr(view, "silence_code", None)
+                if code is not None:
+                    text = getattr(view, "silence_text", None)
+                    silence.append((str(view.tag), str(code), None if text is None else str(text)))
+                    continue
                 cause = getattr(view, "cause", None)
                 if cause is not None:
                     faults.append(f"{getattr(view, 'tag', '?')}: {cause}"[:200])
@@ -1178,12 +1191,25 @@ def stage_desk_shadow(views, *, cycle_at: dt.datetime, act_threshold: float,
     except Exception:
         log.debug("shadow loop: the desk what-if records could not be staged", exc_info=True)
         return None
-    if not rows and not faults:
+    if not rows and not faults and not silence:
         return None
     return DeskShadowBatch(
         cycle_at=cycle_at, rows=tuple(rows), faults=tuple(faults),
         act_threshold=_finite_or_none(act_threshold) or 0.0,
-        shadow_bar=_finite_or_none(shadow_bar) or 0.0, spot=spot, spot_source=spot_source)
+        shadow_bar=_finite_or_none(shadow_bar) or 0.0, spot=spot, spot_source=spot_source,
+        silence=tuple(silence))
+
+
+def _count_silence(conn: sqlite3.Connection, batch: DeskShadowBatch, stats: DeskShadowStats) -> None:
+    """Count this cycle's "why silent" entries per day (S-C7). Never raises and never changes the rows written: the
+    store logs its own failure and returns 0, and any other fault is caught here (the count is an annotation)."""
+    if not batch.silence:
+        return
+    try:
+        if signal_silence.record_cycle(conn, batch.silence, cycle_at=batch.cycle_at):
+            stats.silence_cycles += 1
+    except Exception:
+        log.debug("shadow loop: the desk's silence count failed", exc_info=True)
 
 
 def record_desk_shadow(conn: sqlite3.Connection, batch: DeskShadowBatch, *, config: dict,
@@ -1209,6 +1235,7 @@ def record_desk_shadow(conn: sqlite3.Connection, batch: DeskShadowBatch, *, conf
         for cause in batch.faults:
             stats.failures += 1
             stats.last_failure = cause[:200]
+        _count_silence(conn, batch, stats)
         if not batch.rows:
             return 0
         ceiling = config.get(DESK_SHADOW_DAILY_CEILING_KEY, DESK_SHADOW_DEFAULT_DAILY_CEILING)

@@ -88,6 +88,32 @@ def test_a_late_snapshot_inside_the_tolerance_still_graded(conn, book, tmp_path)
     assert done.resolved == 1 and shadow_db.load_shadow_predictions(conn)[0].exit_price == 2.00
 
 
+def test_a_what_if_was_graded_on_a_book_nine_thousand_seconds_late(conn, book, tmp_path):  # noqa: F811
+    """LEARN-5's upper edge (verifier note 4 of G3): widening the late side of the window from 900 s to 9,000 s passed
+    the 12 tests of the branch and the 130 of the eight ``resolve_due`` files, because every late snapshot a test wrote
+    sat inside 900 s. A snapshot more than ``DEFAULT_EXIT_TOLERANCE_S`` after the due time is not the exit: the book
+    has passed the window with nothing in it, so the row scores UNKNOWN and never takes that bid. The edge itself is
+    inside (the old tolerance, unchanged by LEARN-5)."""
+    tolerance = shadow_loop.DEFAULT_EXIT_TOLERANCE_S
+    assert tolerance == 900.0, "the late side is the old 900 s; a change of it is a change of what is graded"
+    exit_at = _pending(conn)
+    _write_book(book, at=exit_at + dt.timedelta(seconds=tolerance + 1), occ=OCC, bid=2.00, ask=2.40)
+    _write_book(book, at=exit_at + dt.timedelta(seconds=9000), occ=OCC, bid=3.00, ask=3.40)
+    done = shadow_loop.resolve_due(conn, str(tmp_path), now=exit_at + dt.timedelta(seconds=9100))
+    assert done.unknown == 1 and done.wins == 0 and done.losses == 0 and done.deferred == 0, done
+    row = shadow_db.load_shadow_predictions(conn)[0]
+    assert row.resolution == "UNKNOWN" and row.exit_price is None, "the row was graded on a bid more than 900 s late"
+
+
+def test_a_snapshot_exactly_at_the_late_edge_was_still_the_exit(conn, book, tmp_path):  # noqa: F811
+    exit_at = _pending(conn)
+    _write_book(book, at=exit_at + dt.timedelta(seconds=shadow_loop.DEFAULT_EXIT_TOLERANCE_S), occ=OCC, bid=2.00,
+                ask=2.40)
+    done = shadow_loop.resolve_due(conn, str(tmp_path), now=exit_at + dt.timedelta(seconds=1000))
+    assert done.resolved == 1 and done.unknown == 0
+    assert shadow_db.load_shadow_predictions(conn)[0].exit_price == 2.00
+
+
 def test_the_summary_counts_the_early_snapshots_it_would_have_used(conn, book, tmp_path):  # noqa: F811
     exit_at = _pending(conn)
     _write_book(book, at=exit_at - dt.timedelta(minutes=12), occ=OCC, bid=5.00, ask=5.40)

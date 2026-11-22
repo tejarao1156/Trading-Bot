@@ -217,3 +217,42 @@ def test_a_row_written_in_a_local_offset_is_placed_by_its_instant(ledger):
     conn.close()
     note = ReviewInputsDoor(ledger).price_action(day)
     assert (note.open_spot, note.close_spot, note.rows_today) == (370.0, 370.0, 1)
+
+
+def test_a_review_row_at_exactly_16_00_was_dropped_from_the_session(ledger):
+    """G4 verifier note 5 (c), 21 Nov 2026. The session window is open to close, BOTH inclusive.
+    The fixtures above have a book at 15:59:30 and one at 16:00:00.860 and none at the bell itself,
+    so a window that excluded 16:00:00 passed every test (the open boundary is pinned: an exclusive
+    open fails ten of them). A book stamped exactly at the close is the session's last reading; one
+    a microsecond later is the after-close book and is not."""
+    day = dt.date(2026, 11, 19)
+    rows = (("open", _utc(day, 9, 30), 374.00, 40e6),
+            ("bell", _utc(day, 16, 0), 377.77, 88e6),
+            ("after", _utc(day, 16, 0, 0.000001), 999.0, -77e6))
+    conn = sqlite3.connect(ledger)
+    for key, stamp, spot, total_gex in rows:
+        conn.execute(
+            "INSERT INTO chain_summary (snapshot_key, snapshot_ts, source, spot, contracts_seen, "
+            "contracts_usable, data_age_s, age_is_measured, recorded_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?)", (f"c|{key}", stamp, "webull_chain", spot, 1082, 400, 4,
+                                            1, stamp))
+        conn.execute(
+            "INSERT INTO gex_levels (snapshot_key, snapshot_ts, total_gex, zero_gamma_level, "
+            "source, recorded_at) VALUES (?,?,?,?,?,?)",
+            (f"g|{key}", stamp, total_gex, 370.0, "webull_chain", stamp))
+    conn.commit()
+    conn.close()
+    door = ReviewInputsDoor(ledger)
+    price = door.price_action(day)
+    assert isinstance(price, PriceActionNote), price
+    assert (price.open_spot, price.close_spot, price.rows_today) == (374.00, 377.77, 2), (
+        "a book stamped exactly at 16:00:00 was dropped from the session, or the one after it kept")
+    assert price.high_spot == 377.77
+    gex = door.gex_series(day)
+    assert isinstance(gex, GexSeriesNote), gex
+    assert (gex.open_total_gex, gex.close_total_gex, gex.rows_today) == (40e6, 88e6, 2)
+    health = door.chain_health(day)
+    assert isinstance(health, ChainHealthNote), health
+    from tbot.llm.daily_review_inputs import gex_regime_of
+
+    assert health.gex_regime == gex_regime_of(88e6)

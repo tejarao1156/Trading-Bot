@@ -18,7 +18,7 @@ import math
 import re
 import sqlite3
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -45,7 +45,7 @@ from tbot.compute.flow import compute_flow, interval_flow
 from tbot.compute.freshmark import refusal_reason
 from tbot.compute.gex import compute_gex, gamma_profile, zero_gamma_level
 from tbot.compute.polarity import direction_for_cluster
-from tbot.compute.timeto import market_date
+from tbot.compute.timeto import expiry_moment, market_date
 from tbot.compute.watchlist import MIN_SAMPLE, Trigger
 from tbot.config import DEFAULTS, PAPER, paper_loss_halts_off, paper_r7_off
 from tbot.data.chain import ChainSnapshot, OptionQuote
@@ -101,7 +101,12 @@ from tbot.paper_trading.compute.long_term import (
 )
 from tbot.risk.cost_gate import cost_gate
 from tbot.risk.drawdown import CLEAR_COMMAND, float_state
-from tbot.risk.exits import ExitRules, quick_profit_target, trading_hours_between
+from tbot.risk.exits import (
+    EDGE_TOLERANCE,
+    ExitRules,
+    quick_profit_target,
+    trading_hours_between,
+)
 from tbot.risk.losing_streak import (
     CLEAR_COMMAND as STREAK_CLEAR_COMMAND,
 )
@@ -287,7 +292,8 @@ def _strategy_tiers_payload(state: Any) -> dict[str, Any] | None:
     at = getattr(state, "live_tiers_at", None)
     return {"tiers": {str(k): str(v) for k, v in tiers.items()},
             "as_of": at.isoformat() if isinstance(at, dt.datetime) else None,
-            "age_s": _age(at) if isinstance(at, dt.datetime) else None,
+            # P3-2: a stamp ahead of this clock is an unknown age, never a negative one.
+            "age_s": _unsigned_age_s(_age(at)) if isinstance(at, dt.datetime) else None,
             "since": {str(k): v.isoformat()
                       for k, v in (getattr(state, "live_tiers_since", None) or {}).items()
                       if isinstance(v, dt.datetime)},
@@ -338,6 +344,17 @@ NORMAL_CYCLE_NOTES = (
     "inside the session-end flatten window",
     "signal desk: ",
     "signal desk (paper-only",
+    # GA-B1 (21 Nov 2026): the notes the engine's producers write on every healthy cycle. The
+    # same stems as ``tbot.engine.ROUTINE_CYCLE_NOTES``, in the same order (a test keeps the two
+    # lists identical); each is read off its producer by
+    # tests/test_a_normal_cycle_note_was_drawn_red.py.
+    "no news cluster above the",
+    "expiries read cheap only because of",
+    "would have vetoed this",
+    "long_term: proposed ",
+    "long_term: not ordered, ",
+    "long_term: no order, ",
+    "long_term: no contract",
 )
 """Entries the engine records on ``CycleResult.errors`` that are not failures.
 
@@ -367,8 +384,18 @@ the "working as designed" case this list exists for.
 """
 
 
+NORMAL_CYCLE_PATTERNS = (
+    r"^macd_rsi: (?:call|put) signal \S+: (?:no order|not ordered|proposed )",
+)
+"""Normal notes that need a pattern, not a substring (GA-B1, 21 Nov 2026). Identical to
+``tbot.engine.ROUTINE_CYCLE_PATTERNS``, whose docstring says why: ``macd_rsi: <side> signal <key>: ...``
+is the MACD/RSI proposer's routine account of a signal, and ``macd_rsi: <ExceptionName>: ...`` is a
+fault."""
+
+
 def _is_normal_cycle_note(entry: str) -> bool:
-    return any(pattern in entry for pattern in NORMAL_CYCLE_NOTES)
+    return (any(pattern in entry for pattern in NORMAL_CYCLE_NOTES)
+            or any(re.search(pattern, entry) for pattern in NORMAL_CYCLE_PATTERNS))
 
 DERIVED = "DERIVED"
 """Placeholder state for a row that is read off the running system.
@@ -678,10 +705,13 @@ def _trigger_cent(entry: float, fraction: float, *, up: bool) -> float | None:
     that failure moved onto the screen -- the operator watches the mark reach
     the printed number and waits for an exit that cannot come.
 
-    It is not hypothetical at the cent, and it is not hypothetical at the float
-    either. ``should_exit`` compares ``(mark - entry) / entry >= fraction``, so
-    on the real 2026-09-10 entry of $2.52 a mark of exactly $3.78 gives
-    0.4999999999999999 and holds; $3.79 fires. On an entry of $1.11 the exact
+    It is not hypothetical at the cent, and it was not hypothetical at the float
+    either. ``should_exit`` compared ``(mark - entry) / entry >= fraction``, so
+    on the real 2026-09-10 entry of $2.52 a mark of exactly $3.78 gave
+    0.4999999999999999 and held; $3.79 fired. Since 21 Nov 2026 the engine
+    compares to within ``EDGE_TOLERANCE`` (the shared ladder, and
+    ``long_term_exits.decide`` with the same number), so $3.78 fires, and this
+    function steps with the same margin. On an entry of $1.11 the exact
     target is $1.6650 and the nearest cent, $1.66, is 0.45 of a cent below the
     trigger.
 
@@ -701,7 +731,8 @@ def _trigger_cent(entry: float, fraction: float, *, up: bool) -> float | None:
     for _ in range(3):
         price = cents / 100.0
         change = (price - entry) / entry
-        if (change >= fraction) if up else (change <= -fraction):
+        if ((change >= fraction - EDGE_TOLERANCE) if up
+                else (change <= -fraction + EDGE_TOLERANCE)):
             return price
         cents += 1 if up else -1
     return price
@@ -1737,6 +1768,23 @@ def _lab_due(result: object, snapshot: object, previous_snapshot: object,
     return may_close is True
 
 
+def _mirror_unkeyed_clause(mirror: Mapping[str, Any]) -> str:
+    """" (plus N rows of tables with no unique index that are never copied: names)", or "" when none (P-13, D5).
+
+    ``behind_rows`` counts only rows the mirror CAN copy; a table with no unique index in Postgres (``gex_levels``:
+    15,076 rows) can never be copied and is named in ``behind_unkeyed`` with its rows in ``behind_unkeyed_rows``
+    (``PostgresMirror.status``). The features row said "LIVE ... 0 rows behind" beside it. A status without the keys
+    (an older mirror) claims nothing."""
+    try:
+        rows_ = int(mirror.get("behind_unkeyed_rows") or 0)
+        names = ", ".join(sorted(str(t) for t in (mirror.get("behind_unkeyed") or {})))
+    except (TypeError, ValueError):
+        return ""
+    if rows_ <= 0:
+        return ""
+    return (f" (plus {rows_} rows of tables with no unique index that are never copied: {names})")
+
+
 def _derived_feature_rows(
         state: DashboardState) -> dict[str, tuple[str, str | None, str]]:
     """Registry rows read off this process, keyed by feature name.
@@ -1817,13 +1865,13 @@ def _derived_feature_rows(
             rows["Postgres storage"] = (
                 DOWN, today,
                 f"enabled and NOT CONNECTED: {mirror.get('last_error') or 'no error recorded'}; "
-                f"{mirror.get('behind_rows', 0)} rows behind; the local ledger is "
-                f"unaffected and the mirror catches up from disk when it returns")
+                f"{mirror.get('behind_rows', 0)} rows behind{_mirror_unkeyed_clause(mirror)}; "
+                f"the local ledger is unaffected and the mirror catches up from disk when it returns")
         else:
             rows["Postgres storage"] = (
                 "LIVE", today,
                 f"{counted} mirrored behind a local queue, "
-                f"{mirror.get('behind_rows', 0)} rows behind, "
+                f"{mirror.get('behind_rows', 0)} rows behind{_mirror_unkeyed_clause(mirror)}, "
                 f"{mirror.get('dropped', 0)} dropped; SQLite remains the "
                 f"system of record")
 
@@ -2723,6 +2771,40 @@ def _news_to_trade(
     }
 
 
+def _readiness_base_note(state: DashboardState, capital: float) -> str:
+    """The sentence that says which number the readiness drawdown is measured against, and the float in force.
+
+    P3-5 (W3-PAGE, 21 Nov 2026; his 19:13:40 ET decision, line 2: "only the dashboard's readiness text shows the
+    $2,000 float"). ``capital`` is the SETTING (``cfg["capital"]``, $1,000): it is the base of the drawdown
+    (``research/readiness.py``: the equity curve starts at ``starting_capital``), so the verdict is computed on it and
+    this text says so. The float in force (``_effective_float``: the ledger's float once a capital event applies) is
+    said beside it and is NOT used: a base change would move ``max_drawdown`` and needs his word. Text only; the verdict
+    does not read this. A float that cannot be read is said so: unknown is not zero, and not the setting. Never raises.
+
+    Fix round (F3 of the review). ``_effective_float`` falls back to the SETTING in three cases that are not a float
+    read, and the first version called each of them "also the float in force": the capital record could not be read at
+    boot (``capital_record_unknown``: the book was built without its events, so a deposit may be missing); events on
+    the book but no float on it; and a float that is zero or below (a sum nobody sized against: it was drawn as
+    ``$0.00`` or ``$-5.00``). The first is "could not be confirmed", the others "could not be read"."""
+    base = f"The maximum drawdown is measured against the ${capital:,.2f} capital setting"
+    try:
+        if _capital_unknown_why(state) is not None:
+            return f"{base}. The float in force could not be confirmed: the capital record could not be read."
+        in_force = _effective_float(state)
+        pf = state.portfolio
+        book = _book_of(pf)
+        if book is not None and tuple(getattr(book, "capital", ()) or ()) and _book_float(pf, book) is None:
+            in_force = None                            # events, no float on the book: the setting was a fallback
+        known = in_force is not None and math.isfinite(in_force) and in_force > 0
+    except Exception:                                  # a panel never raises
+        in_force, known = None, False
+    if not known:
+        return f"{base}. The float in force could not be read."
+    if abs(in_force - capital) < 0.005:
+        return f"{base}, which is also the float in force."
+    return f"{base}. The float in force is ${in_force:,.2f}; this check does not use it."
+
+
 def _readiness_view(state: DashboardState) -> dict[str, Any]:
     """Whether any strategy has earned real money yet. Usually not, and it says why.
 
@@ -2785,7 +2867,8 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
     gate nobody can act on, and a caveated number is not the same claim as an
     uncaveated one.
     """
-    from tbot.research.readiness import assess_readiness
+    from tbot.learning.promotion import ALL_PATHS
+    from tbot.research.readiness import _z_for_trials, assess_readiness
 
     def entry_date(loop, decision_id: str) -> dt.date | None:
         """The Eastern session a decision was TAKEN in, or ``None`` if unrecorded.
@@ -2862,7 +2945,7 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
         why = (f"{len(resolved)} graded, none of them a settled, priced trade"
                if resolved else "nothing has been graded, so nothing can be judged")
         return {"ready": False, "trades": 0, "trading_days": 0,
-                "win_rate": None, "wilson_low": None, "breakeven": None,
+                "win_rate": None, "wilson_low": None, "wilson_z": None, "breakeven": None,
                 "margin": None, "net_after_costs": None,
                 "net_after_haircut": None, "max_drawdown": None, "n_trials": 1,
                 "graded": len(resolved), "unusable": len(resolved) - len(usable),
@@ -3063,24 +3146,21 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
                 f"toward the sample and toward no trading day; dating a trade by "
                 f"when it was graded is what let one restart report three "
                 f"sessions as one")
-        # One trial, and the reason is that this record was not SELECTED.
+        # P-10 (LEARN-10, 21 Nov 2026): the deflation is the number of paths the promotion gate counts, not one.
         #
-        # The Sidak correction and the noise benchmark both deflate a result
-        # chosen as the best of N. The desk chose nothing: it ran one
-        # configuration continuously. `state.n_trials` is the whole
-        # `TrialRegistry` count -- on the live machine 81 keys, 24 lab books
-        # plus 57 rows left behind by earlier rosters and schema changes, which
-        # `TrialRegistry.record` deliberately never collapses -- so the desk's
-        # own record was being penalised for a search it did not run, and every
-        # book the lab gained raised the bar for the desk as well. Computed at
-        # the live count: on a symmetric 50% payoff at thirty trades the bound
-        # must clear 0.50, which needs 21 of 30 wins at one trial, 24 at
-        # twenty-four and 25 at eighty-one. There is no reset by design, which
-        # is right for the lab and a category error for the desk.
-        #
-        # The registry count still belongs to the lab, where a book genuinely
-        # is one of N, and `LabBook.readiness` still passes it.
-        v = assess_readiness(trades, n_trials=1, starting_capital=capital)
+        # This block used to say the record was not SELECTED -- "the desk chose nothing: it ran one configuration
+        # continuously" -- and pass `n_trials=1`. That was written on 19 Sep. The desk's rules have been changed by
+        # decision more than six times since 5 Oct and the record pools the opening drive, `long_term`, `mean_reversion`
+        # and `macd_rsi` lots into one, so "the only configuration the desk has run" is no longer true, and one trial
+        # is the weakest deflation there is. The promotion gate (`promotion.assess_paths`) counts every path a producer
+        # can stamp, `len(promotion.ALL_PATHS)`; this page now counts the same, imported and never retyped. It is
+        # still NOT the lab's registry count (`state.n_trials`: 81 keys, 24 books plus 57 rows left behind by earlier
+        # rosters, which is the lab's search and not the desk's), and it is not a per-strategy, per-rule-version trial
+        # count: what a trial is, is the operator's to define, so the note below says the record is not corrected for
+        # the rule changes. No gate reads this: it changes what the page quotes, and `summary()` quotes the first
+        # failure, so the first line can change the day this merges.
+        n_trials = len(ALL_PATHS)
+        v = assess_readiness(trades, n_trials=n_trials, starting_capital=capital)
 
         # **Which way the tier split moved the headline, said out loud.**
         #
@@ -3105,7 +3185,7 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
         # verdict. A cycle never raises, and neither does this.
         if len(tier_counts) > 1 and all_tier_curve:
             try:
-                blended = assess_readiness(all_tier_curve, n_trials=1,
+                blended = assess_readiness(all_tier_curve, n_trials=n_trials,
                                            starting_capital=capital)
                 pts = [(v.win_rate, v.breakeven), (blended.win_rate,
                                                    blended.breakeven)]
@@ -3153,7 +3233,7 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
         log.exception("readiness verdict not computable")
         return {"ready": False,
                 "trades": None, "trading_days": None,
-                "win_rate": None, "wilson_low": None, "breakeven": None,
+                "win_rate": None, "wilson_low": None, "wilson_z": None, "breakeven": None,
                 "margin": None, "net_after_costs": None,
                 "net_after_haircut": None, "max_drawdown": None,
                 "n_trials": None, "undated": None,
@@ -3174,9 +3254,12 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
                           f"priced reflection(s) were in the population before "
                           f"it failed"]}
     notes = [*notes, *v.notes,
-             f"judged at one configuration and against the ${capital:,.2f} "
-             f"float: this record was not selected from a search, it is the "
-             f"only configuration the desk has run"]
+             _readiness_base_note(state, capital),
+             f"The verdict is deflated for "
+             f"{v.n_trials} trials, the paths the promotion gate counts "
+             f"(tbot.learning.promotion.ALL_PATHS): one pooled record of every "
+             f"strategy and rule version, not corrected for the rule changes "
+             f"within them"]
     return {
         "ready": v.ready, "trades": v.trades, "trading_days": v.trading_days,
         "win_rate": v.win_rate, "wilson_low": v.wilson_low,
@@ -3184,6 +3267,9 @@ def _readiness_view(state: DashboardState) -> dict[str, Any]:
         "net_after_costs": v.net_after_costs,
         "net_after_haircut": v.net_after_haircut,
         "max_drawdown": v.max_drawdown, "n_trials": v.n_trials,
+        # W3: the quantile the bound was computed at (`readiness._z_for_trials`, the Sidak-widened z; 1.96 only for one
+        # trial), so the row can say what the bound is and never call a 16-configuration bound "95%".
+        "wilson_z": _z_for_trials(v.n_trials),
         "graded": len(resolved), "unusable": len(resolved) - len(usable),
         "unpriced": unpriced, "undated": undated,
         "starting_capital": capital,
@@ -3557,7 +3643,8 @@ def _unpriced_symbols(book, marks: Mapping[str, float] | None) -> list[str]:
     return sorted(set(book.unpriceable(marks)))
 
 
-def _webull_mandate(state: DashboardState, positions: list[dict]) -> dict[str, Any]:
+def _webull_mandate(state: DashboardState, positions: list[dict],
+                    marks: Mapping[str, float] | None = None) -> dict[str, Any]:
     """The operator's $1,000, and what is left of it.
 
     ``capital`` is the mandate from configuration -- the money the operator said
@@ -3576,6 +3663,13 @@ def _webull_mandate(state: DashboardState, positions: list[dict]) -> dict[str, A
     field rather than folded into ``committed`` or ignored. Folding them in
     would attribute another venue's risk to this one; ignoring them would make
     ``remaining`` overstate what is free.
+
+    ``marks`` (P-5, UIS-3, 21 Nov 2026) is the mapping every other panel of the same request was priced
+    with: the fresher DATED mark per contract, the cycle's or the held watch's
+    (:func:`_marks_with_watch`). ``equity`` and ``float_equity`` here used the cycle's marks alone while
+    ``/api/positions`` and ``/api/account`` used the watch's, so two panels priced one lot two ways. With no
+    mapping given the cycle's marks are used, exactly as before. Display only: the engine's drawdown and
+    kill-switch gates read the cycle's marks (see ``/api/drawdown``, which says so).
     """
     pf = state.portfolio
     # ONE instant. `Portfolio.book` is the account at one moment and its own
@@ -3597,7 +3691,8 @@ def _webull_mandate(state: DashboardState, positions: list[dict]) -> dict[str, A
     if book is not None:
         elsewhere = sum(p.cost_basis() for p in book.open_positions
                         if not _is_webull(p.venue))
-    marks = state.view.marks
+    if marks is None:
+        marks = state.view.marks
     # api-1#5: named, not hidden inside `equity`'s at-cost fallback. See
     # `_unpriced_symbols`.
     unpriced = _unpriced_symbols(book, marks)
@@ -3713,7 +3808,8 @@ def _venue_halt(state: DashboardState) -> dict[str, Any]:
     return {"halted": False, "reason": None, "basis": None}
 
 
-def _webull_positions(state: DashboardState) -> list[dict[str, Any]]:
+def _webull_positions(state: DashboardState, marks: Mapping[str, float] | None = None,
+                      wmeta=None) -> list[dict[str, Any]]:
     """Open positions this venue is holding, priced off one cycle's marks.
 
     ``state.view.marks`` rather than ``state.marks``: read twice from the live
@@ -3721,10 +3817,11 @@ def _webull_positions(state: DashboardState) -> list[dict[str, Any]]:
     how much of the mandate is committed must not mark half its book on one
     cycle and half on another.
     """
-    return _positions_where(state, lambda venue: _is_webull(venue))
+    return _positions_where(state, lambda venue: _is_webull(venue), marks, wmeta)
 
 
-def _unrecorded_venue_positions(state: DashboardState) -> list[dict[str, Any]]:
+def _unrecorded_venue_positions(state: DashboardState, marks: Mapping[str, float] | None = None,
+                                wmeta=None) -> list[dict[str, Any]]:
     """Open positions whose venue was never recorded, flagged as such.
 
     Not Webull's -- nobody can say that -- and not this process's either, so a
@@ -3733,23 +3830,35 @@ def _unrecorded_venue_positions(state: DashboardState) -> list[dict[str, Any]]:
     ``app._held_away_venues`` contradicts by counting exactly these as held
     away (BLIND-RUN-BCD-W5, survivor 0).
     """
-    rows = _positions_where(state, _venue_unrecorded)
+    rows = _positions_where(state, _venue_unrecorded, marks, wmeta)
     for row in rows:
         row["venue_unknown"] = True
     return rows
 
 
-def _positions_where(state: DashboardState, keep) -> list[dict[str, Any]]:
+def _positions_where(state: DashboardState, keep, marks: Mapping[str, float] | None = None,
+                     wmeta=None) -> list[dict[str, Any]]:
+    """Open positions of one kind of venue, priced with ONE mapping.
+
+    P-5 (UIS-3, 21 Nov 2026): ``marks`` and ``wmeta`` are what :func:`_marks_with_watch` returned for the request
+    (the fresher DATED mark per contract, and the age keys that say whose it is). The Webull table priced a lot off
+    the cycle while ``/api/positions`` priced the same lot off the watch. With neither given the cycle's marks are
+    used and no age key is added, exactly as before."""
     pf = state.portfolio
     if pf is None:
         return []
-    marks = state.view.marks
+    if marks is None:
+        marks = state.view.marks
     out = []
     for pos in pf.open_positions:
         if not keep(pos.venue):
             continue
         mark = marks.get(pos.occ_symbol)
+        age = ({k: v for k, v in wmeta(pos.occ_symbol).items()
+                if k in ("mark_source", "mark_age_s", "mark_stale", "marked_at")}
+               if wmeta is not None else {})
         out.append({
+            **age,
             "symbol": pos.occ_symbol,
             "quantity": pos.quantity,
             "entry": pos.avg_cost,
@@ -5177,10 +5286,61 @@ def _macd_rsi_rows(ro: sqlite3.Connection,
     counted = ro.execute("SELECT COUNT(*) FROM macd_rsi_bar WHERE day = ?",
                          (day.isoformat(),)).fetchone()[0]
     rows = read_day(ro, day)
+    _attach_macd_rsi_shadow_rows(ro, rows, day)
     if len(rows) < counted:
         return rows, (f"The ledger holds {counted} bar rows for {day.isoformat()}. "
                       f"The bot could read only {len(rows)}.")
     return rows, None
+
+
+_MACD_RSI_SHADOW_AFTER_CLOSE_S = 300.0
+"""A shadow row belongs to a bar if it was written from the bar's open to this long after its close."""
+
+
+def _attach_macd_rsi_shadow_rows(ro: sqlite3.Connection, rows: list[dict[str, Any]], day: dt.date) -> None:
+    """Give each bar row its ``shadow`` list: the ``shadow_prediction`` rows of ``signal = 'macd_rsi'`` taken from it
+    (P-7, UI-N19, 21 Nov 2026). A read-time join, no schema change.
+
+    ``macd_rsi_bar.outcome`` is the LATEST cycle's word, so a bar whose first cycle priced a contract and whose
+    later cycle found none read "no-contract" beside a closed shadow trade of that very bar. A shadow row is a
+    bar's if it is for the bar's contract and was written from the bar's open to five minutes after its close;
+    a row that fits two bars (the windows overlap) goes to ONE, the latest bar that had already closed. Every row
+    is served. A bar that named no contract has nothing to join on: ``[]``. If the shadow table cannot be read the
+    list is ``None``, never ``[]``: unknown is not empty. Never raises."""
+    try:
+        got = ro.execute(
+            "SELECT cycle_at, occ_symbol, entry_price, risk_allowed, refusing_rule, resolved, resolution, "
+            "pnl_dollars, pnl_pct, exit_price, exit_at FROM shadow_prediction "
+            "WHERE market_date = ? AND signal = 'macd_rsi' ORDER BY cycle_at, id", (day.isoformat(),)).fetchall()
+    except sqlite3.Error as exc:
+        log.warning("the MACD/RSI shadow rows could not be read: %s", exc)
+        for r in rows:
+            r["shadow"] = None
+        return
+    bars: list[tuple[dict[str, Any], dt.datetime, dt.datetime]] = []
+    for r in rows:
+        r["shadow"] = []
+        opened, closed = _parse_instant(r.get("bar_ts")), _parse_instant(r.get("closes_at"))
+        if r.get("occ_symbol") and opened is not None and closed is not None:
+            bars.append((r, opened, closed))
+    after = dt.timedelta(seconds=_MACD_RSI_SHADOW_AFTER_CLOSE_S)
+    for g in got:
+        when = _parse_instant(g["cycle_at"])
+        if when is None:
+            continue
+        fits = [(r, o, c) for r, o, c in bars
+                if r["occ_symbol"] == g["occ_symbol"] and o <= when <= c + after]
+        if not fits:
+            continue
+        closed_before = [f for f in fits if f[2] <= when]
+        owner = max(closed_before, key=lambda f: f[2])[0] if closed_before else min(fits, key=lambda f: f[1])[0]
+        exit_at = _parse_instant(g["exit_at"])
+        owner["shadow"].append({
+            "cycle_at": when.astimezone(ET).isoformat(), "occ_symbol": g["occ_symbol"],
+            "entry_price": g["entry_price"], "risk_allowed": bool(g["risk_allowed"]),
+            "refusing_rule": g["refusing_rule"], "resolved": bool(g["resolved"]), "resolution": g["resolution"],
+            "pnl_dollars": g["pnl_dollars"], "pnl_pct": g["pnl_pct"], "exit_price": g["exit_price"],
+            "exit_at": None if exit_at is None else exit_at.astimezone(ET).isoformat()})
 
 
 def _macd_rsi_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
@@ -5537,9 +5697,10 @@ def _manual_close_recent(state: DashboardState, now: dt.datetime) -> list[dict[s
     seconds_to_fill}``; ``state`` is ``requested`` (pending), ``filled`` (applied), ``expired`` or
     ``cancelled``.
 
-    **``applied_at`` is the resolving CYCLE's clock** (the loop stamps it with the start of the
-    cycle that noticed the lot was gone), not the time of the sale: it can be before the click when
-    the click landed mid-cycle. The sale's own time is ``filled_at``, read from the ``fill`` row the
+    **``applied_at`` is the instant the resolution RAN** (the wall clock when the loop resolved the
+    request, never earlier than the cycle's start or the request itself; it was the cycle's start
+    until 21 Nov 2026 and could then read before the click), not the time of the sale: it can be
+    later than the fill. The sale's own time is ``filled_at``, read from the ``fill`` row the
     request is linked to (``fill_id``), and ``seconds_to_fill`` is ``filled_at`` less
     ``requested_at``. With no fill linked, a link to no fill, an unreadable time or a fill that is
     OLDER than the request, both are ``None``: an unknown figure is null, never clamped to zero
@@ -5989,6 +6150,102 @@ def _refusal_ledger_extras(state: DashboardState, view: CycleView,
     }
 
 
+# ---- the Data tab's option flow: why a value is missing (P-6, UI-N6, 21 Nov 2026) ----
+
+def _flow_missing_reasons(f) -> tuple[str | None, str | None]:
+    """``(put_call_ratio_why, call_premium_share_why)``: the reason each is ``None``, or ``None`` when it is not.
+
+    The same conditions as ``FlowTable.put_call_volume_ratio`` and ``call_premium_share`` (``compute/flow.py``): a
+    side whose volume the source did not publish (unknown is not zero), no call volume to divide by, or no premium
+    at all. The page drew a bare dash for all three."""
+    unknown = ""
+    cu, pu = getattr(f, "call_volume_unknown", 0), getattr(f, "put_volume_unknown", 0)
+    if cu or pu:
+        unknown = (f"the source did not publish a volume for {cu} call and {pu} put contract(s), so none is "
+                   f"formed: an unknown volume is not a zero")
+    ratio = share = None
+    if f.put_call_volume_ratio is None:
+        ratio = unknown or "no call contract traded in this book, so there is no call volume to divide the puts by"
+    if f.call_premium_share is None:
+        share = unknown or "no contract in this book has traded, so total premium is 0 and there is no share"
+    return ratio, share
+
+
+# ---- blockers: the gate the only strategy that trades faces (P-3, UIS-8, 21 Nov 2026) ----
+
+LONG_TERM_GATE_RULES = ("R6", "R14", "R15", "R20", "R21")
+"""The risk rules that refuse a ``long_term`` buy. ``/api/blockers`` multiplies news x flow x chart x data, which
+is the path of an untagged news candidate; ``long_term`` takes its direction from the opening-drive move rule and
+meets these. R6 (the cost gate), R20 (its own daily cap) and R21 (its $2,000 capital envelope) name long-term in
+their refusal text; R14 (buying power) and R15 (open positions) refuse every proposer and name none. The reason
+is read from the ledger's refusal table, which is where the engine records it. **Not every rule that can refuse a
+long_term buy**: the live ledger also holds R2, R9, R17 and NO_CANDIDATE refusals of it, which this panel does not
+read; the page's heading says so (W6)."""
+
+
+def _refusal_names_long_term(detail: object) -> bool:
+    """Whether a recorded refusal says, in its own words, that it was about the long-term strategy.
+
+    Matched on the rule functions' own wording (``tbot.risk.rules``, ``tbot.risk.cost_gate``): a rule that does not
+    name a strategy (R14, R15) is NOT called a long_term refusal, because the record does not say whose it was.
+    If a wording changes this stops matching, which draws a refusal as "does not say which strategy": the safe
+    direction."""
+    text = str(detail or "").lower()
+    return "long-term" in text or "long_term" in text
+
+
+def _read_long_term_gate(ro: sqlite3.Connection, today: dt.date) -> list[dict[str, Any]]:
+    """The newest refusal of each rule in :data:`LONG_TERM_GATE_RULES`, and today's count, from the private
+    read-only connection. ``as_of`` is parsed and compared by Eastern date, never as text alone (the rule of
+    :func:`_read_refusal_facts`)."""
+    start_utc = dt.datetime.combine(today, dt.time(0), tzinfo=ET).astimezone(dt.UTC)
+    margin = (start_utc.date() - dt.timedelta(days=1)).isoformat()
+    out: list[dict[str, Any]] = []
+    for code in LONG_TERM_GATE_RULES:
+        newest = ro.execute("SELECT as_of, detail FROM rejection WHERE rule_code = ? "
+                            "ORDER BY rejection_id DESC LIMIT 1", (code,)).fetchone()
+        n_today = n_named = 0
+        for row in ro.execute("SELECT as_of, detail FROM rejection WHERE rule_code = ? AND as_of >= ?",
+                              (code, margin)).fetchall():
+            when = _parse_instant(row["as_of"])
+            if when is not None and market_date(when) == today:
+                n_today += 1
+                n_named += 1 if _refusal_names_long_term(row["detail"]) else 0
+        out.append({"rule_code": code, "today": n_today, "today_naming_long_term": n_named,
+                    "newest": (None if newest is None else {"as_of": newest["as_of"],
+                                                            "detail": newest["detail"]})})
+    return out
+
+
+def _long_term_gate_payload(state: DashboardState, view: CycleView, now: dt.datetime) -> dict[str, Any]:
+    """``/api/blockers``' `long_term_gate`: why ``long_term`` was not bought, from the refusal ledger.
+
+    One read per (published view, Eastern date); the age of each refusal is computed per request. An unreadable
+    ledger says so and carries no rules: it is not "no refusals"."""
+    today = market_date(now)
+    ok, rules = _ledger_cached(state, "long_term_gate", view, today,
+                               lambda: _ro_read(state, lambda ro: _read_long_term_gate(ro, today)))
+    if not ok:
+        return {"available": False, "market_date": today.isoformat(), "rules": [],
+                "note": f"the refusal log could not be read ({rules}); the rules that refuse a long_term buy "
+                        f"are unknown, not clear"}
+    account = getattr(state.venue_status, "account", None)
+    shown = []
+    for r in rules:
+        newest = r["newest"]
+        row = None
+        if newest is not None:
+            when = _parse_instant(newest["as_of"])
+            row = {"as_of": newest["as_of"],
+                   "age_s": (None if when is None else round(max(0.0, (now - when).total_seconds()), 1)),
+                   "detail": _without_account_id(newest["detail"], account),
+                   "names_long_term": _refusal_names_long_term(newest["detail"])}
+        shown.append({"rule_code": r["rule_code"], "plain": _refusal_plain(r["rule_code"]),
+                      "today": r["today"], "today_naming_long_term": r["today_naming_long_term"],
+                      "newest": row})
+    return {"available": True, "market_date": today.isoformat(), "rules": shown, "note": None}
+
+
 # ---- pnl: which unmatched sells are explained ----
 
 def _orphan_orders(orphans: list[dict], today: dt.date) -> list[dict[str, Any]]:
@@ -6239,16 +6496,28 @@ def _shadow_pnl_window(conn, *, start: dt.date | None, end: dt.date) -> dict[str
     from tbot.storage.shadow import COUNTERFACTUAL_SIGNALS, graded_by_signal
 
     record = graded_by_signal(conn, start=start, end=end)
+    shown = [r for r in record.by_signal
+             if r.signal not in COUNTERFACTUAL_SIGNALS and r.signal != "long_term"
+             and r.signal not in _REMOVED_SIGNALS]
     by_signal = [
         {"signal": r.signal, "n": r.n, "wins": r.wins, "losses": r.losses,
          "unknown": r.unknown, "net_dollars": r.net_dollars,
          "sessions": r.sessions, "effective_n": r.effective_n,
-         "independent_wins": r.independent_wins, "win_rate": r.win_rate}
-        for r in record.by_signal
-        if r.signal not in COUNTERFACTUAL_SIGNALS and r.signal != "long_term"
+         "independent_wins": r.independent_wins, "win_rate": r.win_rate,
+         "excluded_degraded": r.excluded_degraded}
+        for r in shown
     ]
+    # P-8 (UI-N24, 21 Nov 2026): the totals of this payload no longer count a REMOVED strategy (strategy_space,
+    # 12 Nov 2026), which the strategy table never lists, and say how many rows resolved inside an outage window
+    # and were removed (CLAUDE.md section 5), which the table counts. 478 against 473 was exactly 12 outage rows
+    # less 7 strategy_space rows. `excluded_degraded` below is the unchanged ledger-wide total (every signal,
+    # what-if and long_term rows included); `outage_rows_removed` is the part that belongs to the signals shown.
+    removed = [{"signal": r.signal, "removed": _REMOVED_SIGNALS[r.signal], "n": r.n, "wins": r.wins}
+               for r in record.by_signal if r.signal in _REMOVED_SIGNALS]
     return {"by_signal": by_signal, "rows_read": record.rows_read,
-            "excluded_degraded": record.excluded_degraded}
+            "excluded_degraded": record.excluded_degraded,
+            "outage_rows_removed": sum(r.excluded_degraded for r in shown),
+            "removed_strategies": removed}
 
 
 def _shadow_pnl_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
@@ -8417,7 +8686,9 @@ def _llm_console_history_days(path: Path) -> list[dict]:
 
 
 def _llm_console_history(data_dir: str | Path, today: dt.date, *,
-                         trading_days_back: int = 14) -> list[dict[str, Any]]:
+                         trading_days_back: int = 14,
+                         review_dates: Collection[str] = (),
+                         council_dates: Collection[str] = ()) -> list[dict[str, Any]]:
     """The last ``trading_days_back`` real trading dates ending at ``today``, newest
     first, each carrying both gates' own status for that day -- ``"ok"``, ``"failed"``,
     or ``"no_data"`` when a real trading day has no recorded entry/field at all.
@@ -8430,6 +8701,14 @@ def _llm_console_history(data_dir: str | Path, today: dt.date, *,
     backward via :func:`tbot.market_calendar.is_trading_day` -- never a naive weekday
     check, so a real exchange holiday is skipped exactly like a weekend, never shown
     as a gap.
+
+    **P-12 (UI-N16, 21 Nov 2026): the same fact from the same source.** The log was the only source, so a day it
+    never recorded read "no_data" while the Daily review and Console tables, which read the BOARDS, showed four
+    reviewed rows for it. ``review_dates`` (the market dates of the daily review board's days that carry a strategy
+    row) and ``council_dates`` (the Eastern dates the council board's entries were reviewed on) are what those
+    tables read: a day with NO recorded status falls back to ``"ok"`` and the row says so
+    (``daily_review_from_board`` / ``council_from_board``, present only then). A status the log DID record,
+    ``"failed"`` included, is never overridden by a board. With neither given the rows are exactly as before.
     """
     by_date = {d["market_date"]: d for d in
               _llm_console_history_days(Path(data_dir).expanduser() / LLM_CONSOLE_HISTORY_FILE)}
@@ -8439,12 +8718,20 @@ def _llm_console_history(data_dir: str | Path, today: dt.date, *,
         if is_trading_day(cursor):
             dates.append(cursor)
         cursor -= dt.timedelta(days=1)
-    return [{"market_date": d.isoformat(),
-            "daily_review_status": (by_date.get(d.isoformat()) or {}).get(
-                "daily_review_status") or "no_data",
-            "council_status": (by_date.get(d.isoformat()) or {}).get(
-                "council_status") or "no_data"}
-           for d in dates]
+    out = []
+    for d in dates:
+        iso = d.isoformat()
+        logged = by_date.get(iso) or {}
+        row: dict[str, Any] = {"market_date": iso,
+                               "daily_review_status": logged.get("daily_review_status") or "no_data",
+                               "council_status": logged.get("council_status") or "no_data"}
+        for status_key, board_dates, flag in (("daily_review_status", review_dates, "daily_review_from_board"),
+                                              ("council_status", council_dates, "council_from_board")):
+            if row[status_key] == "no_data" and iso in board_dates:
+                row[status_key] = "ok"
+                row[flag] = True
+        out.append(row)
+    return out
 
 
 def _llm_console_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
@@ -8576,7 +8863,16 @@ def _llm_console_payload(state: DashboardState, now: dt.datetime) -> dict[str, A
             "auto_promotions": result["auto_promotions"].get(strategy, []),
         }
 
-    history = _llm_console_history(base, today)
+    # P-12: the dates the other two tables read (the review board's days with a strategy row; the council board's
+    # entries by the Eastern date they were reviewed on, never the UTC date).
+    council_dates = set()
+    for entry in council_entries:
+        reviewed = _parse_instant(entry.get("reviewed_at"))
+        if reviewed is not None:
+            council_dates.add(market_date(reviewed).isoformat())
+    history = _llm_console_history(
+        base, today, review_dates={d["market_date"] for d in review_days if d["strategies"]},
+        council_dates=council_dates)
     return {"available": True, "gate": gate, "strategies": strategies, "history": history}
 
 
@@ -9386,6 +9682,240 @@ def _earnings_blackout_detail(cfg: Mapping[str, Any], rows_table: Mapping[str, A
         return f"the R17 earnings window mode could not be read: {type(exc).__name__}"
 
 
+# ---- the string modes of the Switches page (P-14, RULES-13, 21 Nov 2026) ----
+
+_MODE_KEYS = ("long_term_mode", "opening_drive_mode", "macd_rsi_mode", "signal_desk_mode", "held_read_mode",
+              "held_watch_mode", "exit_trend_mode", "chart_gate_mode", "earnings_blackout_mode")
+"""The nine string settings the Switches page listed none of. ``tests/test_p21w2_switch_string_modes.py`` fails the
+build when ``config_table.FORMATS`` gains a mode that is not here."""
+
+
+def _mode_legal() -> dict[str, tuple[str, ...]]:
+    from tbot import config as c
+
+    return {"long_term_mode": tuple(c.PROPOSER_TIER_MODES), "opening_drive_mode": tuple(c.PROPOSER_TIER_MODES),
+            "macd_rsi_mode": tuple(c.PROPOSER_TIER_MODES), "signal_desk_mode": tuple(c.PROPOSER_TIER_MODES),
+            "held_read_mode": tuple(c.HELD_READ_MODES), "held_watch_mode": tuple(c.HELD_WATCH_MODES),
+            "exit_trend_mode": tuple(c.TREND_MODES), "chart_gate_mode": tuple(c.CHART_GATE_MODES),
+            "earnings_blackout_mode": tuple(c.EARNINGS_BLACKOUT_MODES)}
+
+
+_MODE_LEGAL: dict[str, tuple[str, ...]] = _mode_legal()
+"""Each mode's legal values: ``tbot.config``'s own tuples, which ``config_table.FORMATS`` validates against."""
+
+_MODE_ROLLBACK: dict[str, str | None] = {
+    "long_term_mode": None, "opening_drive_mode": "shadow", "macd_rsi_mode": "shadow",
+    "signal_desk_mode": "shadow", "held_read_mode": "off", "held_watch_mode": "off", "exit_trend_mode": "off",
+    "chart_gate_mode": "veto", "earnings_blackout_mode": "full"}
+"""The documented way back for each mode (the dated entries of CLAUDE.md sections 3 to 7): ``shadow`` for the three
+strategies that ship in shadow, ``off`` for the held reads and the chart-reading exit, ``full`` for the earnings
+blackout, and ``veto`` for the chart gate (``config.py``: "The one row back is `chart_gate_mode` veto";
+``docs/chart-gate.md``). ``record`` is the paper default, so a line that said ``record`` changed nothing (W2).
+``long_term_mode`` has NO way back through this key: ``shadow`` would STOP paper trading of ``long_term``; its
+rollback is four other rows (``config.LONG_TERM_ROLLBACK``), said in ``rollback_note``."""
+
+_MODE_WHAT: dict[str, str] = {
+    "long_term_mode": "act: long_term may place a paper order. shadow: it reads the market and records graded "
+                      "what-ifs and places none.",
+    "opening_drive_mode": "act: the opening drive may place a paper order. shadow: it records graded what-ifs and "
+                          "places none.",
+    "macd_rsi_mode": "act: the MACD/RSI rule may place a paper order. shadow: each signal is graded as a "
+                     "what-if and no order is sent.",
+    "signal_desk_mode": "act: the signal desk may place a paper order. shadow: it records graded what-ifs and "
+                        "places none.",
+    "held_read_mode": "off: no in-cycle read of a held lot. shadow: the read is sent and logged and decides "
+                      "nothing. act: a long_term lot, or a lot with a Sell request, with no fresh chain quote is "
+                      "read once before the exit stage and may be sold off that read.",
+    "held_watch_mode": "off: no watch between cycles. publish: the watch reads the held contracts between cycles "
+                       "and publishes their marks. It places no order. act is reserved and refused.",
+    "exit_trend_mode": "off: the chart-reading exit is not used. shadow: its verdict is computed and recorded, and "
+                       "nothing is sold on it. act: a lot in profit is sold when the closed one-minute bars break "
+                       "their own channel against it, never a loss.",
+    "chart_gate_mode": "off: the chart is not read. record: the chart's verdict is recorded and nothing is refused. "
+                       "veto: a disagreeing or unreadable chart is refused. chart_gate_enabled is the master "
+                       "switch: false is off whatever this mode says (the boolean row above).",
+    "earnings_blackout_mode": "full: R17 refuses every new position inside the earnings window. same_day: R17 "
+                              "allows a same-day entry for the one authorised report (paper only)."}
+
+_MODE_VALUE_SAYS: dict[str, dict[str, str]] = {
+    "long_term_mode": {
+        "act": "long_term may place a paper order.",
+        "shadow": "long_term places no order: it pauses paper trading of long_term and only records graded what-ifs."},
+    "opening_drive_mode": {
+        "act": "the opening drive may place a paper order.",
+        "shadow": "the opening drive places no order and records graded what-ifs."},
+    "macd_rsi_mode": {
+        "act": "the MACD/RSI rule may place a paper order.",
+        "shadow": "the MACD/RSI rule places no order; each signal is graded as a what-if."},
+    "signal_desk_mode": {
+        "act": "the signal desk may place a paper order.",
+        "shadow": "the signal desk places no order and records graded what-ifs."},
+    "held_read_mode": {
+        "off": "no in-cycle read of a held lot; the exit stage sells only off the chain quote it already has.",
+        "shadow": "the read is sent and logged and decides nothing.",
+        "act": "a long_term lot, or a lot with a Sell request, with no fresh chain quote is read once before the "
+               "exit stage and may be sold off that read."},
+    "held_watch_mode": {
+        "off": "no watch between cycles.",
+        "publish": "the watch reads the held contracts between cycles and publishes their marks; it places no "
+                   "order."},
+    "exit_trend_mode": {
+        "off": "the chart-reading exit is not used.",
+        "shadow": "its verdict is computed and recorded and nothing is sold on it.",
+        "act": "a lot in profit is sold when the closed one-minute bars break their own channel against it, never "
+               "a loss."},
+    "chart_gate_mode": {
+        "off": "the chart is not read.",
+        "record": "the chart's verdict is recorded and nothing is refused (the paper default).",
+        "veto": "a disagreeing or unreadable chart refuses the entry."},
+    "earnings_blackout_mode": {
+        "full": "R17 refuses every new position inside the earnings window.",
+        "same_day": "R17 allows a same-day entry for the one authorised report (paper only)."}}
+"""What each legal value of each mode does, in the words of the dated entries, so a line the page offers never
+changes more than it says (W2). ``tests/test_p21w2_switch_string_modes.py`` fails when a legal value has no line."""
+
+_TIER_WORD = {"paper": "act", "shadow": "shadow"}
+"""A live tier is ``paper`` or ``shadow`` (``tier_from_mode``); the mode word that makes it is ``act`` or ``shadow``."""
+
+
+def _strategy_of_mode_key() -> dict[str, str]:
+    try:
+        from tbot.learning.tier_promotion import STRATEGY_MODE_KEYS
+
+        return {key: strategy for strategy, key in STRATEGY_MODE_KEYS.items()}
+    except Exception:                                  # pragma: no cover - a panel never raises
+        return {}
+
+
+_BOOT_ORIGIN_WORD = {"default": "built-in", "settings table": "settings table", "environment": "environment"}
+"""How a mode row says where its BOOT copy came from while no live tier has been read. The built-in value is not
+called "default" there; any other origin the row cannot name reads "origin not known"."""
+
+
+def _unsigned_age_s(seconds: float | None) -> float | None:
+    """An age in seconds, or ``None`` when it cannot be one: negative (a stamp ahead of the clock it is read
+    against) or not a finite number.
+
+    P3-2 (W3-PAGE, 21 Nov 2026; the W2-PAGE verifier's note N3). A stamp 3 seconds in the future says only that the
+    read was very recent, so "0 s ago" would be a number nobody measured: the age is unknown, and the page says so.
+    An old age is returned as it is: a stale read must look stale."""
+    if seconds is None or isinstance(seconds, bool) or not math.isfinite(seconds) or seconds < 0:
+        return None
+    return seconds
+
+
+def _live_age_s(live: Mapping[str, Any] | None, now: dt.datetime | None) -> float | None:
+    """Seconds since the live tiers were read, from the request's own clock when it has one.
+
+    ``None`` is unknown: no stamp, a naive stamp, or a stamp ahead of the clock (:func:`_unsigned_age_s`)."""
+    if not isinstance(live, Mapping):
+        return None
+    try:
+        as_of = live.get("as_of")
+        if now is not None and isinstance(as_of, str):
+            then = dt.datetime.fromisoformat(as_of)
+            if then.tzinfo is not None and now.tzinfo is not None:
+                age = _unsigned_age_s((now - then).total_seconds())
+                return None if age is None else round(age, 1)
+        stated = live.get("age_s")
+        if isinstance(stated, bool) or not isinstance(stated, (int, float)):
+            return None
+        age = _unsigned_age_s(float(stated))
+        return None if age is None else round(age, 1)
+    except (TypeError, ValueError):
+        return None
+
+
+def _switch_modes(cfg: Mapping[str, Any], pinned: Collection[str], rows_table: Mapping[str, Any] | None,
+                  live: Mapping[str, Any] | None = None, now: dt.datetime | None = None) -> list[dict[str, Any]]:
+    """One row per string mode: its value, where it was set, the legal values and the lines that set each.
+
+    A value that is not EXACTLY one of the legal strings (the way ``config_table.FORMATS`` and every reader judge it)
+    is ``UNREADABLE`` and is shown as it is (``raw``), never read as the nearest mode: unknown is not "shadow".
+
+    **The four strategy modes are the LIVE tiers (W1).** ``cfg`` is the boot copy: a pause written to the settings
+    table while the bot runs changes the engine's tier at the next cycle and never ``cfg``. ``live`` is what
+    ``/api/status`` serves (``_strategy_tiers_payload``: the tier the engine would apply now). With a live tier the row
+    shows its word (``paper`` is ``act``) and says the boot word where it differs; with none read yet the row shows
+    the boot value and says so, and says a settings-table row that disagrees. Never raises."""
+    out: list[dict[str, Any]] = []
+    of_key = _strategy_of_mode_key()
+    tiers = live.get("tiers") if isinstance(live, Mapping) else None
+    tiers = tiers if isinstance(tiers, Mapping) else None
+    age = _live_age_s(live, now)
+    for key in _MODE_KEYS:
+        legal = _MODE_LEGAL[key]
+        boot = cfg.get(key) if key in cfg else None
+        boot_ok = isinstance(boot, str) and boot in legal
+        row_value = rows_table.get(key) if isinstance(rows_table, Mapping) and key in rows_table else None
+        if key in pinned:
+            source = "environment"
+        elif boot_ok and row_value == boot:
+            source = "settings table"
+        elif boot_ok and boot == DEFAULTS.get(key):
+            source = "default"
+        elif boot_ok:
+            source = "unknown origin (not the built-in default, not set in the environment)"
+        else:
+            source = "unknown"
+        note = ""
+        strategy = of_key.get(key)
+        tier = tiers.get(strategy) if tiers is not None and strategy is not None else None
+        is_live = tier is not None
+        if is_live:
+            word = _TIER_WORD.get(tier) if isinstance(tier, str) else None
+            readable = word is not None
+            raw = word if readable else tier
+            shown_age = f", read {age:g} s ago" if age is not None else ""
+            source = f"live tier (what /api/status serves{shown_age})"
+            if not boot_ok:
+                note = (f"The boot copy of this setting is {repr(boot)[:60]}, not a legal word; the live tier is "
+                        f"{tier}.")
+            elif boot != word:
+                said = (f"{tier} ({word})" if word != tier else tier) if readable else repr(tier)[:60]
+                note = (f"The boot copy of this setting says {boot}; the live tier is {said}. "
+                        f"The live tier is the one the engine applies.")
+        else:
+            readable = boot_ok
+            raw = boot
+            if strategy is not None:
+                # P3-2 (N1): the origin of the boot copy, never the word "default" (it read as the state).
+                origin = _BOOT_ORIGIN_WORD.get(source, "origin not known")
+                source = f"boot value ({origin}; the live tier has not been read yet)"
+            if boot_ok and isinstance(row_value, str) and row_value in legal and row_value != boot:
+                when = ("The bot re-reads a strategy's tier from the settings while it runs, so the row may already be "
+                        "in force; its live tier has not been read yet." if strategy is not None else
+                        "This mode is read when the bot starts, so the row takes effect at the next restart.")
+                note = f"The settings table row says {row_value}; the boot copy shown here says {boot}. {when}"
+        out.append({
+            "name": key, "env": f"TBOT_{key.upper()}", "kind": "mode",
+            "state": raw if readable else "UNREADABLE", "value": raw if readable else None,
+            "raw": None if readable else repr(raw)[:60],
+            "source": source, "default": DEFAULTS.get(key), "legal": list(legal),
+            "live": is_live, "live_age_s": age if is_live else None, "note": note,
+            "rollback": (f"TBOT_{key.upper()}={_MODE_ROLLBACK[key]}" if _MODE_ROLLBACK[key] is not None else None),
+            "rollback_note": _mode_rollback_note(key),
+            "change_lines": [{"value": v, "line": f"TBOT_{key.upper()}={v}", "says": _MODE_VALUE_SAYS[key][v]}
+                             for v in legal],
+            "what": _MODE_WHAT[key]})
+    return out
+
+
+def _mode_rollback_note(key: str) -> str:
+    """Why a mode has no single way-back line, and what its rollback is instead (``long_term_mode`` only)."""
+    if key != "long_term_mode":
+        return ""
+    try:
+        from tbot import config as c
+
+        rows = ", ".join(f"{k} {str(v).lower() if isinstance(v, bool) else v}"
+                         for k, v in c.LONG_TERM_ROLLBACK.items())
+    except Exception:                                  # pragma: no cover - a panel never raises
+        rows = "see LONG_TERM_ROLLBACK in config.py"
+    return ("shadow here would stop paper trading of long_term, not put a setting back. The documented rollback of "
+            f"the strategy is four other rows: {rows}.")
+
+
 def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
     """The body of ``GET /api/switches``. Never raises.
 
@@ -9477,6 +10007,8 @@ def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]
     return {
         "available": True, "rows": rows, "counts": counts,
         "groups": _switch_groups(rows),
+        # P-14 (RULES-13): the nine string modes, which no boolean row can show.
+        "modes": _switch_modes(cfg, pinned, rows_table, _strategy_tiers_payload(state), now),
         "settings_copy_note": table_note,
         "cost_gate": _cost_gate_payload(cfg, env, rows_table),
         "computed_at": now.isoformat(),
@@ -10355,6 +10887,42 @@ def _marks_with_watch(state: DashboardState, view: CycleView, now: dt.datetime):
     return marks, meta
 
 
+def _drawdown_marks_note(state: DashboardState, pf, now: dt.datetime) -> dict[str, Any]:
+    """Where the Drawdown panel's marked figures came from, for ``/api/drawdown`` (P-5, UIS-3, 21 Nov 2026).
+
+    The engine's drawdown and kill-switch gates read the CYCLE's marks, so the panel's marked float equity is
+    priced off them as well and this panel is NOT repriced off the held watch: a drawdown drawn off the watch
+    beside a gate that reads the cycle would show a number the gate does not use. Instead it says so: the cycle's
+    instant, the age of the oldest held lot's mark (each dated by its own book, :func:`_cycle_mark_date`), the
+    lots whose mark has no known age (unknown is not zero), and the lots for which the watch holds a NEWER mark
+    that the gate does not use. Display only; never raises."""
+    view = state.view
+    out: dict[str, Any] = {"basis": "cycle", "cycle_at": view.at.isoformat() if view.at else None,
+                           "oldest_age_s": None, "unknown_age": [], "watch_newer": [], "held": 0,
+                           "note": ("the halt and the kill switch are judged on the cycle's own marks, so the "
+                                    "marked figures here are too; the held watch's newer prices are not used")}
+    try:
+        held = [p.occ_symbol for p in pf.open_positions]
+        out["held"] = len(held)
+        ages = []
+        watch = getattr(state, "watch", None)
+        for sym in held:
+            dated, age = _cycle_mark_date(view, sym, now)
+            if dated is None or age is None:
+                out["unknown_age"].append(sym)
+            else:
+                ages.append(max(0.0, (now - dated).total_seconds()))
+            if (watch is not None and watch.at is not None and sym in watch.marks
+                    and (dated is None or _watch_mark_dating(watch, watch.quotes.get(sym), now)[0] > dated)):
+                out["watch_newer"].append(sym)
+        out["oldest_age_s"] = round(max(ages), 1) if ages else None
+    except Exception:                          # a note is display; it never takes the panel down
+        log.exception("the Drawdown panel's mark note could not be worked out")
+        out["oldest_age_s"] = None
+        out["unreadable"] = True
+    return out
+
+
 def _watch_health_row(state: DashboardState, now: dt.datetime) -> dict[str, Any] | None:
     """The watch as one more row of ``/api/health``, or ``None`` when it never published.
 
@@ -10525,6 +11093,9 @@ def create_app(state: DashboardState) -> FastAPI:
             "available": True,
             "clear_command": CLEAR_COMMAND,
             **fs.as_json(),
+            # P-5 (UIS-3): the gate reads the CYCLE's marks, so this panel does too, and says so: where they
+            # came from, how old they are, and whether the held watch has newer prices that the gate does not use.
+            "marks": _drawdown_marks_note(state, pf, dt.datetime.now(dt.UTC)),
             "consecutive_losses": _streak_payload(state, pf),
             **paper_flags,
         }
@@ -11762,7 +12333,10 @@ def create_app(state: DashboardState) -> FastAPI:
         """
         status = state.venue_status
         venue, venue_basis = _venue_in_play(state)
-        positions = _webull_positions(state)
+        # P-5 (UIS-3): ONE mapping for the held table, the stranded list and the mandate's equity, the same
+        # fresher-dated mark per contract that /api/positions and /api/account use.
+        marks, wmeta = _marks_with_watch(state, state.view, dt.datetime.now(dt.UTC))
+        positions = _webull_positions(state, marks, wmeta)
         trades = _webull_trades(state, limit)
         halt = _venue_halt(state)
         # What a halt is actually costing. Not a count -- the symbol, the size
@@ -11770,7 +12344,7 @@ def create_app(state: DashboardState) -> FastAPI:
         # operator can act on and "TSLA260918C00380000 x1, $200 at cost" is.
         # Including positions whose venue was never recorded: they may be
         # held here, and a halt that cannot say so must not drop them.
-        stranded = (positions + _unrecorded_venue_positions(state)
+        stranded = (positions + _unrecorded_venue_positions(state, marks, wmeta)
                     if halt["halted"] else [])
         stranded_cost = round(sum(p["cost_basis"] for p in stranded
                                   if p["cost_basis"] is not None), 2)
@@ -11825,7 +12399,7 @@ def create_app(state: DashboardState) -> FastAPI:
                 " position lives at the venue and no simulator can sell it."
                 " The bot recovers by itself: the check is retaken every"
                 " cycle."),
-            "mandate": _webull_mandate(state, positions),
+            "mandate": _webull_mandate(state, positions, marks),
             "positions": positions,
             "trades": trades["trades"],
             "trades_available": trades["available"],
@@ -11958,7 +12532,8 @@ def create_app(state: DashboardState) -> FastAPI:
                     flow_kind = "interval"
             except ValueError:
                 pass  # sources/ordering/date mismatch: keep the fallback
-        age = _chain_age_fields(state, snap, dt.datetime.now(dt.UTC))
+        now_ = dt.datetime.now(dt.UTC)
+        age = _chain_age_fields(state, snap, now_)
         # UI-8, Data tab expansion (8 Nov 2026): the strike-by-strike detail
         # `gex["by_strike"]` and `flow["top"]` never carried -- a reader cannot
         # look up a strike's own open interest, volume or implied volatility in
@@ -11972,7 +12547,13 @@ def create_app(state: DashboardState) -> FastAPI:
         # interest/IV for reports `None` on that field, exactly as
         # `flow["top"]` already does above.
         chain_band = 0.08
-        chain_expiries = [e for e in snap.expiries() if e >= asof]
+        # P-6 (UI-N6, 21 Nov 2026): an expiry whose MOMENT (16:00 Eastern of its own date, `expiry_moment`) has
+        # passed is not drawn: the 0DTE expiry that ended at 16:00 was still the "nearest tradeable" one for the
+        # rest of the evening. Judged on the moment, never on a UTC date (it is already tomorrow at 20:00 Eastern).
+        # What was left out is served, so the page says so.
+        listed = [e for e in snap.expiries() if e >= asof]
+        chain_expiries = [e for e in listed if expiry_moment(e) > now_]
+        expired_hidden = [e.isoformat() for e in listed if expiry_moment(e) <= now_]
         chain_expiry = chain_expiries[0] if chain_expiries else None
         chain_rows: list[dict[str, Any]] = []
         if chain_expiry is not None:
@@ -12087,6 +12668,8 @@ def create_app(state: DashboardState) -> FastAPI:
                 "call_volume": f.call_volume, "put_volume": f.put_volume,
                 "put_call_ratio": f.put_call_volume_ratio,
                 "call_premium_share": f.call_premium_share,
+                # P-6 (UI-N6): why a value is missing, or None when it is not. The page drew a bare dash.
+                **dict(zip(("put_call_ratio_why", "call_premium_share_why"), _flow_missing_reasons(f), strict=True)),
                 "total_premium": f.total_premium,
                 "top": [
                     # Unpublished is None, not the stand-in 0.0 (survivor 59).
@@ -12105,6 +12688,7 @@ def create_app(state: DashboardState) -> FastAPI:
                 "dte": (chain_expiry - asof).days if chain_expiry else None,
                 "band": chain_band,
                 "rows": chain_rows,
+                "expired_hidden": expired_hidden,
             },
         }
 
@@ -12878,6 +13462,9 @@ def create_app(state: DashboardState) -> FastAPI:
             "factors": factors,
             "binding_factor": binding_name,
             "verdict": verdict,
+            # P-3 (UIS-8): the risk rules that refuse a long_term buy, from the refusal ledger. The factors
+            # above are the news path; this is the gate the only strategy that trades faces.
+            "long_term_gate": _long_term_gate_payload(state, view, now),
             "chain_attempts": [
                 a.describe() for a in
                 (state.chain_router.last.attempts

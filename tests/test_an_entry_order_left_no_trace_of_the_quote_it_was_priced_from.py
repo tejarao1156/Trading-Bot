@@ -168,3 +168,17 @@ def test_an_unstamped_quote_was_recorded_as_zero_seconds_old():
                                  quoted_at=AT_UTC - dt.timedelta(seconds=37))
     assert snap2.quote_age_for(q2) == 37.0
     assert stamped.quote_age_s == stamped.meta["long_term"]["quote_age_s"] == 37.0
+
+
+def test_an_unstamped_quote_was_recorded_with_a_zero_age():
+    """The residual of verifier note 2 (re-verification R2): the case above uses a quote that HAS a
+    ``fetched_at`` on an unstamped book. A Cboe, Nasdaq or Yahoo quote has no ``fetched_at`` at all, on a
+    book read at its declared delay: both the intent R9 gates on and the order's record must carry that
+    delay (900 s), not zero (mutants RD-a, RD-b and RD-b2 survived without this pairing)."""
+    intent, snapshot, q = _intent(dte=28, source="cboe",
+                                  snapshot_kw={"publisher_stamped": False, "assumed_delay_s": 900.0})
+    assert q.fetched_at is None, "the premise: this quote carries no fetched-at of its own"
+    assert snapshot.quote_age_for(q) == 900.0
+    assert intent.quote_age_s == 900.0, "the intent R9 gates on read a delayed quote as fresh"
+    assert intent.meta["long_term"]["quote_age_s"] == 900.0, "the order recorded a 900 s old quote as fresh"
+    assert intent.meta["long_term"]["quote_stamp"] is None

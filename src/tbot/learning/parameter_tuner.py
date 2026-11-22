@@ -164,6 +164,7 @@ from tbot.learning.tier_promotion import (
     STRATEGY_TAGS,
     TUNABLE_KEYS,
     strategy_outcomes_since_version,
+    strategy_unfilled_what_if_since_version,
 )
 from tbot.market_calendar import ET, session_for
 from tbot.research.metrics import TradeResult, compute_metrics
@@ -594,6 +595,25 @@ def _dead_zone_floor(key: str) -> float:
     return DEAD_ZONE_FRACTION * (hi - lo)
 
 
+def _unfilled_clause(conn: sqlite3.Connection, strategy: str) -> str:
+    """What the "only N independent trade(s)" reason adds about the what-if rows left out of N
+    (LEARN-3; L-5 (a), 21 Nov 2026): empty when none was, and for a strategy that places no order
+    from a row; a statement that the order ledger could not be read when it could not (unknown is
+    not zero). Never raises: this text must not stop a proposal pass."""
+    try:
+        unfilled = strategy_unfilled_what_if_since_version(conn, strategy)
+    except Exception:           # a cycle never raises; the reason stands without the clause
+        log.warning("parameter_tuner: could not count the what-if rows with no filled entry "
+                    "order for %s", strategy, exc_info=True)
+        return ""
+    if unfilled is None:
+        return (" (the order ledger could not be read, so no what-if row was shown to have a "
+                "filled entry order)")
+    if unfilled:
+        return (f" ({unfilled} what-if row(s) had no filled entry order and are not counted)")
+    return ""
+
+
 def propose_nudge(conn: sqlite3.Connection, strategy: str, key: str, *,
                   current_value: float) -> Proposal | Insufficient:
     """Propose a bounded nudge to ``key`` for ``strategy``, or say honestly why not.
@@ -630,7 +650,8 @@ def propose_nudge(conn: sqlite3.Connection, strategy: str, key: str, *,
 
     if n < MIN_TRADES_TO_PROPOSE:
         return Insufficient(strategy, key, n,
-                            f"only {n} independent trade(s); needs {MIN_TRADES_TO_PROPOSE}")
+                            f"only {n} independent trade(s); needs {MIN_TRADES_TO_PROPOSE}"
+                            + _unfilled_clause(conn, strategy))
 
     fn = _MEASURED_TARGET_FNS.get(key)
     if fn is None:

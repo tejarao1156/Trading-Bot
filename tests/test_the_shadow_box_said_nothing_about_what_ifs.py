@@ -273,10 +273,11 @@ def _stats(tmp_path, spnl=SPNL, atr=None):
 
 def test_two_different_records_sat_under_similar_words(tmp_path):
     out = _stats(tmp_path)
-    assert out["tag"].startswith("36 live-fill trades graded, across 4 paths"), out["tag"]
+    # P-9 (21 Nov 2026): `n` counts independent windows, so the tag says windows, never trades
+    assert out["tag"].startswith("36 live-fill windows graded, across 4 paths"), out["tag"]
     assert "strateg" not in out["tag"] and "not the modelled record below" in out["tag"]
     html = out["html"]
-    assert "Live-fill trades" in html, "the glance table's Trades header"
+    assert "Live-fill windows" in html, "the glance table's windows header (P-9: windows are not trades)"
     for row in ("Today, modelled picks", "This week, modelled picks", "All time, modelled picks"):
         assert row in html, row
     assert "472 graded, 37 wins" in html and "from the recorded book; not fills" in html
@@ -289,7 +290,7 @@ def test_a_single_path_was_called_a_strategy_in_the_tag(tmp_path):
     out = run_page(f"""
       renderShadowStats({js(lr)}, {js(SPNL)}, null, null);
       __out=__els['t-shadow-stats'].textContent;""", tmp_path=tmp_path)
-    assert out == "1 live-fill trade graded, across 1 path (not the modelled record below)", out
+    assert out == "1 live-fill window graded, across 1 path (not the modelled record below)", out
 
 
 # -------------------------------------------------------------------- (e) open, own and what-if

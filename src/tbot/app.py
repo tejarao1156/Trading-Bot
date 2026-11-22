@@ -17,6 +17,7 @@ import contextlib
 import copy
 import dataclasses
 import datetime as dt
+import faulthandler
 import json
 import logging
 import logging.handlers
@@ -168,11 +169,11 @@ from tbot.data.webull_quotes import (
     armed_for as webull_armed_for,
 )
 from tbot.engine import (
-    ROUTINE_CYCLE_NOTES,
     CycleResult,
     DiscoveredBooking,
     Engine,
     ExitRequote,
+    _is_routine_cycle_note,
 )
 from tbot.learning import shadow as shadow_loop
 from tbot.learning.desk_shadow_bar_boot import report_desk_shadow_bar
@@ -214,6 +215,7 @@ from tbot.paper_trading.compute.long_term import read_direction as long_term_rea
 from tbot.paper_trading.learning.long_term_giveback_shadow import record_giveback_shadow_reading
 from tbot.paper_trading.learning.long_term_trend_shadow import record_trend_shadow_reading
 from tbot.paper_trading.storage.long_term_log import LongTermLog
+from tbot.research.big_moves import maybe_run_nightly as _maybe_run_big_moves
 from tbot.research.trials import TrialRegistry
 from tbot.risk.cost_gate import (
     CAP_KEYS,
@@ -1222,6 +1224,15 @@ optional step would be skipped for ever), so the budget is off below it. The liv
 LATE_LINE_TOLERANCE_S = 1.0
 """The smallest lateness (seconds beyond ``cycle_seconds``) that writes the ``cycle_late:`` line."""
 
+TAIL_TRACE_AFTER_S = 25.0
+"""N2b (21 Nov 2026): if the steps after the tick are still running this many seconds after the tick
+returned, ``faulthandler`` writes the stack of EVERY thread to stderr (the log). A healthy tail is 3 to
+10 s (``docs/audit/research/loop-after-tick-budget-2026-11-19.md`` section 7.2), the cycle is 60 s.
+It shows a wait in ``getaddrinfo``, on the shared write lock or in sqlite, and what the dashboard
+thread does at the same moment: the one thing ``cycle_late:`` cannot say about a step that never ends.
+Diagnostic only. A module constant, not a setting; nothing to pin on a prod profile (it places no
+order and changes no decision). Rollback: revert the commit."""
+
 MIN_FORCED_STAGE_S = 3.0
 """The floor under the Postgres mirror's stage budget when the cycle has little room left, so a
 forced run of the mirror can still copy rows: ``PostgresMirror.stage_budget_s`` is clamped to
@@ -2045,6 +2056,7 @@ class Application:
         """Start this cycle's step timer and return the tail's start (for the budget), or ``None``
         when the clock cannot be read: a budget that cannot be read is a budget that is off.
         Never raises."""
+        self._disarm_tail_tracer()               # a cycle that never reached its end left none armed
         try:
             timer = _CycleTimer()
             self._cycle_timer = timer
@@ -2059,6 +2071,32 @@ class Application:
         Never raises."""
         timer = getattr(self, "_cycle_timer", None)
         return timer.step(name) if timer is not None else contextlib.nullcontext()
+
+    def _arm_tail_tracer(self) -> bool:
+        """Arm the stall tracer (N2b): after :data:`TAIL_TRACE_AFTER_S` seconds ``faulthandler``
+        dumps every thread's stack to stderr, unless :meth:`_disarm_tail_tracer` ran first. A new
+        call replaces an armed one. ``True`` when armed. **Never raises**, because it runs inside the
+        loop and a guard that raises there is a stopped loop: a ``sys.stderr`` with no real file
+        descriptor (a captured or replaced stream) is refused here, before ``faulthandler`` sees it,
+        and anything else it raises is swallowed. Diagnostic only; it changes no decision."""
+        try:
+            after = float(TAIL_TRACE_AFTER_S)
+            if not (after > 0.0 and math.isfinite(after)):
+                return False
+            stream = sys.stderr
+            stream.fileno()                      # no descriptor: io.UnsupportedOperation, below
+            faulthandler.dump_traceback_later(after, repeat=False, file=stream, exit=False)
+            return True
+        except Exception:
+            return False
+
+    def _disarm_tail_tracer(self) -> None:
+        """Cancel the stall tracer (N2b). Never raises; a no-op when nothing is armed."""
+        try:
+            faulthandler.cancel_dump_traceback_later()
+        except Exception:
+            return None
+        return None
 
     def _tail_room_s(self, started: float | None) -> float:
         """Seconds of the cycle left for the steps after the tick: ``cycle_seconds`` less the time
@@ -2110,7 +2148,9 @@ class Application:
     def _finish_cycle_timer(self) -> None:
         """End of a cycle: keep the steps, and write the ONE ``cycle_late:`` line when the cycle ran
         longer than its seconds by more than :data:`LATE_LINE_TOLERANCE_S`, or a step was skipped
-        for lack of time. A normal cycle writes nothing. Never raises."""
+        for lack of time. A normal cycle writes nothing. Also cancels the stall tracer (N2b), first and
+        whatever else happens. Never raises."""
+        self._disarm_tail_tracer()
         timer = getattr(self, "_cycle_timer", None)
         self._cycle_timer = None
         if timer is None:
@@ -2319,13 +2359,16 @@ class Application:
 
         with self._step("tick"):
             result = self.engine.tick(at)
+        # N2b: the tail begins here. If it is still running TAIL_TRACE_AFTER_S from now the log gets
+        # every thread's stack; `_finish_cycle_timer` cancels it. Never raises.
+        self._arm_tail_tracer()
         log.info(result.summary())
         for err in result.errors:
             # `errors` also carries the engine's routine every-cycle notes (its own
             # `ROUTINE_CYCLE_NOTES`: the signal desk's "no view", the flatten window),
             # which are not failures: 2,630 of 19,342 live "cycle error" lines were one
             # of them. Those go to DEBUG; anything else stays a WARNING.
-            routine = any(note in str(err) for note in ROUTINE_CYCLE_NOTES)
+            routine = _is_routine_cycle_note(str(err))
             log.log(logging.DEBUG if routine else logging.WARNING,
                     "cycle error: %s", err)
 
@@ -2544,6 +2587,17 @@ class Application:
                     self._run_drive_earn_back_nightly(at)
         except Exception:
             log.exception("drive-earn-back nightly pass failed; trading unaffected")
+
+        # PD-2 (21 Nov 2026): once a trading day, after the close, record the day's big fast moves of
+        # the underlying from the stored 1-minute tape. Record only: it reads the tape and the ledger
+        # and writes `big_move_record` and its own once-a-day marker, never an order or a setting.
+        try:
+            with self._step("big_moves_nightly"):
+                if self._tail_may_run("big_moves_nightly", tail_started,
+                                      need=TAIL_LOCAL_MIN_ROOM_S, resumable=True):
+                    self._run_big_moves_nightly(at)
+        except Exception:
+            log.exception("big-moves nightly pass failed; trading unaffected")
 
         if self.dashboard is not None:
             # LEARNING-LOOP T3.5, R3a-F4: the LIVE strategy tier for the page's global strip.
@@ -3042,6 +3096,9 @@ class Application:
             finally:
                 self._cycle_running = False
                 self._iterations += 1
+                # A cycle that raised after the arm point must not leave the stall tracer running
+                # through the idle gap (review M11): the normal end cancels it in `_finish_cycle_timer`.
+                self._disarm_tail_tracer()
                 self._cycle_timer = None
             if self._stop or self._restart_loop:
                 break
@@ -3897,7 +3954,7 @@ class Application:
         read-only call to :func:`tbot.paper_trading.compute.long_term.pick_contract` with the real
         (unmodified) config, solely to learn what the real cycle would have picked, never a
         second fetch and never anything that could itself place an order. Exit-side fields
-        come from :meth:`tbot.engine.Engine.long_term_exit_snapshot`, the real inputs
+        come from :meth:`tbot.engine.Engine.long_term_exit_snapshots`, the real inputs
         ``Engine._run_exits`` already computed this cycle for the one ``long_term`` lot it
         processed, if any -- ``None`` fields when the book holds no ``long_term`` lot this
         cycle, never guessed.
@@ -3929,23 +3986,35 @@ class Application:
                 real_quote = None
             real_entry_occ_symbol = getattr(real_quote, "occ_symbol", None)
 
-        exit_snapshot = self.engine.long_term_exit_snapshot() or {}
-        return LongTermCandidateContext(
-            now=now, asof=asof, config=self.config, snapshot=snapshot, direction=direction,
-            held=held, cooled_off=cooled, real_entry_occ_symbol=real_entry_occ_symbol,
-            occ_symbol=exit_snapshot.get("occ_symbol"),
-            entry_price=exit_snapshot.get("entry_price"),
-            quantity=exit_snapshot.get("quantity", 1) or 1,
-            mark=exit_snapshot.get("mark"), sellable=exit_snapshot.get("sellable"),
-            opened_at=exit_snapshot.get("opened_at"), expiry=exit_snapshot.get("expiry"),
-            printed_bid=exit_snapshot.get("printed_bid"),
-            quote_age_s=exit_snapshot.get("quote_age_s"),
-            next_event_date=exit_snapshot.get("next_event_date"),
-            # LONG-TERM-SAME-DAY: the live engine's own flatten window at this cycle's clock, read
-            # whether or not a live lot is held (the entry-side hypothetical lots resolve against
-            # it too), so a hypothetical lot is sold the day it is bought, as the live one is.
-            close_before_end_min=self.engine.flatten_window_min(now),
-            real_exit_reason=exit_snapshot.get("real_exit_reason"))
+        # One context per open lot (PAPER-5, 21 Nov 2026): the engine keeps every lot's exit
+        # inputs, and two lots were open together on 5 of 15 entries on 19-20 Nov. The entry side is
+        # shared; the flat exit fields of the returned context are the LAST lot's (what a
+        # single-lot caller always read) and `lots` carries each lot on its own inputs.
+        lot_snapshots = list(self.engine.long_term_exit_snapshots().values())
+
+        def _context_for(exit_snapshot: Mapping[str, Any]) -> LongTermCandidateContext:
+            return LongTermCandidateContext(
+                now=now, asof=asof, config=self.config, snapshot=snapshot, direction=direction,
+                held=held, cooled_off=cooled, real_entry_occ_symbol=real_entry_occ_symbol,
+                occ_symbol=exit_snapshot.get("occ_symbol"),
+                entry_price=exit_snapshot.get("entry_price"),
+                quantity=exit_snapshot.get("quantity", 1) or 1,
+                mark=exit_snapshot.get("mark"), sellable=exit_snapshot.get("sellable"),
+                opened_at=exit_snapshot.get("opened_at"), expiry=exit_snapshot.get("expiry"),
+                printed_bid=exit_snapshot.get("printed_bid"),
+                quote_age_s=exit_snapshot.get("quote_age_s"),
+                next_event_date=exit_snapshot.get("next_event_date"),
+                # LONG-TERM-SAME-DAY: the live engine's own flatten window at this cycle's clock,
+                # read whether or not a live lot is held (the entry-side hypothetical lots resolve
+                # against it too), so a hypothetical lot is sold the day it is bought, as the live
+                # one is.
+                close_before_end_min=self.engine.flatten_window_min(now),
+                real_exit_reason=exit_snapshot.get("real_exit_reason"))
+
+        if not lot_snapshots:
+            return _context_for({})
+        return replace(_context_for(lot_snapshots[-1]),
+                       lots=tuple(_context_for(s) for s in lot_snapshots))
 
     def _run_parameter_candidates(self, now: dt.datetime, result: CycleResult) -> None:
         """TRADE-LEARNING-LOOP Phase 4: test every ``status='proposed'`` parameter-tuner
@@ -4153,6 +4222,22 @@ class Application:
         else:
             log.info("drive-earn-back: opening_drive not yet eligible -- %s",
                      "; ".join(snapshot.reasons) or "no reason given")
+
+    def _run_big_moves_nightly(self, now: dt.datetime) -> None:
+        """PD-2 (21 Nov 2026): once a trading day, after the close, record the day's big fast moves of the
+        underlying (a 3-sigma 5-minute move, a 5% move in 30 minutes) with the next 30 minutes and what
+        `long_term` did.
+
+        A thin wrapper, the same shape as `_run_drive_earn_back_nightly`: `big_moves.maybe_run_nightly`
+        owns the once-a-day gate and the whole pass; this method supplies this process's own connection
+        and config and says the one-line note it returns. Writes nothing but `big_move_record` and the
+        pass's own marker; no order, no setting, nothing a learner reads.
+        """
+        if self.conn is None:
+            return
+        note = _maybe_run_big_moves(self.conn, self.config, now=now)
+        if note:
+            log.info("big moves: %s", note)
 
     def _record_history(self, result: CycleResult | None = None, *, mirror: bool = True,
                         resolve: bool = True) -> None:
@@ -4564,6 +4649,22 @@ class Application:
         except Exception:
             pass
 
+    @staticmethod
+    def _applied_instant(at: dt.datetime, request) -> dt.datetime:
+        """The ``applied_at`` of a Sell request (PAPER-3, 21 Nov 2026): the instant the resolution RAN
+        (the wall clock), never earlier than the cycle's start ``at`` and never earlier than the
+        request. It was ``at``, so a click that landed after the cycle began read as applied before it
+        was requested (id 5 on 19 Nov: requested 19:41:11.367, applied 19:41:10.900). Not the sale's
+        instant: the fill's own time is in the ``fill`` row. Never raises: a clock that cannot be read
+        leaves the cycle's start."""
+        instants = [at]
+        with contextlib.suppress(Exception):
+            instants.append(dt.datetime.fromtimestamp(_tail_wall(), dt.UTC))
+        requested = getattr(request, "instant", None)
+        if isinstance(requested, dt.datetime) and requested.tzinfo is not None:
+            instants.append(requested)
+        return max(instants)
+
     def _resolve_manual_close_requests(self, at: dt.datetime, closed_now: set[str]) -> None:
         """Mark a pending request ``applied`` once its contract has actually left the book.
 
@@ -4593,7 +4694,8 @@ class Application:
             price, fill_id = found if found is not None else (None, None)
             try:
                 applied = mark_manual_close_applied(
-                    self.conn, request_id=request.id, applied_at=at,
+                    self.conn, request_id=request.id,
+                    applied_at=self._applied_instant(at, request),
                     applied_price=price, fill_id=fill_id)
             except Exception:
                 log.exception("could not resolve manual-close request for %s; it stays "
@@ -8095,6 +8197,47 @@ def _opening_drive_intents(
     )]
 
 
+def _order_timing_of(broker, order) -> dict | None:
+    """What ``broker`` knows about ``order``'s real life (``order_timing``), or ``None``: the simulator,
+    a discovered order and a broker with no such reader know nothing, and a reader that raises must not
+    cost the ledger its row (PAPER-3, 21 Nov 2026). Never raises."""
+    try:
+        if not callable(getattr(broker, "order_timing", None)):
+            return None                      # the simulator, a stand-in: nothing known
+        return broker.order_timing(order.order_id)
+    except Exception:
+        log.debug("the broker's timing for order %s could not be read", getattr(order, "order_id", "?"),
+                  exc_info=True)
+        return None
+
+
+UNRECORDED_ORDER_WITH_FILLS = (
+    "order %s (%s) not recorded in the trade ledger: the book holds fills a restart will not "
+    "replay until the venue reports them again")
+"""The ERROR for an order WITH fills that the ledger could not file (the book applied them): true, and
+the reason it stays an ERROR."""
+
+UNRECORDED_ORDER_NO_FILLS = (
+    "order %s (%s) filled nothing and its order event was not recorded in the trade ledger; the "
+    "book and every fill are unaffected")
+"""The WARNING for an order with NO fill that the ledger could not file (PAPER-1, 21 Nov 2026). The
+ERROR above was written for every unrecorded order and said fills a restart will not replay for a
+cancelled buy that filled nothing (live, 20 Nov 11:44 ET). `record_order` already treats a second
+write of an order already on file, with the same word and no fill, as the same fact (True): what
+reaches here is a different word for the same order, or a ledger that could not be read or written."""
+
+
+def _report_unrecorded_order(order) -> None:
+    """Say, at the right level, that ``record_order`` returned False for ``order``. Never raises."""
+    try:
+        text = UNRECORDED_ORDER_WITH_FILLS if getattr(order, "fills", None) else \
+            UNRECORDED_ORDER_NO_FILLS
+        log.log(logging.ERROR if getattr(order, "fills", None) else logging.WARNING, text,
+                getattr(order, "idempotency_key", "?"), getattr(order, "order_id", "?"))
+    except Exception:
+        log.debug("could not report an unrecorded order", exc_info=True)
+
+
 def _discovered_lessons(orders) -> list[tuple]:
     """``(order, first_new_fill, quantity)`` for each discovered ENTRY to learn.
 
@@ -8111,8 +8254,13 @@ def _discovered_lessons(orders) -> list[tuple]:
     for order in orders:
         meta = getattr(order.intent, "meta", None) or {}
         if meta.get("reconciled") or "confidence" not in meta:
-            log.info("a fill discovered at the venue on %s carries no recorded "
-                     "belief, so no lesson is written for it", order.order_id)
+            if order.fills:
+                log.info("a fill discovered at the venue on %s carries no recorded "
+                         "belief, so no lesson is written for it", order.order_id)
+            else:
+                # A discovered order that filled nothing (a cancelled buy) discovered no fill.
+                log.info("an order discovered at the venue on %s filled nothing and carries no "
+                         "recorded belief, so no lesson is written for it", order.order_id)
             continue
         keys = tuple(getattr(order, "fill_keys", ()) or ())
         new = [f for i, f in enumerate(order.fills or ())
@@ -9446,6 +9594,13 @@ def _seed_todays_spend(engine, conn, *, now: dt.datetime) -> None:
     those orders (the way ``_seed_r7_exempt_friction`` finds them for R7). A read of the view that
     fails leaves nothing out: every fill is counted, the old and stricter reading (R16 restrains, it
     never loosens), and the log says so.
+
+    **The same entries are also told to the engine by (contract, fill instant)** (M-2, 21 Nov 2026,
+    ``Engine.seed_long_term_entries``): the book half of ``trades_today`` and the "unmeasured day" rule
+    skip a position a ``long_term`` entry opened, OPEN OR CLOSED, which the ``long_term_lot`` hook
+    (an open lot only) cannot say. Without it a restart after a ``long_term`` round trip read one more
+    trade for the other proposers (7 and 8 entries on 19 and 20 Nov). A view that cannot be read seeds
+    none, so closed lots count again: the stricter reading.
     """
     day = market_date(now)
     try:
@@ -9467,6 +9622,9 @@ def _seed_todays_spend(engine, conn, *, now: dt.datetime) -> None:
                     type(exc).__name__)
     left_out: set[str] = set()
     left_out_spend = 0.0
+    # (contract, fill instant) of today's long_term entries, so `Engine._opened_on` skips the
+    # position they opened even after it is sold (M-2, 21 Nov 2026).
+    long_term_entries: list[tuple[str, dt.datetime]] = []
     spent = 0.0
     # Entry ORDERS, not fills and not contracts: `Engine._charge_entry` counts
     # one trade per order however many pieces it filled in, and the book counts
@@ -9487,9 +9645,11 @@ def _seed_todays_spend(engine, conn, *, now: dt.datetime) -> None:
             if long_term_orders is not None and str(order_id) in long_term_orders:
                 left_out.add(str(order_id))
                 left_out_spend += fill.price * 100.0 * fill.quantity
+                long_term_entries.append((fill.occ_symbol, at))
                 continue
             spent += fill.price * 100.0 * fill.quantity
             entry_orders.add(str(order_id))
+    engine.seed_long_term_entries(long_term_entries)
     engine.seed_spend(day, spent, entries=len(entry_orders))
     if spent > 0 or left_out:
         log.info("recovered $%.2f of premium already committed on %s from the "
@@ -12519,6 +12679,14 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # it costs nothing and changing it is not this group's decision to
         # make unprompted.
         rank_every_cycle=webull_chain_armed,
+        # UIS-9 (21 Nov 2026): the ceiling is the CLAMPED staleness (D3, above), the number R9 reads.
+        # The router kept its own default, 1,200 s, so `/api/blockers` named a 20-minute ceiling
+        # where R9 and the chip say five minutes. With one fetcher the same book and the same
+        # `_publish` reach the marks either way (`get_chain` publishes the selection's snapshot
+        # itself); only the number the router reports and counts moves. If a second source returns,
+        # a book older than this ranks last, as it does for R9: the decision of whoever adds it.
+        # `ChainRouter.max_age_s`'s own default is deliberately unchanged.
+        max_age_s=float(config["max_chain_staleness_s"]),
     )
 
     def _measure_quotes(snap: ChainSnapshot | None) -> ChainSnapshot | None:
@@ -12849,15 +13017,14 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
             # entry reads the identical `result.level`.
             _note_discovered_decision(conn, order, ladder=engine.ladder,
                                       underlying=config["symbol"])
-        if not record_order(conn, order, underlying=config["symbol"]):
-            # The book has applied this order's fills and the ledger has not,
-            # so a restart replays a book without them. `record_order` only
-            # logs a WARNING and returns False; that result used to be thrown
-            # away here, which left one WARNING as the whole record.
-            log.error("order %s (%s) not recorded in the trade ledger: the book "
-                      "holds fills a restart will not replay until the venue "
-                      "reports them again", order.idempotency_key,
-                      order.order_id)
+        # PAPER-3: when the adapter really sent it, how long it rested and why a cancel happened, in
+        # the payload beside `meta` (never in `occurred_at`, which stays the cycle clock).
+        if not record_order(conn, order, underlying=config["symbol"],
+                            timing=_order_timing_of(getattr(engine, "broker", None), order)):
+            # `record_order` only logs a WARNING and returns False; that result used to be thrown
+            # away here, which left one WARNING as the whole record. What it means depends on the
+            # order: with fills, the book has applied them and the ledger has not (PAPER-1).
+            _report_unrecorded_order(order)
 
     def _known_order_key(order_id: str) -> str | None:
         """What key this ledger already filed a venue order under, if any.

@@ -15,7 +15,6 @@ import html as htmllib
 import json
 import re
 
-import pytest
 from fastapi.testclient import TestClient
 from freezegun import freeze_time
 from macd_rsi_watch_support import MON, et
@@ -30,15 +29,9 @@ NOW = et(MON, 11, 0, 30)
 DAY = MON
 
 
-@pytest.fixture(autouse=True)
-def _the_view_still_reads_a_symbol_that_was_once_watched(monkeypatch):
-    """N13 (20 Nov 2026): SPY and QQQ are no longer watched, so ``WATCHED_SYMBOLS`` is ("TSLA",) and
-    ``SHADOW_SYMBOLS`` is empty. The view's shadow-symbol machinery (the live/stale judgement from
-    the watcher's files, the shadow trades and the 30-session tally) is carried, not deleted
-    tonight, and these tests keep exercising it on a symbol the files name SPY or QQQ: the view is
-    generic over the two constants. Removing the machinery and these tests is a separate change."""
-    monkeypatch.setattr(view, "WATCHED_SYMBOLS", ("TSLA", "SPY", "QQQ"))
-    monkeypatch.setattr(view, "SHADOW_SYMBOLS", ("SPY", "QQQ"))
+# S12 (P-15, 21 Nov 2026): the view's shadow-symbol layout for SPY and QQQ (the shadow trades, the 30-session tally,
+# `shadow_params`) was deleted with the tests that monkeypatched `SHADOW_SYMBOLS` back to it. TSLA is the only watched
+# symbol and its page is the trading path's own record; what is left here is generic over that.
 
 
 def _reading(bar_ts=None, **over):
@@ -52,7 +45,7 @@ def _reading(bar_ts=None, **over):
     return base
 
 
-def _latest(symbol="SPY", **over):
+def _latest(symbol="TSLA", **over):
     out = {"symbol": symbol, "phase": "session", "day": DAY.isoformat(),
            "cycle_at": (NOW - dt.timedelta(seconds=20)).isoformat(),
            "newest_final_1m": et(MON, 10, 59).isoformat(), "n_final_1m": 300,
@@ -62,7 +55,6 @@ def _latest(symbol="SPY", **over):
                         "in_window": True, "slot_ts": et(MON, 10, 50).isoformat(),
                         "reading": _reading()},
            "profile": {"rsi_low": 30.0, "rsi_high": 70.0, "adx_flat": 20.0},
-           "shadow_params": {"target_bp": 15.0, "stop_bp": 15.0, "cooloff_min": 15.0},
            "premarket": None, "breaker": None}
     out.update(over)
     return out
@@ -96,40 +88,36 @@ def _trade_rows(symbol_px=500.30, key="2026-10-19T09:55:00-04:00|call", ret=12.0
     ]
 
 
-def _payload(tmp_path, symbol="SPY", now=NOW, **kw):
+def _payload(tmp_path, symbol="TSLA", now=NOW, **kw):
     return view.payload({"cycle_seconds": 60}, tmp_path, symbol, now, **kw)
 
 
 # ------------------------------------------------------------------------------ stale is stale
-def test_a_stale_spy_bar_was_shown_as_live(tmp_path):
-    """A watcher that runs on time over a feed that stopped is STALE. The state must follow the
-    NEWEST BAR's age, not the cycle's: the cycle was written 20 s ago, the newest final minute is
-    half an hour old."""
-    _put(tmp_path, "SPY", _latest(newest_final_1m=et(MON, 10, 30).isoformat()))
-    live = _payload(tmp_path)["live"]
-    assert live["state"] == "STALE" and live["live"] is False
-    assert "one-minute bar" in live["why"] and live["bar_age_s"] > 1700
-    assert live["cycle_age_s"] < 60                       # the cycle was fresh: that is the trap
+def test_a_stale_bar_was_shown_as_live():
+    """A watcher that runs on time over a feed that stopped is STALE. The state must follow the NEWEST BAR's age, not
+    the cycle's: the cycle was written 20 s ago, the newest final minute is half an hour old. (In session TSLA's live
+    reading belongs to the trading path, so the judgement is exercised on `_live` itself; it still decides the
+    pre-open look and the closed state.)"""
+    cfg = {"cycle_seconds": 60}
+    stale = view._live(_latest(newest_final_1m=et(MON, 10, 30).isoformat()), NOW, cfg, True)
+    assert stale["state"] == "STALE" and stale["live"] is False
+    assert "one-minute bar" in stale["why"] and stale["bar_age_s"] > 1700
+    assert stale["cycle_age_s"] < 60                       # the cycle was fresh: that is the trap
 
-    fresh = _payload(tmp_path.joinpath("x"), "SPY")       # nothing written there
-    assert fresh["live"]["state"] == "NO DATA" and fresh["live"]["live"] is False
-
-    _put(tmp_path / "ok", "SPY", _latest())
-    assert _payload(tmp_path / "ok")["live"]["state"] == "LIVE"
+    assert view._live(None, NOW, cfg, True)["state"] == "NO DATA"
+    assert view._live(_latest(), NOW, cfg, True)["state"] == "LIVE"
 
     dead = _latest(cycle_at=(NOW - dt.timedelta(minutes=10)).isoformat())
-    _put(tmp_path / "dead", "SPY", dead)
-    state = _payload(tmp_path / "dead")["live"]
+    state = view._live(dead, NOW, cfg, True)
     assert state["state"] == "STALE" and "may not be running" in state["why"]
 
     unusable = _latest(bars_usable=False, bars_why="the feed is delayed 15 min")
-    _put(tmp_path / "delay", "SPY", unusable)
-    assert _payload(tmp_path / "delay")["live"]["state"] == "STALE"
+    assert view._live(unusable, NOW, cfg, True)["state"] == "STALE"
 
 
 def test_a_closed_market_was_shown_as_stale_or_live(tmp_path):
-    _put(tmp_path, "SPY", _latest(newest_final_1m=et(MON, 15, 59).isoformat(),
-                                  cycle_at=et(MON, 16, 4).isoformat()))
+    _put(tmp_path, "TSLA", _latest(newest_final_1m=et(MON, 15, 59).isoformat(),
+                                   cycle_at=et(MON, 16, 4).isoformat()))
     after = _payload(tmp_path, now=et(MON, 18, 0))
     assert after["live"]["state"] == "CLOSED" and after["live"]["live"] is False
     weekend = _payload(tmp_path, now=et(dt.date(2026, 10, 24), 11, 0))     # a Saturday
@@ -139,16 +127,16 @@ def test_a_closed_market_was_shown_as_stale_or_live(tmp_path):
 
 def test_a_premarket_look_was_shown_as_fresh_after_the_watcher_stopped(tmp_path):
     """Before the open the look is refreshed every five minutes, so three of those is the limit.
-    A look 20 minutes old is STALE; one 4 minutes old is PRE-MARKET; and a premarket-phase reading
-    is not a session reading once the bell has rung."""
+    A look 20 minutes old is STALE and one 4 minutes old is PRE-MARKET. (After the bell TSLA's live reading is the
+    trading path's, so the "premarket reading is not a session reading" case lives on `_live` itself.)"""
     pre = _latest(phase="premarket", decision=None, newest_final_1m=None,
                   cycle_at=et(MON, 9, 10).isoformat())
-    _put(tmp_path, "SPY", pre)
+    _put(tmp_path, "TSLA", pre)
     assert _payload(tmp_path, now=et(MON, 9, 14))["live"]["state"] == "PRE-MARKET"
-    stale = _payload(tmp_path, now=et(MON, 9, 31))["live"]
-    assert stale["state"] == "STALE" and "pre-market look" in stale["why"]
     quiet = _payload(tmp_path, now=et(MON, 9, 28))["live"]
     assert quiet["state"] == "STALE" and "may not be running" in quiet["why"]
+    stale = view._live(pre, et(MON, 9, 31), {"cycle_seconds": 60}, True)
+    assert stale["state"] == "STALE" and "pre-market look" in stale["why"]
 
 
 def test_the_tsla_page_drew_a_premarket_reading_as_its_session_reading(tmp_path):
@@ -176,8 +164,8 @@ def test_the_tsla_page_drew_a_premarket_reading_as_its_session_reading(tmp_path)
 
 
 def test_a_reading_from_an_earlier_day_was_shown_as_todays(tmp_path):
-    _put(tmp_path, "SPY", _latest(day="2026-10-16"))
-    out = _payload(tmp_path)
+    _put(tmp_path, "TSLA", _latest(day="2026-10-16"))
+    out = _payload(tmp_path, now=et(MON, 9, 10))
     assert out["live"]["state"] == "NO DATA"
     assert "2026-10-16" in out["live"]["why"] and "not 2026-10-19" in out["live"]["why"]
     assert out["live"]["live"] is False
@@ -195,38 +183,30 @@ class _Ledger:
                                               "exit_reason": "macd_rsi"}]}
 
 
-def test_the_spy_page_showed_tsla_trades(tmp_path):
-    """SPY's page is built from SPY's file and never from TSLA's, and the TSLA ledger view is not
-    even asked for SPY. TSLA's page, in turn, never shows SPY's shadow trades."""
-    _put(tmp_path, "SPY", _latest(), _trade_rows(500.30))
-    _put(tmp_path, "TSLA", _latest("TSLA"), _trade_rows(440.77, ret=-9.0))
+def test_the_tsla_page_was_built_from_the_wrong_ledger_view(tmp_path):
+    """TSLA's page asks the trading path's ledger view for TSLA and only TSLA, and a symbol the watcher no longer
+    reads (SPY, QQQ) is refused without ever asking it."""
+    _put(tmp_path, "TSLA", _latest("TSLA"))
     ledger = _Ledger()
-
-    spy = _payload(tmp_path, "SPY", traded_provider=ledger)
-    assert [t["entry_px"] for t in spy["trades"]] == [500.30]
-    assert ledger.asked == [], "the TSLA ledger view was consulted for SPY"
-    assert "TSLA261023C00450000" not in json.dumps(spy) and "440.77" not in json.dumps(spy)
-    assert spy["mode"] == "shadow" and spy.get("traded") is None
-
     tsla = _payload(tmp_path, "TSLA", traded_provider=ledger)
-    assert tsla["mode"] == "traded" and tsla["trades"] is None and tsla["signals"] is None
-    assert tsla["totals"] is None, "TSLA's page was given shadow tallies"
-    assert ledger.asked == ["TSLA"]
+    assert tsla["mode"] == "traded" and ledger.asked == ["TSLA"]
     assert tsla["traded"]["rows"][0]["contract"] == "TSLA261023C00450000"
-    assert "500.3" not in json.dumps(tsla["traded"])
+    assert not {"trades", "totals", "shadow_params"} & set(tsla)
 
-    qqq = _payload(tmp_path, "QQQ", traded_provider=ledger)
-    assert qqq["trades"] == [] and qqq["signals"] == []
+    for gone in ("SPY", "QQQ"):
+        out = _payload(tmp_path, gone, traded_provider=ledger)
+        assert out["available"] is False and "not a watched symbol" in out["note"], gone
+    assert ledger.asked == ["TSLA"], "the TSLA ledger view was consulted for a symbol nobody watches"
 
 
 def test_the_symbol_on_the_url_was_taken_as_a_path_or_a_symbol_nobody_watches(tmp_path):
-    for bad in ("AAPL", "../../etc/passwd", "spy/../tsla", "", None, "SPY ", "A" * 40, "SP Y"):
+    for bad in ("AAPL", "SPY", "QQQ", "../../etc/passwd", "spy/../tsla", "", None, "TSLA ", "A" * 40, "TS LA"):
         out = _payload(tmp_path, bad)
-        if bad == "SPY ":                       # whitespace is trimmed, the symbol is SPY
-            assert out["symbol"] == "SPY"
+        if bad == "TSLA ":                      # whitespace is trimmed, the symbol is TSLA
+            assert out["symbol"] == "TSLA"
             continue
         assert out["available"] is False and "not a watched symbol" in out["note"], bad
-    naive = view.payload({}, tmp_path, "SPY", dt.datetime(2026, 10, 19, 11, 0))
+    naive = view.payload({}, tmp_path, "TSLA", dt.datetime(2026, 10, 19, 11, 0))
     assert naive["available"] is False and "timezone" in naive["note"]
 
 
@@ -240,13 +220,13 @@ _FORBIDDEN = re.compile(
 def test_the_page_called_the_rule_profitable(tmp_path):
     """The paper-experiment line is on every payload and on the page before any data loads, and no
     sentence the page or the endpoint can say calls the rule profitable or promises a profit."""
-    _put(tmp_path, "SPY", _latest(), _trade_rows())
+    _put(tmp_path, "TSLA", _latest(), _trade_rows())
     body = _payload(tmp_path)
     assert body["paper_experiment"] == PAPER_EXPERIMENT_LINE
     assert "NOT A MEASURED EDGE" in body["paper_experiment"]
     assert body["evidence"]["doc"] == EVIDENCE_DOC == "docs/audit/research/macd-rsi-2026-10-18.md"
     assert not _FORBIDDEN.search(json.dumps(body)), _FORBIDDEN.search(json.dumps(body))
-    for symbol in ("TSLA", "QQQ"):
+    for symbol in ("TSLA", "SPY"):
         assert _payload(tmp_path, symbol)["paper_experiment"] == PAPER_EXPERIMENT_LINE
     refused = _payload(tmp_path, "AAPL")
     assert refused["paper_experiment"] == PAPER_EXPERIMENT_LINE
@@ -276,66 +256,6 @@ def test_the_page_markup_carries_the_experiment_line_before_any_data():
     assert '<a class="tab" data-tab="shadow" href="#shadow">' in page
 
 
-# ----------------------------------------------------------------------- the sample floor
-def _sessions(tmp_path, n, *, ret=5.0):
-    for i in range(n):
-        day = dt.date(2026, 9, 1) + dt.timedelta(days=i)
-        key = f"{day.isoformat()}T09:55:00-04:00|call"
-        log = WatchLog(tmp_path)
-        log.append("SPY", day, "shadow_open", f"open|{key}",
-                   {"signal_key": key, "side": "call", "status": "opened",
-                    "entry_ts": et(day, 10, 0).isoformat(), "entry_px": 500.0})
-        log.append("SPY", day, "shadow_exit", f"exit|{key}",
-                   {"signal_key": key, "exit_reason": "target", "exit_ts": et(day, 10, 20).isoformat(),
-                    "exit_px": 500.5, "ret_bp": ret, "mfe_bp": 6.0, "mae_bp": -1.0})
-
-
-def test_a_total_below_the_floor_showed_an_average(tmp_path):
-    """Below 30 sessions the tally shows counts and the word INSUFFICIENT, and no sum, mean or
-    win count (nothing adapts, and nothing is reported as a finding, below its sample floor)."""
-    _sessions(tmp_path, 12)
-    _put(tmp_path, "SPY", _latest())
-    t = _payload(tmp_path, now=et(dt.date(2026, 9, 14), 11, 0))["totals"]
-    assert t["insufficient"] is True and t["n_sessions"] == 12 and t["n_closed_trades"] == 12
-    assert t["label"].startswith("INSUFFICIENT: 12 of 30")
-    assert not ({"mean_ret_bp", "sum_ret_bp", "wins", "horizon_mean_bp"} & set(t)), t
-
-    _sessions(tmp_path, 31)
-    t2 = _payload(tmp_path, now=et(dt.date(2026, 10, 2), 11, 0))["totals"]
-    assert t2["insufficient"] is False and t2["n_sessions"] == 31
-    assert t2["mean_ret_bp"] == pytest.approx(5.0) and t2["wins"] == 31
-    assert "not a measured edge" in t2["label"]
-
-
-def test_a_finished_days_file_was_parsed_again_on_every_request(tmp_path, monkeypatch):
-    """The 60-day tally costs one stat call a finished day, not one JSON parse: the page is read
-    every few seconds and the history grows every day. A file that changes IS read again."""
-    view._TALLY_CACHE.clear()
-    _sessions(tmp_path, 12)
-    reads: list[dt.date] = []
-    real = WatchLog.read_day
-
-    def counting(self, symbol, day):
-        reads.append(day)
-        return real(self, symbol, day)
-
-    monkeypatch.setattr(WatchLog, "read_day", counting)
-    today = dt.date(2026, 9, 14)
-    first = view._totals(WatchLog(tmp_path), "SPY", today)
-    parsed = len(reads)
-    assert parsed == 12 and first["n_sessions"] == 12
-    second = view._totals(WatchLog(tmp_path), "SPY", today)
-    assert len(reads) == parsed, "a finished day was parsed a second time"
-    assert second == first
-    # a late write to a past day changes its identity, so it is read again and counted
-    key = "2026-09-03T09:55:00-04:00|call-late"
-    assert WatchLog(tmp_path).append(
-        "SPY", dt.date(2026, 9, 3), "shadow_open", f"open|{key}",
-        {"signal_key": key, "side": "call", "status": "opened", "entry_ts": "x", "entry_px": 1.0})
-    third = view._totals(WatchLog(tmp_path), "SPY", today)
-    assert len(reads) == parsed + 1 and third["n_open"] == first["n_open"] + 1
-
-
 # ------------------------------------------------------------ the endpoint and the page code
 def test_the_macd_rsi_endpoint_is_get_only_and_never_raises(tmp_path, monkeypatch):
     app = create_app(DashboardState(config={"data_dir": str(tmp_path)}))
@@ -345,34 +265,35 @@ def test_the_macd_rsi_endpoint_is_get_only_and_never_raises(tmp_path, monkeypatc
     client = TestClient(app)
     assert client.post("/api/watch_macd_rsi").status_code == 405
 
-    _put(tmp_path, "SPY", _latest(), _trade_rows())
+    _put(tmp_path, "TSLA", _latest(), _trade_rows())
     # the route reads the clock itself: freeze it inside the session the rows belong to
     with freeze_time(NOW.astimezone(dt.UTC)):
-        got = client.get("/api/watch_macd_rsi", params={"symbol": "SPY"})
-        assert got.status_code == 200 and got.json()["symbol"] == "SPY"
+        got = client.get("/api/watch_macd_rsi", params={"symbol": "TSLA"})
+        assert got.status_code == 200 and got.json()["symbol"] == "TSLA"
         assert client.get("/api/watch_macd_rsi", params={"symbol": "NOPE"}).json()["available"] is False
+        assert client.get("/api/watch_macd_rsi", params={"symbol": "SPY"}).json()["available"] is False
         assert client.get("/api/watch_macd_rsi").json()["symbol"] == "TSLA"     # the default (N13)
 
         every = client.get("/api/watch_macd_rsi", params={"symbol": "all"}).json()
-        assert set(every["symbols"]) == {"TSLA", "SPY", "QQQ"} and every["available"] is True
-        assert every["symbols"]["SPY"]["trades"] and every["symbols"]["TSLA"]["trades"] is None
+        assert set(every["symbols"]) == {"TSLA"} and every["available"] is True
         assert every["paper_experiment"] == PAPER_EXPERIMENT_LINE
-        assert every["symbols"]["QQQ"]["live"]["state"] == "NO DATA"   # one silent symbol, not all
 
         def boom(*a, **k):
             raise RuntimeError("the view raised")
 
         monkeypatch.setattr(view, "payload", boom)
-        r = client.get("/api/watch_macd_rsi", params={"symbol": "SPY"})
+        r = client.get("/api/watch_macd_rsi", params={"symbol": "TSLA"})
         assert r.status_code == 200 and r.json()["available"] is False and "RuntimeError" in r.json()["note"]
 
 
 def test_the_endpoint_served_a_nan_or_a_field_a_trading_path_could_act_on(tmp_path):
-    latest = _latest(decision={"status": "no-signal", "side": None, "reason": "x", "in_window": True,
-                               "slot_ts": None, "reading": _reading(rsi=float("nan"),
-                                                                    adx=float("inf"))})
-    _put(tmp_path, "SPY", latest, _trade_rows())
-    body = _payload(tmp_path)
+    """TSLA's live reading comes from the trading path in session: a NaN or an infinity in it is served as null, and
+    no key of the payload names a limit, a quantity, an order, a contract, an OCC or an armed flag."""
+    reading = _reading(rsi=float("nan"), adx=float("inf"))
+    own = {"available": True, "rows": [], "live": {"state": "LIVE", "live": True, "why": "core", "reading": reading},
+           "signals": [], "recent_bars": []}
+    _put(tmp_path, "TSLA", _latest(), _trade_rows())
+    body = _payload(tmp_path, "TSLA", traded_provider=lambda sym, day: own)
     json.dumps(body, allow_nan=False)
     assert body["live"]["reading"]["rsi"] is None and body["live"]["reading"]["adx"] is None
 
@@ -385,16 +306,15 @@ def test_the_endpoint_served_a_nan_or_a_field_a_trading_path_could_act_on(tmp_pa
             for v in node:
                 yield from keys(v, path)
 
-    bad = [k for k in keys(body) if any(
+    bad = [k for k in keys({k: v for k, v in body.items() if k != "traded"}) if any(
         w in k.lower() for w in ("limit", "quantity", "order", "contract", "occ", "armed"))]
     assert not bad, bad
 
 
-def _draw(payloads, tmp_path, sym="SPY"):
+def _draw(payloads, tmp_path, sym="TSLA"):
     """The REAL ``renderMacdWatch`` for ``sym``'s own pane, on the answer the endpoint serves."""
-    if isinstance(payloads, list):                      # [TSLA, SPY, QQQ] as the page is served
-        payloads = {"available": True, "symbols": {
-            s: p for s, p in zip(("TSLA", "SPY", "QQQ"), payloads, strict=True) if p is not None}}
+    if isinstance(payloads, dict) and payloads.get("symbol") and not isinstance(payloads.get("symbols"), dict):
+        payloads = {"available": True, "symbols": {payloads["symbol"]: payloads}}   # one payload, as served
     low = sym.lower()
     return run_page(f"""
       renderMacdWatch({js(payloads)}, {js(sym)});
@@ -407,19 +327,22 @@ def _text(markup: str) -> str:
     return " ".join(htmllib.unescape(re.sub(r"<[^>]+>", " ", markup)).split())
 
 
+def _own(state, **live):
+    return {"available": True, "rows": [], "live": {"state": state, "live": state == "LIVE", "why": "core", **live},
+            "signals": [], "recent_bars": []}
+
+
 def test_the_macd_rsi_panel_drew_a_stale_bar_as_stale(tmp_path):
-    _put(tmp_path, "SPY", _latest(newest_final_1m=et(MON, 10, 30).isoformat()), _trade_rows())
-    _put(tmp_path, "TSLA", _latest("TSLA"))
-    stale = [_payload(tmp_path, "TSLA"), _payload(tmp_path, "SPY"), _payload(tmp_path, "QQQ")]
+    _put(tmp_path, "TSLA", _latest())
+    stale = _payload(tmp_path, "TSLA", traded_provider=lambda sym, day: _own("STALE", why="the feed stopped"))
     drawn = _draw(stale, tmp_path)
     text = _text(drawn["html"])
     assert re.search(r"STALE\b", text) and "NOT LIVE" in drawn["asof"]
     assert "Live data" not in drawn["asof"]
-    quiet = _draw(stale, tmp_path, "QQQ")                 # QQQ wrote nothing: NO DATA, not zeros
+    quiet = _draw(_payload(tmp_path / "none", "TSLA"), tmp_path)        # nothing written: NO DATA, not zeros
     assert "NO DATA" in _text(quiet["html"]) and "NOT LIVE" in quiet["asof"]
 
-    _put(tmp_path / "ok", "SPY", _latest())
-    live = _draw([None, _payload(tmp_path / "ok", "SPY"), None], tmp_path)
+    live = _draw(_payload(tmp_path, "TSLA", traded_provider=lambda sym, day: _own("LIVE")), tmp_path)
     assert "Live data" in live["asof"] and "NOT LIVE" not in live["asof"]
 
 
@@ -427,50 +350,31 @@ def test_the_macd_rsi_panel_drew_a_dead_endpoint_as_an_empty_one(tmp_path):
     drawn = _draw(None, tmp_path)
     assert "did not answer" in drawn["html"] and "no reading" in drawn["tag"]
     assert "No reading" in drawn["asof"]
-    unreadable = _draw([{"available": False, "symbol": "SPY", "note": "boom"}] * 3, tmp_path)
+    unreadable = _draw({"available": True, "symbols": {"TSLA": {"available": False, "symbol": "TSLA",
+                                                                  "note": "boom"}}}, tmp_path)
     assert "Could not be read" in unreadable["html"] and "not a day with no signals" in unreadable["html"]
 
 
-def test_the_macd_rsi_panel_showed_another_symbols_trades(tmp_path):
-    """Each symbol's pane draws that symbol; TSLA's fills are drawn only on TSLA's pane."""
-    _put(tmp_path, "SPY", _latest(), _trade_rows(500.30))
+def test_the_macd_rsi_panel_drew_the_trading_paths_fills(tmp_path):
+    """TSLA's pane draws the ledger view's fills and calls them real paper fills; it never draws a shadow-trade
+    table (that layout was a symbol that is not traded, deleted in S12)."""
     _put(tmp_path, "TSLA", _latest("TSLA"))
-    ledger = _Ledger()
-    both = [_payload(tmp_path, "TSLA", traded_provider=ledger), _payload(tmp_path, "SPY"),
-            _payload(tmp_path, "QQQ")]
-    spy = _draw(both, tmp_path, "SPY")
-    assert "TSLA261023C00450000" not in spy["html"] and "Shadow trades today" in spy["html"]
-    assert "500.30" in spy["html"] and "no order exists" in spy["html"]
-    tsla = _draw(both, tmp_path, "TSLA")
+    tsla = _draw(_payload(tmp_path, "TSLA", traded_provider=_Ledger()), tmp_path)
     assert "TSLA261023C00450000" in tsla["html"] and "real paper fills" in tsla["html"]
-    assert "Shadow trades today" not in tsla["html"]
-    qqq = _draw(both, tmp_path, "QQQ")
-    assert "TSLA261023C00450000" not in qqq["html"] and "500.30" not in qqq["html"]
-
-
-def test_the_macd_rsi_panel_showed_a_rate_below_the_floor(tmp_path):
-    _sessions(tmp_path, 12)
-    _put(tmp_path, "SPY", _latest())
-    p = _payload(tmp_path, now=et(dt.date(2026, 9, 14), 11, 0))
-    drawn = _draw([None, p, None], tmp_path)
-    text = _text(drawn["html"])
-    assert "INSUFFICIENT: 12 of 30" in text and "These are counts, not findings" in text
-    assert "mean" not in text.lower().replace("meaning", "")
+    assert "Shadow trades today" not in tsla["html"] and "no order exists" not in tsla["html"]
 
 
 def test_the_macd_rsi_panel_drew_a_server_string_unescaped(tmp_path):
     evil = "<script>alert(1)</script>"
-    _put(tmp_path, "SPY", _latest(decision={"status": "no-signal", "side": None,
-                                            "reason": evil, "in_window": True,
-                                            "slot_ts": None, "reading": _reading()}),
-         _trade_rows())
-    drawn = _draw([None, _payload(tmp_path), None], tmp_path)
+    _put(tmp_path, "TSLA", _latest())
+    body = _payload(tmp_path, "TSLA", traded_provider=lambda sym, day: _own("STALE", why=evil))
+    drawn = _draw(body, tmp_path)
     assert evil not in drawn["html"] and "&lt;script&gt;" in drawn["html"]
 
 
 def test_the_page_called_the_rule_profitable_on_the_drawn_panel(tmp_path):
-    _put(tmp_path, "SPY", _latest(), _trade_rows())
-    drawn = _draw([_payload(tmp_path, "TSLA"), _payload(tmp_path), _payload(tmp_path, "QQQ")], tmp_path)
+    _put(tmp_path, "TSLA", _latest(), _trade_rows())
+    drawn = _draw(_payload(tmp_path, "TSLA"), tmp_path)
     text = _text(drawn["html"])
     assert "PAPER EXPERIMENT, NOT A MEASURED EDGE" in text
     assert not _FORBIDDEN.search(text) and not _FORBIDDEN.search(drawn["note"])
@@ -494,7 +398,8 @@ def test_the_macd_rsi_panel_is_drawn_from_the_page_refresh():
     code = script_code()
     refresh = code.split("async function refresh(")[1].split("function paint(")[0]
     assert refresh.count("/api/shadow_learning/watch_macd_rsi") == 1
-    assert 'D.mw=await get("/api/shadow_learning/watch_macd_rsi?symbol=all")' in refresh
+    # P-16 (21 Nov 2026): the Shadow tab's own read is made through `getOn` (once a minute while that tab is not shown)
+    assert 'D.mw=await getOn("shadow","watch_macd_rsi",()=>get("/api/shadow_learning/watch_macd_rsi?symbol=all"))' in refresh
     paint = code.split("function paint(")[1]
     assert re.search(r'dr\("shadow","mw-body-tsla",\(\)=>renderMacdWatch\(D\.mw,"TSLA"\)\)',
                      paint)

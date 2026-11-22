@@ -231,6 +231,15 @@ class OptionQuote:
     this dates one trade, and conflating the two is the mistake ``parse_cboe``
     already refuses to make; the change is that the stamp is now written down
     rather than dropped.
+
+    **On Webull, read it as the vendor price stamp, not as the time of a trade**
+    (DATA-8, 21 Nov 2026). ``last_trade_time`` moves like a quote stamp there: 915
+    of 3,096 pre-market rows carried a "last trade" after 07:00, when no option
+    trades, and in the one row captured live it was byte-identical to
+    ``quote_time``. So it dates the vendor's price, whatever the price is. The
+    field and the option-book column keep the name ``last_trade_at``: 13 test files
+    and the parquet history carry it, and a rename would orphan them. ``None`` is
+    unknown, as ever.
     """
 
     quoted_at: dt.datetime | None = None
@@ -321,6 +330,36 @@ class OptionQuote:
     version defaulted to False and the 19 Nov plan's interface table said ``bool = False``). On 19 Nov 43
     percent of the session's book rows were copies carrying a fresh ``ingest_ts``
     (``docs/research/frozen-quote-check-2026-11-19.md``)."""
+
+    delta_known: bool | None = None
+    gamma_known: bool | None = None
+    theta_known: bool | None = None
+    """Whether the vendor PUBLISHED this greek, or the float is the stand-in ``0.0`` (DATA-8, 21 Nov 2026;
+    record only). The same shape as ``vega_known`` and ``iv_known``, and for the same reason: a vendor that
+    sent no delta and a vendor that sent a delta of zero read the same in the float, and in the option book.
+
+    **Tri-state, and ``None`` is the default.** ``True`` and ``False`` are set only by a producer that can
+    tell, which is the Webull quote parser (``quote_from_snapshot``, from the presence of the key). Every other source
+    (Cboe, Nasdaq, Yahoo, the replays) leaves them ``None`` -- it never said -- and the option book stores
+    NULL for it, never True. The default is not ``True`` on purpose: Nasdaq solves its delta, gamma and
+    theta from an implied volatility and writes zeros when the solve refuses, so a default of True would
+    call a failed solve a measurement (``iv_known`` is the flag that says the solve failed there). A source
+    that starts to say sets all three beside the value. No reader reads them yet; ``quote_overlay`` keeps
+    whatever the quote it merges into carried, so an overlaid greek set (``field_sources`` names it) leaves
+    them as they were.
+
+    A published NaN or infinity is NOT a published greek: the producer sets the flag False for one (the
+    float is whatever it always was)."""
+
+    last_known: bool | None = None
+    """Whether :attr:`last` is a TRADE price the vendor published, or a stand-in (DATA-8 review S5, 21 Nov
+    2026; record only). **False** when the producer built ``last`` from something that is not a last trade:
+    the Webull parse reads ``price or close or 0.0``, so with no usable ``price`` the float is the PREVIOUS
+    CLOSE (a positive number) or the stand-in 0.0, and a close is not a last trade. ``True`` when ``last`` is
+    the vendor's own finite, positive price. **None when the producer does not say** (every other source),
+    and the book then judges the float alone (finite and above zero). The float itself never changes
+    (``compute.contracts`` reads ``q.mid or q.last`` and ``compute.flow`` reads ``q.last``): only the option
+    book reads this, and stores NULL in ``last`` when it is False."""
 
     # ---- derived, and deliberately not stored twice ----
     def source_of(self, field: str) -> str | None:
@@ -679,6 +718,32 @@ class ChainSnapshot:
     unstated as delayed would switch the correction off on the only source it
     was ever measured to help.
     """
+
+    book_scope: str | None = None
+    """How much of what the producer meant to hold this book holds: ``"full"`` or ``"partial"``;
+    **``None`` when the producer does not say** (DATA-2, 21 Nov 2026; record only).
+
+    ``webull_chain`` is the one producer that says. It selects a hot band and a warm tier every read
+    and asks a slice of the warm tier; the book is ``"full"`` only when EVERY selected symbol (hot and
+    warm) is held in it, answered in this read or carried from an earlier one, and ``"partial"``
+    otherwise. Out of session that is the normal case (the hot band plus one 120-symbol warm slice, no
+    carried copies: 441 to 512 contracts against 1,082 at the close on 19 and 20 Nov), and it is not
+    rare in session either, because the warm tier is swept in slices (on 19 Nov the cache held about
+    half of it). So a session book is usually ``"partial"`` too; the word describes the book, and
+    :attr:`session_phase` says when it was read. Cboe, Nasdaq, Yahoo and every replay leave it
+    ``None``: unknown is never ``"full"``, and a reader of this field alone must not read "the whole
+    chain" off a source that never said. Stored beside ``chain_summary``, ``gex_levels`` and every
+    option-book row. No decision reads it."""
+
+    @property
+    def session_phase(self) -> str | None:
+        """``pre``, ``session``, ``post`` or ``closed`` at the instant this book was RECEIVED
+        (:attr:`ingest_ts`), from the exchange calendar; ``None`` when that cannot be said
+        (:mod:`tbot.data.session_phase`). Not the vendor's stamp: a book read at 21:15 Eastern carries
+        a vendor stamp of 16:00:00, and it is the reading that describes what the book holds. Derived
+        and never stored on the snapshot; the recorders write it beside the rows."""
+        from tbot.data.session_phase import session_phase
+        return session_phase(self.ingest_ts)
 
     @property
     def correction_available(self) -> bool:

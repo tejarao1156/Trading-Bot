@@ -138,7 +138,7 @@ def test_the_tsla_page_through_the_endpoint_carried_the_traded_record(tmp_path, 
     assert tsla["mode"] == "traded" and tsla["live"]["state"] == "LIVE"
     assert tsla["traded"]["rows"][0]["contract"] == "TSLA261030P00345000"
     assert [s["status"] for s in tsla["signals"]] == ["flat-ignored", "signal", "signal"]
-    assert tsla["learned"]["name"] == "learned_15m" and tsla["trades"] is None
+    assert tsla["learned"]["name"] == "learned_15m" and "trades" not in tsla   # S12: no shadow-symbol keys
     # a symbol that is no longer watched is refused, and never reaches the trading path's view
     asked = []
     gone = view.payload({}, tmp_path / "data", "SPY", NOW,

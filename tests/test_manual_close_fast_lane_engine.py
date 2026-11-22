@@ -990,11 +990,11 @@ def test_the_pass_blanked_the_long_term_snapshots_the_cycle_still_had_to_read():
     between a cycle and the code that reads them back must not blank them."""
     reads = Reads(good_read())
     eng, *_ = make(reads=reads)
-    eng._long_term_exit_snapshot = {"x": 1}
+    eng._long_term_exit_snapshots = {OCC: {"x": 1}}          # PAPER-5: one snapshot per lot, by contract
     eng._long_term_giveback_shadow = {"y": 2}
     eng._long_term_trend_shadow = {"z": 3}
     eng.run_requested_exits(OPEN, [OCC])
-    assert eng._long_term_exit_snapshot == {"x": 1}
+    assert eng._long_term_exit_snapshots == {OCC: {"x": 1}}
     assert eng._long_term_giveback_shadow == {"y": 2}
     assert eng._long_term_trend_shadow == {"z": 3}
 
