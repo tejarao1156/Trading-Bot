@@ -205,7 +205,7 @@ def test_the_generic_guard_was_not_autouse():
 
 def test_conftest_imports_the_generic_guard():
     tree = ast.parse((TESTS / "conftest.py").read_text(encoding="utf-8"))
-    imported = {alias.name for node in tree.body if isinstance(node, ast.ImportFrom)
+    imported = {alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
                 and node.module == "tests._real_data_dir_guard" for alias in node.names}
     assert {"_no_test_writes_under_the_real_data_dir", "_real_data_dir_for_guard"} <= imported, imported
 
