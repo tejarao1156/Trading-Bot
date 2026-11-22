@@ -159,7 +159,7 @@ def test_a_net_was_shown_without_saying_before_or_after_fees():
 
 # ------------------------------------------------------------------------------------------------------ the vocabulary
 def test_the_vocabulary_is_twelve_fixed_clauses():
-    assert tb.CLAUSE_IDS == tuple(f"V{i}" for i in range(1, 13))
+    assert tuple(f"V{i}" for i in range(1, 13)) == tb.CLAUSE_IDS
     assert tb.MAX_CLAUSES == 3
 
 

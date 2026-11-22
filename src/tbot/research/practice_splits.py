@@ -44,8 +44,6 @@ __all__ = [
     "DTE_BUCKETS",
     "GATES",
     "LONG_TERM_BREAK",
-    "LongTermResult",
-    "LotInput",
     "MIN_SIDE_SESSIONS",
     "MIN_SIDE_WINDOWS",
     "SPLITS",
@@ -53,6 +51,8 @@ __all__ = [
     "T_STAR",
     "UNDERLYING_COST_BP",
     "ZONE_STEPS",
+    "LongTermResult",
+    "LotInput",
     "Obs",
     "ReplayBar",
     "SideStats",
@@ -63,13 +63,13 @@ __all__ = [
     "evaluate_long_term",
     "evaluate_splits",
     "independent_obs",
+    "loosen_test",
     "lot_windows",
     "occ_expiry",
-    "paper_step",
-    "replay_exit",
-    "loosen_test",
     "one_sample_t",
+    "paper_step",
     "render_results",
+    "replay_exit",
     "replay_macd_bars",
     "side_stats",
     "splits_tested",
@@ -642,9 +642,7 @@ def _tighter_and_looser(spec: SplitSpec, settings: Mapping[str, Any], days: Sequ
     else:
         near_all = list(near) + [o for o in extra_near if o.reading is not None and not GATES[key_l](o.reading, value)
                                  and GATES[key_l](o.reading, value + er.LOOSER_SIGN[key_l] * ZONE_STEPS * step_size(key_l, value))]
-        if extra_near and sweep is False:
-            near_all = independent_obs(near_all)
-        elif sweep:
+        if (extra_near and sweep is False) or sweep:
             near_all = independent_obs(near_all)
         hurdle = near_hurdle if extra_near else (UNDERLYING_COST_BP if spec.basis == "bp" else 0.0)
         compare = taken if not extra_near else []                  # a bp proxy is never compared with dollars

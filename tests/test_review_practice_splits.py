@@ -67,7 +67,7 @@ def test_a_step_was_chosen_from_a_split_not_on_the_list():
     got = [(s.sid, s.strategy, s.tighter_key, s.looser_key) for s in ps.SPLITS if not s.proposal_only]
     assert got == FIXED_LIST
     assert [s.sid for s in ps.SPLITS if s.proposal_only] == ["S10", "S11"]
-    assert ps.SPLIT_IDS == tuple(f"S{i}" for i in range(1, 12))
+    assert tuple(f"S{i}" for i in range(1, 12)) == ps.SPLIT_IDS
 
 
 def test_the_review_tightened_a_dial_that_guards_paper():
@@ -316,7 +316,7 @@ def test_the_macd_replay_disagreed_with_the_bars_it_replays():
             if not row or "rsi" not in row:
                 continue
             saw[decision.status] = saw.get(decision.status, 0) + 1
-            stored.append({"day": SIGNAL_DAY if side == "call" else SIGNAL_DAY, "bar_ts": row["bar_ts"], "closes_at": row["closes_at"],
+            stored.append({"day": SIGNAL_DAY, "bar_ts": row["bar_ts"], "closes_at": row["closes_at"],
                            "status": decision.status, "rsi": row["rsi"], "hist": row["hist"], "hist_prev": row["hist_prev"],
                            "adx": row["adx"], "close": row["close"], "_side": side})
         stored_side = [r for r in stored if r["_side"] == side]

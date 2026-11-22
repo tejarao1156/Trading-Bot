@@ -54,7 +54,7 @@ def _fill(conn):
     for day in (FRI, MON, TUE):
         for i in range(5):                                      # the drive's move stayed inside its trigger, every day
             add_rejection(conn, at=_at(day, 10, 10 + i), code="NO_CANDIDATE",
-                          detail="opening drive: the move +0.05% is inside the +/-0.15% trigger")
+                          detail="opening drive +0.14% from the open: +0.14% is inside the +/-0.15% threshold")
 
 
 @pytest.fixture

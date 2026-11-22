@@ -389,7 +389,7 @@ def _signal_card(bar: Mapping[str, Any]) -> TradeCard:
     return TradeCard(
         strategy="macd_rsi", kind="signal_only", label=SIGNAL_LABEL, source=f"macd_rsi_bar {bar.get('day')} {bar.get('bar_ts')}",
         independent=True, repeats=1, first_at=closes, last_at=closes, contract=bar.get("occ_symbol"),
-        side={"call": "C", "put": "P"}.get(str(bar.get("side") or ""), None), entered_at=closes, entry_price=_num(bar.get("entry_ask")),
+        side={"call": "C", "put": "P"}.get(str(bar.get("side") or "")), entered_at=closes, entry_price=_num(bar.get("entry_ask")),
         entry_basis="recorded ask" if _num(bar.get("entry_ask")) is not None else None, underlying_bp=ret60, signal="macd_rsi",
         refusing_rule=outcome or None,
         readings={k: bar.get(k) for k in ("rsi", "hist", "hist_prev", "adx", "close", "move_pct", "move_mult", "reason")},
@@ -435,7 +435,7 @@ def build_cards(day: dt.date, *, trips: Sequence[Any] | None, postmortems: Seque
             continue                                      # the real order is the paper card; the what-if of an allowed pick is a twin
         stream_key = (strategy, "own" if kind == "shadow" else "what_if")
         by_stream.setdefault(stream_key, []).append(row)
-    for (strategy, kind), group in sorted(by_stream.items()):
+    for (_strategy_name, kind), group in sorted(by_stream.items()):
         counts["practice_rows"] += len(group)
         for win in er.independent_rows(group):
             cards.append(_practice_card(win, group=group, kind=kind, windows=windows, features=features, desk_readings=desk_readings,

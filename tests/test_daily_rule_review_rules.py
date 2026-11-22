@@ -280,7 +280,7 @@ def test_a_condition_with_no_dial_was_given_a_step_on_another_key():
     """The top condition of every shadow strategy has no dial (20 Nov 2026). The review says so; it never substitutes a dial."""
     conds = [rr.Condition("drive.confidence_gate", "refused by the confidence gate", 64),
              rr.Condition("drive.move_inside_threshold", "the move stayed inside the trigger", 10,
-                          ("opening_drive_move_threshold",), {"opening_drive_move_threshold": None})]
+                          ("opening_drive_move_threshold",), {"opening_drive_move_threshold": 3})]
     out = rr.choose_step("opening_drive", conds, _ctx())
     assert isinstance(out, rr.StepProposal) and out.key == "opening_drive_move_threshold"
     assert out.condition == "drive.move_inside_threshold" and out.new < out.old
@@ -319,7 +319,7 @@ def test_a_failed_step_was_proposed_again_within_ten_sessions(tmp_path):
     rows = _ledger_rows(tmp_path, _change())                      # a looser floor step on 20 Nov, written and live
     verdicts = {rows[0].change_id: rr.Verdict(rows[0].change_id, "no_effect", "still no practice trade")}
     cond = rr.Condition("desk.below_act_bar", "views under the bar", 300, ("signal_desk_macd_cross_floor",),
-                        {"signal_desk_macd_cross_floor": None})
+                        {"signal_desk_macd_cross_floor": 3})
     out = rr.choose_step("signal_desk", [cond], _ctx(rows, verdicts))
     assert isinstance(out, rr.NoStep) and any("did not work" in b for b in out.blocked)
     fine = rr.choose_step("signal_desk", [cond], _ctx(rows, {rows[0].change_id: rr.Verdict(rows[0].change_id, "worked", "")}))
@@ -332,7 +332,7 @@ def test_the_same_key_was_stepped_on_the_next_no_trade_day(tmp_path):
     verdicts = {rows[0].change_id: rr.Verdict(rows[0].change_id, "no_effect", "x")}
     cond = rr.Condition("desk.mean_reversion_rsi_band", "RSI band", 40,
                         ("signal_desk_mean_reversion_rsi_low", "signal_desk_mean_reversion_rsi_high"),
-                        {k: None for k in ("signal_desk_mean_reversion_rsi_low", "signal_desk_mean_reversion_rsi_high")})
+                        {k: 3 for k in ("signal_desk_mean_reversion_rsi_low", "signal_desk_mean_reversion_rsi_high")})
     settings = {**LIVE, "signal_desk_mean_reversion_rsi_low": 44.5, "signal_desk_mean_reversion_rsi_high": 60.0}
     out = rr.choose_step("signal_desk", [cond], _ctx(rows, verdicts, settings=settings))
     assert isinstance(out, rr.StepProposal) and out.key == "signal_desk_mean_reversion_rsi_high" and out.new < 60.0

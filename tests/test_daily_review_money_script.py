@@ -55,7 +55,7 @@ def _fill_drive(conn):
     for day in (FRI, MON, TUE):
         for i in range(5):                                      # the drive's move stayed inside its trigger, every day
             add_rejection(conn, at=_at(day, 10, 10 + i), code="NO_CANDIDATE",
-                          detail="opening drive: the move +0.05% is inside the +/-0.15% trigger")
+                          detail="opening drive +0.14% from the open: +0.14% is inside the +/-0.15% threshold")
     # Monday: the drive's what-if trade, refused by the confidence gate, graded a LOSS
     add_prediction(conn, at=_at(MON, 10, 30), signal="opening_drive_confidence_refused", refusing_rule="CONFIDENCE_BELOW_THRESHOLD",
                    risk_allowed=False, right="C", resolve=("LOSS", -20.0))

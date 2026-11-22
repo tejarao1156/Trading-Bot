@@ -49,6 +49,8 @@ from typing import Any
 from tbot.learning.change_ledger_door import LedgerRow
 from tbot.market_calendar import ET, Session, is_trading_day, session_for
 from tbot.research import eod_review as er
+from tbot.research import practice_splits as ps
+from tbot.research.promotion_freeze import Freeze
 from tbot.storage.shadow import ARM_SIGNALS, RICH_LIFTED_SIGNAL
 
 __all__ = [
@@ -61,6 +63,8 @@ __all__ = [
     "MONEY_WINDOW_SESSIONS",
     "NO_KEY_REASONS",
     "OPEN_VERDICTS",
+    "PAPER_HELD_KEYS",
+    "PAPER_PROPOSAL_KEYS",
     "PROFIT_LOCK_COVERS_LOOSEN",
     "PROFIT_LOCK_MIN_TRADES",
     "SEED_CHANGES",
@@ -71,14 +75,17 @@ __all__ = [
     "Condition",
     "DayMoney",
     "DayPractice",
+    "EvidenceReading",
     "Finality",
     "MoneySample",
     "MoneyVerdict",
     "NoStep",
+    "PaperProposal",
     "ProfitLock",
     "StepContext",
     "StepProposal",
     "Verdict",
+    "build_split_inputs",
     "choose_step",
     "choose_tighten",
     "day_finality",
@@ -97,12 +104,14 @@ __all__ = [
     "money_text",
     "morning_retry_time",
     "next_session_after",
+    "paper_proposals",
     "profit_lock",
     "protected_by_hand",
     "reconcile_live",
     "reversals_by_hand",
     "scheduled_restart_after",
     "sessions_back",
+    "split_windows",
     "stale_proposals",
     "window_money",
     "window_practice",
@@ -181,8 +190,19 @@ NO_KEY_REASONS: dict[str, str] = {
     "macd.cost_gate": (
         "the cost gate (R6, `target_friction_multiple`, `quick_profit_*`) is on `NEVER_LOOSENED` because it also guards paper"),
     "macd.blocked": "the desk did not reach the proposer this cycle (a capability level), not a setting",
+    "drive.data_not_tradeable": (
+        "the cycle's data accuracy was too low to price a trade, or there was no assessment: a data refusal, not the rule saying no, and no "
+        "shadow dial moves it"),
+    "drive.refire_blocked": "the re-fire gate (a fire already taken today, a re-entry gap, or the same move): not a shadow dial",
+    "drive.data_gap": "no bars or no official open reached the drive: a data gap, not a rule",
+    "drive.unclassified": "a drive note whose stage this review does not read: not a rule it can name, so no dial",
 }
 """Why a condition has no dial. A condition absent from both tables is `no lever: not mapped`."""
+
+DATA_GAP_CONDITIONS = frozenset({"drive.data_not_tradeable", "drive.data_gap", "drive.unknown_clipped", "desk.unknown_reason",
+                                 "desk.no_view_unexplained"})
+"""Conditions that are missing or unusable DATA, not a rule saying no. The why-no-trade block lists them under "data gaps"; a step is
+never taken for one (they carry no dial)."""
 
 NOT_REFUSALS = frozenset({"no_chain", "no_note", "warming", "stale", "gap", "no-bars", "out-of-window"})
 """Funnel stages that are missing data or time, not a rule saying no: never ranked as a refusal (unknown is not a refusal)."""
@@ -821,6 +841,38 @@ def _stored_terminal(row: LedgerRow) -> Verdict | None:
     return None
 
 
+def _is_split_tighten(row: LedgerRow) -> bool:
+    """A tightening step that came from the evidence list (``condition`` ``split:<id>``; DR-LEARN, 22 Nov 2026). Its first verdict waits
+    for the same money window of 5 clean sessions as a loosening step's money verdict: the early verdict (the first time both sides have a
+    trade, ``n_after`` may be 1) blocked a key for 10 sessions on one trade (the money brief's own risk 1)."""
+    return row.kind == "setting" and row.intent == "tighter" and str(row.condition).startswith("split:")
+
+
+def _money_window(row: LedgerRow, rows: Sequence[LedgerRow], practice: Mapping[tuple[str, dt.date], DayPractice],
+                  sessions: Sequence[dt.date], first: dt.date, judged_through: dt.date, degraded_days: Collection[dt.date]
+                  ) -> tuple[list[dt.date], list[dt.date], dt.date | None, bool]:
+    """``(window, skipped, following, closed)``: the first :data:`MONEY_WINDOW_SESSIONS` CLEAN sessions from ``first`` to
+    ``judged_through``, ended sooner by the next change of the same strategy that is in force (``following``). A degraded session or one
+    with no practice record is ``skipped``. ``closed``: the window holds five sessions or the next change is in force on a session at or
+    before ``judged_through``. One definition, read by :func:`judge_money` and by the tightening verdict of a split step."""
+    following = _next_change_session(row, rows)
+    window: list[dt.date] = []
+    skipped: list[dt.date] = []
+    for day in sessions:
+        if day < first or day > judged_through:
+            continue
+        if following is not None and day >= following:
+            break
+        if day in degraded_days or (row.strategy, day) not in practice:
+            skipped.append(day)
+            continue
+        window.append(day)
+        if len(window) >= MONEY_WINDOW_SESSIONS:
+            break
+    by_next = following is not None and following <= judged_through
+    return window, skipped, following, (len(window) >= MONEY_WINDOW_SESSIONS or by_next)
+
+
 def judge_changes(rows: Iterable[LedgerRow], practice: Mapping[tuple[str, dt.date], DayPractice],
                   sessions: Sequence[dt.date], judged_through: dt.date, *,
                   degraded_days: Collection[dt.date] = ()) -> dict[str, Verdict]:
@@ -845,6 +897,7 @@ def judge_changes(rows: Iterable[LedgerRow], practice: Mapping[tuple[str, dt.dat
       before fees), and an unknown sample is ``insufficient``, never zero. Its rule and its timing did not change.
     A "wrong way" step (the move opposes its stated intent) is ``wrong_way``. Every verdict made here carries its session."""
     out: dict[str, Verdict] = {}
+    rows = list(rows)
     window_start = sessions[0] if sessions else None
     for row in rows:
         if row.strategy not in er.SHADOW_STRATEGIES:
@@ -899,11 +952,23 @@ def judge_changes(rows: Iterable[LedgerRow], practice: Mapping[tuple[str, dt.dat
                                              len(after), first)
             continue
         days_after = [d for d in sessions if first <= d <= judged_through]
+        judged_on = first
+        if _is_split_tighten(row):
+            window, skipped, _following, closed = _money_window(row, rows, practice, sessions, first, judged_through, degraded_days)
+            if not closed:
+                out[row.change_id] = Verdict(
+                    row.change_id, "pending",
+                    f"a step from the evidence list waits for its window: {len(window)} of {MONEY_WINDOW_SESSIONS} clean sessions and "
+                    "no later change of this strategy in force yet; one trade does not judge it (nothing written, no key held)")
+                continue
+            days_after = sorted([*window, *(d for d in skipped if d in degraded_days)])
+            judged_on = window[-1] if window else first
         days_before = [d for d in sessions if d < first]
         mon_a = window_money(practice, row.strategy, days_after, degraded_days=degraded_days)
         if not mon_a.known:
             out[row.change_id] = Verdict(row.change_id, "insufficient",
-                                         "the money sample was not computed for these sessions: unknown, never read as zero", 0, 0, first)
+                                         "the money sample was not computed for these sessions: unknown, never read as zero", 0, 0,
+                                         judged_on)
             continue
         mon_b = window_money(practice, row.strategy, days_before, degraded_days=degraded_days, basis=mon_a.basis)
         n_a, n_b = mon_a.n, mon_b.n
@@ -912,14 +977,14 @@ def judge_changes(rows: Iterable[LedgerRow], practice: Mapping[tuple[str, dt.dat
             side = "no trade before it" if n_b == 0 else "no trade after it"
             out[row.change_id] = Verdict(row.change_id, "insufficient",
                                          f"{basis_word}: n before {n_b}, n after {n_a}; {side} on this basis (both sides are read on "
-                                         "the after side's basis, before fees)", n_b, n_a, first)
+                                         "the after side's basis, before fees)", n_b, n_a, judged_on)
             continue
         net_a, net_b = mon_a.net / n_a, mon_b.net / n_b
         word = "worse" if net_a < net_b else "worked"
         left_out = _left_out(mon_a)
         out[row.change_id] = Verdict(row.change_id, word, f"{basis_word}: net per independent trade {net_b:+.2f} before (n={n_b}) and "
                                      f"{net_a:+.2f} after (n={n_a}), before fees; {money_noise(n_a, n_b)}"
-                                     + (f"; after side: {'; '.join(left_out)}" if left_out else ""), n_b, n_a, first)
+                                     + (f"; after side: {'; '.join(left_out)}" if left_out else ""), n_b, n_a, judged_on)
     return out
 
 
@@ -1017,37 +1082,31 @@ def judge_money(rows: Iterable[LedgerRow], practice: Mapping[tuple[str, dt.date]
     out: dict[str, MoneyVerdict] = {}
     window_start = sessions[0] if sessions else None
     for row in rows:
-        if row.strategy not in er.SHADOW_STRATEGIES or row.kind != "setting" or row.intent != "looser":
+        split_tighten = _is_split_tighten(row)
+        if row.strategy not in er.SHADOW_STRATEGIES or row.kind != "setting" or (row.intent != "looser" and not split_tighten):
             continue
         first_verdict = verdicts.get(row.change_id)
-        if first_verdict is None or first_verdict.verdict != "worked":
+        if first_verdict is None or first_verdict.verdict not in (("worked", "worse") if split_tighten else ("worked",)):
             continue
         stored = _stored_money(row)
         if stored is not None:
             out[row.change_id] = stored
             continue
         first = first_verdict.session
+        if split_tighten:
+            # its first verdict is written when the window closes, on the LAST session of the window: the window itself starts at the
+            # step's first clean session after it went live
+            live = row.live_at
+            start = None if live is None else _first_session_after(live)
+            first = next((d for d in sessions if start is not None and d >= start and d <= judged_through
+                          and session_is_clean(practice, row.strategy, d, degraded_days)), None)
         if first is None or window_start is None or first < window_start:
             out[row.change_id] = MoneyVerdict(row.change_id, "expired",
                                               "its first session is before the 10-session look-back: its money is not judged, and no "
                                               "block on its key lasts past the look-back")
             continue
-        following = _next_change_session(row, rows)
-        window: list[dt.date] = []
-        skipped: list[dt.date] = []
-        for day in sessions:
-            if day < first or day > judged_through:
-                continue
-            if following is not None and day >= following:
-                break
-            if day in degraded_days or (row.strategy, day) not in practice:
-                skipped.append(day)
-                continue
-            window.append(day)
-            if len(window) >= MONEY_WINDOW_SESSIONS:
-                break
-        by_next = following is not None and following <= judged_through
-        if len(window) < MONEY_WINDOW_SESSIONS and not by_next:
+        window, skipped, following, closed_window = _money_window(row, rows, practice, sessions, first, judged_through, degraded_days)
+        if not closed_window:
             out[row.change_id] = MoneyVerdict(
                 row.change_id, "pending",
                 f"the money window has {len(window)} of {MONEY_WINDOW_SESSIONS} clean sessions and no later change of this strategy "
@@ -1101,20 +1160,39 @@ def money_event_detail(word: str, note: str, window: Sequence[dt.date], after: M
 
 
 # --------------------------------------------------------------------------- 4. the refusal conditions
-def drive_conditions(funnel: er.Funnel | None) -> list[Condition]:
-    """The drive's refusals of the day, from the stages of `eod_review.classify_drive`, most-refusing first."""
+def drive_conditions(funnel: er.Funnel | None, settings: Mapping[str, Any] | None = None) -> list[Condition]:
+    """The drive's refusals of the day, from the stages of `eod_review.classify_drive` and what each note SAYS
+    (`eod_review.classify_drive_detail`), most-refusing first.
+
+    **The reach of a looser trigger is counted** (DR-LEARN, 22 Nov 2026): how many of the day's notes said "the move +x% is inside the
+    +/-y% threshold" with ``|x|`` between the one-step looser trigger and the trigger. Without ``settings`` (or without the notes) it is
+    ``None``: not counted, which a no-trade day's step treats as no step. Before this, a day with a data refusal read "no refusal
+    condition recorded": a data refusal, a re-fire block and a data gap are conditions now (with no dial)."""
     if funnel is None:
         return []
     stages = funnel.stages
     out: list[Condition] = []
     if stages.get("no_signal", 0):
+        reach: int | None = None
+        key = "opening_drive_move_threshold"
+        value = (settings or {}).get(key)
+        if funnel.drive_moves and isinstance(value, int | float) and not isinstance(value, bool):
+            looser = er.next_value(key, value, "looser")
+            reach = 0 if looser is None else sum(1 for _at, move, _thr in funnel.drive_moves if looser <= abs(move) < value)
         out.append(Condition("drive.move_inside_threshold", "the move stayed inside the trigger", stages["no_signal"],
-                             CONDITION_KEYS["drive.move_inside_threshold"],
-                             {"opening_drive_move_threshold": None}))
+                             CONDITION_KEYS["drive.move_inside_threshold"], {key: reach}))
     if stages.get("refused_confidence", 0):
         out.append(Condition("drive.confidence_gate", "refused by the confidence gate", stages["refused_confidence"]))
     if stages.get(er.UNKNOWN_CLIPPED, 0):
         out.append(Condition("drive.unknown_clipped", "note cut before its stage", stages[er.UNKNOWN_CLIPPED]))
+    for sub, cid, label in (("data_not_tradeable", "drive.data_not_tradeable", "the cycle's data was too poor to price a trade"),
+                            ("refire_blocked", "drive.refire_blocked", "the re-fire gate stopped a fire"),
+                            ("drive_data_gap", "drive.data_gap", "no bars or no official open reached the drive")):
+        if funnel.sub.get(sub, 0):
+            out.append(Condition(cid, label, funnel.sub[sub]))
+    unread = funnel.sub.get("other", 0)
+    if unread:
+        out.append(Condition("drive.unclassified", "a note whose stage was not recognised", unread))
     return sorted(out, key=lambda c: (-c.count, c.cid))
 
 
@@ -1125,7 +1203,23 @@ _SILENCE_TO_CONDITION = {
 _SILENCE_UNKNOWN = ("chart_unknown", "data_not_tradeable", "gamma_unknown", "error", "unexplained")
 
 
-def desk_conditions(funnel: er.Funnel | None, silence_rows: Sequence[Any] | None, settings: Mapping[str, Any]) -> list[Condition]:
+def _desk_rsi_reach(settings: Mapping[str, Any], rsi_readings: Sequence[float] | None) -> dict[str, int | None]:
+    """The reach of a looser desk RSI line from the MACD/RSI bar record's RSI (a proxy: `rsi` equals the desk's chart RSI within 1.0 on 98%
+    of 553 cycles, brief G-S1): how many of the day's bars a one-step looser line would let through. ``None`` when not counted."""
+    keys = CONDITION_KEYS["desk.mean_reversion_rsi_band"]
+    if rsi_readings is None:
+        return {k: None for k in keys}
+    out: dict[str, int | None] = {}
+    low, high = settings.get(keys[0]), settings.get(keys[1])
+    low_next = er.next_value(keys[0], low, "looser") if isinstance(low, int | float) and not isinstance(low, bool) else None
+    high_next = er.next_value(keys[1], high, "looser") if isinstance(high, int | float) and not isinstance(high, bool) else None
+    out[keys[0]] = None if low_next is None else sum(1 for r in rsi_readings if low < r <= low_next)
+    out[keys[1]] = None if high_next is None else sum(1 for r in rsi_readings if high_next <= r < high)
+    return out
+
+
+def desk_conditions(funnel: er.Funnel | None, silence_rows: Sequence[Any] | None, settings: Mapping[str, Any],
+                    rsi_readings: Sequence[float] | None = None) -> list[Condition]:
     """The desk's refusals: views under the act bar, and why each signal was silent (`signal_desk_silence`, live after the wave-2
     go-live; ``None`` or empty means "not recorded", never a measured zero). The act bar has no shadow dial; the desk's
     ``macd_cross`` floor is offered ONLY when the chart cap does not already hold every view under the bar."""
@@ -1151,7 +1245,8 @@ def desk_conditions(funnel: er.Funnel | None, silence_rows: Sequence[Any] | None
         else:
             cid = "desk.silent_constant"
         keys = CONDITION_KEYS.get(cid, ())
-        out.append(Condition(cid, f"a signal was silent: {code}", n, keys, {k: None for k in keys}))
+        reach = _desk_rsi_reach(settings, rsi_readings) if cid == "desk.mean_reversion_rsi_band" else {k: None for k in keys}
+        out.append(Condition(cid, f"a signal was silent: {code}", n, keys, reach))
     if not silence_rows and stages.get("no_signal", 0):
         out.append(Condition("desk.no_view_unexplained", "no view (the reason was not recorded)", stages["no_signal"], (), {},
                              note="evidence label I: no silence table for this day"))
@@ -1163,6 +1258,7 @@ def desk_conditions(funnel: er.Funnel | None, silence_rows: Sequence[Any] | None
 
 
 _RSI_NUMBER = re.compile(r"RSI (\d+(?:\.\d+)?)")
+_ADX_NUMBER = re.compile(r"ADX (\d+(?:\.\d+)?) is under")
 BAND_PHRASE = " is between "
 TURN_PHRASES = (" is low but ", " is high but ")
 """Pieces of `shadow_learning.compute.macd_rsi._why_not`; `tests/test_daily_rule_review_rules.py` builds the real texts from that
@@ -1178,8 +1274,11 @@ def macd_conditions(bars: Sequence[Mapping[str, Any]], settings: Mapping[str, An
     low, high = settings.get("macd_rsi_rsi_low"), settings.get("macd_rsi_rsi_high")
     low_next = er.next_value("macd_rsi_rsi_low", low, "looser") if isinstance(low, int | float) else None
     high_next = er.next_value("macd_rsi_rsi_high", high, "looser") if isinstance(high, int | float) else None
+    flat = settings.get("macd_rsi_adx_flat")
+    flat_next = er.next_value("macd_rsi_adx_flat", flat, "looser") if isinstance(flat, int | float) and not isinstance(flat, bool) else None
     counts: Counter[str] = Counter()
     reach = {"macd_rsi_rsi_low": 0, "macd_rsi_rsi_high": 0}
+    flat_reach = 0
     for bar in bars:
         status = str(bar.get("status") or "")
         if status in NOT_REFUSALS:
@@ -1199,6 +1298,12 @@ def macd_conditions(bars: Sequence[Mapping[str, Any]], settings: Mapping[str, An
                 counts["macd.histogram_turn"] += 1
         elif status == "flat-ignored":
             counts["macd.flat_adx"] += 1
+            adx_value = bar.get("adx")
+            if not isinstance(adx_value, int | float) or isinstance(adx_value, bool):
+                m_adx = _ADX_NUMBER.search(str(bar.get("reason") or ""))
+                adx_value = float(m_adx.group(1)) if m_adx is not None else None
+            if adx_value is not None and flat_next is not None and isinstance(flat, int | float) and flat_next <= adx_value < flat:
+                flat_reach += 1
         elif status == "signal":
             outcome = str(bar.get("best_outcome") or bar.get("outcome") or "")
             if outcome.startswith(NO_CONTRACT_PREFIX):
@@ -1214,6 +1319,8 @@ def macd_conditions(bars: Sequence[Mapping[str, Any]], settings: Mapping[str, An
         r: dict[str, int | None] = {k: None for k in keys}
         if cid == "macd.rsi_band":
             r = {"macd_rsi_rsi_low": reach["macd_rsi_rsi_low"], "macd_rsi_rsi_high": reach["macd_rsi_rsi_high"]}
+        elif cid == "macd.flat_adx":
+            r = {"macd_rsi_adx_flat": None if flat_next is None else flat_reach}
         out.append(Condition(cid, labels.get(cid, cid), n, keys, r))
     return sorted(out, key=lambda c: (-c.count, c.cid))
 
@@ -1322,6 +1429,12 @@ class StepContext:
     ``pending`` one holds its looser pair. Empty = none was computed (an older caller): nothing is blocked by money."""
     degraded_days: Collection[dt.date] = frozenset()
     """The sessions that are degraded as a whole day: skipped by the profit lock (CLAUDE.md section 5)."""
+    splits: Mapping[str, Sequence[ps.SplitResult]] = field(default_factory=dict)
+    """The results of the fixed split list, by strategy (:func:`tbot.research.practice_splits.evaluate_splits`; DR-LEARN, 22 Nov 2026).
+    Empty = none were computed (an older caller): no evidence step."""
+    freeze: Freeze | None = None
+    """The freeze file (`promotion_freeze.read_freeze`). ``None`` = not read (an older caller): nothing is frozen. A file that exists and
+    cannot be read freezes every shadow strategy (:meth:`Freeze.reason_for`)."""
 
 
 def _rollback(key: str, old: Any) -> str:
@@ -1380,6 +1493,11 @@ def choose_step(strategy: str, conditions: Sequence[Condition], ctx: StepContext
             continue
         for key in cond.keys:
             skip = _why_not_this_key(strategy, key, "looser", cond, ctx, failed, mine)
+            if skip is None and cond.reach.get(key) is None:
+                # DR-LEARN (22 Nov 2026, rule 4 amended): a no-trade day loosens only a dial whose step would let at least one
+                # RECORDED near-miss through. "Not counted" is not "at least one": there is no recorded stream to say what the step does.
+                skip = ("no recorded near-miss stream for this dial, so the step's reach is not counted: a step that cannot be shown "
+                        "to turn one recorded bar or fire into a signal is not taken (reach >= 1)")
             if skip is not None:
                 blocked.append(f"{key}: {skip}")
                 continue
@@ -1581,47 +1699,257 @@ def choose_tighten(strategy: str, streak: Sequence[dt.date], marker: str | None,
         rollback=_rollback(key, old))
 
 
+@dataclass(frozen=True, slots=True)
+class EvidenceReading:
+    """What the fixed split list says today for one strategy, after the dial checks of this review (:func:`_evidence_candidate`)."""
+
+    step: StepProposal | None = None
+    also_passed: tuple[str, ...] = ()
+    blocked: tuple[str, ...] = ()
+    widen: tuple[str, ...] = ()
+    """Evidence for a wider limit of a dial at the end of its grid: listed for his word, never a step."""
+
+
+def _evidence_candidate(strategy: str, ctx: StepContext) -> EvidenceReading:
+    """Walk the fixed split list in its fixed order (S1 to S9; a result that is not on the list never steps). **The first split that
+    passes the test AND whose key and direction this review may step** gives one step; a later split that also passes is listed
+    "also passed; not applied (one step a day)". The checks a key must pass are the ones every step passes
+    (:func:`_why_not_this_key`: room, a failed or money-lost step of the key and direction in the last 10 sessions, an open money window,
+    the operator's hand, the allow list). A split whose key is blocked is listed and the next split is tried: the review does not stay
+    on a split it may not act on. The review does NOT pick the largest gap of many."""
+    results = sorted((r for r in ctx.splits.get(strategy, ()) if r.sid in ps.SPLIT_IDS and r.strategy == strategy and r.key is not None),
+                     key=lambda r: (ps.SPLIT_IDS.index(r.sid), 0 if r.direction == "tighter" else 1))   # the fixed order, whatever the caller's
+    mine = [r for r in ctx.ledger if r.strategy == strategy]
+    failed = _failed_in_window(mine, ctx.verdicts, ctx.window, ctx.money)
+    step: StepProposal | None = None
+    also: list[str] = []
+    blocked: list[str] = []
+    widen: list[str] = []
+    for r in results:
+        if r.widen_for_word:
+            widen.append(f"{strategy}: widen the limit of `{r.key}`? {r.line()}")
+        if not r.passed or r.key is None or r.new is None or r.old is None:
+            continue
+        cond = Condition(f"split:{r.sid}", f"split {r.sid}", r.zone.n, (r.key,), {r.key: r.reach})
+        skip = _why_not_this_key(strategy, r.key, r.direction, cond, ctx, failed, mine)
+        if skip is not None:
+            blocked.append(f"{r.sid}: {r.key}: {skip}")
+            continue
+        if step is not None:
+            also.append(f"{r.sid} also passed ({r.key} {r.direction}); not applied: one step a day for a strategy")
+            continue
+        sign = er.LOOSER_SIGN[r.key]
+        lo, hi, _s, where = er.key_grid(r.key)
+        what = "the marginal windows a tighter dial would cut lost money and did worse than the rest" if r.direction == "tighter" \
+            else "the near-miss stream the dial refuses today would have won"
+        step = StepProposal(
+            strategy=strategy, key=r.key, old=r.old, new=r.new, intent=r.direction, condition=f"split:{r.sid}",
+            condition_count=r.zone.n,
+            reason=(f"{r.sid}, {next(x.title for x in ps.SPLITS if x.sid == r.sid)}: {what} ({r.line()}); one grid step of `{r.key}` "
+                    f"({where})"),
+            expected_effect=("fewer of the same marginal entries" if r.direction == "tighter" else "more of the same near-miss entries")
+                            + (f"; reach {r.reach} recorded window(s) or bar(s)" if r.reach is not None else ""),
+            looser_sign=sign, cite=f"LOOSER_SIGN[{r.key!r}] = {sign:+d} in tbot.research.eod_review",
+            evidence={**r.evidence(), "grid": [lo, hi]}, rollback=_rollback(r.key, r.old))
+    return EvidenceReading(step, tuple(also), tuple(blocked), tuple(widen))
+
+
 def decide(strategy: str, *, today: DayPractice, conditions: Sequence[Condition], ctx: StepContext,
            marker: str | None = None) -> StepProposal | NoStep:
-    """The one decision for ``strategy`` on ``ctx.day`` (his 19:40:04 and 19:44:20 rules, and his 22 Nov 11:55:47 rule):
+    """The one decision for ``strategy`` on ``ctx.day``. **The order of the checks** (DR-LEARN, 22 Nov 2026; brief section 5.4):
 
-    * a day with NO practice trade loosens one step (a different rule than any failed or pending one), or says why it cannot. It
-      never tightens, whatever the strategy did on earlier days (fix round B2: a streak that was completed days ago tightened on
-      every later no-trade day);
-    * a day that traded and COMPLETES (or extends) a losing streak of its last three traded sessions gets a step aimed at the
-      losses, never a failed step of the last 10 days and never a key whose step is not judged yet; it is never a switch-off;
-    * **the profit lock (22 Nov 2026, "if a rule is working and making money never mess it"):** a strategy in profit over the clean sessions
-      of its last 10 (:func:`profit_lock`: on EVERY basis that has data, a net above zero in the independent windows and in the raw
-      rows; unknown = no lock) gets NO step after a losing streak (the streak reads the same money sample). The streak stays in the words of the decision: it is a report line. By default the lock stops only
-      this step; :data:`PROFIT_LOCK_COVERS_LOOSEN` also puts it on the no-trade loosening. It comes after the refusals below and
-      before :func:`choose_step` and :func:`choose_tighten`;
-    * any other day that traded is a keep. **Not built, said plainly (review S6):** his words say the review "loosens, tightens or
-      keeps" once the strategy trades. The tighten branch is the streak step above; a loosen step on a day that traded is not built,
-      because his rules do not say which dial or on what evidence. The day record says "keep" and shows the ten sessions."""
+    1. act mode, the `_enabled` row off, a degraded day: no step (:func:`choose_step` says which, in one place);
+    2. **frozen for promotion** (the freeze file, or a freeze file that cannot be read): no step; the evidence is still computed and
+       printed, each passing split marked "would have stepped; not applied: frozen";
+    3. a step written but not live, or one already applied for this day (:func:`_step_blocker`): no second step;
+    4. **the profit lock** (his 22 Nov 11:55:47 ET words: "if a rule is working and making money never mess it"): a strategy in profit over
+       the clean sessions of its last 10 (:func:`profit_lock`) gets no evidence step, whichever way, and no step after a losing streak
+       (rule 6). :data:`PROFIT_LOCK_COVERS_LOOSEN` keeps its meaning for the no-trade loosening (rule 4) only;
+    5. **the evidence step** (:func:`_evidence_candidate`): the first split of the fixed list that passes (and whose key may be stepped)
+       gives one step, tighter or looser, condition ``split:<id>``;
+    6. rule 6: the day traded and completes a losing streak of its last three traded sessions: :func:`choose_tighten`;
+    7. rule 4: no practice trade today: :func:`choose_step`, now gated by reach >= 1 (a dial whose step would let no recorded near-miss
+       through is not stepped);
+    8. otherwise no step, with every reason (a traded day with no streak is a keep).
+
+    Not built, said plainly (review S6, kept): a loosen step on a day that traded is the evidence step only; rules 4 and 6 do not say which
+    dial or on what evidence, so they keep."""
     settings = ctx.settings
     if settings.get(f"{strategy}_mode") == "act" or settings.get(f"{strategy}_enabled") is False or ctx.degraded:
         return choose_step(strategy, conditions, ctx)          # the same three refusals, in one place
+    evidence = _evidence_candidate(strategy, ctx)
+
+    def add(out: StepProposal | NoStep, **kw: Any) -> StepProposal | NoStep:
+        """A no-step result carries the widen-for-his-word items and the evidence splits that were blocked (never lost)."""
+        if isinstance(out, StepProposal):
+            return out
+        return dataclasses.replace(out, code_items=(*out.code_items, *evidence.widen), blocked=(*out.blocked, *evidence.blocked), **kw)
+
+    if ctx.freeze is not None:
+        why = ctx.freeze.reason_for(strategy)
+        if why is not None:
+            return add(NoStep(strategy, why))
     days = [d for d in ctx.window if d <= ctx.day]
+    mine = [r for r in ctx.ledger if r.strategy == strategy]
+    if evidence.step is not None:
+        blocker = _step_blocker(strategy, mine, ctx)
+        if blocker is not None:
+            return add(blocker)
+        lock = profit_lock(ctx.practice, strategy, days, degraded_days=ctx.degraded_days)
+        if lock.locked:
+            return add(NoStep(strategy, f"split {evidence.step.condition.removeprefix('split:')} passed ({evidence.step.key} "
+                                        f"{evidence.step.intent}), but it is {lock.text()}: the profit lock leaves its rules alone",
+                              profit_lock=lock))
+        return dataclasses.replace(evidence.step, skipped=(*evidence.blocked, *evidence.also_passed))
     if not today.traded:
         if PROFIT_LOCK_COVERS_LOOSEN:
             lock = profit_lock(ctx.practice, strategy, days, degraded_days=ctx.degraded_days)
             if lock.locked:
-                return NoStep(strategy, f"no practice trade today, but it is {lock.text()}: the profit lock (it also covers the "
-                                        "no-trade loosening) leaves its rules alone", profit_lock=lock)
-        return choose_step(strategy, conditions, ctx)
+                return add(NoStep(strategy, f"no practice trade today, but it is {lock.text()}: the profit lock (it also covers the "
+                                            "no-trade loosening) leaves its rules alone", profit_lock=lock))
+        return add(choose_step(strategy, conditions, ctx))
     streak = losing_streak(ctx.practice, strategy, days, degraded_days=ctx.degraded_days)
     if streak and streak[-1] == ctx.day:
         lock = profit_lock(ctx.practice, strategy, days, degraded_days=ctx.degraded_days)
         if lock.locked:
-            return NoStep(strategy, f"it lost on each of its last {len(streak)} traded sessions "
-                                    f"({', '.join(d.isoformat() for d in streak)}), but it is {lock.text()}: the profit lock leaves its "
-                                    "rules alone (a report line, not a step: rule 6 amended 22 Nov 2026)", profit_lock=lock)
-        blocker = _step_blocker(strategy, [r for r in ctx.ledger if r.strategy == strategy], ctx)
+            return add(NoStep(strategy, f"it lost on each of its last {len(streak)} traded sessions "
+                                        f"({', '.join(d.isoformat() for d in streak)}), but it is {lock.text()}: the profit lock leaves its "
+                                        "rules alone (a report line, not a step: rule 6 amended 22 Nov 2026)", profit_lock=lock))
+        blocker = _step_blocker(strategy, mine, ctx)
         if blocker is not None:
-            return blocker
-        return choose_tighten(strategy, streak, marker, ctx)
-    return NoStep(strategy, f"it traded today ({today.label}, n={today.n}) and has no losing streak: keep; the ten sessions "
-                            "are in the table")
+            return add(blocker)
+        return add(choose_tighten(strategy, streak, marker, ctx))
+    return add(NoStep(strategy, f"it traded today ({today.label}, n={today.n}) and has no losing streak: keep; the ten sessions "
+                                "are in the table"))
+
+
+def build_split_inputs(history: Sequence[Any], days: Sequence[dt.date], windows: Sequence[Any], *,
+                       move_features: Mapping[Any, float] | None, desk_readings: Mapping[Any, Any] | None,
+                       macd_readings: Sequence[Mapping[str, Any]] | None) -> ps.SplitInputs:
+    """The inputs of the fixed split list for the CLEAN sessions ``days`` (:func:`tbot.research.practice_splits.evaluate_splits`).
+
+    * S1: the drive's money-sample windows (:func:`split_windows`) joined to the move at the fire (``move_features``); a window with no
+      recorded move is left out;
+    * S7, S8, S9: the desk's PLAIN what-if windows (no mirror rows), by signal: ``mean_reversion`` joined to the chart RSI of the view
+      (``desk_readings``), ``macd_cross`` as a whole stream;
+    * S2 to S6: the stored `macd_rsi_bar` readings of the clean sessions.
+    A reader that could not be read (``None``) gives an empty stream: the split then says it has no window, never a made-up one."""
+    clean = tuple(days)
+    drive_rows, _b = split_windows("opening_drive", history, clean, windows)
+    drive = [ps.Obs(r.market_date, r.cycle_at, abs(move_features[(r.cycle_at, r.occ_symbol, r.signal)]), r.pnl_dollars, r.right[:1])
+             for r in drive_rows if move_features and (r.cycle_at, r.occ_symbol, r.signal) in move_features]
+    desk_rows, _b2 = split_windows("signal_desk", history, clean, windows)
+    desk_rsi: list[ps.Obs] = []
+    desk_cross: list[ps.Obs] = []
+    for r in desk_rows:
+        tag = str(r.signal or "").replace("_below_bar", "")
+        if tag == "macd_cross":
+            desk_cross.append(ps.Obs(r.market_date, r.cycle_at, None, r.pnl_dollars, r.right[:1]))
+        elif tag == "mean_reversion" and desk_readings:
+            reading = desk_readings.get((r.cycle_at, tag))
+            rsi = None if reading is None else reading.get("chart_rsi")
+            if isinstance(rsi, int | float) and not isinstance(rsi, bool):
+                desk_rsi.append(ps.Obs(r.market_date, r.cycle_at, float(rsi), r.pnl_dollars, r.right[:1]))
+    keep = {d.isoformat() for d in clean}
+    macd = [b for b in (macd_readings or ()) if str(b.get("day")) in keep]
+    return ps.SplitInputs(days=clean, drive=tuple(drive), macd_bars=tuple(macd), desk_rsi=tuple(desk_rsi), desk_cross=tuple(desk_cross))
+
+
+def split_windows(strategy: str, rows: Sequence[Any], days: Sequence[dt.date], windows: Sequence[Any] = ()) -> tuple[list[Any], str]:
+    """The independent windows of ``strategy`` over ``days`` on its MONEY basis: ``(windows, basis)``. **One basis, never both:** own
+    (risk-allowed rows of the strategy) when any own window exists in ``days``, else what-if for the drive and the desk, else none.
+    Rows are the money sample's (:func:`_money_rows`): outside degraded windows, graded, not the desk's mirror rows, not the drive's
+    experiment arms, and the rows graded by the old window are cut FIRST and the sweep made after (the order the money build fixed). One
+    sweep per session. A split reads these windows and never a raw row."""
+    by_day: dict[dt.date, list[Any]] = {}
+    for row in er.drop_degraded(rows, windows):
+        by_day.setdefault(row.market_date, []).append(row)
+    own_all: list[Any] = []
+    wi_all: list[Any] = []
+    for day in days:
+        own_rows, what_if_rows, _mirror, _experiments = _money_rows(by_day.get(day, []), strategy)
+        own, _a, _b = _without_old_window(own_rows)
+        what_if, _c, _d = _without_old_window(what_if_rows)
+        own_all += er.independent_rows(own)
+        wi_all += er.independent_rows(what_if)
+    if own_all:
+        return own_all, "own"
+    if strategy in WHAT_IF_COUNTS_FOR and wi_all:
+        return wi_all, "what-if"
+    return [], "none"
+
+
+# --------------------------------------------------------------------------- 6b. paper (`long_term`): proposals only
+PAPER_PROPOSAL_KEYS: dict[str, str] = {
+    "long_term_stop_fraction": "a narrower stop sells a falling lot earlier; a wider stop gives it more room before it sells",
+    "long_term_target_dte": "the expiry the pick aims at, in days: a move toward a nearer or a later expiry",
+}
+"""**The only two `long_term` settings this review may PROPOSE a value for** (DR-LEARN, 22 Nov 2026; his advice, question five). A proposal is
+a named line for his one-word yes: no ledger row, no `change_id`, no `strategy_parameter_proposal` row (that table feeds the dashboard's
+Apply button and belongs to the tuner), and no applier ever takes it (`scripts/apply_shadow_step.py` refuses every `long_term_*` key). The
+value comes from :func:`tbot.research.practice_splits.paper_step`, a copy of `eod_review.next_value`'s arithmetic that exists only for these
+two keys, so the denied path of `next_value` stays closed."""
+
+PAPER_HELD_KEYS: dict[str, str] = {
+    "long_term_take_profit_fraction": "row 46: R6's spread line is tied to the take-profit; he said to wait for it",
+    "long_term_max_cost_per_contract": "row 20: the cost cap",
+    "long_term_capital_dollars": "row 20: the capital envelope",
+    "the give-back rung on paper": "Q12: a give-back rung for long_term is his decision (no key)",
+}
+"""Held by him: never proposed, whatever the evidence says (README rule 7: "do not propose again until he raises them")."""
+
+
+@dataclass(frozen=True, slots=True)
+class PaperProposal:
+    """A named `long_term` change for his one-word yes. **Never applied by this review and never a ledger row.**"""
+
+    pid: str
+    key: str
+    old: float | int
+    new: float | int
+    meaning: str
+    evidence: tuple[str, ...]
+    rollback: str
+    if_yes: str
+    label: str = "I (inferred, replay). Not a finding."
+
+    def lines(self) -> list[str]:
+        out = [f"Paper proposal {self.pid} [needs your word; one setting at a time; never applied by the review]",
+               f"  Key: `{self.key}` {self.old} -> {self.new} (one step; BOUNDS {PAPER_BOUNDS_TEXT[self.key]})",
+               f"  Meaning: {self.meaning}."]
+        out += [f"  Evidence: {line}" for line in self.evidence]
+        out += [f"  Label: {self.label}", f"  Rollback: `{self.rollback}`",
+                f"  If you say yes: `{self.if_yes}` (dry run first with `--dry-run`; it takes effect at the next start of the bot)"]
+        return out
+
+
+PAPER_BOUNDS_TEXT = {"long_term_stop_fraction": "0.10 to 0.50", "long_term_target_dte": "14 to 90"}
+
+
+def paper_proposals(day: dt.date, results: Sequence[ps.LongTermResult], *, lots: int, sessions: int) -> list[PaperProposal]:
+    """One :class:`PaperProposal` for each S10 or S11 result that passed the test, for a key on :data:`PAPER_PROPOSAL_KEYS` and not on
+    :data:`PAPER_HELD_KEYS`. At most one a key (the first pass in the order tighter, looser). The evidence says its sample and noise label."""
+    out: list[PaperProposal] = []
+    seen: set[str] = set()
+    for r in results:
+        if not r.passed or r.new is None or r.key not in PAPER_PROPOSAL_KEYS or r.key in PAPER_HELD_KEYS or r.key in seen:
+            continue
+        seen.add(r.key)
+        noise = er.noise_label(r.n)
+        evidence = [f"{r.sid}: {r.n} changed lot(s) or zone window(s) on {r.sessions} session(s) of the same-day regime (since "
+                    f"{ps.LONG_TERM_BREAK:%d %b %Y}; {lots} lot(s) in {sessions} session(s)); {noise}; under 30 it is insufficient."]
+        if r.sid == "S10":
+            evidence.append(f"Replay on the recorded fresh bids (hindsight; fresh bids only): {r.changed} lot(s) would have exited "
+                            f"differently; net now ${r.net_now:+,.2f}, net with the change ${r.net_with:+,.2f} (before fees: fees are not "
+                            "modelled in the replay).")
+            if r.worst:
+                evidence.append(f"Worst case in the replay: {r.worst}.")
+        else:
+            evidence.append(r.note)
+        pid = f"PP-{day.isoformat()}-{len(out) + 1}"
+        out.append(PaperProposal(pid, r.key, r.old, r.new, PAPER_PROPOSAL_KEYS[r.key], tuple(evidence),
+                                 _rollback(r.key, r.old), _rollback(r.key, r.new)))
+    return out
 
 
 # --------------------------------------------------------------------------- 7. the seed, and the boot check
