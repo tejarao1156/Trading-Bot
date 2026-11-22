@@ -234,3 +234,14 @@ paragraphs around it.
   through a bare `config_sync --apply`), then a restart. All nine keys are new, so nothing needs
   clearing by name at deployment. Detail, files and tests: `docs/long-term.md`.
 ```
+
+## 10. Amended 21 Nov 2026 (R17-EVERY-REPORT): the event flatten and a lot opened today
+
+The 3-trading-day earnings/deliveries lead-time flatten (`long_term_event_flatten_lead_days`,
+section 9) no longer sells a lot that was opened TODAY (Eastern date) while the same-day sale is on
+(`long_term_same_day_only`) and the R17 same-day allowance is on (`earnings_blackout_mode`
+`same_day`, paper only). The same-day sale sells it before the close: 15:30 ET on the day before
+a report and on the report day. A lot from an earlier day, or with no known fill time, is still
+flattened at the first fresh printed bid. With `earnings_blackout_mode` `full` or
+`long_term_same_day_only` false the flatten is as it was. The sentence above ("WITHOUT the
+same-day-close exemption") describes the 27 Oct 2026 build. See `docs/r17-same-day.md` section 10.

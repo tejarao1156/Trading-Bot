@@ -50,9 +50,15 @@ was invented here.
    deliveries date -> flatten, regardless of profit or loss. A CONTINUING check, every cycle this
    lot is held, independent of R17's entry-side refusal: a report that was safely beyond the
    chosen expiry on the day of entry can still fall inside a 14-90-day hold before this lot's own
-   exit. This strategy does NOT get the same-day-close promise R17-SAME-DAY gives other
-   proposers -- a multi-week hold cannot promise to be flat the same day a risk is identified; it
-   gets a multi-day lead instead.
+   exit. On 27 Oct 2026 this strategy did NOT get the same-day-close promise R17-SAME-DAY gives
+   other proposers -- a multi-week hold cannot promise to be flat the same day a risk is
+   identified; it got a multi-day lead instead. **Amended 21 Nov 2026 (R17-EVERY-REPORT):** while
+   the same-day sale is ON and the R17 same-day allowance is on
+   (``prof.event_flatten_skips_same_day_lots``), a lot opened TODAY (Eastern date) is not
+   event-flattened: the same-day sale (rung 7) sells it before the close, at 15:30 ET on the eve
+   and the report day. Without this, R17 let a lot be bought on the eve and the next cycle sold
+   it for a round trip of spread. A lot from an earlier day, or with no known fill time, is
+   flattened as before.
 3. max-hold ceiling: ``now`` is ``max_hold_days`` or more past ``opened_at`` -> flatten.
 4. take-profit: a fresh, PRINTED bid (:func:`tbot.risk.exits.fresh_printed_bid`) at or above
    ``take_profit_fraction`` of the price paid -> sell.
@@ -221,6 +227,29 @@ def _same_day_due(prof: object, now: dt.datetime, opened_at: dt.datetime | None,
     return None
 
 
+def _lot_opened_today_is_sold_today(prof: object, now: dt.datetime,
+                                    opened_at: dt.datetime | None) -> bool:
+    """Is this lot exempt from the event flatten because it opened today and the same-day sale sells it?
+
+    True only when the profile says so (``event_flatten_skips_same_day_lots``: the same-day sale ON
+    and ``earnings_blackout_mode`` ``same_day``) AND the lot's fill time is known AND its Eastern
+    date is ``now``'s Eastern date (the market's date is Eastern, never UTC: a lot bought at 20:00
+    UTC is the Eastern 15:00 of the same day). Anything unknown is NOT exempt: an unknown fill time
+    is not today's, and a fault in this reading answers False, which is the old flatten, so it can
+    never raise out of ``decide`` or skip the target and the stop (the caller's rung order is
+    unchanged)."""
+    if not getattr(prof, "event_flatten_skips_same_day_lots", False):
+        return False
+    if opened_at is None:
+        return False
+    try:
+        return opened_at.astimezone(ET).date() == now.astimezone(ET).date()
+    except Exception:
+        log.exception("long_term event flatten: the lot's fill date could not be read; the event "
+                      "flatten applies to it this cycle")
+        return False
+
+
 def too_late_for_a_long_term_entry(now: dt.datetime, rules: ExitRules | None,
                                    config: object) -> bool:
     """Is a NEW ``long_term`` entry refused at ``now`` because its same-day sale is too close?
@@ -294,9 +323,12 @@ def decide(*, now: dt.datetime, entry_price: float, mark: float | None, sellable
         return ExitDecision(ExitReason.UNPRICEABLE, "no mark available", urgency="immediate")
 
     # 3. Event flatten: a continuing check, every cycle, independent of R17's entry-side refusal.
+    # Not for a lot opened today while the R17 same-day allowance is on: the same-day sale (rung 7)
+    # sells it before the close (R17-EVERY-REPORT, 21 Nov 2026).
     if next_event_date is not None:
         lead_days = (next_event_date - now.astimezone(ET).date()).days
-        if 0 <= lead_days <= prof.event_flatten_lead_days:
+        if (0 <= lead_days <= prof.event_flatten_lead_days
+                and not _lot_opened_today_is_sold_today(prof, now, opened_at)):
             bid = fresh_printed_bid(sellable, printed_bid, quote_age_s, _STALE_QUOTE)
             if bid is not None:
                 return ExitDecision(
