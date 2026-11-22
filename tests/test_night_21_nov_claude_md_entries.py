@@ -1754,7 +1754,7 @@ def test_the_rollback_note_did_not_say_where_the_wave_one_orders_were_tested():
                   "`2505a1bd` is left out because `c621dc5e` already holds its change",
                   "The wave-2 entries' own orders were tested on the wave-2 join head"):
         assert words in note, words
-    assert all(rev.base == NIGHT_21_BASE for name, revs in ROLLBACKS.items() if not name.startswith("w2_")
+    assert all(rev.base == NIGHT_21_BASE for name, revs in ROLLBACKS.items() if not name.startswith(("w2_", "w3_"))
                for rev in revs)
     assert all(rev.base == W2_LIVE_HEAD for name, revs in ROLLBACKS.items() if name.startswith("w2_") for rev in revs)
 
@@ -1791,9 +1791,18 @@ def test_the_schema_entry_did_not_say_what_the_first_boot_sends_to_the_shared_po
     from tbot.storage import db, postgres
 
     held = postgres.HELD_BACK_FROM_SHARED_DATABASE
-    assert not held.tables and not held.columns, "the hold is not empty: the entry's first-boot sentence is wrong"
+    # Wave 3 (22 Nov 2026): schema v24 re-arms the hold from ITS lists only; wave 2's objects stay released, which is what
+    # this entry's first-boot sentence says. The entry carries a dated amendment that says so (pinned below).
+    v23_tables = set(db.V23_NEW_TABLES)
+    v23_columns = {(table, column) for table, column, *_rest in db.V23_NEW_COLUMNS}
+    assert not (held.tables & v23_tables) and not (held.columns & v23_columns), "a wave-2 object is held again"
+    assert held.tables == frozenset(db.V24_NEW_TABLES)
+    assert held.columns == frozenset((table, column) for table, column, _decl in db.V24_NEW_COLUMNS)
     assert len(db.V23_NEW_TABLES) == 4 and len(db.V23_NEW_COLUMNS) == 9
     entry = NIGHT["w2_schema"]
+    for words in ("holds for wave 2's objects only", "Schema v24 re-arms the hold from its own lists",
+                  "the four v23 tables, the index and the nine columns stay released"):
+        assert words in entry, words
     words1, stamp1 = QUOTES["21 Nov 19:00:26 lines 1 and 12"]
     for words in (f'{stamp1.split(" ")[1]} ET: "{words1}"',
                   "**The first boot after the wave-2 restart creates 4 tables and 1 index in the shared Postgres**",
@@ -1872,3 +1881,239 @@ def test_a_wave_one_sentence_wave_two_made_false_was_left_without_an_amendment()
         assert CLAUDE.count(lead) == 1, lead
     assert "def long_term_exit_snapshots(" in _source("src/tbot/engine.py")
     assert "def long_term_exit_snapshot(" not in _source("src/tbot/engine.py")
+
+
+# ---------------------------------------------------------------------------------------------
+# Wave 3 of the night build (21-22 Nov 2026): W3-CAL, W3-PAGE, W3-R17, W3-LEARN, W3-REVIEW, W3-SCHEMA,
+# W3-HELDREAD (row 19 and F-N4 step 1), W3-DRIVELOCK and W3-MONEY-A (R22 and the gate-first record), joined on
+# `ll/p21-w3-join` at `1f6f7de2`. One entry per group (two for W3-HELDREAD and W3-MONEY-A, and a working-practice
+# bullet for W3-DRIVELOCK's data folder), in the section of its subject, each with the wave-3 words. Their revert
+# orders are applied on `W3_JOIN_HEAD`, where they were tried; the CLAUDE.md step's own commits come after it.
+# ---------------------------------------------------------------------------------------------
+W3_JOIN_HEAD = "1f6f7de2"
+W3_LEADS = {
+    "w3_timing": ("- **Webull chain timing record (F-N4 step 1, W3-HELDREAD item 2", "## 3. The model boundary"),
+    "w3_schema": ("- **Schema v24: the candidate key holds the contract, the gate-first table", "## 3. The model boundary"),
+    "w3_cal": ("- **The Tesla calendar past 28 Jan 2027, the monthly expiry label", "## 5. Learning integrity"),
+    "w3_r17": ("- **R17 same-day for every Tesla report on paper, and a `long_term` lot opened today",
+               "## 5. Learning integrity"),
+    "w3_r22": ("- **One side: no opposite-side `long_term` lot while one is held (LONG-TERM-ONE-SIDE, R22",
+               "## 5. Learning integrity"),
+    "w3_gate_first": ("- **The gate-first picker, in shadow (LONG-TERM-GATE-FIRST-SHADOW", "## 5. Learning integrity"),
+    "w3_held": ("- **Held read through a timeout-only pause (HELD-READ-THROUGH-PAUSE", "## 5. Learning integrity"),
+    "w3_learn": ("- **The rule loop's wave 3: `macd_rsi@base` follows the live shadow rows", "## 6. Failure and resilience"),
+    "w3_review": ("- **The daily review process: a change ledger, a 10-day look-back, one applier",
+                  "## 6. Failure and resilience"),
+    "w3_drive_lock": ("- **opening_drive lock: a path judged at 30 windows or more and refused stays refused",
+                      "## 6. Failure and resilience"),
+    "w3_page": ("- **Server strings are drawn as text, never as markup; an unknown tier age is unknown",
+                "## 8. Honesty"),
+    "w3_data_dir": ("- **State and report files are written only under the configured data folder (DATA-DIR",
+                    "# Working with BMAD"),
+}
+W3_SECTION = {"w3_timing": "## 2. Data honesty", "w3_schema": "## 2. Data honesty", "w3_cal": "## 4. Risk and money",
+              "w3_r17": "## 4. Risk and money", "w3_r22": "## 4. Risk and money", "w3_gate_first": "## 4. Risk and money",
+              "w3_held": "## 4. Risk and money", "w3_learn": "## 5. Learning integrity",
+              "w3_review": "## 5. Learning integrity", "w3_drive_lock": "## 5. Learning integrity",
+              "w3_page": "## 7. Interface", "w3_data_dir": "## Working practice"}
+for _name, (_lead, _end) in W3_LEADS.items():
+    NIGHT[_name] = _entry(_lead, section_end=_end)
+QUOTES.update({
+    "21 Nov 18:28:57 remaining stuff": (
+        "Apart from it, whatever you have told, everything is good. You can start on the remaining stuff.",
+        "2026-11-21 18:28:57"),
+    "21 Nov 19:54:12 all advice": ("Whatever I told you, yes, can you start working on it right now? Use max agents.",
+                                   "2026-11-21 19:54:12"),
+    "21 Nov 19:55:32 research first": (
+        "Before you start building each feature, do a detailed research upstream and downstream.",
+        "2026-11-21 19:55:32"),
+    "21 Nov 20:01:05 confident": ("once ur confident start until all are done", "2026-11-21 20:01:05"),
+    "22 Nov 02:29:56 bottle": ("Try completing bottle. I have approved and everything.", "2026-11-22 02:29:56"),
+    "21 Nov 19:47:11 every report": (
+        "anyway we look at all the values right it shouldnt stop trading it have to trade whateevr it is",
+        "2026-11-21 19:47:11"),
+    "21 Nov 19:26:28 after the close": (
+        "So why can't we do that same thing after the market closes? Why do we need to do three different times?",
+        "2026-11-21 19:26:28"),
+    "21 Nov 19:32:37 go with that": ("Yeah, that should be good. Yeah, go with that. And fix it. It should be good.",
+                                     "2026-11-21 19:32:37"),
+    "21 Nov 19:40:04 traded or not": ("every day check if traded or not if not change rules", "2026-11-21 19:40:04"),
+    "21 Nov 19:44:20 not stopping": (
+        "So give me another shadow that if you're doing it in the shadow, then you have to update the parameters "
+        "and rerun it again. Not stopping it.", "2026-11-21 19:44:20"),
+    "21 Nov 19:11:30 too much": ("I think this is too much, right? I think this is spending $100 is too much",
+                                 "2026-11-21 19:11:30"),
+})
+W3_STANDARD = ("21 Nov 18:28:57 remaining stuff", "21 Nov 19:54:12 all advice", "21 Nov 19:55:32 research first",
+               "21 Nov 20:01:05 confident", "21 Nov 23:33:15 continue", "22 Nov 02:29:56 bottle")
+W3_STANDARD_ENTRIES = tuple(name for name in W3_LEADS if name != "w3_data_dir")
+
+ROLLBACKS.update({
+    "w3_cal": [Revert(("9e75e591", "7c15441f", "d5fbf1a8", "46a64d92", "ddc5ada3", "68594808", "1ce58703", "1f6f7de2",
+                       "49a9923d", "702de0ea", "8f43f800", "57b4b382", "50885d01", "6b43e8d2", "2697dce8", "7841c9b8",
+                       "bdf7758f", "5b5b8838", "ffa0f1ed", "c2438208", "126d7090", "86d007c5")),
+               Revert(("9e75e591", "7c15441f", "d5fbf1a8", "ddc5ada3", "1ce58703", "8f43f800", "57b4b382", "6b43e8d2",
+                       "2697dce8", "7841c9b8", "bdf7758f", "126d7090")),
+               Revert(("1f6f7de2", "49a9923d", "702de0ea", "50885d01", "5b5b8838", "c2438208")),
+               Revert(("ffa0f1ed",)), Revert(("86d007c5",))],
+    "w3_r17": [Revert(("9e75e591", "7c15441f", "d5fbf1a8", "46a64d92", "ddc5ada3", "68594808", "1ce58703")),
+               Revert(("9e75e591", "7c15441f", "d5fbf1a8", "ddc5ada3", "1ce58703")),
+               Revert(("7c15441f", "d5fbf1a8", "46a64d92", "68594808"))],
+    "w3_r22": [Revert(("1f6f7de2", "c26ac926", "58e98316", "5f454a19", "32996893", "00b15ecc", "14c45a9b", "a7a17a0a"))],
+    "w3_held": [Revert(("7a9ec8e0", "7997051a", "d6226c9c", "8165b8ab", "79b5765f", "e5ccbb33", "e386d6f3", "ee6a04df",
+                        "5439defe", "6f0f63b5", "6f34e8e8", "efb1c2bf"))],
+    "w3_learn": [Revert(("1f6f7de2", "e3e98f72", "49a9923d", "702de0ea", "6da13734", "cb1c8d37", "caf09bce", "d211449a",
+                         "ac6bd0af", "0624efe3", "14c45a9b", "322c3a56", "e06057c5", "4189b7b4", "19e4a0b6", "afa9b511"))],
+    "w3_review": [Revert(("9ede451b", "2b1b45ac", "cc94c17d", "19d551ea", "fdea1b28", "e0b892ee", "c9785fcb", "65b324e7",
+                          "ad068c6d", "52d24ee5", "4b7c96de", "90cee8ed", "adeb7235", "5edc88ee", "c39cb2a7", "8be0be03",
+                          "d2f79084", "58088793", "9fd4aece", "fab5be8b", "3b7939db", "2fd31f26"))],
+    "w3_schema": [Revert(("d5cda2cd", "30f619b3", "5374ec15", "25ea9382", "9f35e8ac", "399c6d12", "4bac94e8")),
+                  Revert(("399c6d12",))],
+    "w3_drive_lock": [Revert(("2dc9bb63", "8c468295", "d07eb5ef", "2adb3ee3", "f8d76e95", "490f1303")),
+                      Revert(("e99ebbc8", "3e05fd42", "2dc9bb63", "eebc5dd4", "8c468295", "d07eb5ef", "2adb3ee3",
+                              "c0d550c3", "21a6a057", "dfd38af3", "f8d76e95", "89d9f640", "7ae9038a", "490f1303"))],
+    "w3_page": [Revert(("49424939", "98e31e5a", "112eb027", "67ccb3f1", "c4b18094", "fcdebd0b", "c1a9be05", "25f1afcf")),
+                Revert(("49424939", "98e31e5a", "c4b18094", "25f1afcf")), Revert(("67ccb3f1", "c1a9be05")),
+                Revert(("112eb027", "fcdebd0b"))],
+})
+ROLLBACKS = {name: ([dataclasses.replace(rev, base=W3_JOIN_HEAD) for rev in revs] if name.startswith("w3_") else revs)
+             for name, revs in ROLLBACKS.items()}
+WRONG_ORDERS = (
+    *WRONG_ORDERS,
+    # Wave 3, on the wave-3 join head: orders that a hand-off or an older entry states and that conflict there.
+    Revert(("6b43e8d2", "2697dce8", "7841c9b8", "bdf7758f", "126d7090"), base=W3_JOIN_HEAD),  # CAL 6a (R9), before N1
+    Revert(("c2438208", "5b5b8838"), base=W3_JOIN_HEAD),                                  # CAL 6b, before R7
+    Revert(("d5fbf1a8", "46a64d92", "ddc5ada3", "68594808", "1ce58703"), base=W3_JOIN_HEAD),  # R17, before 7c15441f
+    Revert(("32996893", "14c45a9b", "a7a17a0a"), base=W3_JOIN_HEAD),                      # R22 alone (app.py)
+    Revert(("1f6f7de2", "58e98316", "5f454a19", "00b15ecc"), base=W3_JOIN_HEAD),          # gate-first alone (app.py)
+    Revert(("4bac94e8",), base=W3_JOIN_HEAD),                                             # S3-0 alone
+    Revert(("db886661",), base=W3_JOIN_HEAD),                                             # G5 RULES-1 on the wave-3 head
+    Revert(("9532b3ca",), base=W3_JOIN_HEAD),                                             # G4 RULES-3 on the wave-3 head
+)
+
+
+def test_a_wave_three_entry_left_out_the_words_of_21_and_22_nov():
+    """Each wave-3 entry quotes the wave-3 words exactly, with their Eastern time, says they are readings, and carries a
+    Not claimed, a Rollback, a Files and a Tests line."""
+    for name in W3_STANDARD_ENTRIES:
+        entry = NIGHT[name]
+        for key in W3_STANDARD:
+            words, stamp = QUOTES[key]
+            assert f'"{words}"' in entry, f"{name}: {key} is not quoted exactly"
+            assert stamp.split(" ")[1] + " ET" in entry, f"{name}: {stamp} is missing"
+        for words in ("**Wave 3 (21-22 Nov 2026).**", "joined on `ll/p21-w3-join` at `1f6f7de2`",
+                      "**Readings, said plainly.**", "No gate was skipped", "Not claimed", "Rollback", "Files: `",
+                      "Tests"):
+            assert words in entry, f"{name}: {words}"
+        low = entry.lower()
+        assert "not locked to paper in code" in low or "paper only, and enforced" in low, f"{name}: no profile line"
+
+
+def test_a_wave_three_entry_was_filed_under_the_wrong_section():
+    for name, (lead, _end) in W3_LEADS.items():
+        at = CLAUDE.index(lead)
+        section = W3_SECTION[name]
+        begin = CLAUDE.index(section)
+        later = [CLAUDE.index(h, begin + 1) for h in ("\n## ", "\n# ") if CLAUDE.find(h, begin + 1) != -1]
+        assert begin < at < min(later), f"{name} is not under {section}"
+
+
+def test_a_group_quotation_of_wave_three_was_left_out():
+    """The words each group rests on, quoted where its entry relies on them."""
+    needs = {"w3_r17": ("21 Nov 19:47:11 every report",),
+             "w3_review": ("21 Nov 19:26:28 after the close", "21 Nov 19:32:37 go with that",
+                           "21 Nov 19:40:04 traded or not", "21 Nov 19:44:20 not stopping"),
+             "w3_page": ("21 Nov 19:11:30 too much",)}
+    for name, keys in needs.items():
+        for key in keys:
+            words, stamp = QUOTES[key]
+            assert f'"{words}"' in NIGHT[name], f"{name}: {key}"
+            assert stamp.split(" ")[1] + " ET" in NIGHT[name], f"{name}: {stamp}"
+
+
+def test_a_coordinator_reading_was_written_as_his_decision():
+    """Four choices of wave 3 are the coordinator's readings for the operator to confirm; each entry says so."""
+    assert "**Option B, the coordinator's reading for him to confirm in the morning:**" in NIGHT["w3_review"]
+    assert "`rule_review.TRIAL_ROWS_PROTECTED_FOR_EVER`" in NIGHT["w3_review"]
+    assert "This is the coordinator's reading of section 2, for the operator to confirm." in NIGHT["w3_drive_lock"]
+    assert "**The deleted-pair case is his question:**" in NIGHT["w3_drive_lock"]
+    assert "are the coordinator's readings for the operator to confirm." in NIGHT["w3_held"]
+    from tbot.research import rule_review
+
+    assert rule_review.TRIAL_ROWS_PROTECTED_FOR_EVER is False
+
+
+def test_the_rollback_note_did_not_say_take_wave_three_out_first():
+    note = NIGHT["w2_note"]
+    for words in ("Since the wave-3 join (22 Nov 2026) the harness applies them to `04a39e66`",
+                  "**With wave 3 joined, take wave 3 out first:**",
+                  "`git rev-list --no-merges 04a39e66..1f6f7de2`",
+                  "`git checkout 04a39e66 -- docs/rules-daily/README.md`",
+                  "The wave-3 entries' own orders were tested on the wave-3 join head `1f6f7de2`."):
+        assert words in note, words
+    assert all(rev.base == W3_JOIN_HEAD for name, revs in ROLLBACKS.items() if name.startswith("w3_") for rev in revs)
+
+
+def test_wave_three_taken_out_did_not_leave_the_wave_two_tree(throwaway_clone):
+    """The rollback note says: take wave 3 out first (`git rev-list --no-merges 04a39e66..1f6f7de2`, newest first), then
+    restore `docs/rules-daily/README.md` from `04a39e66`; that leaves the tree of the wave-2 head that went live."""
+    clone, head = throwaway_clone
+    whole = Revert((), after=f"{W2_LIVE_HEAD}..{W3_JOIN_HEAD}", base=W3_JOIN_HEAD)
+    try:
+        ok, why = _try_revert(clone, head, whole)
+        assert ok, f"wave 3 did not revert on {W3_JOIN_HEAD}: {why}"
+        left = set(_in(clone, "diff", "--name-only", W2_LIVE_HEAD).stdout.split())
+        assert left == {"docs/rules-daily/README.md"}, sorted(left)
+        assert _in(clone, "checkout", W2_LIVE_HEAD, "--", "docs/rules-daily/README.md").returncode == 0
+        assert _in(clone, "diff", "--quiet", W2_LIVE_HEAD).returncode == 0
+    finally:
+        _reset(clone, head)
+
+
+def test_a_wave_two_or_wave_one_sentence_wave_three_made_false_was_left_without_an_amendment():
+    """Each older sentence that wave 3 made false keeps its words as the record, and a dated amendment follows."""
+    checks = {
+        "w2_schema": ("Since his yes the hold is empty", "*Amended 22 Nov 2026 (wave 3, W3-SCHEMA;"),
+        "w2_money": ("one microsecond later per lot already on the key", "*Amended 22 Nov 2026 (wave 3, W3-SCHEMA S3-1;"),
+        "small": ("RULES-1 `db886661`", "*Amended 22 Nov 2026 (wave 3).* (1) \"RULES-1 `db886661`\""),
+        "learn": ("RULES-3 `9532b3ca`", "On the wave-3 head `9532b3ca` alone CONFLICTS"),
+    }
+    for name, (old, amendment) in checks.items():
+        entry = NIGHT[name]
+        assert old in entry and amendment in entry, (name, amendment)
+        assert entry.index(old) < entry.index(amendment), name
+    cost = _flat(CLAUDE[CLAUDE.index("- **Cost gates everything.**"):CLAUDE.index("- **`long_term` sells every lot")])
+    for old, amendment in (
+            ("On today's calendar the rows change no allow/refuse minute at all",
+             "*Amended 22 Nov 2026 (wave 3: W3-CAL and W3-R17; their entries below in this section):*"),
+            ("a later report gets the full blackout until the operator renews it",
+             "*Amended 22 Nov 2026 (wave 3, R17-EVERY-REPORT; the entry \"R17 same-day for every Tesla report\""),
+            ("WITHOUT the same-day-close exemption R17-SAME-DAY gives other proposers",
+             "*Amended 22 Nov 2026 (wave 3, R17-EVERY-REPORT item 2):*"),
+            ("every other strategy's lot (the shared ladder, including its optional rungs, is untouched",
+             "*Amended 22 Nov 2026 (wave 3, row 19;")):
+        assert old in cost and amendment in cost, amendment
+        assert cost.index(old) < cost.index(amendment), amendment
+
+
+def test_the_schema_v24_rollback_caveat_and_go_live_check_were_left_out():
+    entry = NIGHT["w3_schema"]
+    for words in ("**a rollback of wave 3 after its go-live leaves the parameter-candidate record off until v24 is undone "
+                  "by hand or wave 3 returns.**",
+                  "`schema v24: strategy_parameter_candidate rebuilt with the contract in its unique key; N row(s) kept`",
+                  "**His yes of 21 Nov 19:00:26 ET", "is HELD from the shared Postgres until he says yes**"):
+        assert words in entry, words
+    db_text = _source("src/tbot/storage/db.py")
+    assert 'log.warning("schema v24: %s rebuilt with the contract in its unique key; %d row(s) kept"' in db_text
+    from tbot.storage import postgres
+
+    assert postgres.STAGE_BUDGET_S == 21.0 and "raise `STAGE_BUDGET_S` from 21.0 to 22.0" in entry
+
+
+def test_a_wave_three_go_live_check_was_left_out():
+    """The checks of the first boot after the wave-3 restart, each in its entry."""
+    assert "no `drive lock: ERROR`" in NIGHT["w3_drive_lock"] or "does not start `drive lock: ERROR`" in NIGHT["w3_drive_lock"]
+    assert "`lock_unreadable` reads None" in NIGHT["w3_drive_lock"]
+    assert "**Go-live check:**" in NIGHT["w3_schema"]
+    assert "report_long_term_one_side" in _source("src/tbot/learning/long_term_entry_boot.py")
+    assert "LONG_TERM_ONE_SIDE_ROLLBACK" in NIGHT["w3_r22"]
