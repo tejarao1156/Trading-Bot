@@ -201,3 +201,16 @@ def test_a_long_term_proposal_was_applied(tmp_path, monkeypatch, capsys):
     _change(root, key="long_term_stop_fraction", strategy="long_term", old=0.2, new=0.192, raw=True, cid="2026-11-23-long_term-stop-1")
     code, runner, out = _run(root, "2026-11-23-long_term-stop-1", runner=Runner(), capsys=capsys)
     assert code == 3 and runner.calls == [] and "REFUSED" in out, out
+
+
+def test_a_t_with_no_spread_was_written_as_infinity(tmp_path):
+    """Six lots that all change by the same $5 have no spread: t is +infinity. The day JSON must stay strict JSON (null, never `Infinity`)."""
+    import json
+
+    from tbot.research import rule_review_record as rec
+
+    results = ps.evaluate_long_term(six_lots(), SETTINGS, DAYS)
+    tight = next(r for r in results if r.sid == "S10" and r.move == "tighter")
+    assert tight.t == float("inf")
+    assert rec._finite_or_none(tight.t) is None and rec._finite_or_none(2.34567) == 2.346 and rec._finite_or_none(None) is None
+    assert "Infinity" not in json.dumps({"t": rec._finite_or_none(tight.t)})

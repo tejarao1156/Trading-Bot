@@ -509,9 +509,14 @@ def render_markdown(rec: DayRecord) -> str:
     return "\n".join(out)
 
 
+def _finite_or_none(value: float | None) -> float | None:
+    """A t of +/-infinity (no spread at all) is not strict JSON: it is written as null, never as the word Infinity."""
+    return None if value is None or value != value or abs(value) == float("inf") else round(value, 3)
+
+
 def _split_json(r: ps.SplitResult) -> dict[str, Any]:
     return {"sid": r.sid, "direction": r.direction, "key": r.key, "basis": r.basis, "passed": r.passed, "failed": r.failed,
-            "old": r.old, "new": r.new, "reach": r.reach, "t": None if r.t is None or r.t != r.t or abs(r.t) == float("inf") else round(r.t, 3),
+            "old": r.old, "new": r.new, "reach": r.reach, "t": _finite_or_none(r.t),
             "zone": {"n": r.zone.n, "sessions": r.zone.sessions, "mean": r.zone.mean}, "other": {"n": r.other.n,
             "sessions": r.other.sessions, "mean": r.other.mean}, "no_room": r.no_room, "widen_for_word": r.widen_for_word,
             "note": r.note, "left_out": r.left_out}
@@ -564,7 +569,7 @@ def record_json(rec: DayRecord) -> dict[str, Any]:
         "paper_proposals": [{"pid": p.pid, "key": p.key, "old": p.old, "new": p.new, "meaning": p.meaning, "evidence": list(p.evidence),
                              "rollback": p.rollback, "if_yes": p.if_yes, "label": p.label} for p in rec.paper_proposals],
         "paper_results": [{"sid": r.sid, "key": r.key, "move": r.move, "old": r.old, "new": r.new, "passed": r.passed, "failed": r.failed,
-                           "n": r.n, "sessions": r.sessions, "mean": r.mean, "t": r.t, "net_now": r.net_now, "net_with": r.net_with,
+                           "n": r.n, "sessions": r.sessions, "mean": r.mean, "t": _finite_or_none(r.t), "net_now": r.net_now, "net_with": r.net_with,
                            "changed": r.changed, "worst": r.worst, "note": r.note} for r in rec.paper_results],
         "paper_held": dict(rr.PAPER_HELD_KEYS),
     }
