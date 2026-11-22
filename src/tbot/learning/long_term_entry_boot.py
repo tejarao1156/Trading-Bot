@@ -96,10 +96,11 @@ def report_long_term_gate_first(config: Mapping[str, Any], built_in: Mapping[str
         values = f"Values and sources: {GATE_FIRST_KEY}={config.get(GATE_FIRST_KEY)!r} [{source}]"
         if config.get(GATE_FIRST_KEY) is True:
             line = (
-                "long_term: gate-first record ON. Each cycle where the live pick is refused by a risk "
-                "rule, the bot walks the next contracts in the picker's own rank order, up to 40, and "
-                "writes one record with the first contract that passes every risk rule (or says why the "
-                "walk stopped). It records only: it places no order, changes no "
+                "long_term: gate-first record ON. Each cycle with a priced long_term pick, the bot "
+                "writes one record. When a risk rule refused the live pick, the record holds the first "
+                "contract that passes every risk rule, in the picker's own rank order, up to 40 "
+                "contracts (or says why the walk stopped). When the live pick was allowed, the record "
+                "says so and walks nothing. It records only: it places no order, changes no "
                 "pick and feeds no learner, and the live picker is unchanged. The row says what the "
                 "rules would allow, not what is good. Paper only: a prod profile keeps it off. "
                 f"To stop the record, set {GATE_FIRST_KEY} to false and restart. {values}")

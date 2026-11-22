@@ -1,5 +1,5 @@
---- a/src/tbot/web/api.py	2026-11-21 20:32:57
-+++ b/src/tbot/web/api.py	2026-11-21 20:33:11
+--- a/src/tbot/web/api.py
++++ b/src/tbot/web/api.py
 @@ -6137,11 +6137,11 @@
  
  # ---- blockers: the gate the only strategy that trades faces (P-3, UIS-8, 21 Nov 2026) ----
@@ -15,7 +15,7 @@
  is read from the ledger's refusal table, which is where the engine records it. **Not every rule that can refuse a
  long_term buy**: the live ledger also holds R2, R9, R17 and NO_CANDIDATE refusals of it, which this panel does not
  read; the page's heading says so (W6)."""
-@@ -9244,6 +9244,16 @@
+@@ -9244,6 +9244,17 @@
          "session-end flatten window. With no fresh printed bid it holds the lot, "
          "and a sale that does not fill leaves it overnight. Off carries a lot to its target, its "
          "stop or its 45-day limit. A prod profile always sets this switch to ON."),
@@ -25,15 +25,16 @@
 +        "side is still allowed. It only refuses. A prod profile always sets this switch to ON. To allow both "
 +        "sides, set the settings row long_term_one_side_only to false, and then restart."),
 +    "long_term_gate_first_shadow_enabled": (
-+        "Gate-first record for long_term, record only. On records, each check where the live pick is refused, "
-+        "the first contract in rank order that passes every risk rule. It places no order and changes no pick. "
-+        "The rows are never counted as trades. A prod profile always sets this switch to OFF. To stop the "
-+        "record, set the settings row long_term_gate_first_shadow_enabled to false, and then restart."),
++        "Gate-first record for long_term, record only. On writes one record for each check with a priced "
++        "long_term pick. If a risk rule refused the live pick, the record holds the first contract in rank "
++        "order that passes every risk rule. It places no order and changes no pick. The rows are never "
++        "counted as trades. A prod profile always sets this switch to OFF. To stop the record, set the "
++        "settings row long_term_gate_first_shadow_enabled to false, and then restart."),
      "capability_events_enabled": (
          "Capability record. It writes each change of the capability level, and the reason, to "
          "the ledger. Only the --status command and the end-of-day review read it. It only "
---- a/tests/test_p21_page_api_texts.py	2026-11-21 20:32:57
-+++ b/tests/test_p21_page_api_texts.py	2026-11-21 20:33:11
+--- a/tests/test_p21_page_api_texts.py
++++ b/tests/test_p21_page_api_texts.py
 @@ -163,7 +163,8 @@
                   "news_widened_direction_enabled", "news_cluster_enabled", "llm_shadow_enabled",
                   "llm_preopen_enabled", "llm_mimo_enabled", "llm_jev_enabled",
@@ -54,8 +55,8 @@
          for word in re.findall(r"\b[a-z]+(?:_[a-z0-9]+){2,}\b", _SWITCH_WHAT[name]):
              assert word in DEFAULTS or word in {name}, f"{name}: the text names {word}, which is not a setting"
  
---- a/tests/test_p21w2_blockers_long_term_gate.py	2026-11-21 20:32:57
-+++ b/tests/test_p21w2_blockers_long_term_gate.py	2026-11-21 20:33:11
+--- a/tests/test_p21w2_blockers_long_term_gate.py
++++ b/tests/test_p21w2_blockers_long_term_gate.py
 @@ -28,6 +28,7 @@
      r15_concurrent_exposure,
      r20_long_term_daily_limits,

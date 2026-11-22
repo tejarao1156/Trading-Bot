@@ -510,7 +510,10 @@ def rank_contracts(quotes: Sequence[OptionQuote], direction: str, *, asof: dt.da
     ranked so far added to ``held``, so the live picker's hard constraints and its order are the ranking by
     construction, and ``pick_contract`` is not edited: "the live picker does not change" holds without a
     differential argument (``tests/test_long_term_rank_contracts.py`` still proves ``rank[0]`` is the pick,
-    over a grid). One pass is about 0.5 ms over a 4,700-quote book, so ``limit`` 42 is about 20 ms.
+    over a grid). **Cost, measured by the review of 22 Nov 2026** on synthetic books of live size (1,100 and
+    1,400 quotes, the range ``chain_summary`` recorded on 19 and 20 Nov): the whole proposer costs a median
+    12.6 to 16.5 ms a cycle with the record on, against 0.4 ms with it off. It is paid on every cycle with a live
+    ``long_term`` pick, allowed or refused, because the ranking runs before the engine knows the verdict.
 
     Never raises (``pick_contract`` does not); ``[]`` when nothing survives, ``direction`` is not ``"up"`` or
     ``"down"`` or ``limit`` is not positive. ``held`` and ``cooled_off`` are the caller's and are not changed."""

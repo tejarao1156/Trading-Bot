@@ -122,7 +122,7 @@ def test_the_gate_first_fixture_ddl_drifted_from_the_schema(tmp_path):
     """Until schema v24 carries the table this is skipped. Once it does, the fixture's columns must be the
     schema's, one for one (name, type, not-null, key)."""
     schema = (SRC / "storage" / "schema.sql").read_text()
-    if "long_term_gate_first" not in schema:
+    if "CREATE TABLE IF NOT EXISTS long_term_gate_first" not in schema:   # a comment that names it must not un-skip this
         pytest.skip("schema v24 does not carry long_term_gate_first yet (W3-SCHEMA)")
     migrated = connect(tmp_path / "a.sqlite3")
     migrate(migrated)
