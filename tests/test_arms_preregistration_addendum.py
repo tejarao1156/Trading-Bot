@@ -84,6 +84,10 @@ def test_the_family_the_addendum_counted_was_not_the_family_it_listed():
     text = _text()
     assert m == 23
     assert "**m = 23**" in text
+    # M4b of the 22 Nov review: one "**m = 23**" in the section-1 table satisfied the line above while the
+    # section-4 sentence said another size. EVERY bold family size in the file must be the family's.
+    stated = [int(n) for n in re.findall(r"\*\*m = (\d+)\*\*", text)]
+    assert len(stated) >= 2 and set(stated) == {m}, stated
     assert f"0.05 / {m} = **{0.05 / m:.5f}**" in text
     assert "m can only grow" in text
     assert "does not set, replace or bind the loop's S6 level" in text
