@@ -17,8 +17,8 @@ import pathlib
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "tbot"
 NEW_MODULE = "tbot.research.eod_review"
-REVIEW_MODULES = (NEW_MODULE, "tbot.research.eod_review_entry_rows")
-"""The review and the modules that hold its lines (L3-6, 21 Nov 2026). ``_under(name, prefix)`` is
+REVIEW_MODULES = (NEW_MODULE, "tbot.research.eod_review_entry_rows", "tbot.research.eod_review_arm_rows")
+"""The review and the modules that hold its lines (L3-6, L3-7, 21 Nov 2026). ``_under(name, prefix)`` is
 ``name == prefix or name.startswith(prefix + ".")``, so a module called ``eod_review_entry_rows`` is NOT under
 ``tbot.research.eod_review``: each is named here, or the guard would not cover it."""
 
@@ -108,9 +108,10 @@ def test_the_review_imports_no_order_submit_and_no_settings_write():
 
 
 def test_the_entry_rows_module_reached_the_live_desk():
-    """The new review module is read by the review only: no order module imports them, and they import
+    """The two new review modules are read by the review only: no order module imports them, and they import
     neither the engine, the broker, the app nor the dashboard (checked above for every module in
-    ``REVIEW_MODULES``; this names it so a rename cannot drop it from the guard)."""
+    ``REVIEW_MODULES``; this names the pair so a rename cannot drop them from the guard)."""
     assert "tbot.research.eod_review_entry_rows" in REVIEW_MODULES
+    assert "tbot.research.eod_review_arm_rows" in REVIEW_MODULES
     for module in REVIEW_MODULES[1:]:
         assert not any(_under(module, prefix) for prefix in NEVER_IMPORT_IT), module
