@@ -28,6 +28,13 @@ from pathlib import Path
 
 import pytest
 
+# DATA-DIR (21 Nov 2026): the generic guard against any test write under the live data folder (a new module, so this
+# file takes one line; see its docstring). The PD-2 marker guard below stays as it was.
+from tests._real_data_dir_guard import (  # noqa: F401  (fixtures: autouse and overridable)
+    _no_test_writes_under_the_real_data_dir,
+    _real_data_dir_for_guard,
+)
+
 FIXTURES = Path(__file__).parent / "fixtures"
 CHAIN_GZ = FIXTURES / "tsla_chain_20260903.json.gz"
 SRC_TBOT = Path(__file__).resolve().parent.parent / "src" / "tbot"
