@@ -93,9 +93,10 @@ His decisions of 21 Nov 2026 (times ET, from the transcript; the record is in `d
      first session, or sooner, when the next change of the same strategy is in force. A degraded session is skipped and not counted. Until
      the window closes the verdict is `pending`: nothing is written. The words are `money_ok` and `money_lost` (a `verdict` event with a
      new word; the first verdict is never rewritten, and the code of before this change skips the new word). **`money_lost` = the trades
-     after the step lost money (net below zero) AND did no better per trade than the trades before it, or nothing is before it.** After
-     exactly $0.00, or after a smaller loss per trade than before, it is `money_ok`. No trade on the money basis: `insufficient`, nothing
-     written, no key held. A step whose first session is older than the 10-session look-back: `expired`, no block. **A row with no money
+     after the step lost money (net below zero) AND did worse per trade than the trades before it, or nothing is before it.** Strictly
+     worse: after exactly $0.00, after a smaller loss per trade than before, or after an EQUAL loss per trade, it is `money_ok`. "Before" =
+     the clean sessions of the look-back before the step. If the look-back holds no clean session before the step, "before" is unknown, not
+     "no trade": `insufficient`. No trade on the money basis: `insufficient`, nothing written, no key held. A step whose first session is older than the 10-session look-back: `expired`, no block. **A row with no money
      event is never read as `money_ok`.** A `money_lost` step blocks its key and its direction for the 10 sessions of the look-back
      (counted from the last session of its window); the review then tries a different step, and it shows the step's rollback line. **The
      review never undoes a step: undoing it is his decision.** While a money window is `pending`, only a second LOOSER step on that key
@@ -103,25 +104,30 @@ His decisions of 21 Nov 2026 (times ET, from the transcript; the record is in `d
      money sample.
    - **The money sample.** It is a second record (`DayPractice.money`), not `DayPractice.n` and `.net` (those answer "did it trade", and
      they count the desk's mirror rows, the drive's experiment arms and rows graded by the old window, and they blend own and what-if
-     rows). The money sample: graded rows outside degraded windows; own rows and what-if rows are **never added together** (one basis for
-     a window: own if there is any own trade, else what-if for the drive and the desk); the desk's `_inverted` mirror rows are the opposite
-     bet and are shown apart, never counted; the drive's experiment arms and rich-lifted rows are left out by name; rows with
-     `graded_before_hold_ended` (the old grading window, LEARN-5) are left out and counted; a what-if row is never a `macd_rsi` trade.
-     Every figure says its basis, "before fees" (no modelled row holds a fee), n (independent windows), the noise label, and what was left
-     out. Under 10 trades is "noisy", under 30 "still noisy". One regime, modelled dollars: a money verdict is a hypothesis, not a finding.
+     rows). The money sample: graded rows outside degraded windows; own rows and what-if rows are **never added together**, and **both
+     are always shown** (a verdict reads one basis: own if there is any own trade, else what-if for the drive and the desk; one own trade
+     does not hide the what-if windows); the desk's `_inverted` mirror rows are the opposite bet and are shown apart, never counted; the
+     drive's experiment arms and rich-lifted rows are left out by name; rows with `graded_before_hold_ended` (the old grading window,
+     LEARN-5) are cut FIRST, then the independent windows are swept, and the rows cut are counted ("N row(s) graded by the old rule left
+     out"); a what-if row is never a `macd_rsi` trade. Every figure says its basis, "before fees" (no modelled row holds a fee), n
+     (independent windows), the raw counted rows and their sum beside it, the noise label, how many CLEAN sessions of the last 10 it
+     reads, and what was left out. Under 10 trades is "noisy", under 30 "still noisy". One regime, modelled dollars: a money verdict is a
+     hypothesis, not a finding. The sweep is fragile (one early row moves a day by hundreds of dollars): read the raw rows beside it.
 5. **One writer** (line 7): the review proposes and writes a change-log row BEFORE the change (reason, expected effect, check,
    rollback); then the change is applied with `config_sync --set` (dry run first). Shadow settings only.
 6. **A shadow strategy is never switched off** (19:44:20): "update the parameters and rerun it again. Not stopping it." Three losing days in a
-   row is a report line AND a trigger to change its parameters (a step aimed at the losses, never a failed step from the last 10 days,
+   row (read on the money sample, the same rows as the lock) is a report line AND a trigger to change its parameters (a step aimed at the losses, never a failed step from the last 10 days,
    never a key whose step is not judged yet). It fires on the day the third losing traded session is completed, not on later no-trade days.
    The code has no `off` action and no `<strategy>_enabled` key on the allow-list (removed 21 Nov 2026; before it, the review
    switched a strategy off after three losing sessions). Promotion to paper stays blocked while daily tuning runs (the operator's
    plan line 68: a strategy whose settings change every day cannot show 30 trades over 5 days on one version); the 10-day look-back
    reads trades across versions with each change marked from the ledger.
    **The profit lock (22 Nov 2026, amends this rule; his 11:55:47 ET words: "if a rule is working and making money never mess it").**
-   A strategy in profit over its last 10 sessions gets NO step after three losing traded sessions. In profit = at least one independent
-   trade and a net above zero on the money sample (net exactly $0.00 is not in profit; a degraded session is skipped; an unknown money
-   sample is no lock). The three losing sessions stay a report line: the day file names them and the profit. "Not stopping it" stands:
+   A strategy in profit over the clean sessions of its last 10 gets NO step after three losing traded sessions. In profit = **on every
+   basis that has data** (own, what-if), at least one independent trade and a net above zero, in the independent windows AND in the raw
+   counted rows (net exactly $0.00 is not in profit; a basis with no trade neither locks nor unlocks; a degraded session is skipped, and
+   the day file says how many clean sessions it read; an unknown money sample, or no clean session, is no lock). It has no floor: one
+   clean session with a net of $0.01 locks. The three losing sessions stay a report line: the day file names them and the profit. "Not stopping it" stands:
    the lock does not stop a strategy, it leaves its rules alone. By default the lock stops only this step. The constant
    `PROFIT_LOCK_COVERS_LOOSEN` (False) would also stop the loosening of a no-trade day (rule 4): it is False because `macd_rsi` trades
    about once in ten sessions, and one lucky winner would stop its loosening for good. The day file and the JSON show the lock for every

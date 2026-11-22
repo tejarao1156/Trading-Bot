@@ -207,8 +207,8 @@ def test_the_texts_said_no_better_when_the_code_says_worse():
                                                         "scripts/daily_rule_review.py", "tests/test_daily_review_money_verdict.py"))
     for name, text in (("README", README), ("skill", skill), ("the entry", _entry()), ("the code", sources)):
         assert "no better" not in text, f"{name} still says 'no better'"
-    assert "AND did WORSE per trade than" in README or "AND worse per trade than" in _entry() or "worse per trade than" in _entry()
-    assert "worse per trade than" in README and "worse per trade than before" in _entry()
+    assert "worse per trade than the trades before it" in _flat(README)
+    assert "worse per trade than before" in _entry() and "an equal loss" in _entry()
 
 
 def test_the_texts_said_the_last_ten_when_the_lock_reads_the_clean_sessions():

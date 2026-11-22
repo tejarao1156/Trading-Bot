@@ -20,11 +20,13 @@ run the checks you have to run it"). There is no startup job. These are two comm
    value: you cannot, and the applier would refuse it.
    - **Money (his words, 22 Nov 2026, 11:55:47 ET: "if a rule is working and making money never mess it").** Read section 1b (the
      money of the last 10 sessions, with its basis, "before fees", n and the noise label) and the "Profit lock" line of each
-     strategy in section 3. A strategy in profit over its last 10 sessions gets no step after three losing sessions: the file says
-     so and still names the losses. Do not step it by hand. By default the lock does not stop the loosening of a no-trade day.
+     strategy in section 3. A strategy in profit over the clean sessions of its last 10 (the file says how many) gets no step after
+     three losing sessions: on every basis that has data (own, what-if) the net is above zero, in the independent windows and in the raw
+     rows. The file says so and still names the losses. Do not step it by hand. By default the lock does not stop the loosening of a
+     no-trade day. Section 1 (blended) and section 1b (money) can disagree in sign: the file says so; the money is the one that counts.
    - **A step that lost money.** Section 2 shows two verdicts for a loosening: the first (`worked` or `no_effect`: did it trade?)
      and the money verdict (`money_ok` or `money_lost`, written once when its window of 5 clean sessions, or the next change of the
-     same strategy, closes). A `money_lost` step blocks its key and its direction for the 10 sessions of the look-back; the
+     same strategy, closes; `money_lost` = a net below zero AND worse per trade than before it). A `money_lost` step blocks its key and its direction for the 10 sessions of the look-back; the
      review tries a different step. The review never undoes a step: show the rollback line the file gives and leave the decision to him.
    - Say what a figure is. Every money figure is modelled and before fees. Under 10 trades is "noisy", under 30 "still noisy". A
      money verdict is a hypothesis, not a finding. Own and what-if rows are never added together; the desk's mirror rows are not counted.

@@ -1,0 +1,20 @@
+---
+name: daily-review
+description: Run the end-of-day review of every strategy and change the shadow rules. Use when the operator says "run the checks", "end of day", "daily review", "review today" or asks at the end of a trading day what worked and what to change.
+---
+
+# Daily review ("run the checks")
+
+The operator starts this himself at the end of a trading day (his words, 21 Nov 2026, 19:42:31 ET: "end of the day i will ask it
+run the checks you have to run it").
+
+1. Read `docs/rules-daily/README.md` in full, especially "How it is started, and the rules decided on 21 Nov 2026". Its rules win
+   over anything here.
+2. Read `CLAUDE.md` sections 4 and 5 (paper changes need his word, one setting at a time; SHADOW-DAILY-TUNING).
+3. Read the last 10 trading days: every strategy's trades (ledger opened `mode=ro` with `PRAGMA query_only=ON`, or a backup copy),
+   and every earlier `docs/rules-daily/<date>.md` file and the change log, so no failed change is repeated.
+4. For each shadow strategy: no practice trade today -> loosen the most-refusing rule one step (not a failed step); traded -> judge the
+   last 10 days. Write the change-log row first, then apply shadow settings with `python -m tbot.storage.config_sync --set` (dry run
+   first). List every proposed paper change by name for his yes; never apply one without it.
+5. Write `docs/rules-daily/<date>.md` (the template in the README), read the clock with `date` for every time, and commit and push it
+   with the day's docs when he says so.
