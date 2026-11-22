@@ -1773,9 +1773,16 @@ CREATE TABLE IF NOT EXISTS big_move_coverage (
 -- either. status='open' is a fired candidate still waiting on a real mark to resolve against;
 -- status='resolved' carries resolution (WIN|LOSS) and pnl_dollars, priced off the real book's
 -- own marks, never a modelled or invented price.
--- Idempotent on (strategy, key, proposed_value, cycle_at): a retried cycle or a restart
+-- Idempotent on (strategy, key, proposed_value, cycle_at, contract): a retried cycle or a restart
 -- replaces the row rather than duplicating it (ON CONFLICT ... DO UPDATE, guarded so a row
 -- already resolved is never clobbered back to open by a later replay of the same cycle).
+-- `contract` (schema v24, wave 3, 21 Nov 2026) is the row's occ_symbol, or '' when it has none
+-- (macd_rsi tests a signal and never selects a contract). It is in the key so that two lots that fire
+-- on one cycle, key and value are two rows and never one replacing the other. It is NOT NULL on
+-- purpose: SQLite treats NULLs as distinct in a UNIQUE key, so a NULL contract would let a retry
+-- duplicate a row. It is the LAST column so that a ledger migrated by `_migrate_v24` and one built
+-- from this file have the same table. NO INDEX MAY NAME `contract` IN THIS FILE: `migrate` runs this
+-- script first on an old ledger, where the column does not exist yet, and the boot would fail.
 -- Local disk only, like shadow_prediction and strategy_parameter_proposal; not on the
 -- Postgres mirror list (tbot.storage.postgres.LEDGER_TABLES).
 CREATE TABLE IF NOT EXISTS strategy_parameter_candidate (
@@ -1794,7 +1801,8 @@ CREATE TABLE IF NOT EXISTS strategy_parameter_candidate (
     pnl_dollars     REAL,                      -- set iff status='resolved'
     resolved_at     TEXT,                      -- ISO, UTC; set iff status='resolved'
     recorded_at     TEXT NOT NULL,             -- UTC ISO-8601: when this row was written
-    UNIQUE (strategy, key, proposed_value, cycle_at)
+    contract        TEXT NOT NULL DEFAULT '',  -- occ_symbol, or '' when the row has none (v24)
+    UNIQUE (strategy, key, proposed_value, cycle_at, contract)
 );
 CREATE INDEX IF NOT EXISTS ix_strategy_parameter_candidate_open
     ON strategy_parameter_candidate(strategy, status);
@@ -2091,3 +2099,37 @@ CREATE TABLE IF NOT EXISTS signal_desk_decision_features (
 );
 CREATE INDEX IF NOT EXISTS ix_signal_desk_features_date
     ON signal_desk_decision_features(market_date);
+
+-- ----------------------------------------------------------------------------
+-- Wave 3 of the 20-21 Nov 2026 night build (schema v24): this table, and `contract` in the unique key
+-- of strategy_parameter_candidate above (a rebuild: `db._migrate_v24`). Local disk only: it is not on the
+-- Postgres mirror list (`postgres.LEDGER_TABLES`). `apply_schema` would also create it in the shared
+-- Postgres like every table in this file, so it, and the one new column, are HELD BACK from the shared
+-- database until the operator says yes (`postgres.HELD_BACK_FROM_SHARED_DATABASE`, built from
+-- `db.V24_NEW_TABLES` and `db.V24_NEW_COLUMNS`). His yes of 21 Nov 2026, 19:00:26 ET, named wave 2's list only.
+
+-- Row 17, the gate-first picker's record (record only: nothing on the trading path reads it). On a check
+-- where the live long_term pick was refused by the rules, one row says which contract, in rank order,
+-- would have passed every rule, and why the others did not. `cycle_at` is the exact text
+-- `long_term_prediction.cycle_at` uses (UTC ISO of the cycle's clock), so the two tables join.
+-- One row per (cycle, live pick): a retry cannot duplicate it. Unknown is NULL, never 0.
+CREATE TABLE IF NOT EXISTS long_term_gate_first (
+    cycle_at                    TEXT NOT NULL,      -- UTC ISO, the same text as long_term_prediction.cycle_at
+    market_date                 TEXT NOT NULL,      -- Eastern trading date
+    direction                   TEXT,               -- 'up' | 'down'
+    live_occ                    TEXT NOT NULL,      -- the live pick
+    live_allowed                INTEGER NOT NULL,   -- 1 when every rule passed the live pick, else 0
+    live_refusing               TEXT,               -- the live pick's refusing rule codes, joined by a semicolon
+    n_ranked                    INTEGER,            -- ranked survivors seen; a lower bound when walk_end is 'cap'
+    n_examined                  INTEGER,            -- alternatives evaluated; the live pick is not counted
+    first_allowed_occ           TEXT,               -- NULL = none passed in what was examined
+    first_allowed_rank          INTEGER,            -- 1 = the live pick
+    first_allowed_ask           REAL,
+    first_allowed_quote_age_s   REAL,               -- NULL when unknown, never 0
+    walk_end                    TEXT NOT NULL,      -- skipped | found | exhausted | cap | deadline
+    first_allowed_book_tier     TEXT,               -- 'hot' | 'warm' | NULL
+    first_allowed_carried       INTEGER,            -- NULL = unknown, never 0 (OptionQuote.carried)
+    examined_blockers           TEXT,               -- JSON {rule: count} over the examined alternatives
+    recorded_at                 TEXT NOT NULL,      -- UTC ISO-8601, aware
+    PRIMARY KEY (cycle_at, live_occ)
+);

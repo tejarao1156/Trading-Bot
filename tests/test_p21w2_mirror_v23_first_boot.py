@@ -6,7 +6,10 @@ shared Postgres ("Okay, I approve 1. ...", 21 Nov 2026, 19:00:26 ET; his line 1)
 the restart sends the nine ALTERs, the four tables and the one index. The MECHANISM stays, and stays tested:
 every test that needs the hold builds a non-empty ``HeldBack`` inside the test (the ``held`` fixture below),
 because a later schema may be held again the same way and the next hold must not be the first time anyone runs
-that code. ``test_the_shipped_hold_is_empty_since_his_yes`` pins the shipped value.
+that code. ``test_the_shipped_hold_holds_nothing_of_v23`` pins that v23 stays released. (Wave 3, S3-0: the
+shipped constant is NOT empty any more: it holds schema v24, which his yes did not name. The old pin
+``test_the_shipped_hold_is_empty_since_his_yes`` said that a hold that comes back is a decision someone takes
+again, in this file; this is that decision, and ``test_p21w3_mirror_v24_first_boot.py`` pins the v24 value.)
 
 THE MISTAKE (review S1, first round). The hand-off said "two new columns reach the shared Postgres by
 themselves". The DDL of EVERY table in ``schema.sql`` is applied to Postgres on every boot
@@ -119,12 +122,14 @@ def _norm(statements):
 
 
 # ============================================================ the shipped value: his yes, 19:00:26 ET
-def test_the_shipped_hold_is_empty_since_his_yes():
-    """He said yes on 21 Nov 2026 at 19:00:26 ET. The constant is empty; a held table or column that comes back
-    is a decision someone has to take again, in this file."""
+def test_the_shipped_hold_holds_nothing_of_v23():
+    """He said yes on 21 Nov 2026 at 19:00:26 ET to wave 2's tables and columns. They stay released. The shipped
+    constant used to be EMPTY and this test pinned that; wave 3 (S3-0, 21 Nov 2026) re-armed it for schema v24, which
+    his yes did not name, so the pin changed on purpose: what must stay true is that no v23 table or column is held
+    again."""
     shipped = pgmod.HELD_BACK_FROM_SHARED_DATABASE
-    assert shipped == pgmod.HeldBack(frozenset(), frozenset())
-    assert not shipped.tables and not shipped.columns
+    assert not shipped.tables & HELD_TABLES, "a v23 table is held back again"
+    assert not shipped.columns & HELD_COLUMNS, "a v23 column is held back again"
 
 
 def test_the_hold_names_exactly_what_v23_added(held):

@@ -104,7 +104,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from tbot.storage.db import write_lock
+from tbot.storage.db import V24_NEW_COLUMNS, V24_NEW_TABLES, write_lock
 
 log = logging.getLogger(__name__)
 
@@ -577,23 +577,29 @@ class HeldBack:
     columns: frozenset
 
 
-HELD_BACK_FROM_SHARED_DATABASE = HeldBack(frozenset(), frozenset())
-"""**EMPTY since the operator's yes of 21 Nov 2026, 19:00:26 ET** ("Okay, I approve 1. ...": his line 1 of the
-night's list, wave 2's tables and columns reaching the shared Postgres). Nothing is held back any more: the first
-boot after the wave-2 restart creates the four v23 tables and the one index there and sends the nine
-``ALTER TABLE ... ADD COLUMN IF NOT EXISTS`` (``chain_summary`` 2, ``gex_levels`` 2, ``news_item`` 3,
-``macd_rsi_bar`` 2: :data:`tbot.storage.db.V23_NEW_COLUMNS` and :data:`tbot.storage.db.V23_NEW_TABLES`), the way every
-earlier schema change did. A refused ALTER does not stall the mirror: the row lands without the column, the status
-names it in ``dropped_columns``, and the sweep re-sends the row once the column exists.
+HELD_BACK_FROM_SHARED_DATABASE = HeldBack(
+    tables=frozenset(V24_NEW_TABLES),
+    columns=frozenset((table, column) for table, column, _decl in V24_NEW_COLUMNS))
+"""Schema v24 (21 Nov 2026, wave 3 of the night build) reaches the LOCAL ledger only, until the operator says yes to
+changing the shared Postgres (RULES-10: the shared database is his decision). His yes of 21 Nov 2026, 19:00:26 ET
+("Okay, I approve 1. ..."), named wave 2's counted list (4 tables, 1 index, 9 columns): v23, which is released. v24
+is a different list: ONE table (``long_term_gate_first``) and ONE column (``strategy_parameter_candidate.contract``),
+both empty and neither read in Postgres (neither table is on the mirror's copy list). The mirror applies the DDL of
+EVERY table in ``schema.sql`` on every boot and reconnect, so without this the first boot would create the table
+there and send ``ALTER TABLE "strategy_parameter_candidate" ADD COLUMN IF NOT EXISTS "contract" TEXT``. With it,
+:meth:`_apply_schema` skips the held table's ``CREATE TABLE`` and ``CREATE INDEX`` (boot path AND reconnect path) and
+:meth:`_add_missing_columns` skips the held pair. The candidate table's own ``CREATE TABLE IF NOT EXISTS`` is still
+sent: it is a no-op where the table exists (the old shape stays there, empty) and builds the new shape on a database
+that has none. Built from the migration's own lists (``db.V24_NEW_TABLES``, ``db.V24_NEW_COLUMNS``), never typed twice.
 
-**The mechanism stays, and stays tested.** Until his yes, this constant held exactly those four tables and nine pairs
-(RULES-10: the shared database is his decision). :meth:`_apply_schema` skips the held tables' ``CREATE TABLE`` and
-``CREATE INDEX`` (on the boot path AND on a reconnect, ``resume=True``) and :meth:`_add_missing_columns` skips the
-held columns, so a later schema can be held again with one edit. ``tests/test_p21w2_mirror_v23_first_boot.py`` builds a
-non-empty :class:`HeldBack` inside its tests and pins the boot path and the reconnect path; it also pins that THIS value
-is empty, so a hold that comes back is a decision someone takes again, in that file. A module-level constant: no
-settings row, no ``TBOT_*`` variable, no profile test, so it holds on every profile (a real-money host's credentials
-would inherit it, whichever value it has)."""
+**His yes is one edit PLUS one number:** set this to ``HeldBack(frozenset(), frozenset())`` AND ``STAGE_BUDGET_S`` to
+22.0, then restart. The one new table is one more ``CREATE TABLE`` in every reconnect: the stage then leaves 0.94 s of
+room at 21 s (measured on the fake at 0.17 s a statement), under the 1.0 s floor of
+``test_two_new_tables_pushed_a_healthy_reconnect_past_its_stage_budget``, and 1.94 s at 22 s
+(``tests/test_p21w3_mirror_v24_first_boot.py::test_the_v24_release_needs_a_wider_stage_budget`` pins both). With the
+hold in force the room is 1.11 s. Replace ``tests/fixtures/shared_database_shape_v23.json`` in the same edit. A
+module-level constant: no settings row, no ``TBOT_*`` variable, no profile test, so it holds on every profile (a
+real-money host's credentials would inherit it, the safe direction)."""
 
 _CREATE_TABLE_NAME = re.compile(r"CREATE TABLE(?: IF NOT EXISTS)?\s+(\w+)", re.IGNORECASE)
 _CREATE_INDEX_TABLE = re.compile(r"CREATE (?:UNIQUE )?INDEX\b.*?\bON\s+(\w+)", re.IGNORECASE | re.DOTALL)
@@ -1412,7 +1418,7 @@ class PostgresMirror:
         held = HELD_BACK_FROM_SHARED_DATABASE
         if (held.tables or held.columns) and not self._held_noted:
             self._held_noted = True
-            log.info("mirror schema: %d table(s) and %d column(s) of schema v23 are held back from the "
+            log.info("mirror schema: %d table(s) and %d column(s) of schema v24 are held back from the "
                      "shared database until the operator says yes (postgres.HELD_BACK_FROM_SHARED_DATABASE)",
                      len(held.tables), len(held.columns))
         if not self.connect():

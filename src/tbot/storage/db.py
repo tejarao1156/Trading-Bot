@@ -40,7 +40,7 @@ __all__ = [
     "write_lock",
 ]
 
-SCHEMA_VERSION = 23
+SCHEMA_VERSION = 24
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 
@@ -1390,6 +1390,130 @@ def _migrate_v23(conn: sqlite3.Connection) -> None:
                       "writes it has nowhere to write", table)
 
 
+V24_NEW_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    # S3-1: the contract of a candidate fire, in the unique key. It arrives by the REBUILD in
+    # `_migrate_v24` (SQLite cannot change a table-level UNIQUE), not by `_add_column`, but it is a new column
+    # on a table that already exists in the shared Postgres, so the mirror's hold names it.
+    ("strategy_parameter_candidate", "contract", "TEXT"),
+)
+"""Every column v24 adds to a table that already exists: (table, column, declared type). The shared-Postgres hold
+(``postgres.HELD_BACK_FROM_SHARED_DATABASE``) is built from this and :data:`V24_NEW_TABLES`, never typed twice.
+Unlike v23's columns this one has a default (``''``, NOT NULL): see :func:`_migrate_v24`."""
+
+V24_NEW_TABLES: tuple[str, ...] = ("long_term_gate_first",)
+"""The one table v24 adds (row 17, the gate-first picker's record). ``schema.sql`` creates it."""
+
+_CANDIDATE = "strategy_parameter_candidate"
+_CANDIDATE_V24 = """CREATE TABLE {table} (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    strategy        TEXT NOT NULL,
+    key             TEXT NOT NULL,
+    proposed_value  REAL NOT NULL,
+    cycle_at        TEXT NOT NULL,
+    market_date     TEXT NOT NULL,
+    occ_symbol      TEXT,
+    direction       TEXT,
+    entry_price     REAL,
+    quantity        INTEGER NOT NULL DEFAULT 1,
+    status          TEXT NOT NULL,
+    resolution      TEXT,
+    pnl_dollars     REAL,
+    resolved_at     TEXT,
+    recorded_at     TEXT NOT NULL,
+    contract        TEXT NOT NULL DEFAULT '',
+    UNIQUE (strategy, key, proposed_value, cycle_at, contract)
+)"""
+"""The v24 candidate table, built under a temporary name (``{table}``) and renamed. The same columns in the same order
+as the table in ``schema.sql`` (``contract`` last), so a migrated ledger and a fresh one have the same table; a test
+compares them. The name is a placeholder so that no ``CREATE TABLE <temporary name>`` is written in this file: the
+dead-table guard reads every ``CREATE TABLE`` in ``src`` as a table the schema creates."""
+_CANDIDATE_V24_COPY_COLUMNS: tuple[str, ...] = (
+    "id", "strategy", "key", "proposed_value", "cycle_at", "market_date", "occ_symbol", "direction",
+    "entry_price", "quantity", "status", "resolution", "pnl_dollars", "resolved_at", "recorded_at")
+_CANDIDATE_V24_INDEXES: tuple[str, ...] = (
+    "CREATE INDEX IF NOT EXISTS ix_strategy_parameter_candidate_open "
+    "ON strategy_parameter_candidate(strategy, status)",
+    "CREATE INDEX IF NOT EXISTS ix_strategy_parameter_candidate_grading "
+    "ON strategy_parameter_candidate(strategy, key, proposed_value, status)",
+)
+
+
+def _migrate_v24(conn: sqlite3.Connection) -> None:
+    """The one migration of the 21 Nov 2026 wave 3 (S3-0, S3-1): the contract goes into the candidate table's key.
+
+    ``strategy_parameter_candidate`` was unique on ``(strategy, key, proposed_value, cycle_at)``: two ``long_term``
+    lots that fired on one cycle shared a key and the second replaced the first (wave 2 worked round it with a
+    one-microsecond offset per lot). The key is now ``(strategy, key, proposed_value, cycle_at, contract)``, where
+    ``contract`` is the row's ``occ_symbol``, or ``''`` for a row with none (macd_rsi tests a signal and never selects
+    a contract; SQLite treats NULLs as distinct in a UNIQUE key, so a NULL would let a retry duplicate the row).
+    SQLite cannot change a table-level UNIQUE, so the table is REBUILT in one transaction (the first rebuild since
+    :func:`_migrate_v3`; "additive only since v4" does not hold for v24, and ``schema.sql`` no longer builds the old
+    table): create it under a new name, copy every row with its id, drop the old one, rename, restore the
+    ``AUTOINCREMENT`` counter, re-create the two indexes. No row is changed, dropped or renumbered: the new key is
+    strictly wider than the old, so no two copied rows can collide. The microsecond-offset rows wave 2 wrote are
+    KEPT as written (their ``cycle_at`` may sit up to 63 microseconds after the engine's clock; no reader groups by
+    it).
+
+    The marker is the column: ``has_column(contract)``. A ledger built from ``schema.sql`` has it and skips the
+    rebuild. It is checked AGAIN inside the transaction, because a second process (a ``--status`` run from the new
+    checkout, the blue-green copy) may have rebuilt the table between the first look and the lock.
+
+    **Best effort, and it never raises.** The table is evidence only (no decision reads it; it had 0 rows on the
+    21 Nov 2026 ledger backup). A failed rebuild rolls back, logs ERROR and lets the boot go on; the writers then fail
+    per handler (``run_tuner_candidates`` catches and logs) until the next boot retries. v3 raises and stops the boot;
+    a boot that cannot start because an evidence table would not rebuild is worse than the evidence.
+    ``migrate`` records version 24 either way: the column, not the version row, decides the retry.
+
+    **No index in ``schema.sql`` may name ``contract``**: ``migrate`` runs that file FIRST on the old ledger, where
+    the column does not exist, and the boot would fail before this function runs.
+
+    **The shared Postgres gets nothing of v24 until the operator says yes** (RULES-10): the new column and
+    :data:`V24_NEW_TABLES` are HELD in ``postgres.HELD_BACK_FROM_SHARED_DATABASE`` (built from
+    :data:`V24_NEW_COLUMNS` and :data:`V24_NEW_TABLES`). His yes of 21 Nov 2026, 19:00:26 ET, named wave 2's list.
+    Rollback: revert the code; the version cannot go back. Old code boots over a v24 ledger and its three candidate
+    writers then fail on every write (``ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint``),
+    caught and logged by ``run_tuner_candidates``.
+    """
+    if has_column(conn, _CANDIDATE, "contract"):
+        return
+    copy = ", ".join(_CANDIDATE_V24_COPY_COLUMNS)
+    try:
+        with write_lock():
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if has_column(conn, _CANDIDATE, "contract"):          # another process rebuilt it meanwhile
+                    conn.execute("COMMIT")
+                    return
+                conn.execute(f"DROP TABLE IF EXISTS {_CANDIDATE}_v24")
+                conn.execute(_CANDIDATE_V24.format(table=f"{_CANDIDATE}_v24"))
+                conn.execute(f"INSERT INTO {_CANDIDATE}_v24 ({copy}, contract) "
+                             f"SELECT {copy}, COALESCE(occ_symbol, '') FROM {_CANDIDATE} ORDER BY id")
+                before = conn.execute(f"SELECT COUNT(*) FROM {_CANDIDATE}").fetchone()[0]
+                seq = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = ?", (_CANDIDATE,)).fetchone()
+                conn.execute(f"DROP TABLE {_CANDIDATE}")
+                conn.execute(f"ALTER TABLE {_CANDIDATE}_v24 RENAME TO {_CANDIDATE}")
+                if seq is not None:
+                    # The rename leaves the counter at MAX(id): without this a deleted row's id is reused.
+                    conn.execute("UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = ?",
+                                 (seq[0], _CANDIDATE))
+                for statement in _CANDIDATE_V24_INDEXES:
+                    conn.execute(statement)
+                kept = conn.execute(f"SELECT COUNT(*) FROM {_CANDIDATE}").fetchone()[0]
+                if kept != before:
+                    raise RuntimeError(f"the rebuild wrote {kept} rows, expected {before}")
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+    except Exception as exc:
+        log.error("schema v24: %s was NOT rebuilt with the contract in its key (%s: %s); it keeps the old key, the "
+                  "candidate test cannot write until a restart retries the rebuild, and nothing else is affected",
+                  _CANDIDATE, type(exc).__name__, exc)
+        return
+    log.warning("schema v24: %s rebuilt with the contract in its unique key; %d row(s) kept", _CANDIDATE, kept)
+
+
 _LONG_TERM_LEDGER_VIEWS: tuple[tuple[str, str], ...] = (
     ("long_term_fills",
      "CREATE VIEW long_term_fills AS\n"
@@ -1515,6 +1639,7 @@ def migrate(conn: sqlite3.Connection, *,
     _migrate_v21(conn)
     _migrate_v22(conn)
     _migrate_v23(conn)
+    _migrate_v24(conn)
     _long_term_ledger_views(conn)
     _capital_event_is_append_only(conn)
     # Every version that has been applied is recorded, not just the first. The

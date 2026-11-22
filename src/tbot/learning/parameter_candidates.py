@@ -341,6 +341,18 @@ def _resolve_open_opening_drive_candidates(conn: sqlite3.Connection, config: dic
             conn.commit()
 
 
+def _contract_of(occ_symbol: str | None) -> str:
+    """The ``contract`` column of a candidate row: its ``occ_symbol``, or ``''`` when it has none.
+
+    The unique key of ``strategy_parameter_candidate`` is ``(strategy, key, proposed_value, cycle_at, contract)``
+    (schema v24, 21 Nov 2026). It is NOT NULL on purpose: SQLite treats NULLs as distinct in a UNIQUE key, so a NULL
+    would let a retry of a row with no contract (macd_rsi tests a signal and never selects one) duplicate it. Two
+    lots that fire on one cycle, key and value are two contracts and so two rows.
+    ``tests/test_the_candidate_key_carried_no_contract.py::test_a_candidate_writer_forgot_the_contract`` fails the
+    build if a writer names no ``contract``."""
+    return occ_symbol if occ_symbol else ""
+
+
 def _record_opening_drive_fire(conn: sqlite3.Connection, *, key: str, proposed_value: float,
                                cycle_at: dt.datetime, occ_symbol: str, direction: str,
                                entry_price: float, quantity: int = 1) -> None:
@@ -355,15 +367,15 @@ def _record_opening_drive_fire(conn: sqlite3.Connection, *, key: str, proposed_v
         conn.execute(
             "INSERT INTO strategy_parameter_candidate "
             "(strategy, key, proposed_value, cycle_at, market_date, occ_symbol, direction, "
-            "entry_price, quantity, status, recorded_at) "
-            "VALUES ('opening_drive', ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?) "
-            "ON CONFLICT(strategy, key, proposed_value, cycle_at) DO UPDATE SET "
+            "entry_price, quantity, status, recorded_at, contract) "
+            "VALUES ('opening_drive', ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?) "
+            "ON CONFLICT(strategy, key, proposed_value, cycle_at, contract) DO UPDATE SET "
             "market_date=excluded.market_date, occ_symbol=excluded.occ_symbol, "
             "direction=excluded.direction, entry_price=excluded.entry_price, "
             "quantity=excluded.quantity, recorded_at=excluded.recorded_at "
             "WHERE strategy_parameter_candidate.status = 'open'",
             (key, proposed_value, cycle_at.isoformat(), market_date(cycle_at).isoformat(),
-             occ_symbol, direction, entry_price, quantity, recorded_at))
+             occ_symbol, direction, entry_price, quantity, recorded_at, _contract_of(occ_symbol)))
         conn.commit()
 
 
@@ -502,15 +514,15 @@ def record_candidate_fire(conn: sqlite3.Connection, *, strategy: str, key: str,
         conn.execute(
             "INSERT INTO strategy_parameter_candidate (strategy, key, proposed_value, "
             "cycle_at, market_date, occ_symbol, direction, entry_price, quantity, status, "
-            "recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?) "
-            "ON CONFLICT(strategy, key, proposed_value, cycle_at) DO UPDATE SET "
+            "recorded_at, contract) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?) "
+            "ON CONFLICT(strategy, key, proposed_value, cycle_at, contract) DO UPDATE SET "
             "market_date=excluded.market_date, occ_symbol=excluded.occ_symbol, "
             "direction=excluded.direction, entry_price=excluded.entry_price, "
             "quantity=excluded.quantity, recorded_at=excluded.recorded_at "
             "WHERE strategy_parameter_candidate.status = 'open'",
             (strategy, key, float(proposed_value), cycle_at.isoformat(),
              market_date(cycle_at).isoformat(), occ_symbol, direction, entry_price,
-             int(quantity), recorded_at))
+             int(quantity), recorded_at, _contract_of(occ_symbol)))
         conn.commit()
 
 
@@ -798,9 +810,9 @@ def _long_term_record_fire(conn: sqlite3.Connection, *, key: str, proposed_value
         conn.execute(
             "INSERT INTO strategy_parameter_candidate (strategy, key, proposed_value, "
             "cycle_at, market_date, occ_symbol, direction, entry_price, quantity, status, "
-            "resolution, pnl_dollars, resolved_at, recorded_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(strategy, key, proposed_value, cycle_at) DO UPDATE SET "
+            "resolution, pnl_dollars, resolved_at, recorded_at, contract) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(strategy, key, proposed_value, cycle_at, contract) DO UPDATE SET "
             "occ_symbol=excluded.occ_symbol, direction=excluded.direction, "
             "entry_price=excluded.entry_price, quantity=excluded.quantity, "
             "status=excluded.status, resolution=excluded.resolution, "
@@ -811,7 +823,7 @@ def _long_term_record_fire(conn: sqlite3.Connection, *, key: str, proposed_value
             (LONG_TERM, key, float(proposed_value), cycle_at_iso,
              market_date(cycle_at).isoformat(), occ_symbol, direction,
              entry_price, int(quantity), status, resolution, pnl_dollars, resolved_iso,
-             recorded_at))
+             recorded_at, _contract_of(occ_symbol)))
         conn.commit()
 
 
