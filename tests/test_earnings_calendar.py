@@ -79,14 +79,17 @@ def _well_after_the_last_earnings_row() -> dt.datetime:
 def test_r17_refuses_everything_once_the_earnings_calendar_has_run_out():
     """The failure that was live: a hard-coded list with no expiry guard.
 
-    ``TSLA_SCHEDULE`` ends at Tesla's Q4 2026 announcement. One second later
-    ``is_in_event_window`` returns ``None`` for every date and the spanning loop
-    finds no earnings event ahead of it, so R17 passed every intent from that
-    moment on -- silently, because a cycle never raises and a passing rule looks
-    exactly like a rule with nothing to object to. Tesla's Q1 2027 announcement
-    would have been entirely uncovered: -11% at t = 19.55 plus a 9% half-spread
-    on a $250 position is about $50 against a $500 float, for the one trade the
-    rule exists to refuse.
+    Past the last row of ``TSLA_SCHEDULE`` (an estimate for Tesla's Q1 2027 report
+    since W3-CAL C3-1; it ended at the Q4 2026 guess before that) ``is_in_event_window``
+    returns ``None`` for every date and the spanning loop finds no earnings event
+    ahead of it, so R17 used to pass every intent from that moment on -- silently,
+    because a cycle never raises and a passing rule looks exactly like a rule with
+    nothing to object to. The first announcement past the end of the list would have
+    been entirely uncovered: -11% at t = 19.55 plus a 9% half-spread on a $250
+    position is about $50 against a $500 float, for the one trade the rule exists to
+    refuse. (Today the calendar goes blind earlier than the end of the list, at the
+    first unconfirmed row that has passed, Q4 2026 earnings; this test picks a morning
+    past the last row and outside every window, so it holds either way.)
 
     Refusing is the conservative direction and it is the one that gets noticed.
     """
