@@ -177,6 +177,7 @@ from tbot.engine import (
 )
 from tbot.learning import shadow as shadow_loop
 from tbot.learning.desk_shadow_bar_boot import report_desk_shadow_bar
+from tbot.learning.drive_lock_boot import report_drive_lock
 from tbot.learning.earned import earned_confidence
 from tbot.learning.long_term_same_day_boot import report_long_term_same_day
 from tbot.learning.loop import LearningLoop
@@ -5601,6 +5602,10 @@ class Application:
         loop = self.learning
         if loop is None:
             return
+        # DRIVE-LOCK: a judged record the boot seeded in memory is saved once, here (the service's own step), so a
+        # restart before any lesson resolves does not lose it. A reporting process never reaches this method.
+        if getattr(loop, "floor_marks_unsaved", False):         # a stub loop has no such mark
+            loop.save()
 
         # 1. Record every fill, with the belief that produced it -- the ones
         # submitted this cycle, and the late ones venue discovery booked.
@@ -7897,11 +7902,15 @@ def _opening_drive_intents(
     # which is what `calibrate` grades `path_performance` by. It was a typed
     # literal that no test could see drift: a refuter renamed it and the whole
     # suite stayed green while the drive sat on its prior.
+    # DRIVE-LOCK (21 Nov 2026): `judged` is the last record this path reached the floor with. A path judged at 30
+    # windows or more and refused stays refused when a later change leaves it under 30 (it used to get the prior back).
     earned = earned_confidence(
         OPENING_DRIVE, OPENING_DRIVE_CONFIDENCE,
         (state.calibration.path_performance or {}).get(OPENING_DRIVE)
         if getattr(state, "calibration", None) else None,
         break_even=float(config.get("drive_break_even", 0.70)),
+        judged=(getattr(state.calibration, "judged_at_floor", None) or {}).get(OPENING_DRIVE)
+        if getattr(state, "calibration", None) else None,
     )
     confidence = min(earned.confidence,
                      float(result.level.confidence_ceiling))
@@ -13393,6 +13402,8 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     dashboard.calibration = learning.calibration
     dashboard.learning = learning.summary()
     dashboard.learning_loop = learning
+    # DRIVE-LOCK (21 Nov 2026): say, at every start, what the drive's gate will do with the judged record on disk.
+    report_drive_lock(config, learning.calibration, path=OPENING_DRIVE, prior=OPENING_DRIVE_CONFIDENCE)
 
     # The per-contract record. Built here and called from `_record_history`,
     # which is the only thing that makes it a feature: `parquet_dir` has been

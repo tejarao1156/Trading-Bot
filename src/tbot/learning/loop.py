@@ -65,6 +65,8 @@ from tbot.learning.calibration import (
     restate_refusals,
     tier_by_path,
 )
+from tbot.learning.earned import valid_judged_record
+from tbot.learning.evidence import MIN_INDEPENDENT
 from tbot.learning.precedent import MoveObservation, PrecedentBook
 from tbot.learning.reflection import (
     Outcome,
@@ -252,6 +254,12 @@ class LearningLoop:
     # draws it, so a number that changed under the operator is not a number
     # that changed in silence.
     last_restatement: dict | None = None
+
+    # True while `calibration.judged_at_floor` holds a mark that no `save` has written (DRIVE-LOCK, 21 Nov 2026).
+    # `load` seeds the marks in memory only (a reporting process and the repair script's dry run must write
+    # nothing); the service saves once, in `Application._learn`, when this is set, so a restart that follows before
+    # any lesson resolves does not lose the mark. Cleared by every successful `save`.
+    floor_marks_unsaved: bool = False
 
     # ---------------------------------------------------------------- record
     def record(self, *, decision_id: str, now: dt.datetime, occ_symbol: str,
@@ -1110,6 +1118,7 @@ class LearningLoop:
             legacy_before=SOURCE_WRITER_FIXED_AT,
         )
         self._carry_path_history(cal, now)
+        self._carry_floor_judgements(cal, now)
         self.calibration = cal
         return cal
 
@@ -1136,6 +1145,11 @@ class LearningLoop:
           `earned_confidence` reads ``n`` and ``wins`` off that record, and a
           path must not keep a confidence on evidence the current measurement
           does not grade.
+        * DRIVE-LOCK (21 Nov 2026) is the one exception, and it runs the other
+          way: :meth:`_carry_floor_judgements` keeps a path's judged record
+          (the last one at the floor) when the measurement no longer grades
+          the path. That keeps a DEMOTION, never a confidence: the gate holds a
+          path that was judged and refused, and cannot raise one.
         """
         old = (getattr(self.calibration, "path_performance", None) or {}
                if self.calibration is not None else {})
@@ -1156,6 +1170,64 @@ class LearningLoop:
             for key in ("net_discredited", "net_correction"):
                 if prev.get(key) is not None and key not in row:
                     row[key] = prev[key]
+
+    def _carry_floor_judgements(self, cal: Calibration, now: dt.datetime) -> None:
+        """Keep the judged records across a re-grade, then note the ones this measurement reached (DRIVE-LOCK).
+
+        `calibrate` builds a fresh `Calibration` with an empty ``judged_at_floor``; assigning it wholesale would
+        clear every mark on the next save, which is the failure the lock exists to stop. Never raises: a fault leaves
+        the marks as they were carried and the recalibration goes on.
+        """
+        try:
+            old = getattr(self.calibration, "judged_at_floor", None) if self.calibration is not None else None
+            for path, record in (old or {}).items():
+                cal.judged_at_floor.setdefault(path, dict(record))
+            self._note_floor_judgements(cal, now, "recalibrate")
+        except Exception:
+            log.exception("could not carry the judged records across the recalibration; they are left as carried")
+
+    def _note_floor_judgements(self, cal: Calibration, now: dt.datetime, seen_by: str) -> bool:
+        """Record, for every path in ``cal.path_performance`` whose record is at or over the floor, that record as the
+        path's judged record (DRIVE-LOCK, 21 Nov 2026). ``True`` when a mark was written or changed.
+
+        The rule, and why each part is there:
+
+        * only a record with ``n >= MIN_INDEPENDENT`` (and ``0 <= wins <= n``) is written: a record under the floor is
+          not a judgement, so a new strategy that is still learning by trading gets no mark;
+        * it REPLACES an older mark only with a record that is itself at or over the floor, so a re-grade that lowers
+          the count never lowers the mark, and a path that has left the active record (withdrawn, or every lesson
+          dropped) keeps the one it had;
+        * an unchanged record keeps its stamp, so a recalibration with nothing new writes nothing and asks for no save;
+        * ``seen_at`` is the aware UTC instant this process first saw that record. A naive ``now`` is an error, not a
+          default to UTC: it is logged and no mark is written.
+
+        Never raises.
+        """
+        try:
+            if now.tzinfo is None or now.utcoffset() is None:
+                log.error("the judged records were not updated: the clock %r carries no time zone, and a naive "
+                          "time is never read as UTC", now)
+                return False
+            changed = False
+            for path, row in (cal.path_performance or {}).items():
+                if not isinstance(row, dict):
+                    continue
+                n, wins = row.get("n"), row.get("wins")
+                record = valid_judged_record({"n": n, "wins": wins, "floor": MIN_INDEPENDENT})
+                if record is None:
+                    continue                      # under the floor, unreadable or inconsistent: not a judgement
+                kept = cal.judged_at_floor.get(path)
+                if kept is not None and (kept["n"], kept["wins"], kept["floor"]) == (
+                        record["n"], record["wins"], record["floor"]):
+                    continue
+                cal.judged_at_floor[path] = {**record, "seen_at": now.isoformat(), "seen_by": seen_by}
+                changed = True
+            if changed:
+                self.floor_marks_unsaved = True
+            return changed
+        except Exception:
+            log.exception("could not note the judged records; they are left as they were")
+            return False
 
     def repair_from_ledger(self, conn, *, apply: bool = False,
                            tolerance: float = 0.005) -> dict:
@@ -1924,6 +1996,7 @@ class LearningLoop:
             body = json.dumps(payload, indent=2)
             self._keep_previous()
             self._write_atomically(self.path, body)
+            self.floor_marks_unsaved = False
             return True
         except Exception as exc:
             log.warning("could not save lessons: %s", exc)
@@ -2107,6 +2180,11 @@ class LearningLoop:
                       "are kept verbatim and written back on every save, so "
                       "none is lost -- repair them there", skipped, self.path)
         self._restore_calibration(payload.get("calibration"))
+        # DRIVE-LOCK: seed the judged records from the STORED path record, BEFORE `restate_path_performance` can
+        # re-measure it. A counting change that ships in this very boot would otherwise lower a path from 31 windows
+        # to 29 before anything had noted that it was judged at the floor. In memory only: a reporting process and
+        # the repair script's dry run write nothing; the service saves it once from `Application._learn`.
+        self._seed_floor_judgements()
         # And correct the record AT REST, here, where `_restate_stale_path`
         # has just withdrawn the pre-ledger figure in memory and the file on
         # disk still carries it. This is the only moment in an ordinary
@@ -2116,6 +2194,7 @@ class LearningLoop:
         # a deterministic key, so the second start writes nothing.
         report = self.restate_path_performance()
         self.last_restatement = report
+        self._seed_floor_judgements()           # a record the restatement raised to the floor is a judgement too
         # USED, not discarded. `reconcile()`'s thrown-away return value is one
         # of the five instances CLAUDE.md names of exactly this defect, and
         # this rewrote a figure in the primary learning store with no log line
@@ -2135,6 +2214,14 @@ class LearningLoop:
                       "to %s; the file still carries the withdrawn figures",
                       self.path)
         return len(self.reflections.resolved)
+
+    def _seed_floor_judgements(self) -> None:
+        """Note the judged records of the calibration in memory, stamped by this boot (DRIVE-LOCK). Never raises."""
+        try:
+            if self.calibration is not None:
+                self._note_floor_judgements(self.calibration, dt.datetime.now(dt.UTC), "boot")
+        except Exception:
+            log.exception("could not seed the judged records at the start; they stay as stored")
 
     def _restore_calibration(self, raw: dict | None) -> None:
         """Put what was learned back into force, not merely back into memory.

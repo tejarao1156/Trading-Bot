@@ -903,7 +903,9 @@
     <div class="muted" style="font-size:10px;margin-top:6px" id="learnwindownote">A window is one independent
       trial: lots held at the same time are one. Each window is placed at the lesson's resolution time, which is
       the entry plus up to 60 minutes, not at the sale. A lot sold sooner has its window placed later than it was
-      held, so the number of windows can be wrong. This is not corrected here.</div>
+      held, so the number of windows can be wrong. This is not corrected here. A path judged at 30 windows or more
+      and refused stays refused if its count later falls under 30: the gate keeps the record it was judged on.</div>
+    <div id="learnjudged" class="muted" style="font-size:10px;margin-top:4px"></div>
   </section>
 
   <!-- The gate between virtual money, paper money and real money. It was
@@ -9917,6 +9919,16 @@ function paint(D){
         ||`<div>nothing to restate: the stored record already matches the `
           +`ledger</div>`;
     }
+  }
+  // DRIVE-LOCK (21 Nov 2026): the judged record each path is held at (display only; textContent, no markup).
+  const judgedBox=$("learnjudged");
+  if(judgedBox){
+    const judgedMarks=(lr&&lr.judged_at_floor)||{};
+    judgedBox.textContent=Object.keys(judgedMarks).map(k=>{
+      const m=judgedMarks[k]||{};
+      return k+": judged at "+(Number(m.n)||0)+" windows ("+(Number(m.wins)||0)+" right), first seen "
+        +String(m.seen_at||"").slice(0,10);
+    }).join("; ");
   }
   }
   if(want("paper")){

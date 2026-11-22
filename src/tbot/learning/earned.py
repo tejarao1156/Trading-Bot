@@ -27,10 +27,23 @@ credit spread that was 70% sample drift, an "81.6% accurate" rule whose base
 rate was 62%, and a z=5.36 that was 344 overlapping windows standing in for 15.
 :mod:`tbot.learning.evidence` is the gate all of that is enforced by; this
 module only decides what to do with its verdict.
+
+**A path judged at the floor and refused stays refused (DRIVE-LOCK, LEARN-6 / LEARN-2, 21 Nov 2026).** "Below the
+floor: the prior" above is true of a path that was never judged. It is NOT true of a path that was judged at
+``MIN_INDEPENDENT`` windows or more and refused: ``opening_drive`` was judged at 31 windows (10 right) and sat at 0.186
+against the 0.33 acting bar, while 29 or fewer windows would give it the prior 0.55 back, which clears the bar. A change
+that moves the count by two (a window rule, a degraded-session rule, a damaged lesson, a withdrawn path) must not do
+that. ``judged`` is the last record that reached the floor (``Calibration.judged_at_floor``, kept by
+``LearningLoop``). When the current record is under the floor, missing or unreadable, that marked record is judged again
+with the same arithmetic, and if it was refused as a proven loser the refusal is kept. A record that was only
+"unproven, not losing", or was admitted, is not held: it keeps its prior and keeps trading, so a NEW strategy still
+learns by trading. The hold keeps a demotion, never a raise.
 """
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 # `_wilson_lower` and `_z_for` are private to `evidence` because nothing
@@ -46,7 +59,13 @@ from tbot.learning.evidence import (
     admits,
 )
 
-__all__ = ["Earned", "earned_confidence"]
+__all__ = ["Earned", "earned_confidence", "valid_judged_record"]
+
+log = logging.getLogger(__name__)
+
+_FAULT_SAID: set[str] = set()
+"""Faults of the hold already logged by this process: the gate runs every cycle and a standing fault must not
+write a traceback a minute."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +94,7 @@ def earned_confidence(
     base_rate: float = 0.50,
     hypotheses_tested: int = 1,
     ceiling: float = 0.95,
+    judged: Mapping | None = None,
 ) -> Earned:
     """What ``path`` may act on, given its own graded record.
 
@@ -87,38 +107,118 @@ def earned_confidence(
     affordable at this float on 2026-09-17, 270.2% on the worst. Beating a coin
     flip is not the bar; paying for the spread and the decay is.
 
+    ``judged`` (DRIVE-LOCK, 21 Nov 2026) is the last record this path reached the floor with, as
+    ``Calibration.judged_at_floor`` keeps it: ``{"n", "wins", "floor", ...}``, or ``None`` for a path that was never
+    judged. It matters only where this function would otherwise hand back the prior for want of a usable record (never
+    graded, unreadable, inconsistent, or under the floor): the marked record is judged again, with the same arithmetic,
+    and if it was REFUSED as a proven loser the refusal is kept. A record that was admitted, or was only unproven, is
+    not held. A ``judged`` that is not a valid record is ignored.
+
     Never raises. A malformed record leaves the strategy on its prior, which is
     the behaviour it had before this module existed.
     """
+    def on_prior(early: Earned, count: int | None) -> Earned:
+        """``early`` (the prior, for want of a usable record) unless the path was judged at the floor and refused."""
+        held = _held_by_judgement(
+            path, prior, judged, count, break_even=break_even, base_rate=base_rate,
+            hypotheses_tested=hypotheses_tested, ceiling=ceiling)
+        return early if held is None else held
+
     if not performance:
-        return Earned(prior, prior, False,
-                      f"{path}: never graded, so it acts on its prior", 0)
+        return on_prior(Earned(prior, prior, False,
+                               f"{path}: never graded, so it acts on its prior", 0), None)
     try:
         n = int(performance.get("n") or 0)
         wins = int(performance.get("wins") or 0)
     except (TypeError, ValueError, OverflowError):
         # OverflowError: `json.loads` accepts `Infinity`, and `int(inf)` raises
         # it -- a corrupt calibration file made "never raises" false.
-        return Earned(prior, prior, False,
-                      f"{path}: its record will not parse, so it acts on its prior", 0)
+        return on_prior(Earned(prior, prior, False,
+                               f"{path}: its record will not parse, so it acts on its prior", 0), None)
     if n < 0 or wins < 0 or wins > n:
         # A record that cannot be true. `calibrate` counts `wins` from the same
         # rows as `n`, so only a corrupt or hand-edited file gets here -- and
         # without this, 45 wins from 30 trades read as a 138.6% lower bound and
         # promoted the path to the ceiling, while negative wins demoted it to 0.
-        return Earned(prior, prior, False,
-                      f"{path}: its record is inconsistent (wins={wins}, n={n}), "
-                      f"so it acts on its prior", 0)
+        return on_prior(Earned(prior, prior, False,
+                               f"{path}: its record is inconsistent (wins={wins}, n={n}), "
+                               f"so it acts on its prior", 0), None)
 
     if n < MIN_INDEPENDENT:
         # Deliberately still trading. A strategy capped to nothing below the
         # floor can never reach the floor -- the loop would deadlock on its own
         # caution, and the operator's stated purpose is to learn by trading.
-        return Earned(
+        return on_prior(Earned(
             prior, prior, False,
             f"{path}: {n} of {MIN_INDEPENDENT} graded outcomes, so it acts on "
-            f"its prior and keeps collecting", n)
+            f"its prior and keeps collecting", n), n)
 
+    return _verdict_on(path, prior, n, wins, break_even=break_even, base_rate=base_rate,
+                       hypotheses_tested=hypotheses_tested, ceiling=ceiling)
+
+
+def valid_judged_record(raw: object) -> dict | None:
+    """``raw`` as a judged record, or ``None`` when it is not one.
+
+    A judged record is what ``Calibration.judged_at_floor`` keeps for a path: whole-number ``n``, ``wins`` and
+    ``floor`` (a ``bool`` is not a number), ``1 <= floor <= n`` (it was judged AT its own floor) and ``0 <= wins <=
+    n``. ``seen_at`` and ``seen_by`` travel when they are text. Anything else is unknown, and unknown is not a
+    judgement: the prior stands. One definition, read by the gate and by ``Calibration.from_dict``.
+    """
+    if not isinstance(raw, Mapping):
+        return None
+    n, wins, floor = raw.get("n"), raw.get("wins"), raw.get("floor")
+    for value in (n, wins, floor):
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+    if floor < 1 or n < floor or wins < 0 or wins > n:
+        return None
+    record: dict = {"n": n, "wins": wins, "floor": floor}
+    for key in ("seen_at", "seen_by"):
+        if isinstance(raw.get(key), str):
+            record[key] = raw[key]
+    return record
+
+
+def _held_by_judgement(path: str, prior: float, judged: object, count: int | None, *,
+                       break_even: float, base_rate: float, hypotheses_tested: int,
+                       ceiling: float) -> Earned | None:
+    """The refusal a path keeps when its current record cannot be judged, or ``None`` (DRIVE-LOCK).
+
+    The marked record is judged again by :func:`_verdict_on`, the SAME arithmetic the gate used when it was judged,
+    at its OWN floor (a later change of ``MIN_INDEPENDENT`` does not un-judge it). Only a proven loser is held. Never
+    raises: a fault gives ``None`` (today's answer, the prior) and says so once.
+    """
+    record = valid_judged_record(judged)
+    if record is None:
+        return None
+    try:
+        kept = _verdict_on(path, prior, record["n"], record["wins"], break_even=break_even,
+                           base_rate=base_rate, hypotheses_tested=hypotheses_tested, ceiling=ceiling)
+    except Exception:
+        if path not in _FAULT_SAID:
+            _FAULT_SAID.add(path)
+            log.error("earned_confidence: the judged record of %s could not be judged again; it acts as it did "
+                      "before the lock existed", path, exc_info=True)
+        return None
+    if not kept.demoted:
+        return None
+    now = ("its record is now missing or unreadable" if count is None
+           else f"its count is now {count} of the {record['floor']} that judged it")
+    return Earned(
+        kept.confidence, prior, True,
+        f"{kept.reason} -- judged at {record['n']} graded windows ({record['wins']} right) and refused; {now}, "
+        f"and a count under the floor does not return it to its prior",
+        count or 0, kept.lower_bound)
+
+
+def _verdict_on(path: str, prior: float, n: int, wins: int, *, break_even: float, base_rate: float,
+                hypotheses_tested: int, ceiling: float) -> Earned:
+    """What a record of ``n`` independent windows and ``wins`` right earns, at or over the floor.
+
+    The body of :func:`earned_confidence` from the evidence gate on, split out so the lock can judge a marked
+    record again with exactly this code. It does not test the floor: its callers do (the lock tests the mark's own).
+    """
     verdict = admits(Claim(
         name=path, wins=wins, n=n, base_rate=base_rate, break_even=break_even,
         hypotheses_tested=hypotheses_tested,
