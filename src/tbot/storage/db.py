@@ -40,7 +40,7 @@ __all__ = [
     "write_lock",
 ]
 
-SCHEMA_VERSION = 22
+SCHEMA_VERSION = 23
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 
@@ -1324,6 +1324,75 @@ def _migrate_v22(conn: sqlite3.Connection) -> None:
     _add_column(conn, "run_now_request", "strategy", "TEXT")
 
 
+V23_NEW_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    # DATA-2 (S-1): what part of the day a stored book describes, and how much of the chain it
+    # holds. NULL = unknown, never 'full'.
+    ("chain_summary", "session_phase", "TEXT"),
+    ("chain_summary", "book_scope", "TEXT"),
+    ("gex_levels", "session_phase", "TEXT"),
+    ("gex_levels", "book_scope", "TEXT"),
+    # DATA-3 (R-4): what a news item first said, beside the latest.
+    ("news_item", "first_title", "TEXT"),
+    ("news_item", "first_published_ts", "TEXT"),
+    ("news_item", "title_changed_at", "TEXT"),
+    # S-C8 (R-1): the furthest outcome a MACD/RSI bar ever reached, beside the latest.
+    ("macd_rsi_bar", "best_outcome", "TEXT"),
+    ("macd_rsi_bar", "best_outcome_at", "TEXT"),
+)
+"""Every column the wave-2 migration adds to a table that already exists: (table, column,
+declared type). None has a default (``_add_column`` refuses one by design): a row written before
+v23 does not know its session phase, its book scope, its first headline or its furthest outcome,
+and reads NULL for each."""
+
+V23_NEW_TABLES: tuple[str, ...] = ("shadow_prediction_also", "signal_desk_silence",
+                                   "big_move_record", "big_move_coverage")
+"""The four tables the wave adds (F-19a, S-C7, PD-2 and its per-day coverage). ``schema.sql`` creates them."""
+
+
+def _migrate_v23(conn: sqlite3.Connection) -> None:
+    """The one migration of the 20-21 Nov 2026 wave 2 (``~/tbot-wt/p21-w2-map.md`` section (e)).
+
+    Nine nullable columns on four tables that already exist (:data:`V23_NEW_COLUMNS`) and four
+    new tables (:data:`V23_NEW_TABLES`, created by ``schema.sql``). One version for the whole
+    wave, so the groups that write the columns (the option-book and chain writer; the shadow
+    records and the news store) never bump the version separately and collide at the join.
+
+    ``schema.sql``'s ``CREATE TABLE IF NOT EXISTS`` is a no-op on a table that already exists,
+    so the columns are added here by ``ALTER TABLE`` (the RAW-FEATURE-CAPTURE failure mode, see
+    ``_migrate_v22``); a ledger built from nothing gets them from ``schema.sql`` and this adds
+    nothing. **Additive and defaultless**, like every migration here since v4: nothing is
+    backfilled and no old row is rewritten.
+
+    **The shared Postgres gets NOTHING of v23 until the operator says yes** (RULES-10: the shared database is
+    his decision, and a yes has not been given). The mirror copies the ROWS of 14 tables but applies the DDL of
+    EVERY table in ``schema.sql`` on every boot, so by itself the first boot would create the four new tables
+    and the one index there (``apply_schema``) and send nine ``ALTER TABLE ... ADD COLUMN IF NOT EXISTS``
+    (``postgres._add_missing_columns``; ``chain_summary`` 2, ``gex_levels`` 2, ``news_item`` 3, ``macd_rsi_bar``
+    2; log line "mirror schema caught up: 9 column(s) added"), the way every earlier schema change (v20 to v22)
+    reached it. ``postgres.HELD_BACK_FROM_SHARED_DATABASE``, built from :data:`V23_NEW_COLUMNS` and
+    :data:`V23_NEW_TABLES` (defined once, here), makes the mirror skip exactly those statements. A
+    ``chain_summary`` row still lands, without its two new columns and marked partial (``dropped_columns``
+    names them); ``gex_levels`` rows are not copied at all where Postgres has no unique index on it (RULES-10);
+    the other tables and the four new ones stay on local disk. **His yes is one edit:** empty the constant
+    (``HeldBack(frozenset(), frozenset())``) and restart; the next boot sends the nine ALTERs and the creates,
+    and the sweep re-sends the held ``chain_summary`` rows with their values. A refused ALTER after that does
+    not stall the mirror either (the row lands without the column and is re-sent once it exists).
+    ``tests/test_p21w2_mirror_v23_first_boot.py`` pins the hold and the release.
+
+    The recorded option book (parquet) carries its own columns and is not part of this
+    migration: it is appended at the end, and an older file reads back with them empty.
+    """
+    for table, column, decl in V23_NEW_COLUMNS:
+        _add_column(conn, table, column, decl)
+    for table in V23_NEW_TABLES:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (table,)).fetchone()
+        if row is None:
+            log.error("schema v23: %s was not created by schema.sql; the record that "
+                      "writes it has nowhere to write", table)
+
+
 _LONG_TERM_LEDGER_VIEWS: tuple[tuple[str, str], ...] = (
     ("long_term_fills",
      "CREATE VIEW long_term_fills AS\n"
@@ -1448,6 +1517,7 @@ def migrate(conn: sqlite3.Connection, *,
     _migrate_v20(conn)
     _migrate_v21(conn)
     _migrate_v22(conn)
+    _migrate_v23(conn)
     _long_term_ledger_views(conn)
     _capital_event_is_append_only(conn)
     # Every version that has been applied is recorded, not just the first. The

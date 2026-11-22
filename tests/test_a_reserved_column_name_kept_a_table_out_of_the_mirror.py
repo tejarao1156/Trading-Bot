@@ -109,11 +109,18 @@ def test_a_reserved_column_name_kept_shadow_arm_session_out_of_the_mirror(tmp_pa
     # 52 -> 55. SIGNAL-DESK-MAXIMAL-CAPTURE (13 Nov 2026) added
     # signal_desk_decision_features, 55 -> 56. LLM-CONSOLE (13 Nov 2026) added
     # long_term_proposal_resolution, 56 -> 57. RUN-COUNCIL-NOW (15 Nov 2026) added
-    # strategy_parameter_proposal_history and run_now_request, 57 -> 59.
-    assert len(declared) == 59, "the scan found a different number of tables than the schema has"
+    # strategy_parameter_proposal_history and run_now_request, 57 -> 59. W2-SCHEMA (21 Nov 2026,
+    # schema v23) added shadow_prediction_also, signal_desk_silence and big_move_record, 59 -> 62, and
+    # big_move_coverage (review R2 of W2-RECORDS), 62 -> 63.
+    assert len(declared) == 63, "the scan found a different number of tables than the schema has"
     assert pg.refused == [], f"Postgres would refuse: {pg.refused}"
     assert "shadow_arm_session" in pg.created
-    assert declared <= pg.created, f"never created in the mirror: {sorted(declared - pg.created)}"
+    # Schema v23's four tables are HELD BACK from the shared database until the operator says yes
+    # (RULES-10; `postgres.HELD_BACK_FROM_SHARED_DATABASE`): every OTHER table is created, and when the
+    # constant is emptied the held ones are too.
+    held = set(pgmod.HELD_BACK_FROM_SHARED_DATABASE.tables)
+    assert held.isdisjoint(pg.created), f"held back and created anyway: {sorted(held & pg.created)}"
+    assert declared - held <= pg.created, f"never created in the mirror: {sorted(declared - held - pg.created)}"
     assert ok is True, "a schema statement failed on the reconnect"
     assert mirror.last_error is None, mirror.last_error
 
