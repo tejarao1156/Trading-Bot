@@ -78,14 +78,37 @@ His decisions of 21 Nov 2026 (times ET, from the transcript; the record is in `d
      (both directions blocked); a key that has any ledger row never falls back to it. A rollback he runs by hand (a step's own
      `rollback` line) is read from the settings record the next run: a `hand` row is written (so the direction he turned away from is
      blocked for ever), and the step is marked `reversed` (a failed step for its 10 sessions).
-   - **Verdicts:** a loosening is `worked` if the strategy traded on the first full session after the step went live, else `no_effect`
-     ("did not work"); a tightening is `worse` if the net per independent trade after it is below the net before it. **A verdict is
-     written once**, with its session, and kept: a later run never writes a second one. A session that was degraded (an outage, most of
+   - **Verdicts (the first verdict: did it trade?):** a loosening is `worked` if the strategy traded on the first full session after the
+     step went live, else `no_effect` ("did not work"); a tightening is `worse` if the net per independent trade after it is below the
+     net before it. **A verdict is written once**, with its session, and kept: a later run never writes a second one. A session that was degraded (an outage, most of
      its minutes in a degraded window, or all of the strategy's rows dropped as degraded) is not a "no trade" day: the step waits for the
      first full session. A change whose first session is older than the 10-session window is `expired`: not judged again. A tighten
      verdict shows its n before and after and a noise label (`eod_review.noise_label`: "noisy" under 10, "still noisy" under 30); a loosen
      verdict shows the session it was judged on and whether the strategy's practice trade was its own or a what-if row (it has no n: it
      asks one question, "did it trade"). A change that is written but not live is never judged.
+   - **The second verdict: did the trades after it lose money? (22 Nov 2026).** His words, 22 Nov 2026, 11:55:47 ET: "you can check how
+     market performed if that st=rategy is working or not if working good else if not worked and you already made that change and it
+     didnt work you can try in a diffeent way. and if a rule is working and making money never mess it." A loosening that is `worked`
+     also gets a money verdict, written ONCE, when its money window closes: after `MONEY_WINDOW_SESSIONS` (5) clean sessions from its
+     first session, or sooner, when the next change of the same strategy is in force. A degraded session is skipped and not counted. Until
+     the window closes the verdict is `pending`: nothing is written. The words are `money_ok` and `money_lost` (a `verdict` event with a
+     new word; the first verdict is never rewritten, and the code of before this change skips the new word). **`money_lost` = the trades
+     after the step lost money (net below zero) AND did no better per trade than the trades before it, or nothing is before it.** After
+     exactly $0.00, or after a smaller loss per trade than before, it is `money_ok`. No trade on the money basis: `insufficient`, nothing
+     written, no key held. A step whose first session is older than the 10-session look-back: `expired`, no block. **A row with no money
+     event is never read as `money_ok`.** A `money_lost` step blocks its key and its direction for the 10 sessions of the look-back
+     (counted from the last session of its window); the review then tries a different step, and it shows the step's rollback line. **The
+     review never undoes a step: undoing it is his decision.** While a money window is `pending`, only a second LOOSER step on that key
+     waits; the tighter direction stays free, so rule 6 can tighten what the step just loosened. A tighten verdict (`worse`) reads the same
+     money sample.
+   - **The money sample.** It is a second record (`DayPractice.money`), not `DayPractice.n` and `.net` (those answer "did it trade", and
+     they count the desk's mirror rows, the drive's experiment arms and rows graded by the old window, and they blend own and what-if
+     rows). The money sample: graded rows outside degraded windows; own rows and what-if rows are **never added together** (one basis for
+     a window: own if there is any own trade, else what-if for the drive and the desk); the desk's `_inverted` mirror rows are the opposite
+     bet and are shown apart, never counted; the drive's experiment arms and rich-lifted rows are left out by name; rows with
+     `graded_before_hold_ended` (the old grading window, LEARN-5) are left out and counted; a what-if row is never a `macd_rsi` trade.
+     Every figure says its basis, "before fees" (no modelled row holds a fee), n (independent windows), the noise label, and what was left
+     out. Under 10 trades is "noisy", under 30 "still noisy". One regime, modelled dollars: a money verdict is a hypothesis, not a finding.
 5. **One writer** (line 7): the review proposes and writes a change-log row BEFORE the change (reason, expected effect, check,
    rollback); then the change is applied with `config_sync --set` (dry run first). Shadow settings only.
 6. **A shadow strategy is never switched off** (19:44:20): "update the parameters and rerun it again. Not stopping it." Three losing days in a
@@ -95,6 +118,15 @@ His decisions of 21 Nov 2026 (times ET, from the transcript; the record is in `d
    switched a strategy off after three losing sessions). Promotion to paper stays blocked while daily tuning runs (the operator's
    plan line 68: a strategy whose settings change every day cannot show 30 trades over 5 days on one version); the 10-day look-back
    reads trades across versions with each change marked from the ledger.
+   **The profit lock (22 Nov 2026, amends this rule; his 11:55:47 ET words: "if a rule is working and making money never mess it").**
+   A strategy in profit over its last 10 sessions gets NO step after three losing traded sessions. In profit = at least one independent
+   trade and a net above zero on the money sample (net exactly $0.00 is not in profit; a degraded session is skipped; an unknown money
+   sample is no lock). The three losing sessions stay a report line: the day file names them and the profit. "Not stopping it" stands:
+   the lock does not stop a strategy, it leaves its rules alone. By default the lock stops only this step. The constant
+   `PROFIT_LOCK_COVERS_LOOSEN` (False) would also stop the loosening of a no-trade day (rule 4): it is False because `macd_rsi` trades
+   about once in ten sessions, and one lucky winner would stop its loosening for good. The day file and the JSON show the lock for every
+   strategy, with its figures. The older report `scripts/eod_review.py` prints its own tighten line after any losing day and does not know
+   the lock: this review decides.
 7. **Paper is never changed by the review**: each proposed paper (`long_term`) change is listed by name for his one-word yes (CLAUDE.md
    section 5). Held by him, do not propose again until he raises them: rows 20, 46, 49, Q12, VIX, row 52.
 8. **Where the record goes** (line 6): the run's files go to the data folder; the day's file `docs/rules-daily/<date>.md` and the
@@ -116,6 +148,8 @@ to five minutes after that day's own close, from the exchange calendar):
    It takes a change ID and no value: it recomputes the value, refuses a prod profile, a real-money credential, a paper or denied key, a
    `*_mode` or `*_enabled` key, a strategy whose mode is not `shadow` (read fresh from the table), and a stale proposal, and it runs
    `config_sync --set` (dry run first). The row takes effect at the next start of the bot (the 06:00 restart), never mid-session.
+   The day file also shows the money of the last 10 sessions (section 1b), the money verdict of each step (section 2, with the rollback
+   line of a `money_lost` step: his decision, never run by the review) and the profit lock of each strategy (section 3).
 3. Paper (`long_term`) changes are listed in section 5 of the day file for his one-word yes, one setting at a time. The review never
    applies one, and never writes one as a ledger row. The rows he holds (20, 46, 49, Q12, VIX, 52) are not proposed again until he raises them.
 4. Copy the files into the repo when he says so: `./.venv/bin/python scripts/daily_rule_review.py --export-to docs/rules-daily` (it
