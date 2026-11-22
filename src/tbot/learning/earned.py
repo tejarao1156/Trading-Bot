@@ -37,7 +37,15 @@ that. ``judged`` is the last record that reached the floor (``Calibration.judged
 ``LearningLoop``). When the current record is under the floor, missing or unreadable, that marked record is judged again
 with the same arithmetic, and if it was refused as a proven loser the refusal is kept. A record that was only
 "unproven, not losing", or was admitted, is not held: it keeps its prior and keeps trading, so a NEW strategy still
-learns by trading. The hold keeps a demotion, never a raise.
+learns by trading. The hold keeps a demotion, never a raise. The marked record is judged at the floor it carries
+(``Claim.min_independent``), so a later change of ``MIN_INDEPENDENT`` does not un-judge it.
+
+**When the lock cannot read its state it fails closed (fix round, 22 Nov 2026).** If the stored judged records or path
+records could not be read (``LearningLoop.lock_unreadable`` gives the cause), a path with no valid judged record whose own
+record is under the floor or unreadable cannot be told from one that was judged and refused. It is then held at
+``UNREADABLE_LOCK_CONFIDENCE`` (0.0, a refusal and not a measurement), with the cause in the reason, and the loop and the
+boot log it at ERROR. A first start (no file) is not that: it sets no cause and the path learns by trading. One constant,
+``LOCK_FAILS_CLOSED``, puts the earlier behaviour back.
 """
 
 from __future__ import annotations
@@ -59,9 +67,21 @@ from tbot.learning.evidence import (
     admits,
 )
 
-__all__ = ["Earned", "earned_confidence", "valid_judged_record"]
+__all__ = ["LOCK_FAILS_CLOSED", "UNREADABLE_LOCK_CONFIDENCE", "Earned", "earned_confidence", "valid_judged_record"]
 
 log = logging.getLogger(__name__)
+
+LOCK_FAILS_CLOSED = True
+"""DRIVE-LOCK fix round (22 Nov 2026): what the lock does when the stored judgement state could not be read.
+
+``True``: a path with no judged record of its own, and a record under the floor (or none), is held as judged and refused
+at :data:`UNREADABLE_LOCK_CONFIDENCE`, and the loop and the boot say why at ERROR. ``False``: the earlier behaviour (the
+prior comes back). It is the coordinator's reading of CLAUDE.md section 2 ("missing data must never become invented
+data": a conservative assumption, stated), for the operator to confirm. One constant, no settings row, no pin."""
+
+UNREADABLE_LOCK_CONFIDENCE = 0.0
+"""The confidence a closed lock hands the gate: a refusal, not a measurement. There is no measured value to hold at when
+the record cannot be read, so none is invented; 0.0 is below every acting bar and says "no confidence"."""
 
 _FAULT_SAID: set[str] = set()
 """Faults of the hold already logged by this process: the gate runs every cycle and a standing fault must not
@@ -95,6 +115,7 @@ def earned_confidence(
     hypotheses_tested: int = 1,
     ceiling: float = 0.95,
     judged: Mapping | None = None,
+    judged_unreadable: str | None = None,
 ) -> Earned:
     """What ``path`` may act on, given its own graded record.
 
@@ -114,20 +135,38 @@ def earned_confidence(
     and if it was REFUSED as a proven loser the refusal is kept. A record that was admitted, or was only unproven, is
     not held. A ``judged`` that is not a valid record is ignored.
 
+    ``judged_unreadable`` (fix round, 22 Nov 2026) is the cause the loop gives when it could not read the stored judgement
+    state (``LearningLoop.lock_unreadable``), or ``None``. With a cause, a path with no valid ``judged`` record whose own
+    record is under the floor or unreadable cannot be told from one that was judged and refused, and it FAILS CLOSED: it is
+    held at :data:`UNREADABLE_LOCK_CONFIDENCE` with the cause in the reason (:data:`LOCK_FAILS_CLOSED` turns that off). A
+    valid ``judged`` record is the measured value and wins; a record at or over the floor is judged on what it says. A cause
+    that is not text is not a cause.
+
     Never raises. A malformed record leaves the strategy on its prior, which is
     the behaviour it had before this module existed.
     """
     def on_prior(early: Earned, count: int | None) -> Earned:
-        """``early`` (the prior, for want of a usable record) unless the path was judged at the floor and refused."""
+        """``early`` (the prior, for want of a usable record) unless the path was judged at the floor and refused, or
+        (fix round) its judgement state could not be read and so it cannot be told from one that was."""
         held = _held_by_judgement(
             path, prior, judged, count, break_even=break_even, base_rate=base_rate,
             hypotheses_tested=hypotheses_tested, ceiling=ceiling)
-        return early if held is None else held
+        if held is not None:
+            return held
+        if valid_judged_record(judged) is None:
+            closed = _held_unreadable(path, prior, judged_unreadable)
+            if closed is not None:
+                return closed
+        return early
 
     if not performance:
         return on_prior(Earned(prior, prior, False,
                                f"{path}: never graded, so it acts on its prior", 0), None)
     try:
+        # A record that is not a table at all (a string a damaged file left there) will not parse either: it used to
+        # raise AttributeError here, against the "never raises" above (found by the fail-closed tests, 22 Nov 2026).
+        if not isinstance(performance, Mapping):
+            raise TypeError("the record is not a table")
         n = int(performance.get("n") or 0)
         wins = int(performance.get("wins") or 0)
     except (TypeError, ValueError, OverflowError):
@@ -213,6 +252,26 @@ def _held_by_judgement(path: str, prior: float, judged: object, count: int | Non
         f"{kept.reason} -- judged at {record['n']} graded windows ({record['wins']} right) and refused; {now}, "
         f"and a count under the floor does not return it to its prior",
         count or 0, kept.lower_bound)
+
+
+def _held_unreadable(path: str, prior: float, cause: object) -> Earned | None:
+    """The refusal a path gets when the stored judgement state could not be read, or ``None`` (DRIVE-LOCK fix round).
+
+    Only with a cause that is non-empty text, and only while :data:`LOCK_FAILS_CLOSED` is true. Never raises: if the cause
+    cannot be shown, the hold stands and the reason says so."""
+    if not LOCK_FAILS_CLOSED or not isinstance(cause, str) or not cause:
+        return None
+    try:
+        shown = str(cause)
+    except Exception:
+        shown = "the cause could not be shown"
+    try:
+        reason = (f"{path}: the lock could not read its record ({shown}), so it fails closed: {path} is held as judged "
+                  f"and refused, at a confidence of {UNREADABLE_LOCK_CONFIDENCE:.2f} (a refusal, not a measurement), until "
+                  f"a readable record at the floor is graded")
+    except Exception:
+        reason = f"{path}: the lock could not read its record, so it fails closed"
+    return Earned(UNREADABLE_LOCK_CONFIDENCE, prior, True, reason, 0, None)
 
 
 def _verdict_on(path: str, prior: float, n: int, wins: int, *, break_even: float, base_rate: float,

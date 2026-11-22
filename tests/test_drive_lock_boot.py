@@ -60,7 +60,49 @@ def test_the_boot_line_says_the_lock_is_the_only_one_in_act_mode():
 def test_the_boot_line_for_a_path_never_judged_at_the_floor():
     line = _line(cal=_cal({"n": 12, "wins": 4}))
     assert "never judged" in line and "12 of 30" in line and "acts on its prior" in line, line
-    assert "never judged" in _line(cal=_cal(None))
+
+
+def test_the_boot_line_said_never_judged_for_a_path_with_no_record_at_all():
+    """Review SF2: with no record the file may be a first start or a lost file, and "never judged" asserts something
+    nobody knows. The line says what is true: there is no readable record, so the lock cannot hold anything."""
+    line = _line(cal=_cal(None))
+    assert "never judged" not in line, line
+    assert "no readable record" in line and "cannot hold" in line and "0.55" in line, line
+    assert "first start" in line, line
+
+
+def test_the_boot_line_for_a_lock_that_could_not_read_its_state(caplog):
+    """The loop says why (`LearningLoop.lock_unreadable`); the line is at ERROR, names the cause, says the lock fails
+    closed, gives the confidence the gate will use, and names the one constant and the one way back."""
+    cause = "the stored judged records are not a table"
+    with caplog.at_level(logging.ERROR, logger="tbot"):
+        lines = report_drive_lock(CONFIG, _cal(None), path=PATH, prior=0.55, unreadable=cause)
+    assert len(lines) == 1, lines
+    line = lines[0]
+    assert cause in line and "fails closed" in line and "0.00" in line and "0.33" in line, line
+    assert "LOCK_FAILS_CLOSED" in line and "opening_drive_earn_back_override" in line, line
+    assert "never judged" not in line, line
+    assert any(r.levelno >= logging.ERROR and cause in r.getMessage() for r in caplog.records), caplog.text
+
+
+def test_a_valid_mark_is_what_the_boot_line_reports_even_when_the_lock_is_unreadable():
+    line = _line_with(_cal({"n": 29, "wins": 9}, MARK), "the stored calibration could not be read (ValueError)")
+    assert "judged at 31 graded windows (10 right)" in line and "0.19" in line, line
+    assert "fails closed" not in line, line
+
+
+def _line_with(cal, unreadable):
+    lines = report_drive_lock(CONFIG, cal, path=PATH, prior=0.55, unreadable=unreadable)
+    assert len(lines) == 1, lines
+    return lines[0]
+
+
+def test_the_boot_line_with_the_fail_closed_switch_off_says_the_lock_is_open(monkeypatch):
+    from tbot.learning import earned as earned_module
+
+    monkeypatch.setattr(earned_module, "LOCK_FAILS_CLOSED", False)
+    line = _line_with(_cal(None), "the stored judged records are not a table")
+    assert "LOCK_FAILS_CLOSED is False" in line and "0.55" in line, line
 
 
 def test_a_record_at_the_floor_with_no_mark_is_an_error(caplog):
@@ -86,6 +128,7 @@ def test_the_boot_never_reported_the_drive_lock():
     assert len(calls) == 1, "build must call report_drive_lock exactly once"
     text = ast.unparse(calls[0])
     assert "learning.calibration" in text and "OPENING_DRIVE" in text, text
+    assert "unreadable" in text and "lock_unreadable" in text, "the boot line is not told why the lock is unreadable"
 
 
 def test_the_boot_log_said_nothing_about_the_drive_lock(tmp_path, capsys):

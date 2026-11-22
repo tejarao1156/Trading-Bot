@@ -261,6 +261,15 @@ class LearningLoop:
     # any lesson resolves does not lose the mark. Cleared by every successful `save`.
     floor_marks_unsaved: bool = False
 
+    # Why the lock could not read its stored judgement state, or None (DRIVE-LOCK fix round, 22 Nov 2026). Set by `load` when
+    # the judged records or the path records of the stored calibration are unreadable (a bad field, a table that is not a
+    # table), or when `lessons.json` and its backup exist and neither can be read. A path with no judged record of its own and
+    # no readable record at the floor is then held as judged and refused (`earned.LOCK_FAILS_CLOSED`): unknown is not
+    # "never judged". Kept in the lessons file (a restart must not turn a closed lock into an open one); no re-grade clears
+    # it, because a re-grade measures the record again and cannot recover what was judged before. A path that earns a
+    # judged record of its own is governed by it. No file at all is a first start and sets nothing.
+    lock_unreadable: str | None = None
+
     # ---------------------------------------------------------------- record
     def record(self, *, decision_id: str, now: dt.datetime, occ_symbol: str,
                direction: str, confidence: float, event_class: str,
@@ -1229,6 +1238,114 @@ class LearningLoop:
             log.exception("could not note the judged records; they are left as they were")
             return False
 
+    @staticmethod
+    def _lock_state_problem(raw: object) -> str | None:
+        """Why the lock cannot read the judgement state of a STORED calibration section, or ``None`` when it can (DRIVE-LOCK
+        fix round, 22 Nov 2026). The lock needs two tables from it, ``judged_at_floor`` and ``path_performance``, and every
+        entry of each must be a record the gate can read. A section that is absent or empty is "no record yet", not a
+        problem: it is what a first start looks like. Pure; never raises."""
+        try:
+            if not raw:
+                return None
+            if not isinstance(raw, dict):
+                return f"the stored calibration is not a table (it is {type(raw).__name__})"
+            marks = raw.get("judged_at_floor")
+            if marks is not None:
+                if not isinstance(marks, dict):
+                    return "the stored judged records are not a table"
+                for path, record in marks.items():
+                    if valid_judged_record(record) is None:
+                        return f"the stored judged record of {path} is unreadable"
+            rows = raw.get("path_performance")
+            if rows is not None:
+                if not isinstance(rows, dict):
+                    return "the stored path records are not a table"
+                for path, row in rows.items():
+                    if not isinstance(row, dict):
+                        return f"the stored record of {path} is unreadable"
+                    try:
+                        n, wins = int(row.get("n") or 0), int(row.get("wins") or 0)
+                    except (TypeError, ValueError, OverflowError):
+                        return f"the stored record of {path} will not parse"
+                    if n < 0 or wins < 0 or wins > n:
+                        return f"the stored record of {path} is inconsistent (wins {wins}, n {n})"
+            return None
+        except Exception as exc:
+            return f"the stored calibration could not be checked ({type(exc).__name__})"
+
+    def _flag_lock_unreadable(self, cause: str) -> None:
+        """Say, at ERROR, that the lock could not read its state, and keep the cause (DRIVE-LOCK fix round). Never raises."""
+        try:
+            from tbot.learning import earned as earned_module
+
+            self.lock_unreadable = cause
+            if earned_module.LOCK_FAILS_CLOSED:
+                what = (f"every path with no judged record of its own FAILS CLOSED: it is held as judged and refused (a "
+                        f"confidence of {earned_module.UNREADABLE_LOCK_CONFIDENCE:.2f}, a refusal and not a measurement) "
+                        f"until a readable record at the floor is graded")
+            else:
+                what = "earned.LOCK_FAILS_CLOSED is False, so the paths with no judged record keep their prior"
+            log.error("the drive lock could not read its stored state (%s): %s. A first start looks the same as a lost file "
+                      "and sets nothing; this is a file that exists and cannot be read", cause, what)
+        except Exception:
+            log.exception("could not flag the unreadable lock state")
+
+    def _note_lock_state(self, payload: dict) -> None:
+        """After the calibration was restored: flag a stored state the lock cannot read, and carry a flag a previous run
+        saved (DRIVE-LOCK fix round). Never raises."""
+        try:
+            problem = self._lock_state_problem(payload.get("calibration"))
+            kept = payload.get("lock_unreadable")
+            cause = problem or (kept if isinstance(kept, str) and kept else None)
+            if cause:
+                self._flag_lock_unreadable(cause)
+        except Exception:
+            log.exception("could not check the stored lock state")
+
+    def _flag_unreadable_files(self) -> None:
+        """Neither lessons file could be parsed. When one of them EXISTS the lock state is lost to damage, not to a first
+        start, and the lock says so (DRIVE-LOCK fix round). No file at all is a first start. Never raises."""
+        try:
+            present = [p.name for p in (self.path, self.backup_path) if p is not None and p.exists()]
+            if present:
+                self._flag_lock_unreadable(f"{' and '.join(present)} exist but could not be read")
+        except Exception:
+            log.exception("could not check the lessons files for damage")
+
+    def _salvage_floor_state(self, raw: object) -> None:
+        """After `Calibration.from_dict` raised on the stored section: keep what the lock needs from it, field by field
+        (DRIVE-LOCK fix round, 22 Nov 2026). One bad field elsewhere (``observations``, an adjustment) used to take the
+        judged records with it. The marks that read are kept, and a path record at the floor with no mark is marked, as the
+        boot seed does. The rest of the calibration stays on its priors, as before. Never raises."""
+        try:
+            if not isinstance(raw, dict):
+                return
+            marks, rows = {}, {}
+            stored = raw.get("judged_at_floor")
+            if isinstance(stored, dict):
+                for path, record in stored.items():
+                    ok = valid_judged_record(record)
+                    if ok is not None:
+                        marks[path] = ok
+            table = raw.get("path_performance")
+            if isinstance(table, dict):
+                for path, row in table.items():
+                    if isinstance(row, dict):
+                        rows[path] = {"n": row.get("n"), "wins": row.get("wins")}
+            scratch = Calibration(path_performance=rows, judged_at_floor=marks)
+            self._note_floor_judgements(scratch, dt.datetime.now(dt.UTC), "boot (salvaged)")
+            if not scratch.judged_at_floor:
+                return
+            cal = self.calibration if self.calibration is not None else Calibration()
+            for path, record in scratch.judged_at_floor.items():
+                cal.judged_at_floor.setdefault(path, record)
+            self.calibration = cal
+            self.floor_marks_unsaved = True
+            log.warning("the stored calibration could not be read, but %d judged record(s) were kept from it: %s",
+                        len(scratch.judged_at_floor), ", ".join(sorted(scratch.judged_at_floor)))
+        except Exception:
+            log.exception("could not keep the judged records of the unreadable calibration")
+
     def repair_from_ledger(self, conn, *, apply: bool = False,
                            tolerance: float = 0.005) -> dict:
         """Re-price already-resolved lessons against the fill ledger.
@@ -1993,6 +2110,8 @@ class LearningLoop:
                 payload["withdrawn_paths"] = self._withdrawn_paths
             if self._unparsed_sections:
                 payload["unparsed_sections"] = self._unparsed_sections
+            if self.lock_unreadable:
+                payload["lock_unreadable"] = self.lock_unreadable      # DRIVE-LOCK fix round: survives a restart
             body = json.dumps(payload, indent=2)
             self._keep_previous()
             self._write_atomically(self.path, body)
@@ -2045,6 +2164,7 @@ class LearningLoop:
             if payload is not None:
                 log.warning("lessons unreadable; recovered %s", self.backup_path.name)
         if payload is None:
+            self._flag_unreadable_files()
             return 0
         # What a previous run could not read and kept, restored first so it is
         # written back again rather than dropped by this run's save.
@@ -2180,6 +2300,7 @@ class LearningLoop:
                       "are kept verbatim and written back on every save, so "
                       "none is lost -- repair them there", skipped, self.path)
         self._restore_calibration(payload.get("calibration"))
+        self._note_lock_state(payload)           # DRIVE-LOCK fix round: say it when the lock's own state was unreadable
         # DRIVE-LOCK: seed the judged records from the STORED path record, BEFORE `restate_path_performance` can
         # re-measure it. A counting change that ships in this very boot would otherwise lower a path from 31 windows
         # to 29 before anything had noted that it was judged at the floor. In memory only: a reporting process and
@@ -2247,6 +2368,7 @@ class LearningLoop:
         except Exception as exc:
             log.warning("stored calibration unreadable (%s); starting from the "
                         "priors", type(exc).__name__)
+            self._salvage_floor_state(raw)       # DRIVE-LOCK fix round: the lock's own state is read field by field
             return
         self.calibration = cal
         # The stored refusal counts are history until proven otherwise: a file

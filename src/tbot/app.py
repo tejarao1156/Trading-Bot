@@ -7727,6 +7727,14 @@ def _stage_confidence_refusal(
                     "cycle is unaffected", exc_info=True)
 
 
+def _drive_lock_unreadable(state: object) -> str | None:
+    """Why the lock could not read its stored state, from the learning loop on the dashboard state, or ``None``
+    (DRIVE-LOCK fix round, 22 Nov 2026). Handed to ``earned_confidence(judged_unreadable=)`` by the drive's gate; a state
+    with no loop, or a stub loop without the attribute, gives ``None`` and the gate acts as it did."""
+    cause = getattr(getattr(state, "learning_loop", None), "lock_unreadable", None)
+    return cause if isinstance(cause, str) and cause else None
+
+
 def _opening_drive_intents(
     snapshot: ChainSnapshot, result: CycleResult, *, config: dict,
     state: DashboardState, drive_log: OpeningDriveLog, surface, asof: dt.date,
@@ -7911,6 +7919,7 @@ def _opening_drive_intents(
         break_even=float(config.get("drive_break_even", 0.70)),
         judged=(getattr(state.calibration, "judged_at_floor", None) or {}).get(OPENING_DRIVE)
         if getattr(state, "calibration", None) else None,
+        judged_unreadable=_drive_lock_unreadable(state),
     )
     confidence = min(earned.confidence,
                      float(result.level.confidence_ceiling))
@@ -13403,7 +13412,8 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     dashboard.learning = learning.summary()
     dashboard.learning_loop = learning
     # DRIVE-LOCK (21 Nov 2026): say, at every start, what the drive's gate will do with the judged record on disk.
-    report_drive_lock(config, learning.calibration, path=OPENING_DRIVE, prior=OPENING_DRIVE_CONFIDENCE)
+    report_drive_lock(config, learning.calibration, path=OPENING_DRIVE, prior=OPENING_DRIVE_CONFIDENCE,
+                      unreadable=getattr(learning, "lock_unreadable", None))
 
     # The per-contract record. Built here and called from `_record_history`,
     # which is the only thing that makes it a feature: `parquet_dir` has been

@@ -19,6 +19,7 @@ import logging
 from collections.abc import Mapping
 from typing import Any
 
+from tbot.learning import earned as earned_module
 from tbot.learning.earned import earned_confidence, valid_judged_record
 from tbot.learning.evidence import MIN_INDEPENDENT
 
@@ -54,7 +55,8 @@ def _bar(config: Mapping[str, Any]) -> str:
         return "its"
 
 
-def _describe(config: Mapping[str, Any], calibration: object, *, path: str, prior: float) -> tuple[str, int]:
+def _describe(config: Mapping[str, Any], calibration: object, *, path: str, prior: float,
+              unreadable: str | None = None) -> tuple[str, int]:
     performance = getattr(calibration, "path_performance", None)
     row = performance.get(path) if isinstance(performance, Mapping) else None
     marks = getattr(calibration, "judged_at_floor", None)
@@ -69,13 +71,30 @@ def _describe(config: Mapping[str, Any], calibration: object, *, path: str, prio
     locks = _locks(config.get("opening_drive_mode"))
     way_back = ("The one way back is opening_drive_earn_back_override, set by hand (python -m tbot.storage.config_sync "
                 "--set) after reading the earn-back readiness; a re-grade does not clear the record")
+    cause = unreadable if isinstance(unreadable, str) and unreadable else None
     earned = earned_confidence(path, prior, row if isinstance(row, Mapping) else None,
-                               break_even=break_even, judged=raw)
+                               break_even=break_even, judged=raw, judged_unreadable=cause)
     if mark is None:
         if count is not None and count >= MIN_INDEPENDENT:
             return (f"drive lock: ERROR: {path} has a record of {count} graded windows but no judged record, so the "
                     f"seed did not run and a later count under {MIN_INDEPENDENT} would return it to its prior "
                     f"{prior:.2f}. {locks}", logging.ERROR)
+        if cause is not None:
+            if earned_module.LOCK_FAILS_CLOSED:
+                return (f"drive lock: ERROR: the lock could not read its stored state ({cause}), so it fails closed: "
+                        f"{path} is held as judged and refused, and the gate uses {earned.confidence:.2f} against the "
+                        f"{_bar(config)} acting bar (a refusal, not a measurement; its record is {here}) until a readable "
+                        f"record at {MIN_INDEPENDENT} windows is graded. {locks}. For orders the one way back is "
+                        f"opening_drive_earn_back_override, set by hand (python -m tbot.storage.config_sync --set) after "
+                        f"reading the earn-back readiness. Reversible by one constant: earned.LOCK_FAILS_CLOSED, set False "
+                        f"to give the prior back", logging.ERROR)
+            return (f"drive lock: ERROR: the lock could not read its stored state ({cause}), and "
+                    f"earned.LOCK_FAILS_CLOSED is False, so {path} acts on its prior {prior:.2f} (its record is {here}). "
+                    f"{locks}", logging.ERROR)
+        if count is None:
+            return (f"drive lock: {path} has no readable record ({here}), so the lock cannot hold anything for it; it acts "
+                    f"on its prior {prior:.2f} and keeps collecting. A first start looks the same as a lost file, and this "
+                    f"line cannot tell them apart. {locks}", logging.INFO)
         return (f"drive lock: {path} was never judged at {MIN_INDEPENDENT} or more graded windows (its record is "
                 f"{here}), so it acts on its prior {prior:.2f} and keeps collecting; the lock holds only a path that "
                 f"was judged there and refused. {locks}", logging.INFO)
@@ -93,12 +112,13 @@ def _describe(config: Mapping[str, Any], calibration: object, *, path: str, prio
 
 
 def report_drive_lock(config: Mapping[str, Any] | None, calibration: object, *, path: str,
-                      prior: float) -> list[str]:
+                      prior: float, unreadable: str | None = None) -> list[str]:
     """Say, at every boot, what the lock does for ``path``. One line, returned and logged; ``[]`` only if it cannot
-    be built. Never raises: this runs in ``build``."""
+    be built. ``unreadable`` is the cause ``LearningLoop.lock_unreadable`` gives when the stored state could not be read.
+    Never raises: this runs in ``build``."""
     try:
         cfg = config if isinstance(config, Mapping) else {}
-        line, level = _describe(cfg, calibration, path=path, prior=prior)
+        line, level = _describe(cfg, calibration, path=path, prior=prior, unreadable=unreadable)
         log.log(level, "%s", line)
         return [line]
     except Exception:
