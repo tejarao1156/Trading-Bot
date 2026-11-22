@@ -123,10 +123,10 @@ class EntryReadVerdict:
     ``status`` is one of three words. ``usable``: ``quote`` is the book's own quote with the read's bid, ask,
     sizes and stamp, and ``age_s`` is the read's age at the decision. ``unusable``: nothing to price off (no
     answer, another contract, no stamp, a stamp in the future, too old, not newer than the book's own row);
-    the caller falls back to the chain row. ``no_market``: the venue answered, with a fresh stamp, and the
-    answer is NOT a two-sided market (a zero or crossed bid or ask): the fresh evidence says there is nothing to
-    buy, so the caller refuses and never falls back to the stale ask. ``why`` says it in words. ``age_s`` is set
-    whenever a stamp could be dated (also for ``no_market``), else ``None``.
+    the caller falls back to the chain row. ``no_market``: the venue answered for this contract and the
+    answer is NOT a two-sided market (a zero or crossed bid or ask), whatever its stamp says: the evidence says
+    there is nothing to buy, so the caller refuses and never falls back to the stale ask. ``why`` says it in
+    words. ``age_s`` is set whenever a stamp could be dated (also for ``no_market``), else ``None``.
     """
 
     status: str
@@ -164,8 +164,9 @@ def fresh_entry_quote(book_quote: OptionQuote, read: HeldRead | None, wall_now: 
     """Judge one read of ``book_quote``'s contract for an ENTRY, and build the fresh quote from it.
 
     Pure: no clock, no network, no import of a data source. ``wall_now`` is the instant the DECISION is made
-    (never the receipt), ``max_age_s`` the exits' own fresh-bid bound; a bound that is not a number refuses
-    everything (a missing bound is never an infinite one). Never raises.
+    (never the receipt), ``max_age_s`` the exits' own fresh-bid bound; a bound that is not a number makes
+    every two-sided answer unusable (a missing bound is never an infinite one); a market that is not two-sided is
+    refused whatever the bound. Never raises.
 
     **What is taken from the read, and what is not.** Only the bid, the ask, their sizes and the venue's stamp
     (and ``fetched_at`` = the instant the answer was in hand, ``carried`` False). The book's open interest,
@@ -187,20 +188,22 @@ def fresh_entry_quote(book_quote: OptionQuote, read: HeldRead | None, wall_now: 
                             f"({getattr(read.quote, 'occ_symbol', None) or read.occ_symbol})")
         if read.quote is None:
             return EntryReadVerdict("unusable", read.gap or "the venue returned no row for this contract")
-        if not isinstance(max_age_s, (int, float)) or isinstance(max_age_s, bool) \
-                or not math.isfinite(max_age_s) or max_age_s < 0:
-            return EntryReadVerdict("unusable", "no usable age bound")
         age = _stamp_age_s(read, wall_now)
         bid, ask = getattr(read.quote, "bid", None), getattr(read.quote, "ask", None)
         if not _two_sided(read.quote):
-            if age is not None and age <= max_age_s:
-                return EntryReadVerdict(
-                    "no_market", f"the read shows no two-sided market (bid {bid}, ask {ask})",
-                    age_s=age, bid=bid if isinstance(bid, (int, float)) else None,
-                    ask=ask if isinstance(ask, (int, float)) else None)
+            # The venue ANSWERED for this contract with a market that is not two-sided (a published zero, or
+            # crossed). Refused whatever the stamp says, and whatever the bound is: a snapshot is the venue's
+            # state at the time of the read, and the stamp only says when the quote last changed ("no bid,
+            # unchanged for 45 s" still means there is no bid now). An age that cannot be read does not make a
+            # one-sided answer two-sided. Review S1 of 22 Nov 2026: this used to need a stamp no older than the
+            # bound, and an older or an unstamped answer fell back and bought at the stale chain row's ask.
             return EntryReadVerdict(
-                "unusable", read.gap or "the answer is not a two-sided market and its stamp cannot be "
-                                        "shown to be fresh")
+                "no_market", f"the read shows no two-sided market (bid {bid}, ask {ask})",
+                age_s=age, bid=bid if isinstance(bid, (int, float)) else None,
+                ask=ask if isinstance(ask, (int, float)) else None)
+        if not isinstance(max_age_s, (int, float)) or isinstance(max_age_s, bool) \
+                or not math.isfinite(max_age_s) or max_age_s < 0:
+            return EntryReadVerdict("unusable", "no usable age bound")
         if read.mark is None or read.gap is not None:
             return EntryReadVerdict("unusable", read.gap or "the reader gave the answer no mark")
         age = held_read_age_s(read, wall_now)
