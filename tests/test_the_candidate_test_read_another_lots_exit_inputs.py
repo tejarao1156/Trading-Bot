@@ -87,10 +87,10 @@ def test_the_candidate_test_read_another_lots_exit_inputs(conn):
 
 def test_each_lot_fired_on_its_own_inputs(conn):
     """Two lots that both would sell on the same cycle, at different prices. The table's unique key
-    has no contract in it, so the second lot's row would REPLACE the first's (or, with a guard alone, be
-    dropped and fire a cycle later, which loses it if the lot recovers or leaves meanwhile: review M8).
-    Now both rows are written on that cycle, each with its own contract and its own loss; the second
-    lot's ``cycle_at`` is one microsecond later, so the two keys differ."""
+    used to have no contract in it, so the second lot's row would REPLACE the first's (wave 2 kept them apart with
+    a one-microsecond offset on ``cycle_at``; v24, S3-1, put the contract into the key and removed it).
+    Now both rows are written on that cycle, each with its own contract and its own loss, both at the
+    cycle's own ``cycle_at``."""
     a = _lot(OCC_UP, entry=9.00, bid=8.00)                         # -11.1%
     b = _lot(OCC_DOWN, entry=4.80, bid=4.00)                       # -16.7%
     row = {"key": "long_term_stop_fraction", "proposed_value": 0.10}
@@ -101,9 +101,7 @@ def test_each_lot_fired_on_its_own_inputs(conn):
     assert by_occ[OCC_UP]["pnl_dollars"] == pytest.approx((8.00 - 9.00) * 100.0)
     assert by_occ[OCC_DOWN]["pnl_dollars"] == pytest.approx((4.00 - 4.80) * 100.0)
     assert by_occ[OCC_UP]["entry_price"] == 9.00 and by_occ[OCC_DOWN]["entry_price"] == 4.80
-    gap = (dt.datetime.fromisoformat(by_occ[OCC_DOWN]["cycle_at"])
-           - dt.datetime.fromisoformat(by_occ[OCC_UP]["cycle_at"]))
-    assert dt.timedelta(0) < gap <= dt.timedelta(milliseconds=1), gap
+    assert by_occ[OCC_DOWN]["cycle_at"] == by_occ[OCC_UP]["cycle_at"] == NOW.astimezone(dt.UTC).isoformat()
 
     # A later cycle fires nothing again for either lot: each has its row.
     later = NOW + dt.timedelta(minutes=1)
@@ -139,25 +137,12 @@ def test_the_second_lots_record_was_lost_when_it_recovered_before_the_deferred_c
     assert sorted(eleven) == sorted([OCC_UP, OCC_DOWN]), eleven
 
 
-def test_more_lots_than_the_offset_range_are_skipped_and_said_not_overwritten(conn, caplog, monkeypatch):
-    """The offset is bounded (a runaway loop is a stopped loop): past it a fire is skipped and said, and
-    nothing already recorded is replaced."""
-    monkeypatch.setattr(pc, "LOT_OFFSET_LIMIT", 2)
-    lots = [_lot(f"TSLA2701{n:02d}C00400000", entry=9.00, bid=8.00) for n in range(1, 4)]
-    row = {"key": "long_term_stop_fraction", "proposed_value": 0.10}
-    with caplog.at_level("WARNING"):
-        pc._long_term_candidate_handler(conn, CFG, NOW, row, _context_with_lots(*lots))
-    kept = sorted(r["occ_symbol"] for r in _rows(conn, key="long_term_stop_fraction"))
-    assert kept == sorted(lot.occ_symbol for lot in lots[:2]), kept
-    assert any("is not recorded" in r.getMessage() for r in caplog.records)
-
-
 def test_a_resubmitted_fire_of_the_same_lot_still_replaces_its_row(conn):
     """The idempotency the writer exists for is unchanged: the same lot, the same cycle."""
     a = _lot(OCC_UP, entry=9.00, bid=8.00)
     kw = dict(conn=conn, key="long_term_stop_fraction", proposed_value=0.10, cycle_at=NOW,
               occ_symbol=OCC_UP, direction=None, entry_price=9.00, quantity=1, status="resolved",
-              resolution="LOSS", resolved_at=NOW, keep_another_lots_row=True)
+              resolution="LOSS", resolved_at=NOW)
     pc._long_term_record_fire(pnl_dollars=-100.0, **kw)
     pc._long_term_record_fire(pnl_dollars=-90.0, **kw)
     rows = _rows(conn, key="long_term_stop_fraction")
