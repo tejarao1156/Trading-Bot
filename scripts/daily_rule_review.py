@@ -29,7 +29,7 @@ the trade book (a card for every paper lot and every practice window of all four
 strategy, the fixed list of splits S1 to S11 (an evidence step for the shadow strategies, one step a day, the first pass of the fixed order
 wins) and a promotion-progress line per strategy. A shadow strategy that is **frozen for promotion** (`<data_dir>/rules-daily/
 promotion_freeze.json`, written only by `scripts/review_freeze.py`) gets no step. `long_term` (paper) gets the same analysis and only
-NAMED PROPOSALS for his one-word yes: never a ledger row, never applied. It writes the day file and its JSON, and nothing else.
+NAMED PROPOSALS for his one-word yes: never a ledger row, never applied. What this part adds is written ONLY into the day file and its JSON.
 
 **Day final test.** A day is judged only when it is final (`rule_review.day_finality`): after that day's close plus 30 minutes from the
 exchange calendar, with an in-session snapshot in the last 5 minutes, no due row ungraded, every table readable. Otherwise the run
