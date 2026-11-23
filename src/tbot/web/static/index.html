@@ -2547,6 +2547,22 @@ function mirrorCell(m){
     +`last write ${age==null?"unknown":esc(durText(age))+" ago"}${unkeyedNote}</span>`;
 }
 
+// LEARNING-ARCHIVE (22 Nov 2026): the locked, versioned archive of the learning state, off `/api/resilience` `learning_archive`.
+// Absent is "no archive in this process" (a reporting process, or the switch off), never "healthy". Amber when the newest
+// lessons.json version is older than the working file by more than five minutes (`stale`): a save the archive did not take.
+// There is no third copy off this machine yet, and the cell says so.
+function archiveCell(a){
+  if(!a) return '<span class="muted">none in this process</span>';
+  if(a.enabled===false) return `<span style="color:#ff6b6b">unreadable — ${esc(a.error||"no reason recorded")}</span>`;
+  const age=a.newest_lessons_age_s;
+  const stale=a.stale===true;
+  const colour=(stale||a.broken)?"#ff9d3d":"#5fd97a";
+  const newest=(age==null||!isFinite(Number(age)))?"no lessons.json version yet":`newest lessons.json version ${esc(durText(Number(age)))} old`;
+  const restore=a.last_restore?` · last restore ${esc(String(a.last_restore.name||"?"))}`:"";
+  return `<span style="color:${colour}">${stale?"STALE · ":""}${Number(a.versions)||0} versions of ${Number(a.names)||0} files</span> `
+    +`<span class="muted">· ${newest} · locked with ${esc(String(a.locked||"unknown"))} · off-machine copy: ${a.off_machine==="configured"?"configured":"none configured"}${restore}</span>`;
+}
+
 function renderResilience(rs){
   const el=$("resilience"); if(!el) return;
   if(!rs){el.innerHTML='<dt>state</dt><dd class="muted">unknown</dd>';return}
@@ -2560,6 +2576,7 @@ function renderResilience(rs){
     ["recoveries", rs.restarts??0],
     ["data dir", owner(rs.data_dir_owner)],
     ["mirror", mirrorCell(rs.mirror)],
+    ["learning archive", archiveCell(rs.learning_archive)],
   ].map(([k,v])=>`<dt>${k}</dt><dd>${v}</dd>`).join("");
   const r=$("restarts");
   r.innerHTML=(rs.recent||[]).length

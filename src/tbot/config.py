@@ -58,6 +58,7 @@ __all__ = [
     "HELD_WATCH_MODES",
     "HELD_WATCH_RANGES",
     "HELD_WATCH_ROLLBACK",
+    "LEARNING_ARCHIVE_ROLLBACK",
     "LONG_TERM_ENTRY_READ_MODES",
     "LONG_TERM_ENTRY_READ_PINNED",
     "LONG_TERM_ENTRY_READ_ROLLBACK",
@@ -2553,6 +2554,11 @@ DEFAULTS: dict[str, Any] = {
     # no deploy and is one row to SET, not clear: `run_now_trigger_enabled` false, then a
     # restart.
     "run_now_trigger_enabled": True,
+    # --- the learning archive (LEARNING-ARCHIVE, 22 Nov 2026) --- CLAUDE.md section 6. A folder inside the data folder with a
+    # NEW locked version of `lessons.json` at every save and of the other state files every cycle (`tbot.ops.state_archive`).
+    # It places no order and reads no setting; it runs on every profile (no pin). Rollback needs no deploy and is one row to
+    # SET, not clear: `learning_archive_enabled` false, then a restart (the archive folder and its flags stay as they are).
+    "learning_archive_enabled": True,
     # --- the nightly learning loop and the Apply gate (LEARNING-LOOP, 17 Nov 2026) ---
     # CLAUDE.md section 5 (LEARNING-LOOP) and section 7 (the dashboard's write controls). Two
     # switches, each with its own pin and rollback row below.
@@ -3686,6 +3692,17 @@ is: the built-in default (``True``) IS the paper decision, so deleting the ``Fal
 re-seeds ``True`` and silently undoes the rollback. :func:`standing_rollback_rows` names it
 so :mod:`tbot.storage.config_sync` leaves it."""
 
+LEARNING_ARCHIVE_ROLLBACK: dict[str, Any] = {"learning_archive_enabled": False}
+"""The one row that turns the learning archive off (LEARNING-ARCHIVE, 22 Nov 2026): the switch false.
+
+A row to **keep**, not to clear, for the reason :data:`RUN_NOW_TRIGGER_ROLLBACK`'s is: the built-in default (``True``) IS the
+decision, so deleting the ``False`` row re-seeds ``True`` and silently undoes the rollback. The key is NEW, so no old default can
+have seeded a stale ``False``. :func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync` leaves it. The switch
+stops FUTURE captures and restores only: the archive folder, its versions and their flags stay as they are (clear the flags
+with ``python -m tbot.ops.state_archive unlock --apply`` before deleting them). There is no pin: the archive has no profile
+logic and runs on every profile.
+"""
+
 RULE_LOOP_PINNED: dict[str, Any] = {"rule_loop_enabled": False}
 """Keys a PROD profile runs at exactly this value, whatever any source says
 (LEARNING-LOOP T3.4, 17 Nov 2026).
@@ -4531,7 +4548,7 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # LEARNING-LOOP (17 Nov 2026): the way back is one row per switch (the nightly loop off; the
     # Apply gate lifted), both NEW keys with no stale seeded copy. A bare `--apply` would delete
     # either and re-seed the paper default (True) under the rollback. A bool only, judged with `is`.
-    for rollback in (RULE_LOOP_ROLLBACK, RULE_PROMOTION_GATE_ROLLBACK):
+    for rollback in (RULE_LOOP_ROLLBACK, RULE_PROMOTION_GATE_ROLLBACK, LEARNING_ARCHIVE_ROLLBACK):
         kept |= frozenset(k for k, v in rollback.items() if k in rows and rows[k] is v)
     # DESK-SHADOW-BAR (18 Nov 2026): the way back is one row (the what-if switch false), a NEW key
     # with no stale seeded copy; a bare `--apply` would delete it and re-seed the paper default
