@@ -4950,6 +4950,14 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   losses, never a switch-off (his words of 21 Nov 2026, 19:44:20 ET). The review reads the last 10 sessions and every ledger
   change first, and one applier (`scripts/apply_shadow_step.py`) applies a step by its change id.
 
+  *Amended 23 Nov 2026 (DR-LEARN fix round 1; the entry "The daily review learns from trades" below in this section).* "the builder sets
+  the shadow rows after the close with `config_sync --set` and reports them, on his words above, read as standing permission for shadow
+  rows (a reading)" no longer holds. That standing permission is superseded by his words of Sun 22 Nov 2026, 23:40:52 ET: "dont make any
+  changes doreclty tell me what changes you are planning to make once i apoiorve go ahead". The review proposes the day's list and stops;
+  a shadow step is applied only after his go-ahead for that list, which he records in his own terminal (`scripts/approve_shadow_steps.py`,
+  with his words), and `scripts/apply_shadow_step.py` refuses a proposed row with no approval of his. The text above stays as the record
+  of 18 Nov.
+
 
 - **End-of-day review: lots against windows, why a recorder wrote nothing, a what-if grading window, and the
   rest of the 20 Nov rule review (G3 REVIEW, 20-21 Nov 2026), records and reports only.** The review
@@ -6001,7 +6009,8 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   (4) **The order of the day's checks** (`rule_review.decide`): act mode and the rest; frozen for promotion; a step written but not live or already
   applied for the day; the profit lock (it now stops BOTH kinds of evidence step and rule 6; `PROFIT_LOCK_COVERS_LOOSEN` keeps its meaning for
   rule 4 only); the evidence step (`_evidence_candidate`, which also applies every check a step passes: room, a failed or money-lost step of the
-  key and direction in the last 10 sessions, an open money window, the operator's hand, the allow list); rule 6; rule 4 gated by reach; a keep.
+  key and direction in the last 10 sessions, an open money window, the operator's hand (a value he named: both directions, fix round 1), the
+  allow list); rule 6; rule 4 gated by reach; a keep.
   A dial at its grid end with passing evidence is listed in section 4 as "widen the limit of X" for his word and never stepped.
   (5) **A step from the list is judged by money after the same window** (`_is_split_tighten`, `_money_window`, `judge_changes`, `judge_money`):
   a tightening step whose `condition` is `split:<id>` is `pending` until its money window has 5 clean sessions (or the next change of the strategy
@@ -6016,7 +6025,8 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   read freezes EVERY shadow strategy (unknown is not "not frozen"); a missing file freezes nothing. The day file shows each strategy's progress
   toward the promotion bar (`compute_eligibility`: trades of 30, days of 5, win rate against 80%, average against $0, the version and the window's
   start; the JSON key `promotion`), says FREEZE BROKEN when the strategy's parameter version is newer than the one at the freeze, and lists
-  `shadow_auto_promotion_enabled` false for his one-row yes while any strategy is frozen. It never freezes by itself and never promotes.
+  `shadow_auto_promotion_enabled` false for his one-row yes (while any strategy is frozen at the build; frozen or not since fix round 1,
+  below). It never freezes by itself and never promotes.
   (7) **`long_term` proposals** (`rule_review.PAPER_PROPOSAL_KEYS`, `PAPER_HELD_KEYS`, `PaperProposal`, `paper_proposals`;
   `practice_splits.evaluate_long_term`, `replay_exit`, `LotInput`, `paper_step`; the JSON keys `paper_proposals`, `paper_results`, `paper_held`).
   The same lots-and-windows analysis runs on the lots of the same-day regime (from 19 Nov 2026, `LONG_TERM_BREAK`: a lot held overnight is another
@@ -6062,14 +6072,45 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   is older: the review is a script outside the bot that writes only the day file, its JSON and the change ledger; the applier refuses a prod profile, a
   real-money credential, a paper or denied key and every `long_term_*` key; the freeze command refuses a prod profile and a real-money credential;
   `long_term` is pinned off on a prod profile; and the review never writes a paper setting. `tests/test_review_learns_mutants.py` reinstates, in memory,
-  the defect behind 31 of the named tests (the minimums, the leave-one-out, the list pin, the reach check, the replay rule, the freeze read and the rest) and
+  the defect behind the named tests (32 at the build, the entry first said 31; 38 since fix round 1) (the minimums, the leave-one-out, the list pin, the reach check, the replay rule, the freeze read and the rest) and
   requires each to fail; the independent verifier still runs its own mutants on the source.
 
-  **What the verifiers found.** Not yet: the adversarial review and the independent verifier follow this build. This entry is written at the build.
+  **What the verifiers found.** The adversarial review (REVIEW-1, 22-23 Nov 2026, untracked in the worktree): MERGE AFTER FIXES, no blocking
+  finding; nothing lets the review write or apply a paper setting, write a ledger row from a paper proposal or reach a setting from a model
+  path. The independent verifier follows the fix round.
+
+  **Fix round 1 (23 Nov 2026, `c17946d3`), the review's findings.** **His approval comes between the proposal and the applier** (his words,
+  Sun 22 Nov 2026, 23:40:52 ET: "dont make any changes doreclty tell me what changes you are planning to make once i apoiorve go ahead";
+  SHOULD-FIX-0; reading, said plainly: the review only proposes, and nothing is applied before he approves that day's list): README rule 5 and
+  Procedure step 2, the proposed skill text (steps 4 and 7) and the day file's sentence say the session proposes the day's list (the steps, the
+  paper proposals, a freeze item and the `shadow_auto_promotion_enabled` item) and stops; he records his go-ahead himself with
+  `scripts/approve_shadow_steps.py <change id> ... --words "<his words>"` (it needs his terminal, and he types the day of the list; it appends a
+  `note` event that says `approved`, with his words, so the bot-loaded read door `tbot.learning.change_ledger_door` is unchanged); and
+  `scripts/apply_shadow_step.py` refuses a `proposed` row with no approval of his (a dry run too). It supersedes the "standing permission for
+  shadow rows" of SHADOW-DAILY-TUNING (its dated pointer). **Shadow auto-promotion (SHADOW-AUTO-PROMOTE) is NOT changed:** it still writes a
+  tuned shadow value with no human step; the row `shadow_auto_promotion_enabled` false is put to him as a proposal on every day's list, and
+  nothing here sets it. **His named value is never stepped in either direction** (SHOULD-FIX-1: a split could tighten his 44.3 to 43.6;
+  `rule_review.named_by_him_rows`, checked first in `_why_not_this_key`, which the evidence step, rule 4 and rule 6 all pass; a `hand` row keeps
+  the older rule, only its reversal is blocked). **A MACD/RSI reading inside a degraded window is left out of the splits** and a signal-bar card
+  inside one is marked DEGRADED (SHOULD-FIX-2, `eod_review.reading_in_windows`; the bar after a dropped one replays as unknown, nothing is
+  invented back). The operator-Sell card says "N of M samples" (SHOULD-FIX-3); the card's fresh-bid-at-target test uses the exits'
+  `EDGE_TOLERANCE` (SHOULD-FIX-4: 8.00 / 9.20); a refused `long_term` pick's card reads its recorded `long_term_decision_features` (the
+  contract, a cycle within 2 s), or says they could not be read (SHOULD-FIX-5). SHOULD-FIX-6: the blind spots are pinned (a failed split that
+  carries a new value, the script's degraded sessions and windows and its break filter, `eod_review.load_lot_paths`, the S10 changed-lot count
+  and its t, V9, V11 and the practice V12; two always-true assertions replaced). N8: the script wraps the split list, the trade book and the
+  `long_term` replay; a part that raises gives nothing and the day file says why, so a ledger row `_propose` wrote always has its day file.
+  Tests: `tests/test_review_learns_fix_round1.py` (`test_a_step_was_applied_before_he_approved_the_list`,
+  `test_the_approval_was_written_without_his_terminal`, `test_the_review_stepped_his_named_value_tighter`,
+  `test_a_split_read_a_macd_reading_inside_a_degraded_window`, `test_a_signal_bar_inside_a_degraded_window_was_drawn_as_a_clean_card`,
+  `test_an_operator_sell_card_said_every_sample_reached_the_target`, `test_a_target_sale_exactly_at_the_edge_had_no_fresh_bid_at_the_target`,
+  `test_a_refused_long_term_pick_said_not_recorded_beside_its_recorded_features`, `test_a_failed_split_that_carried_a_new_value_gave_a_step`,
+  `test_the_script_fed_degraded_sessions_and_old_lots_to_the_splits`, `test_the_lot_path_counted_bids_after_the_sale_as_held`,
+  `test_an_unexpected_row_stopped_the_run_after_a_ledger_row_was_written`) and six mutants in `tests/test_review_learns_mutants.py`. Not fixed,
+  carried in the hand-off: the review's notes N1 to N7 and N9 to N11 (N7's count is corrected above).
 
   **Rollback.** No settings row, no bot restart. `T_STAR` and `MIN_SIDE_WINDOWS` set high are NOT a rollback. Revert the commits newest first, the order
   applied to a throwaway clone of the head of this build (it applied with no conflict and the files it names were the text of the money head
-  `56a5c850` afterwards, the new files gone): `git revert --no-commit 93044960 ac08043d dde1bf07 17f14be4 3e182fba e11f88fa 3e60e847 bbd0261a 7b29f045 1eea825c e28db52a 5fd494c3 22d4a202 3cbeb558 1400788a 7629390b a130962f 441a6094`. (`5fd494c3` pins the
+  `56a5c850` afterwards, the new files gone): `git revert --no-commit c17946d3 93044960 ac08043d dde1bf07 17f14be4 3e182fba e11f88fa 3e60e847 bbd0261a 7b29f045 1eea825c e28db52a 5fd494c3 22d4a202 3cbeb558 1400788a 7629390b a130962f 441a6094`. (`c17946d3` is fix round 1 (the approval, the named value, the degraded readings, the card sentences, the wrapping); `5fd494c3` pins the
   money entry's own revert test at the money head, so it goes with the group, and `93044960` moves that pin from `50e21006` to `56a5c850` after the money branch's fix round 2 (the merge `22536809` brought that round in; the order applies with the merge in the history); `1eea825c` adds two review scripts to the reviewed readers of the
   `long_term` outcomes guard `7b29f045` adds the three new modules to the review's import guard, `bbd0261a` is an end-to-end test through the script and `3e60e847` writes a t of
   infinity as null and `e11f88fa` keeps the desk's recorded dollar near-miss windows apart from the RSI proxy in basis points; the freeze file and the ledger rows stay, and the old code reads neither.)
@@ -6078,10 +6119,13 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
 
   Files: `src/tbot/research/practice_splits.py`, `src/tbot/research/trade_book.py`, `src/tbot/research/promotion_freeze.py`,
   `src/tbot/research/rule_review.py`, `src/tbot/research/rule_review_record.py`, `src/tbot/research/eod_review.py`, `scripts/daily_rule_review.py`,
-  `scripts/review_freeze.py`, `scripts/apply_shadow_step.py`, `docs/rules-daily/README.md`, `hunks/daily-review-SKILL.md`. Tests:
+  `scripts/review_freeze.py`, `scripts/apply_shadow_step.py`, `scripts/approve_shadow_steps.py` (fix round 1), `src/tbot/ops/change_ledger.py`
+  (fix round 1: `append_approval`, `approval_of`), `docs/rules-daily/README.md`, `hunks/daily-review-SKILL.md`. Tests:
   `tests/test_review_practice_splits.py`, `tests/test_review_trade_book.py`, `tests/test_review_decide_order.py`,
   `tests/test_review_why_no_trade.py`, `tests/test_review_promotion_freeze.py`, `tests/test_review_paper_proposals.py`,
-  `tests/test_review_learns_mutants.py`, `tests/test_review_learns_claude_md_entry.py`; changed with the reason: the existing review tests that built a
+  `tests/test_review_learns_mutants.py`, `tests/test_review_learns_fix_round1.py`, `tests/test_review_learns_claude_md_entry.py`; changed with
+  the reason (fix round 1): `tests/test_apply_shadow_step.py` and `tests/test_daily_review_fix_round_forged_rows.py` (a proposed row carries his
+  approval unless a test asks for none); changed with the reason: the existing review tests that built a
   loosening condition with an uncounted reach or typed the drive's note with the word trigger (`tests/test_daily_rule_review_rules.py`,
   `tests/test_daily_review_fix_round.py`, `tests/test_daily_review_fix_round2.py`, `tests/test_daily_review_fix_round_script.py`,
   `tests/test_daily_review_money_script.py`, `tests/test_daily_rule_review_script.py`), `tests/test_daily_review_money_claude_md_entry.py` (its revert

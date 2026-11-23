@@ -34,7 +34,7 @@ POINTER_MONEY = '*Amended 22 Nov 2026 (DR-LEARN; the entry "The daily review lea
 MONEY_HEAD = "56a5c850"
 TEST_FILES = ("tests/test_review_practice_splits.py", "tests/test_review_trade_book.py", "tests/test_review_decide_order.py",
               "tests/test_review_why_no_trade.py", "tests/test_review_promotion_freeze.py", "tests/test_review_paper_proposals.py",
-              "tests/test_review_learns_mutants.py", "tests/test_review_learns_claude_md_entry.py")
+              "tests/test_review_learns_mutants.py", "tests/test_review_learns_fix_round1.py", "tests/test_review_learns_claude_md_entry.py")
 
 # His whole messages, with the Eastern time of each (copied from the session transcript on 22 Nov 2026). The last one is a bare
 # "advice on all": the message as sent ends with a stray quote mark, which a transcript match ignores (`words in text`).
@@ -46,6 +46,8 @@ QUOTES = {
     "fourth": ("this rule applies to all stargtegies", "2026-11-22 14:07:58"),
     "fifth": ("1. we asked to ignore 5 min check right we went on with 7 to 8 per min. and yes", "2026-11-22 14:13:07"),
     "sixth": ("advice on all", "2026-11-22 14:27:47"),
+    # fix round 1 (23 Nov 2026): the standing rule the review's first finding (SHOULD-FIX-0) is about
+    "seventh": ("dont make any changes doreclty tell me what changes you are planning to make once i apoiorve go ahead", "2026-11-22 23:40:52"),
 }
 
 
@@ -211,9 +213,9 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
     for path in ("src/tbot/research/rule_review.py", "src/tbot/research/rule_review_record.py", "src/tbot/research/eod_review.py",
                  "scripts/daily_rule_review.py", "scripts/apply_shadow_step.py", "docs/rules-daily/README.md", "hunks/daily-review-SKILL.md",
                  "tests/test_daily_rule_review_rules.py", "tests/test_daily_review_fix_round.py",
-                 "tests/test_daily_review_money_claude_md_entry.py"):
+                 "tests/test_daily_review_money_claude_md_entry.py", "src/tbot/ops/change_ledger.py", "tests/test_apply_shadow_step.py"):
         same = _git(clone, "diff", "--quiet", MONEY_HEAD, "--", path)
         assert same.returncode == 0, f"{path} is not the text of {MONEY_HEAD} after the revert order"
     for path in (*TEST_FILES[:-1], "src/tbot/research/practice_splits.py", "src/tbot/research/trade_book.py",
-                 "src/tbot/research/promotion_freeze.py", "scripts/review_freeze.py"):
+                 "src/tbot/research/promotion_freeze.py", "scripts/review_freeze.py", "scripts/approve_shadow_steps.py"):
         assert not (clone / path).exists(), f"{path} is still there after the revert order"
