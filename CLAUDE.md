@@ -6561,6 +6561,13 @@ out first (DR-MONEY alone conflicts in `src/tbot/research/rule_review.py`; after
   does not lock), the day file lists `shadow_auto_promotion_enabled` only while a strategy is frozen, and `named_by_him_rows` is checked
   before `protected_by_hand`, not first. Its notes N4 to N8 (test gaps, coverage and display) are not changed. The coordinator named
   `523f3d32` verified on 23 Nov 2026. It merged at `28f29a6a` with no conflict, no hunk and no dead-symbol line beyond its own.
+  After the full suite of 23 Nov 2026 (both failures also fail on an export of `523f3d32` alone, and pass on `973d15e3`): join fix E
+  (`2d5f6c90`, test only) lets `research/rule_review_record.py` name the desk's shadow-bar key (the offline review prints the shadow
+  bar in the day file's why-no-trade line); join fix F (`453b57cd`, test only) adds a deliberate set `REVIEW_PROPOSAL_READERS` =
+  `scripts/daily_rule_review.py` to the raw-feature-table guard. **Said plainly: that read is NOT display only.** The script passes
+  the move at the fire (`eod_review.load_move_features`) into `rule_review.build_split_inputs`, and split S1 uses it to choose a
+  PROPOSED shadow step; a step is applied only after his approval of the day's list and then by `scripts/apply_shadow_step.py`, on
+  shadow settings only. `DECISION_PATH_FILES` is unchanged. In a whole-item rollback `453b57cd 2d5f6c90` go first.
   **`66e19b75` is first in the order above** (added at the join): it edits `scripts/approve_shadow_steps.py` and `docs/rules-daily/README.md`,
   which the order reverts, and without it the order conflicts in both (tried on a clean copy of `66e19b75`). With it the order applies on a
   clean copy of the join head, as `tests/test_review_learns_claude_md_entry.py` applies it at HEAD. **The whole item at the join**, applied
