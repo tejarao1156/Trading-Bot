@@ -38,7 +38,7 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
 **Rollback order of wave 4 (23 Nov 2026).** Wave 4 is six items, each built on 22 and 23 Nov 2026 on its own branch from `973d15e3`
 (the live `base_tsla`: wave 3 with its go-live records) and joined one at a time on `ll/p23-w4-join`: DR-MONEY and DRIVE-ARMS and
 DR-LEARN (section 5), HELD-READ-EVERY-5S (section 4), LEARNING-ARCHIVE (section 6) and SHADOWTAB-LAB (section 7). **With wave 4 joined,
-take wave 4 out first:** first the commits after `325a8533` (the CLAUDE.md step of the join fixes and this paragraph), then `git
+take wave 4 out first:** first the commits after `325a8533` (the CLAUDE.md step of the join fixes, join fix G2 `8be564cc` and this paragraph), then `git
 revert --no-commit` of every commit that `git rev-list --no-merges 973d15e3..325a8533` lists, in that order (newest first); that
 leaves the tree of `973d15e3`, from which the paragraph above applies. The integrator applied the whole of it by hand on 23 Nov 2026
 to a clean copy (a scratch clone) of the join head (107 commits up to `325a8533`, plus the commits after it): clean, the tree equal to
@@ -6822,7 +6822,8 @@ out first (DR-MONEY alone conflicts in `src/tbot/research/rule_review.py`; after
   fix G (`325a8533`, display text only): the Switches page had no description for `learning_archive_enabled`
   (`test_a_served_switch_had_no_description` failed; it fails on an export of `b6e987a6` alone too); the text was checked against
   `state_archive.py`, `app._make_state_archive` and `config.py`. **Rollback of the whole item at the join**,
-  applied to a clean copy of the merge `2c07f609` (on a later head `325a8533` first): `git revert --no-commit` of every commit `git rev-list --no-merges
+  applied to a clean copy of the merge `2c07f609` (on a later head `8be564cc` and `325a8533` first: G2 moved the text away from item 3's
+  switch text, words unchanged): `git revert --no-commit` of every commit `git rev-list --no-merges
   973d15e3..b6e987a6` lists (the six of the order above, the fix-round commit `b6e987a6` first); the tree is then that of the join
   before this item, `08d7862c`. On a later head the join's CLAUDE.md commit for this item goes first (its subject starts `CLAUDE.md
   (wave-4 join, item 4)`). **Go-live:** the bot loads it, so it needs the bot's restart; check the boot line that starts `learning
