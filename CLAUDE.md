@@ -6810,8 +6810,11 @@ out first (DR-MONEY alone conflicts in `src/tbot/research/rule_review.py`; after
   it), not 9 versions, 30 names and 1.5 MB; two code comments keep the first meaning of `stale`. A fix round for V-1, V-3 and V-4 runs
   on the item's branch; it joins only if the coordinator names its head verified. The coordinator named `b6e987a6` verified on 23 Nov
   2026. It merged at `2c07f609` with no conflict (Git merged `src/tbot/app.py`, `src/tbot/config.py`, `src/tbot/web/api.py` and
-  `src/tbot/web/static/index.html` with item 3's edits), no hunk and no dead-symbol line. **Rollback of the whole item at the join**,
-  applied to a clean copy of the merge `2c07f609`: `git revert --no-commit` of every commit `git rev-list --no-merges
+  `src/tbot/web/static/index.html` with item 3's edits), no hunk and no dead-symbol line. After the full suite of 23 Nov 2026: join
+  fix G (`325a8533`, display text only): the Switches page had no description for `learning_archive_enabled`
+  (`test_a_served_switch_had_no_description` failed; it fails on an export of `b6e987a6` alone too); the text was checked against
+  `state_archive.py`, `app._make_state_archive` and `config.py`. **Rollback of the whole item at the join**,
+  applied to a clean copy of the merge `2c07f609` (on a later head `325a8533` first): `git revert --no-commit` of every commit `git rev-list --no-merges
   973d15e3..b6e987a6` lists (the six of the order above, the fix-round commit `b6e987a6` first); the tree is then that of the join
   before this item, `08d7862c`. On a later head the join's CLAUDE.md commit for this item goes first (its subject starts `CLAUDE.md
   (wave-4 join, item 4)`). **Go-live:** the bot loads it, so it needs the bot's restart; check the boot line that starts `learning
