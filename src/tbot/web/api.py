@@ -14587,6 +14587,13 @@ def create_app(state: DashboardState) -> FastAPI:
                     "target": s.spec.target_fraction,
                     "trades": s.metrics.n_trades,
                     "net": round(s.metrics.total_pnl, 2),
+                    # S8 (22 Nov 2026): `trades` and `net` count the judged
+                    # trades only (taken at L3 or L4); `equity` is the whole
+                    # book. These two say what the first two left out. For a
+                    # book with no open position:
+                    # equity - capital - net == unjudged_net. Additive keys.
+                    "unjudged_trades": s.unjudged_trades,
+                    "unjudged_net": round(s.unjudged_net, 2),
                     "equity": round(s.equity, 2),
                     "open_positions": s.open_positions,
                     # "hand" for the 24 books this repo declares directly, "model" for
