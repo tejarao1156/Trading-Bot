@@ -5056,11 +5056,21 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   how a carried net enters, and which p the loop's statistic is. **Not claimed:** that the pinned hashes will equal what
   `register` prints on Monday: they hold only if the freeze then equals the freeze of 22 Nov (any setting or default
   that moved changes them). The reader then refuses until the pins are replaced by an addendum, a visible commit with a
-  new seal. Not done: the review's notes N7 and N8 (the revert order and the entry's hashes must be tested again on the join
+  new seal. *Amended 23 Nov 2026 (the wave-4 join):* the wave-4 join added two `DEFAULTS` keys (`held_read_keep_trying`,
+  `learning_archive_enabled`), so the pins were replaced by the addendum of the verifier's steps (section 11 of the
+  pre-registration, commit `91c02f40`: the fixture now holds the freeze of 23 Nov, the three rule hashes are now base
+  `09261868...`, ADX arm `b7fef9e6...` and fade version 2 `a00f299d...`, the blocks hashes did not move), and the seal moved to
+  it in a commit of its own (`23468cc5`). Nothing is registered. His later words of 22 Nov 2026, which the note's first text
+  did not hold, are quoted there: 13:32:44 ET "maybe go with 1 and anyway after eod we will run right to optimize the
+  parameetrs" and 13:33:14 ET "when running the evenin update we can add this to that", read as: the nightly loop is run by
+  hand after the close, and the registration is done at the evening update (with his yes to that evening's list). A
+  `config_sync --set` of any shadow dial between the fixture and the third `register` moves the hashes again: run
+  `rule_loop.py validate` on the three files right before registering. Not done: the review's notes N7 and N8 (the revert order and the entry's hashes must be tested again on the join
   head; a squash or a rebase makes the hashes and the seal commit vanish and the tests that name them go red).
 
   **Rollback.** No settings row. `git revert --no-commit` the commits of the branch `ll/p22-drive-arms`, newest
-  first: the commit of fix round 1 for this entry (the newest of the branch; `git log -1 -- CLAUDE.md` names it),
+  first: at the join, before all of them, the addendum's two commits `23468cc5` (the seal) and `91c02f40` (the pins, the
+  fixture and section 11 of the note); then the commit of fix round 1 for this entry (the newest of the branch; `git log -1 -- CLAUDE.md` names it),
   `2de15448` (the seal), `cb188df4` (the amended pre-registration), `87b5213c` (the reader of fix round 1), `bc52d893`
   (version 2 of the fade arm and the freeze fixture), `fc1b9f0d` (the first form of this entry), `35a235fa` (the first
   pre-registration), `030025b4` (the first reader), `3cf841cb` (the seed), `9eaf4ad9` (vocabulary 3 and the feature).
@@ -5075,13 +5085,13 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   `drive_adx5` equals the drive's `od_adx` on 451 of 451 rows; the three quotations above are exact against the session transcript
   (the verifier's check, and the integrator's again at the join). **Its section 2, said plainly: the three pinned rule hashes change
   at this join.** Items 3 and 4 of wave 4 each add one `DEFAULTS` key, and the freeze stores every `DEFAULTS` key, so `validate`
-  prints other hashes and the reader refuses every arm, while the tests stay green on the old pins. The addendum of its section 2 is
-  done on the join head after items 3 and 4 are merged and before the full suite; the dated sentence after the "Not claimed" sentence
-  of the fix round says so when it is done. The coordinator named `fc3ed206` verified on 23 Nov 2026. It merged at `2d82ad52` with no
+  prints other hashes and the reader refuses every arm, while the tests stay green on the old pins. The addendum of its section 2 was
+  done on the join head after items 3 and 4 were merged and before the full suite (steps 0 to 6; `91c02f40` and `23468cc5`; the dated
+  sentence after the "Not claimed" sentence of the fix round says what moved). Step 7, the registration, waits for the evening. The coordinator named `fc3ed206` verified on 23 Nov 2026. It merged at `2d82ad52` with no
   conflict, no hunk and no dead-symbol line. **Rollback of the whole item at the join**, applied to a clean copy of the merge
   `2d82ad52`: `git revert --no-commit` of every commit `git rev-list --no-merges 973d15e3..fc3ed206` lists (the ten of the order
   above, newest first); the tree is then that of the join before this item, `8e199b13`. On a later head the join's CLAUDE.md commits
-  for this item go first (their subjects start `CLAUDE.md (wave-4 join, item 2)`).
+  for this item go first (their subjects start `CLAUDE.md (wave-4 join, item 2)`), then `23468cc5 91c02f40`, then the ten.
 
   Files: `src/tbot/shadow_learning/rules/vocabulary.py`, `src/tbot/shadow_learning/rules/features.py`,
   `src/tbot/shadow_learning/rules/schema.py`, `src/tbot/research/od_arms.py`, `scripts/od_arms_report.py`,
