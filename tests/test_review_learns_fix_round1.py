@@ -375,15 +375,15 @@ def test_the_paired_replay_passed_with_no_t():
 
 
 def test_the_lot_path_counted_bids_after_the_sale_as_held():
-    """`load_lot_paths`: a sample inside the hold (one minute of margin before the entry) is the held path; a sample after the sale is not;
-    a post-exit sample is kept only within 120 s of the sale's own close."""
+    """`load_lot_paths`: a sample inside the hold is the held path; a sample after the sale (10:30:30, inside the read's one minute of margin
+    after the close) is not; a post-exit sample is kept only within 120 s of the sale's own close."""
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     conn.execute("CREATE TABLE position_price_snapshot (occ_symbol TEXT, cycle_at TEXT, bid REAL, quote_age_s REAL)")
     conn.execute("CREATE TABLE post_exit_price_trace (occ_symbol TEXT, closed_at TEXT, minutes_since_exit REAL, bid REAL)")
     t = trip(entry=8.0, exit_=9.2, opened=(10, 0), closed=(10, 30))
     iso = lambda h, m, s=0: dt.datetime.combine(DAY, dt.time(h, m, s), tzinfo=ET).astimezone(dt.UTC).isoformat()  # noqa: E731
-    for when, bid in ((iso(9, 59, 30), 8.0), (iso(10, 10), 8.5), (iso(10, 30), 9.2), (iso(10, 30, 30), 9.9), (iso(10, 45), 10.5)):
+    for when, bid in ((iso(10, 0), 8.0), (iso(10, 10), 8.5), (iso(10, 30), 9.2), (iso(10, 30, 30), 9.9), (iso(10, 45), 10.5)):
         conn.execute("INSERT INTO position_price_snapshot VALUES (?, ?, ?, 4.0)", (t.occ_symbol, when, bid))
     conn.execute("INSERT INTO post_exit_price_trace VALUES (?, ?, 5, 9.6)", (t.occ_symbol, iso(10, 30)))
     conn.execute("INSERT INTO post_exit_price_trace VALUES (?, ?, 5, 7.0)", (t.occ_symbol, iso(10, 33)))
@@ -430,6 +430,7 @@ def test_an_unexpected_row_stopped_the_run_after_a_ledger_row_was_written(tmp_pa
     monkeypatch.setattr(rr, "build_split_inputs", boom)
     monkeypatch.setattr(tb, "build_cards", boom)
     monkeypatch.setattr(ps, "evaluate_long_term", boom)
+    monkeypatch.setattr(rr, "paper_proposals", boom)
     log = tmp_path / "bot.err.log"
     log.write_text("2026-11-18 10:00:00 ET INFO    mirrored 4 local rows to Postgres\n", encoding="utf-8")
     code = script.main(["--data-dir", str(root), "--log", str(log), "--date", TUE.isoformat(), "--no-propose"], now=_at(TUE, 17, 20))
