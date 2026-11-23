@@ -35,6 +35,17 @@ back); that leaves the tree of `04a39e66`. The wave-3 entries' own orders were t
 W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives the order, tried on `729ba67d`).
 `tests/test_night_21_nov_claude_md_entries.py` applies every stated order.
 
+**Rollback order of wave 4 (23 Nov 2026).** Wave 4 is six items, each built on 22 and 23 Nov 2026 on its own branch from `973d15e3`
+(the live `base_tsla`: wave 3 with its go-live records) and joined one at a time on `ll/p23-w4-join`: DR-MONEY and DRIVE-ARMS and
+DR-LEARN (section 5), HELD-READ-EVERY-5S (section 4), LEARNING-ARCHIVE (section 6) and SHADOWTAB-LAB (section 7). **With wave 4 joined,
+take wave 4 out first:** first the commits after `a9cd675a` (this paragraph), then `git revert --no-commit` of every commit that `git
+rev-list --no-merges 973d15e3..a9cd675a` lists, in that order (newest first); that leaves the tree of `973d15e3`, from which the
+paragraph above applies. The integrator applied it by hand on 23 Nov 2026 to a clean copy (a scratch clone) of `a9cd675a`: 102 commits,
+clean, the tree equal to `973d15e3`. `tests/test_night_21_nov_claude_md_entries.py` does NOT apply the wave-4 orders. Each wave-4 entry
+states its item's own order, with the join's commits for it; on a clean copy of `a9cd675a`, after the join's CLAUDE.md commits of that
+item (their subjects start `CLAUDE.md (wave-4 join, item N)`), each applies, except DR-MONEY alone: DR-LEARN holds it, so DR-LEARN comes
+out first (DR-MONEY alone conflicts in `src/tbot/research/rule_review.py`; after DR-LEARN it applies).
+
 ---
 
 ## 1. Time and dates
