@@ -122,3 +122,15 @@ def test_the_rollback_named_a_commit_that_is_not_in_the_history():
         return                                                   # an export without history: nothing to check
     for sha in hashes:
         assert _git("cat-file", "-t", sha) is not None, f"{sha} is not a commit of this repository"
+
+
+def test_the_entry_left_out_what_the_fix_round_changed():
+    """The review of 22 Nov found five things to fix and one blocking. The entry says what each fix is and what is still not
+    claimed."""
+    text = _entry()
+    for needle in ("Fix round 1 (22 Nov 2026", "B1 (blocking)", "scripts/validate_requirements.py --dead` exits 0",
+                   "exactly two looks, the 30th and the 60th paired judged session", "0.025 at each look",
+                   "between looks: not judged", "NEW version 2 of the fade arm", "one freeze", "UNCHECKED FREEZE",
+                   "`od_arms.PREREGISTERED`", "meta.schema_version", "the four surviving mutants", "a SEAL (a commit",
+                   "Tue 24 Nov", "Thu 7 Jan 2027", "Mon 22 Feb 2027", "**Not claimed:** that the pinned hashes will equal"):
+        assert needle in text, needle

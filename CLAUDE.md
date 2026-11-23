@@ -4791,7 +4791,7 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   `docs/research/opening-drive-arms-preregistration-2026-11-22.md`: the question; the family (K = 2: the ADX arm
   and the fade arm; a third arm is a new pre-registration); the unit, a paired judged session; the 0.00 rule for
   a judged session with no lot; the statistic (the loop's own studentised bootstrap-t p, 20,000 resamples, Holm
-  over K = 2); the five-part pass rule; the kill rules; the sha256 of the two rule files it fixes. (4) **The
+  over K = 2); the five-part pass rule; the kill rules; the sha256 of the rule files it fixes (amended by fix round 1, below). (4) **The
   paired reader** `src/tbot/research/od_arms.py` and `scripts/od_arms_report.py`: opens the loop's database
   `mode=ro` (`query_only`), pairs the sessions of each arm with `opening_drive@base`, and prints the reading.
   Under 30 paired sessions it prints a count and "insufficient". It writes nothing (no file, no row, no
@@ -4806,8 +4806,8 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
 
   **What it cannot do, said plainly.** The loop has never run: there is no database, no LaunchAgent, and
   `~/.trading-bot/rule_loop*` does not exist. Nothing here starts it. Until he says so there is no paired
-  record, and the first session that can count is the first one after both files are registered (Mon 23 Nov at
-  the earliest, replayed on the evening after it, once the bot has restarted). The replay is not the live
+  record, and the first session that can count is the first one after the files are registered (Tue 24 Nov if they are
+  registered on Monday evening 23 Nov; replayed after the next 06:15 ET, once the bot has restarted). The replay is not the live
   drive: no confidence gate, no repricing, no rich-expiry skip, ladder exits. The arms and the control share
   all of that, so the difference is fair and the level is not the live level. Never pool the two.
 
@@ -4824,24 +4824,57 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   what keeps the loop off real money is older and separate (`RULE_LOOP_PINNED` holds `rule_loop_enabled` off on
   a prod profile). His words are still needed for: running the nightly loop (he installs the LaunchAgent, or
   allows a session to run `python scripts/rule_loop.py nightly --max-sessions 1` each evening after 16:20 ET);
-  registering the control and the two arms (before the first session they should count, under one freeze);
+  registering the control, the ADX arm and version 2 of the fade arm (together, before the first session they should count, under one freeze);
   and a puts-only arm (the brief advises no). A later live shadow-dial or paper change from a result is his
   decision, with its own dated entry.
 
+  **Fix round 1 (22 Nov 2026, after the adversarial review, `REVIEW-1.md`: MERGE AFTER FIXES).** The review found
+  the schema version threading sound and no old rule moved. B1 (blocking): the one-field check had no caller outside
+  tests, so the dead-symbol gate (CAP-9) went red. `scripts/od_arms_report.py` now prints, per arm, the one-field
+  verdict of the registered arm against the registered control (the `frozen_config` stripped first, so a freeze
+  difference is not reported as a second field) and of the files in the repository, and an arm that differs in
+  more than one field is REFUSED; `scripts/validate_requirements.py --dead` exits 0. S1: the first reader read the pass rule
+  on every night from the 30th session on (a null arm crossed at some night with probability about 0.07 for one arm,
+  about 0.14 for a family of two). The rule is now read at **exactly two looks, the 30th and the 60th paired judged
+  session**, on the first 30 (or 60) sessions, at **0.025 at each look** (Holm over the K arms at that look); between the
+  looks the reader prints the look-1 figures and "between looks: not judged"; kill (c) is judged at the looks only;
+  a simulation under the null (a test) gives about 0.043 for the two looks together. S2: the fade arm was frozen on 19 Nov
+  and would always have read "different freezes". The control, the ADX arm and a NEW version 2 of the fade arm
+  (`rules/versions/opening_drive@inverse.json`, parent = the hash of the registered version 1) are registered together
+  under one freeze; the tool takes the new version (tried on a scratch COPY of the live registry: all three
+  registered). The reader reads version 2, refuses version 1, and checks the freeze by default (a label UNCHECKED FREEZE with no
+  registry, REFUSED when the freezes differ). S3: the reader prints the version and the rule hash it read, compares them with the
+  pins (`od_arms.PREREGISTERED`), refuses a mismatch and checks `meta.schema_version`; the fallback seed (the arm id) is gone: rows
+  with no hash or two are refused. S4: the four surviving mutants (seed, closed lots, `declared`, exposure) have tests. S5: the
+  pre-registration pins the registered rule hash of each file under the freeze of 22 Nov (the fixture
+  `tests/fixtures/od_arms_freeze_2026_11_22.json`) and the freeze-independent blocks hash, and a SEAL (a commit named in
+  `tests/test_opening_drive_arms_preregistration.py`) makes an edit of a file, the note and the constants in one commit fail.
+  The dates are corrected (first paired session Tue 24 Nov; the 30th is Thu 7 Jan 2027, the 60th Mon 22 Feb 2027), and
+  the note now says that the first-fire evidence is thin (6 of 451 rows), that the arm is a filter plus an entry delay,
+  how a carried net enters, and which p the loop's statistic is. **Not claimed:** that the pinned hashes will equal what
+  `register` prints on Monday: they hold only if the freeze then equals the freeze of 22 Nov (any setting or default
+  that moved changes them). The reader then refuses until the pins are replaced by an addendum, a visible commit with a
+  new seal. Not done: the review's notes N7 and N8 (the revert order and the entry's hashes must be tested again on the join
+  head; a squash or a rebase makes the hashes and the seal commit vanish and the tests that name them go red).
+
   **Rollback.** No settings row. `git revert --no-commit` the commits of the branch `ll/p22-drive-arms`, newest
-  first: the commit of this entry (the newest of the branch; `git log -1 -- CLAUDE.md` names it), `35a235fa` (the
-  pre-registration), `030025b4` (the reader), `3cf841cb` (the seed), `9eaf4ad9` (vocabulary 3 and the feature).
+  first: the commit of fix round 1 for this entry (the newest of the branch; `git log -1 -- CLAUDE.md` names it),
+  `2de15448` (the seal), `cb188df4` (the amended pre-registration), `87b5213c` (the reader of fix round 1), `bc52d893`
+  (version 2 of the fade arm and the freeze fixture), `fc1b9f0d` (the first form of this entry), `35a235fa` (the first
+  pre-registration), `030025b4` (the first reader), `3cf841cb` (the seed), `9eaf4ad9` (vocabulary 3 and the feature).
   Tried on a scratch clone of the branch (the tree equals the base `973d15e3` after the
-  run). Nothing to clear at deployment, no restart needed for the rules package (the bot does not load it);
+  run; the fix round's commits are in the list). Nothing to clear at deployment, no restart needed for the rules package (the bot does not load it);
   the reader is a script. A registered `opening_drive@adx20` would be stale after a revert (its vocabulary is
   gone): retire it first.
 
   Files: `src/tbot/shadow_learning/rules/vocabulary.py`, `src/tbot/shadow_learning/rules/features.py`,
   `src/tbot/shadow_learning/rules/schema.py`, `src/tbot/research/od_arms.py`, `scripts/od_arms_report.py`,
-  `rules/seed/opening_drive@adx20.json`, `rules/seed/NOTES.md`,
+  `rules/seed/opening_drive@adx20.json`, `rules/seed/NOTES.md`, `rules/versions/opening_drive@inverse.json`,
+  `rules/versions/README.md`, `tests/fixtures/od_arms_freeze_2026_11_22.json`,
   `docs/research/opening-drive-arms-preregistration-2026-11-22.md`. Tests:
   `tests/test_rule_drive_adx_feature.py`, `tests/test_rule_vocabulary_3.py`, `tests/test_rule_drive_adx_arm.py`,
-  `tests/test_od_arms.py`, `tests/test_od_arms_cannot_reach_the_live_desk.py`,
+  `tests/test_od_arms.py`, `tests/test_od_arms_looks.py`, `tests/test_od_arms_registry.py`, `tests/_od_arms_support.py`,
+  `tests/test_od_arms_cannot_reach_the_live_desk.py`,
   `tests/test_opening_drive_arms_preregistration.py`, `tests/test_opening_drive_arms_claude_md_entry.py`; changed
   with the reason: `tests/test_rule_schema.py`, `tests/test_rule_floor_ride_schema.py`, `tests/test_rule_seeds.py`,
   `tests/test_rule_learner.py`.
@@ -4853,7 +4886,12 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   `test_the_paired_reader_compared_an_arm_with_the_wrong_control`,
   `test_a_no_lot_session_was_dropped_from_the_pair`, `test_a_degraded_session_was_paired`,
   `test_one_session_carried_the_pass`, `test_a_pass_was_declared_below_30_sessions`,
-  `test_the_arm_report_wrote_under_the_live_data_dir`, `test_the_bot_loaded_the_arms_reader_or_the_rules_package`.
+  `test_the_arm_report_wrote_under_the_live_data_dir`, `test_the_bot_loaded_the_arms_reader_or_the_rules_package`,
+  `test_the_reader_judged_every_night_from_the_30th_session`, `test_the_family_error_of_two_looks_was_not_five_percent`,
+  `test_the_fade_arm_was_read_under_another_freeze`, `test_the_one_field_check_was_read_by_nothing_but_tests`,
+  `test_the_reader_did_not_say_which_rule_it_read`, `test_a_changed_rule_hash_was_read_as_the_pre_registered_one`,
+  `test_the_p_was_not_drawn_with_the_registered_hash`, `test_a_sealed_file_changed_after_the_seal`,
+  `test_the_registered_hash_was_not_the_one_the_note_pinned`.
 
 - **Signal-desk what-if rows under the shared bar (DESK-SHADOW-BAR, 18 Nov 2026), paper account
   only, record-only.** The operator's words, 18 Nov 2026, Eastern time, copied from the session
