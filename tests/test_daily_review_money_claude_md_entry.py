@@ -29,7 +29,7 @@ README = (ROOT / "docs" / "rules-daily" / "README.md").read_text()
 LEAD = "- **The daily review judges a step by money too, and leaves a strategy in profit alone"
 POINTER = '*Amended 22 Nov 2026 (DR-MONEY; the entry "The daily review judges a step by money too" below in this section).*'
 BASE = "973d15e3"
-MONEY_HEAD = "50e21006"
+MONEY_HEAD = "56a5c850"
 """The last commit of the money build. The revert order below is applied here, not at HEAD: the daily review's next entry (DR-LEARN, 22 Nov
 2026) is built on top of it and edits the same files, so a revert of the money commits at a later head is not a revert to `BASE` any more."""
 TEST_FILES = ("tests/test_daily_review_money_sample.py", "tests/test_daily_review_money_verdict.py",
