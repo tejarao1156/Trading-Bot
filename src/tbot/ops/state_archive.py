@@ -344,7 +344,8 @@ class SweepResult:
 @dataclasses.dataclass
 class RestoreItem:
     """One thing ``restore_missing`` found or did. ``action``: restored, quarantined_damaged, left_to_bak, first_start,
-    ledger_witness, behind_archive, no_good_version, older_restore_noted, would_restore."""
+    ledger_witness, ledger_unreadable, behind_archive, bak_behind_archive, no_good_version, archive_unusable, forgotten,
+    restore_failed, older_restore_noted, would_restore."""
 
     name: str
     action: str
@@ -358,7 +359,9 @@ class RestoreItem:
 @dataclasses.dataclass
 class RestoreReport:
     """What the boot restore found. ``lock_cause`` is the text the caller gives to ``LearningLoop.note_state_restore``: set
-    for R4 (the ledger witness), R5 (an older version was restored), R7 (a short working file) and an older restore by command."""
+    for R4 (the ledger witness), R5 (an older version was restored), R7 (a short working file), a short or mark-less backup
+    newer than the archive (fix round 2, V-1), a forgotten archive with no usable file (V-4), a restore that raised before it
+    judged ``lessons.json`` while that file was not usable (V-2), and an older restore by command."""
 
     items: list[RestoreItem] = dataclasses.field(default_factory=list)
     lock_cause: str | None = None
@@ -1028,6 +1031,7 @@ class StateArchive:
         caller (this module reads no ledger). R4 uses it when ``lessons.json``, its backup and the archive are all missing.
         """
         report = RestoreReport()
+        lessons_judged = False
         try:
             at = self._aware(now, self._clock())
             self._load_manifest()
@@ -1039,6 +1043,7 @@ class StateArchive:
                         self._adopt_orphans()
             self._older_restore_note(report, plan_only=plan_only)
             self._restore_lessons(report, ledger_witness, at, plan_only)
+            lessons_judged = True
             for tracked in [*self._tracked, *self._folder_names_in_manifest()]:
                 if tracked.name == LESSONS or tracked.restore != "missing":
                     continue
@@ -1062,6 +1067,13 @@ class StateArchive:
             report.errors.append(f"{type(exc).__name__}: {exc}")
             self._warn_once("restore", "learning archive: the boot restore failed (%s: %s); the bot boots as before",
                             type(exc).__name__, exc)
+            # Fix round 2 (VERIFY-1, V-2): a restore that raised BEFORE it judged lessons.json, while that file is not usable, cannot tell a
+            # first start from a lost record: fail closed, as R4 does when the ledger cannot be asked.
+            if not lessons_judged and _classify_lessons(self._lessons_path)[0] != "valid":
+                cause = (f"the boot restore failed before it judged lessons.json ({type(exc).__name__}: {exc}) and the working file is "
+                         f"missing or damaged: a first start and a lost record cannot be told apart")
+                report.lock_cause = report.lock_cause or cause
+                report.items.append(RestoreItem(LESSONS, "restore_failed", cause))
         return report
 
     def _count_floor(self, name: str) -> int | None:
@@ -1070,6 +1082,11 @@ class StateArchive:
         restored count is what the bot holds now) and at a ``forget`` (a deliberate shorter file). Without it every later save was
         quarantined and R7 fired at every boot until the count caught up. Versions captured before the restart stay in the archive, good,
         for the restore command. After a restart with nothing captured yet, the floor is the restored version's own count."""
+        line = self._floor_line(name)
+        return _newest_count([line]) if line is not None else None
+
+    def _floor_line(self, name: str) -> dict | None:
+        """The version line whose resolved count is :meth:`_count_floor` (its summary also holds the judged marks the archive holds)."""
         good = self._good_versions(name)
         last = next((r for r in reversed(self._restores) if r.get("name") == name
                      and (r.get("by") == "command" or r.get("older_than_newest") is True)), None)
@@ -1077,12 +1094,12 @@ class StateArchive:
         forget_seq = self._forget_seq.get(name, 0)
         base = max(last_seq, forget_seq)
         if base == 0:
-            return _newest_count(good)
+            return _newest_counted(good)
         since = [v for v in good if int(v.get("seq") or 0) > base]
         if since:
-            return _newest_count(since)
+            return _newest_counted(since)
         if last is not None and last_seq >= forget_seq:
-            return _newest_count([v for v in good if str(v.get("file")) == str(last.get("file"))])
+            return _newest_counted([v for v in good if str(v.get("file")) == str(last.get("file"))])
         return None
 
     def _folder_names_in_manifest(self) -> list[Tracked]:
@@ -1157,7 +1174,8 @@ class StateArchive:
                     self._quarantine_working(tracked, working, at, "damaged_working_file", "lessons.json did not parse")
             report.items.append(RestoreItem(LESSONS, "quarantined_damaged",
                                             "the damaged working file was kept in the locked quarantine before anything changed"))
-        bak_ok = _classify_lessons(bak)[0] == "valid"
+        bak_state, bak_raw, bak_count = _classify_lessons(bak)
+        bak_ok = bak_state == "valid"
         if line is None or data is None:
             self._no_good_lessons(report, state, bak, bak_ok, ledger_witness, plan_only)
             return
@@ -1167,11 +1185,43 @@ class StateArchive:
             except (OSError, ValueError):
                 newer = False
             if newer:
-                report.items.append(RestoreItem(
-                    LESSONS, "left_to_bak", "lessons.json.bak parses and is newer than the newest archived version: "
-                    "LearningLoop.load reads it", version_file=str(line.get("file"))))
+                short = self._bak_short_of_archive(bak_raw, bak_count, newest_count)
+                if short is None:
+                    report.items.append(RestoreItem(
+                        LESSONS, "left_to_bak", "lessons.json.bak parses and is newer than the newest archived version: "
+                        "LearningLoop.load reads it", version_file=str(line.get("file"))))
+                    return
+                # Fix round 2 (VERIFY-1, V-1): a backup shorter than the archive, or without a mark the archive holds, is the wrong write the
+                # archive exists for (a hand copy put in place, or a shrunk save that `_keep_previous` made the backup). It is not trusted: the
+                # newest good version is put back in front of it (`load` reads lessons.json first), the backup is kept in the quarantine
+                # before the next save overwrites it, and the lock is flagged, as R7 flags a short working file.
+                detail = f"{short}; the newest good archived version is restored in front of it and the backup is not read"
+                report.lock_cause = report.lock_cause or detail
+                report.items.append(RestoreItem(LESSONS, "bak_behind_archive", detail, version_file=str(line.get("file"))))
+                if not plan_only and bak_raw is not None:
+                    self._quarantine_working(tracked, bak_raw, at, "bak_shorter_than_archive", short)
+                self._restore_from(report, tracked, path, line, data, skipped, at, plan_only, replaced=False)
                 return
         self._restore_from(report, tracked, path, line, data, skipped, at, plan_only, replaced=False)
+
+    def _bak_short_of_archive(self, raw: bytes | None, count: int | None, floor: int | None) -> str | None:
+        """Why a ``lessons.json.bak`` newer than the archive must not be trusted: fewer resolved lessons than the archive's floor (the
+        rule R7 applies to the working file), or no judged mark for a path whose mark the archive holds. ``None`` when it is not short."""
+        if floor is not None and count is not None and count < floor:
+            return (f"lessons.json.bak holds {count} resolved lessons and the newest good archived version holds {floor}: it is "
+                    f"shorter than the archive")
+        floor_line = self._floor_line(LESSONS)
+        held = _marks_of((floor_line or {}).get("summary"))
+        if held and raw is not None:
+            try:
+                have = _marks_of(_lessons_summary(json.loads(raw)))
+            except ValueError:
+                have = set()
+            missing = sorted(held - have)
+            if missing:
+                return (f"lessons.json.bak has no judged mark for {', '.join(missing)}, which the newest good archived version "
+                        f"holds")
+        return None
 
     def _quarantine_working(self, tracked: Tracked, working: bytes, at: dt.datetime, reason: str, why: str) -> None:
         with self._exclusive() as got:
@@ -1202,7 +1252,11 @@ class StateArchive:
 
     def _no_good_lessons(self, report: RestoreReport, state: str, bak: Path, bak_ok: bool,
                          ledger_witness: Callable[[], tuple[int, list[str]]] | None, plan_only: bool) -> None:
-        had_versions = bool(self._good_versions(LESSONS))
+        good = self._good_versions(LESSONS)
+        forget = self._forget_seq.get(LESSONS, 0)
+        # Fix round 2 (VERIFY-1, V-4): versions set aside by `forget` did not fail their checks; only the versions after it count here.
+        had_versions = any(int(v.get("seq") or 0) > forget for v in good)
+        forgotten = bool(good) and not had_versions
         if had_versions and bak_ok:
             # the loader reads the good backup, but an archive that went bad must not be silent (`verify` finds it; nothing runs it)
             detail = "every archived version of lessons.json failed its checks; the backup parses, so the loader reads it"
@@ -1214,6 +1268,15 @@ class StateArchive:
             cause = "every archived version of lessons.json failed its checks, and the working file and its backup are unusable"
             report.lock_cause = report.lock_cause or cause
             report.items.append(RestoreItem(LESSONS, "no_good_version", cause))
+            return
+        if forgotten:
+            when = next((str(r.get("forgotten_at")) for r in reversed(self._records or [])
+                         if r.get("kind") == "forget" and r.get("name") == LESSONS), "?")
+            cause = (f"lessons.json and its backup are missing or unusable, and every archived version of it was set aside on purpose "
+                     f"by `forget` ({when}); they are not damaged, and nothing is restored: the judged marks are not on disk, so the "
+                     f"lock is held")
+            report.lock_cause = report.lock_cause or cause
+            report.items.append(RestoreItem(LESSONS, "forgotten", cause))
             return
         if state == "unreadable" or bak.exists():
             return                                   # the loop's own damage rule flags a file that exists and cannot be read
@@ -1537,12 +1600,24 @@ def _lessons_summary(obj: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _newest_count(good: list[dict]) -> int | None:
+def _newest_counted(good: list[dict]) -> dict | None:
+    """The newest line of ``good`` whose summary holds a resolved count."""
     for line in reversed(good):
         summary = line.get("summary")
         if isinstance(summary, Mapping) and isinstance(summary.get("resolved"), int):
-            return int(summary["resolved"])
+            return line
     return None
+
+
+def _newest_count(good: list[dict]) -> int | None:
+    line = _newest_counted(good)
+    return int(line["summary"]["resolved"]) if line is not None else None
+
+
+def _marks_of(summary: object) -> set[str]:
+    """The paths that carry a judged mark (``calibration.judged_at_floor``) in a lessons summary."""
+    marks = summary.get("judged_at_floor") if isinstance(summary, Mapping) else None
+    return {str(k) for k in marks} if isinstance(marks, Mapping) else set()
 
 
 def _classify_lessons(path: Path) -> tuple[str, bytes | None, int | None]:

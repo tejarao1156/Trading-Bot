@@ -72,7 +72,8 @@ def report_learning_archive(status: Mapping[str, Any] | None, report: object | N
                         + (f", {resolved} resolved lessons" if resolved is not None else "")
                         + f"): the working file was missing or damaged. {detail}").strip()))
                 elif action == "quarantined_damaged" or action in (
-                    "behind_archive", "ledger_witness", "ledger_unreadable", "no_good_version", "archive_unusable", "older_restore_noted"):
+                    "behind_archive", "ledger_witness", "ledger_unreadable", "no_good_version", "archive_unusable", "older_restore_noted",
+                    "bak_behind_archive", "forgotten", "restore_failed"):
                     lines.append((logging.ERROR, f"learning archive: {name}: {detail}"))
                 elif action == "left_to_bak":
                     lines.append((logging.WARNING, f"learning archive: {name}: {detail}"))

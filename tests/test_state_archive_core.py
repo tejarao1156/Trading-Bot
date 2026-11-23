@@ -481,9 +481,12 @@ def test_the_damaged_working_file_was_overwritten_without_being_kept(data):
 
 
 def test_a_stale_backup_was_preferred_over_a_fresher_archived_version(data):
+    # Fix round 2 (VERIFY-1, V-1): this test first deferred to a 2-lesson backup beside a 5-lesson archive. A backup SHORTER than the
+    # archive, or without a mark the archive holds, is no longer trusted (`tests/test_state_archive_fix_round_2.py`). The intent stays for a
+    # backup that is NOT shorter and keeps the mark: newer than the archive, it is a save the archive did not take, and `load` reads it.
     seed(data, 3, 4, 5)
     bak = data / "lessons.json.bak"
-    bak.write_bytes(lessons_bytes(2))
+    bak.write_bytes(lessons_bytes(6))
     os.utime(bak, (time.time() + 3600, time.time() + 3600))        # the backup is newer than the newest archived version
     report = make(data).restore_missing(now=at(30))
     assert [i.action for i in report.items] == ["left_to_bak"]
@@ -627,7 +630,9 @@ def test_a_reporting_style_plan_wrote_nothing(data):
 
 def test_a_naive_clock_failed_the_boot_restore(data):
     report = make(data).restore_missing(now=dt.datetime(2026, 11, 22, 13, 0))
-    assert report.errors and not report.items
+    # Fix round 2 (VERIFY-1, V-2): the refused naive clock still restores nothing, and since lessons.json is missing here the failed
+    # restore now holds the drive (one `restore_failed` item and a lock flag), where it first said nothing.
+    assert report.errors and [i.action for i in report.items] == ["restore_failed"] and report.lock_cause
 
 
 # ------------------------------------------------------------------ retention
