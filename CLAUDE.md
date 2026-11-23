@@ -6436,8 +6436,8 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   read freezes EVERY shadow strategy (unknown is not "not frozen"); a missing file freezes nothing. The day file shows each strategy's progress
   toward the promotion bar (`compute_eligibility`: trades of 30, days of 5, win rate against 80%, average against $0, the version and the window's
   start; the JSON key `promotion`), says FREEZE BROKEN when the strategy's parameter version is newer than the one at the freeze, and lists
-  `shadow_auto_promotion_enabled` false for his one-row yes (while any strategy is frozen at the build; frozen or not since fix round 1,
-  below). It never freezes by itself and never promotes.
+  `shadow_auto_promotion_enabled` false for his one-row yes (the day file lists it only while a strategy is frozen; the session's list
+  puts it to him frozen or not since fix round 1, below; the verifier's note N2, corrected at the wave-4 join). It never freezes by itself and never promotes.
   (7) **`long_term` proposals** (`rule_review.PAPER_PROPOSAL_KEYS`, `PAPER_HELD_KEYS`, `PaperProposal`, `paper_proposals`;
   `practice_splits.evaluate_long_term`, `replay_exit`, `LotInput`, `paper_step`; the JSON keys `paper_proposals`, `paper_results`, `paper_held`).
   The same lots-and-windows analysis runs on the lots of the same-day regime (from 19 Nov 2026, `LONG_TERM_BREAK`: a lot held overnight is another
@@ -6495,13 +6495,17 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   SHOULD-FIX-0; reading, said plainly: the review only proposes, and nothing is applied before he approves that day's list): README rule 5 and
   Procedure step 2, the proposed skill text (steps 4 and 7) and the day file's sentence say the session proposes the day's list (the steps, the
   paper proposals, a freeze item and the `shadow_auto_promotion_enabled` item) and stops; he records his go-ahead himself with
-  `scripts/approve_shadow_steps.py <change id> ... --words "<his words>"` (it needs his terminal, and he types the day of the list; it appends a
+  `scripts/approve_shadow_steps.py <change id> ... --words "<his words>"` (it needs his terminal, and he types the day of the list; a session
+  must not run it for him, and the gate records his words and does not lock: under a pseudo-terminal a session passes it, and a hand-written
+  note line or a direct call is accepted too (the verifier's note N1, corrected at the wave-4 join); it appends a
   `note` event that says `approved`, with his words, so the bot-loaded read door `tbot.learning.change_ledger_door` is unchanged); and
   `scripts/apply_shadow_step.py` refuses a `proposed` row with no approval of his (a dry run too). It supersedes the "standing permission for
   shadow rows" of SHADOW-DAILY-TUNING (its dated pointer). **Shadow auto-promotion (SHADOW-AUTO-PROMOTE) is NOT changed:** it still writes a
   tuned shadow value with no human step; the row `shadow_auto_promotion_enabled` false is put to him as a proposal on every day's list, and
   nothing here sets it. **His named value is never stepped in either direction** (SHOULD-FIX-1: a split could tighten his 44.3 to 43.6;
-  `rule_review.named_by_him_rows`, checked first in `_why_not_this_key`, which the evidence step, rule 4 and rule 6 all pass; a `hand` row keeps
+  `rule_review.named_by_him_rows`, checked in `_why_not_this_key` before `protected_by_hand` (after the allow list, the hold, the value, the
+  room, the unjudged step, the money window and the failed step; every path refuses either way: the verifier's note N3), which the evidence
+  step, rule 4 and rule 6 all pass; a `hand` row keeps
   the older rule, only its reversal is blocked; rule 6 aimed at call losses names that key, so it now gives no step and says why). **A MACD/RSI reading inside a degraded window is left out of the splits** and a signal-bar card
   inside one is marked DEGRADED (SHOULD-FIX-2, `eod_review.reading_in_windows`; the bar after a dropped one replays as unknown, nothing is
   invented back). The operator-Sell card says "N of M samples" (SHOULD-FIX-3); the card's fresh-bid-at-target test uses the exits'

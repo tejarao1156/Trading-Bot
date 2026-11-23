@@ -130,7 +130,8 @@ His decisions of 21 Nov 2026 (times ET, from the transcript; the record is in `d
    23 Nov 2026, DR-LEARN fix round 1). The session shows him the day's whole list (the shadow steps, the paper proposals, a freeze item,
    and the `shadow_auto_promotion_enabled` item) and waits. His go-ahead is written down by him, in his own terminal, with his words:
    `./.venv/bin/python scripts/approve_shadow_steps.py <change id> ... --words "<his words>"` (it needs a terminal, and he types the
-   day of the list to confirm; a session cannot run it for him). Only then is each approved step applied with
+   day of the list to confirm; a session must not run it for him: the gate records his words and does not lock). Only then is each
+   approved step applied with
    `scripts/apply_shadow_step.py` (dry run first), which refuses a `proposed` row that has no approval of his. A value he named himself
    (a ledger row marked `named_by_him`: his 44.3 of `macd_rsi_rsi_low`) is never stepped by the review in EITHER direction.
 6. **A shadow strategy is never switched off** (19:44:20): "update the parameters and rerun it again. Not stopping it." Three losing days in a

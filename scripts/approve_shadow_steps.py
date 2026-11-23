@@ -10,7 +10,8 @@ go-ahead, written down: it appends one approval (a `note` event that says ``appr
 each change id he names. `scripts/apply_shadow_step.py` refuses a `proposed` row that has no approval.
 
 **It needs his terminal** (the pattern of `scripts/rule_loop.py approve --words`): it refuses when standard input is not a terminal, prints
-the list, and he types the day of the list (``YYYY-MM-DD``) to confirm. A session cannot type it for him. It refuses, with nothing written:
+the list, and he types the day of the list (``YYYY-MM-DD``) to confirm. A session must not type it for him: the check records his words
+and does not lock (a session under a pseudo-terminal would pass it; VERIFY-1 of DR-LEARN, note N1). It refuses, with nothing written:
 no words; a change id that is not in the ledger; a row that is not a `setting` row still `proposed`; ids of more than one day (one day's list
 at a time); a confirmation that is not the day. It approves; it applies nothing and writes no setting.
 
