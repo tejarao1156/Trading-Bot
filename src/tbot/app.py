@@ -155,7 +155,7 @@ from tbot.data.webull_chain import (
     usable_quote_stamp,
 )
 from tbot.data.webull_chain import SOURCE_NAME as WEBULL_CHAIN_SOURCE_NAME
-from tbot.data.webull_held_read import HeldReader
+from tbot.data.webull_held_read import HeldReader, held_read_request_words
 from tbot.data.webull_quotes import (
     CONNECT_TIMEOUT_S,
     MAX_SYMBOLS_PER_REQUEST,
@@ -209,6 +209,7 @@ from tbot.ops.cadence import (
     span_text,
 )
 from tbot.ops.health import CadenceSource, CapabilityLadder, SourceRegistry
+from tbot.ops.held_keep_trying import apply_held_keep_trying, report_held_keep_trying
 from tbot.ops.hostclock import HostClock, gap_threshold_s, hidden_seconds, real_host_clock
 from tbot.ops.instance_lock import LOCK_WAIT_S, acquire_for_process
 from tbot.ops.instance_lock import lock_dir_for as _lock_dir_for_impl
@@ -3602,7 +3603,12 @@ class Application:
         if not self._watch_symbols():
             self._watch_status("idle", "no open long position at this venue")
             return "book flat"
-        why = hw.builder.hold_reason()
+        # HELD-READ-EVERY-5S (22 Nov 2026): with held_read_keep_trying ON the builder's gate is None (the loop keeps its
+        # step through a pause or a wait, and a tick that may not send says why on its reading); OFF it is
+        # `hold_reason()`, exactly. A builder without `watch_gate_reason` (a test double) gives `hold_reason()`.
+        builder = hw.builder
+        why = (builder.watch_gate_reason() if hasattr(builder, "watch_gate_reason")
+               else builder.hold_reason())
         if why is not None:
             self._watch_status("stopped", why)
             return why
@@ -11396,12 +11402,16 @@ def _report_held_read(config: dict, built_in: dict, rows: dict, env,
             mode = config.get("held_read_mode")
             what = ("it may SELL a held long_term lot's stop or target off that read"
                     if mode == "act" else "it is sent and logged and decides nothing")
+            # HELD-READ-EVERY-5S, fix round 1 (S1): say the rule IN FORCE. `keep` is the reader's state (True with
+            # held_read_keep_trying on, False off, None when the reader does not say: a test double), so the request
+            # count and the pause words are true in both states and a reader that says nothing gets both rules.
+            keep = reader.keeps_trying if hasattr(reader, "keeps_trying") else None
             line = (f"held read: ON, {mode}. When a held long_term lot has no chain quote fresher "
                     f"than {bound:.0f}s, ONE batched read of its contract is sent just before the "
-                    f"exit stage (at most one option request a cycle, none on a healthy cycle, "
+                    f"exit stage (at most {held_read_request_words(keep)} a cycle, none on a healthy cycle, "
                     f"counted on the shared option-snapshot window the scan and the watch count on "
                     f"({SNAPSHOT_REQUESTS_PER_60S} a minute since R4) and never waited for, skipped "
-                    f"when the window has no room, or when {held_read_pause_words()}); {what}, off the printed bid "
+                    f"when the window has no room, or when {held_read_pause_words(keep)}); {what}, off the printed bid "
                     f"of a two-sided quote the venue stamped (the stamp no more than {MAX_STAMP_AHEAD_S:.0f}s ahead of "
                     f"this machine's clock and no more than {bound:.0f}s old at the decision), "
                     f"through the same exit decision and the same order path as every other "
@@ -13422,6 +13432,12 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         """
         return apply_tuned_row(settings, key, value, note=note)
 
+    # HELD-READ-EVERY-5S (22 Nov 2026, paper only): switch the Webull reader's keep-trying mode BEFORE the held reader
+    # and the watch are used, and say at boot what it is (value, source, what it does). The reader's flag is OFF unless
+    # this turns it on, so a prod profile, a reporting process and the rollback row all run row 19's gate. Never raises.
+    held_keep_trying = apply_held_keep_trying(config, measured_quotes, read_only=read_only)
+    report_held_keep_trying(config, _built_in, _settings_rows, _merged_env, applied=held_keep_trying,
+                            read_only=read_only, quotes_present=measured_quotes is not None)
     held_reader = _build_held_reader(config, webull_chain_builder, measured_quotes, exit_rules,
                                      read_only=read_only)
     _report_held_read(config, _built_in, _settings_rows, _merged_env, held_reader,
