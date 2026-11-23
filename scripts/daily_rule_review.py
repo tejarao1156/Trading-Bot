@@ -16,6 +16,14 @@ row BEFORE any change, the verdicts, the boot check). **It never writes a settin
 `scripts/apply_shadow_step.py <change id>` (one writer), never here. It never switches a shadow strategy off. Paper changes are
 listed for his yes and never become a ledger row.
 
+**The money lens (22 Nov 2026; his 11:55:47 ET words "if working good else if not worked and you already made that change and it didnt
+work you can try in a diffeent way. and if a rule is working and making money never mess it").** Each run also writes a SECOND verdict,
+`money_ok` or `money_lost`, ONCE per loosening step, when its money window has closed (5 clean sessions, or the next change of the same
+strategy; a `verdict` event with a new word, no new event name: the code of before this build skips it). A `money_lost` step blocks its key
+and direction for the 10-session look-back; the review never undoes a step. The profit lock (a strategy in profit over the clean sessions of its last 10
+gets no step after a losing streak) is in the day file and the JSON for every strategy. The money sample leaves out the desk's mirror rows,
+the drive's experiment arms and rows graded by the old window, never adds own and what-if rows, and is "before fees" (`rule_review`).
+
 **Day final test.** A day is judged only when it is final (`rule_review.day_finality`): after that day's close plus 30 minutes from the
 exchange calendar, with an in-session snapshot in the last 5 minutes, no due row ungraded, every table readable. Otherwise the run
 says `day not final: <why>`, writes a marker, judges nothing and proposes nothing; the NEXT run finishes the marked day first. (The
@@ -127,7 +135,8 @@ def seed_ledger(data_dir: Path, clock: dt.datetime) -> int:
     return wrote
 
 
-def _week_lines(day: dt.date, practice: dict, ledger_rows: Sequence[door.LedgerRow], verdicts: dict) -> list[str]:
+def _week_lines(day: dt.date, practice: dict, ledger_rows: Sequence[door.LedgerRow], verdicts: dict,
+                money: dict | None = None) -> list[str]:
     nxt = rr.next_session_after(day).date
     if nxt.isocalendar()[:2] == day.isocalendar()[:2]:
         return []
@@ -143,8 +152,10 @@ def _week_lines(day: dt.date, practice: dict, ledger_rows: Sequence[door.LedgerR
     for r in ledger_rows:
         if r.strategy in er.SHADOW_STRATEGIES and r.day >= start and r.kind == "setting":
             v = verdicts.get(r.change_id)
+            mv = (money or {}).get(r.change_id)
             lines.append(f"change `{r.change_id}` `{r.key}` {r.old} -> {r.new}: {r.state}; "
-                         f"{(v.verdict + ' (' + v.note + ')') if v else 'no verdict yet'}")
+                         f"{(v.verdict + ' (' + v.note + ')') if v else 'no verdict yet'}"
+                         + (f"; money: {mv.verdict} ({mv.note})" if mv else ""))
     lines.append("Paper changes of the week are listed in section 5 for his yes; none is applied.")
     return lines
 
@@ -268,6 +279,7 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
     if review.quality.degraded:
         degraded_days = degraded_days | {day}
     verdicts = rr.judge_changes(rows, practice, sessions, day, degraded_days=degraded_days)
+    money = rr.judge_money(rows, practice, sessions, day, verdicts, degraded_days=degraded_days)
     if propose:
         # A verdict is written ONCE (fix round, B3): a change that has a terminal verdict is never given a second one, and an
         # `expired` change (outside the look-back) is not written at all. `insufficient` may be followed by one terminal verdict.
@@ -282,10 +294,17 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
                 "verdict": v.verdict, "note": v.note, "n_before": v.n_before, "n_after": v.n_after,
                 "session": v.session.isoformat() if v.session is not None else None})
             events_written.append(f"{cid}: verdict {v.verdict}")
+        # The SECOND verdict (22 Nov 2026) is written once too, when its money window has closed: a stored one stands, `pending`,
+        # `insufficient` and `expired` are never written. It follows the first verdict of the same change, which is never rewritten.
+        for cid, mv in money.items():
+            if mv.verdict not in rr.MONEY_TERMINAL or mv.stored or written.get(cid, set()) & rr.MONEY_TERMINAL:
+                continue
+            ledger.append_event(data_dir, cid, "verdict", clock, mv.detail)
+            events_written.append(f"{cid}: money verdict {mv.verdict}")
         rows = list(door.read_ledger(data_dir).rows)
 
     ctx = rr.StepContext(day=day, settings=settings, ledger=rows, verdicts=verdicts, window=sessions, practice=practice,
-                         degraded=review.quality.degraded)
+                         degraded=review.quality.degraded, money=money, degraded_days=frozenset(degraded_days))
     cond_of = {
         "opening_drive": rr.drive_conditions(review.funnels.get("opening_drive")),
         "signal_desk": rr.desk_conditions(review.funnels.get("signal_desk"), silence, settings),
@@ -295,8 +314,8 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
     code_items: list[str] = []
     for strategy in er.SHADOW_STRATEGIES:
         today = practice.get((strategy, day)) or rr.DayPractice(strategy, day, 0, 0, 0.0, 0, 0, 0.0)
-        streak = rr.losing_streak(practice, strategy, [d for d in sessions if d <= day])
-        marker = rr.worst_group(strategy, [r for r in history if r.market_date in streak]) if streak else None
+        streak = rr.losing_streak(practice, strategy, [d for d in sessions if d <= day], degraded_days=degraded_days)
+        marker = rr.worst_group(strategy, [r for r in history if r.market_date in streak], windows) if streak else None
         decision = rr.decide(strategy, today=today, conditions=cond_of[strategy], ctx=ctx, marker=marker)
         change_id = None
         if isinstance(decision, rr.StepProposal):
@@ -304,14 +323,15 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
                 change_id = _propose(data_dir, day, clock, decision, rows)
         else:
             code_items.extend(decision.code_items)
+        lock = rr.profit_lock(practice, strategy, [d for d in sessions if d <= day], degraded_days=degraded_days)
         strategies.append(rec.StrategyDay(strategy, today, tuple(cond_of[strategy]), decision, change_id,
-                                          rec.default_window(practice, strategy, sessions)))
+                                          rec.default_window(practice, strategy, sessions), lock, lock.sample))
     paper = tuple(er.paper_lines(review.paper_closed, review.funnels.get("long_term"), unreadable="trade_postmortem" in review.failed_reads))
     record = rec.DayRecord(
         day=day, generated_at=clock, finality=finality, quality_text=review.quality.excluded_text if not review.quality.degraded
         else "; ".join(review.quality.reasons), sessions=tuple(sessions), strategies=tuple(strategies), ledger=tuple(rows),
-        verdicts=verdicts, paper_lines=paper, notes=tuple(notes), week=tuple(_week_lines(day, practice, rows, verdicts)),
-        events_written=tuple(events_written), code_items=tuple(dict.fromkeys(code_items)))
+        verdicts=verdicts, paper_lines=paper, notes=tuple(notes), week=tuple(_week_lines(day, practice, rows, verdicts, money)),
+        events_written=tuple(events_written), code_items=tuple(dict.fromkeys(code_items)), money=money)
     md = out_dir / f"{day.isoformat()}.md"
     js = out_dir / f"{day.isoformat()}.json"
     _write_atomic(md, rec.render_markdown(record))
