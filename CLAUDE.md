@@ -3774,6 +3774,12 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   and refused access (HTTP 401 or 403); a failure nobody can classify also holds it 60 s. It amends HELD-WATCH-ACT, the row-19 entry above, the N16 entry and the R4
   entry (the dated pointers there). **It adds no order site and no new route, control or POST.**
 
+  **Wave 4 (22-23 Nov 2026).** This is item 3 of the six items of wave 4. Each item is built on 22 and 23 Nov 2026 on its own branch
+  from `973d15e3` (the live `base_tsla`), through every gate of Working practice, and is joined on `ll/p23-w4-join` one at a time
+  (`git merge --no-ff`), only once the coordinator names its head as verified, for the go-live before the 09:30 ET open of Mon 23 Nov
+  2026. This item is `ll/p22-held-keep-trying` at `147fc276`, merged at `484e0e39`. What the verifier found and the join are after
+  the Deployment paragraph of this entry.
+
   **The operator's words (Eastern time, Sun 22 Nov 2026; copied from the session transcript on 22 Nov 2026, every minute and word checked
   there).** 13:37:36 ET, asked how hard the held-contract read should retry in a timeout-only pause (it used its own ladder: 30 s, 60 s,
   120 s ...): "it have to keep on trying never stop trying it have to try every 5 sec for holding items". 13:39:22 ET, to the bot's question
@@ -3902,6 +3908,25 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   `apply_held_keep_trying` and `report_held_keep_trying` before the held reader is built; the second: the held-read boot line reads the rule in force), then removes the five
   `# pending G-HELDKEEP` lines of `scripts/dead_symbols_baseline.txt`, and the plain `set_held_keep_trying` line beside them (`test_a_pending_wiring_entry_outlived_its_owner` fails until the five are removed). `test_JOIN_HUNK_app_py_*` in
   `tests/test_held_keep_trying_hunks.py` fail until both hunks are applied: a green suite without them is not a finished join. Merge after the close, then restart while flat.
+
+  **What the verifier found, and the join (wave 4, 23 Nov 2026).** The independent verifier's report `VERIFY-1` (22 Nov 2026 23:57 ET
+  to 23 Nov, at `147fc276` with both hunks applied) reads VERIFIED WITH NOTES, no blocking defect: of 77 planted defects (83 runs) 68
+  were killed and 9 survive (4 equivalent, 3 that the engine's own decision-time rule refuses first, 2 gaps in what the tests pin that
+  change no decision); its join simulation (both hunks, the six baseline lines removed) passes 266 test files, 6,455 passed and 8
+  skipped; his four quotations (13:37:36, 13:39:22, 13:54:39 and 13:58:20 ET) are exact against the session transcript. Its notes T4
+  and T6 are fixed at the join, text only, in join fix A (`c83f6891`): the comment of the key in `src/tbot/config.py` and two test
+  docstrings gave a guessed minute for "yes and next item" and now give 13:39:22 ET; risk (1) above said "about 340 an hour" and now
+  says about 360, as the entry's own model gives. Its other notes (T1, T2, T5, T7 to T11: test gaps and docstrings that change no
+  decision) are not changed. The coordinator named `147fc276` verified on 23 Nov 2026. At the join: `484e0e39`, the merge, with no
+  conflict; `18f0840c`, both hunks (`git apply --check` first, then `hunks/app-py.patch` and `hunks/app-py-2.patch` with `git apply`)
+  and the five `# pending G-HELDKEEP` lines and the plain `set_held_keep_trying` line taken out of the baseline
+  (`scripts/validate_requirements.py --dead` exits 0). **Rollback of the whole item at the join**, applied to a clean copy of
+  `c83f6891`: `git revert --no-commit c83f6891 18f0840c`, then every commit `git rev-list --no-merges 973d15e3..147fc276` lists,
+  newest first (13, its documentation commits among them); the tree is then that of the join before this item, `e34a5e5c`. The item's
+  commits alone, without `18f0840c` first, conflict in `scripts/dead_symbols_baseline.txt` (tried). On a later head the join's
+  CLAUDE.md commit for this item goes first (its subject starts `CLAUDE.md (wave-4 join, item 3)`). **Go-live:** the bot loads it,
+  so it needs the bot's restart; the boot log then shows one INFO line that starts `held_read_keep_trying ON (paper only).` and ends
+  `Rollback: set held_read_keep_trying to false, then restart`, and the held-read boot line says the rule in force.
 
   Files: `src/tbot/data/webull_quotes.py`, `src/tbot/data/webull_held_read.py`, `src/tbot/data/webull_chain.py`, `src/tbot/data/held_read.py`, `src/tbot/ops/held_keep_trying.py` (new),
   `src/tbot/config.py`, `src/tbot/web/api.py` (the held-watch health row and the Switches text), `docs/held-watch.md`, `scripts/dead_symbols_baseline.txt`, `src/tbot/web/static/index.html` (the DEAD FEED clause), `hunks/app-py.patch` and `hunks/app-py-2.patch` (for `src/tbot/app.py`).
