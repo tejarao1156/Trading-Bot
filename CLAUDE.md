@@ -6079,7 +6079,7 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   finding; nothing lets the review write or apply a paper setting, write a ledger row from a paper proposal or reach a setting from a model
   path. The independent verifier follows the fix round.
 
-  **Fix round 1 (23 Nov 2026, `c17946d3` and the test fix `b5dc01cd`), the review's findings.** **His approval comes between the proposal and the applier** (his words,
+  **Fix round 1 (23 Nov 2026, `c17946d3` and the test fixes `b5dc01cd` and `abef113c`), the review's findings.** **His approval comes between the proposal and the applier** (his words,
   Sun 22 Nov 2026, 23:40:52 ET: "dont make any changes doreclty tell me what changes you are planning to make once i apoiorve go ahead";
   SHOULD-FIX-0; reading, said plainly: the review only proposes, and nothing is applied before he approves that day's list): README rule 5 and
   Procedure step 2, the proposed skill text (steps 4 and 7) and the day file's sentence say the session proposes the day's list (the steps, the
@@ -6091,7 +6091,7 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   tuned shadow value with no human step; the row `shadow_auto_promotion_enabled` false is put to him as a proposal on every day's list, and
   nothing here sets it. **His named value is never stepped in either direction** (SHOULD-FIX-1: a split could tighten his 44.3 to 43.6;
   `rule_review.named_by_him_rows`, checked first in `_why_not_this_key`, which the evidence step, rule 4 and rule 6 all pass; a `hand` row keeps
-  the older rule, only its reversal is blocked). **A MACD/RSI reading inside a degraded window is left out of the splits** and a signal-bar card
+  the older rule, only its reversal is blocked; rule 6 aimed at call losses names that key, so it now gives no step and says why). **A MACD/RSI reading inside a degraded window is left out of the splits** and a signal-bar card
   inside one is marked DEGRADED (SHOULD-FIX-2, `eod_review.reading_in_windows`; the bar after a dropped one replays as unknown, nothing is
   invented back). The operator-Sell card says "N of M samples" (SHOULD-FIX-3); the card's fresh-bid-at-target test uses the exits'
   `EDGE_TOLERANCE` (SHOULD-FIX-4: 8.00 / 9.20); a refused `long_term` pick's card reads its recorded `long_term_decision_features` (the
@@ -6110,7 +6110,7 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
 
   **Rollback.** No settings row, no bot restart. `T_STAR` and `MIN_SIDE_WINDOWS` set high are NOT a rollback. Revert the commits newest first, the order
   applied to a throwaway clone of the head of this build (it applied with no conflict and the files it names were the text of the money head
-  `56a5c850` afterwards, the new files gone): `git revert --no-commit b5dc01cd c17946d3 93044960 ac08043d dde1bf07 17f14be4 3e182fba e11f88fa 3e60e847 bbd0261a 7b29f045 1eea825c e28db52a 5fd494c3 22d4a202 3cbeb558 1400788a 7629390b a130962f 441a6094`. (`c17946d3` is fix round 1 (the approval, the named value, the degraded readings, the card sentences, the wrapping) and `b5dc01cd` its test fix; `5fd494c3` pins the
+  `56a5c850` afterwards, the new files gone): `git revert --no-commit abef113c b5dc01cd c17946d3 93044960 ac08043d dde1bf07 17f14be4 3e182fba e11f88fa 3e60e847 bbd0261a 7b29f045 1eea825c e28db52a 5fd494c3 22d4a202 3cbeb558 1400788a 7629390b a130962f 441a6094`. (`c17946d3` is fix round 1 (the approval, the named value, the degraded readings, the card sentences, the wrapping) and `b5dc01cd` and `abef113c` its test fixes; `5fd494c3` pins the
   money entry's own revert test at the money head, so it goes with the group, and `93044960` moves that pin from `50e21006` to `56a5c850` after the money branch's fix round 2 (the merge `22536809` brought that round in; the order applies with the merge in the history); `1eea825c` adds two review scripts to the reviewed readers of the
   `long_term` outcomes guard `7b29f045` adds the three new modules to the review's import guard, `bbd0261a` is an end-to-end test through the script and `3e60e847` writes a t of
   infinity as null and `e11f88fa` keeps the desk's recorded dollar near-miss windows apart from the RSI proxy in basis points; the freeze file and the ledger rows stay, and the old code reads neither.)
