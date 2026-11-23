@@ -69,7 +69,7 @@ def _world(tmp_path: Path, days, *, not_final=()) -> Path:
         for day in days:
             for i in range(5):                                  # the drive's move stayed inside its trigger, every day
                 add_rejection(conn, at=_t(day, 10, 10 + i), code="NO_CANDIDATE",
-                              detail="opening drive: the move +0.05% is inside the +/-0.15% trigger")
+                              detail="opening drive +0.14% from the open: +0.14% is inside the +/-0.15% threshold")
 
     seed(make_ledger(root / "tbot.sqlite3"), fill)
     for day in days:

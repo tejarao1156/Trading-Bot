@@ -20,9 +20,9 @@ from tbot.research import rule_review as rr
 from tests.test_daily_rule_review_rules import DAY, LIVE, WINDOW, _change, _ctx, _ledger_rows, at
 
 TWO_KEYS = ("signal_desk_mean_reversion_rsi_low", "signal_desk_mean_reversion_rsi_high")
-BAND = rr.Condition("desk.mean_reversion_rsi_band", "RSI band", 40, TWO_KEYS, {k: None for k in TWO_KEYS})
+BAND = rr.Condition("desk.mean_reversion_rsi_band", "RSI band", 40, TWO_KEYS, {k: 3 for k in TWO_KEYS})
 FLOOR = rr.Condition("desk.below_act_bar", "views under the bar", 300, ("signal_desk_macd_cross_floor",),
-                     {"signal_desk_macd_cross_floor": None})
+                     {"signal_desk_macd_cross_floor": 3})
 SETTINGS = {**LIVE, "signal_desk_mean_reversion_rsi_low": 44.5, "signal_desk_mean_reversion_rsi_high": 60.0}
 
 
@@ -46,7 +46,7 @@ def test_a_live_step_not_yet_judged_was_stepped_again(tmp_path):
     out = rr.choose_step("signal_desk", [BAND], _ctx(rows, pending, settings=SETTINGS))
     assert isinstance(out, rr.StepProposal) and out.key == TWO_KEYS[1], "a different key of the same condition is stepped"
     assert any("not judged yet" in b for b in out.skipped), out.skipped
-    only = rr.Condition("desk.mean_reversion_rsi_band", "RSI band", 40, (TWO_KEYS[0],), {})
+    only = rr.Condition("desk.mean_reversion_rsi_band", "RSI band", 40, (TWO_KEYS[0],), {TWO_KEYS[0]: 3})
     held = rr.choose_step("signal_desk", [only], _ctx(rows, pending, settings=SETTINGS))
     assert isinstance(held, rr.NoStep) and any("not judged yet" in b for b in held.blocked)
     # a live step that is judged (worked) does not hold its key
@@ -98,7 +98,7 @@ def test_a_no_trade_day_after_a_streak_was_tightened_again():
     practice.update(_none("opening_drive", WINDOW[-3:]))               # no trade on the three days since
     today = practice[("opening_drive", DAY)]
     cond = rr.Condition("drive.move_inside_threshold", "the move stayed inside the trigger", 60,
-                        ("opening_drive_move_threshold",), {"opening_drive_move_threshold": None})
+                        ("opening_drive_move_threshold",), {"opening_drive_move_threshold": 3})
     assert rr.losing_streak(practice, "opening_drive", WINDOW) == lost, "the streak itself is still there"
     out = rr.decide("opening_drive", today=today, conditions=[cond], ctx=_ctx(practice=practice), marker="*")
     assert isinstance(out, rr.StepProposal) and out.intent == "looser" and out.new < out.old, out

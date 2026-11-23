@@ -24,6 +24,13 @@ and direction for the 10-session look-back; the review never undoes a step. The 
 gets no step after a losing streak) is in the day file and the JSON for every strategy. The money sample leaves out the desk's mirror rows,
 the drive's experiment arms and rows graded by the old window, never adds own and what-if rows, and is "before fees" (`rule_review`).
 
+**What it learns from trades (DR-LEARN, 22 Nov 2026; his words of 14:02:51, 14:04:48, 14:07:37 and 14:07:58 ET).** Each run also writes
+the trade book (a card for every paper lot and every practice window of all four strategies, section 1c), a "why no trade" block for every
+strategy, the fixed list of splits S1 to S11 (an evidence step for the shadow strategies, one step a day, the first pass of the fixed order
+wins) and a promotion-progress line per strategy. A shadow strategy that is **frozen for promotion** (`<data_dir>/rules-daily/
+promotion_freeze.json`, written only by `scripts/review_freeze.py`) gets no step. `long_term` (paper) gets the same analysis and only
+NAMED PROPOSALS for his one-word yes: never a ledger row, never applied. What this part adds is written ONLY into the day file and its JSON.
+
 **Day final test.** A day is judged only when it is final (`rule_review.day_finality`): after that day's close plus 30 minutes from the
 exchange calendar, with an in-session snapshot in the last 5 minutes, no due row ungraded, every table readable. Otherwise the run
 says `day not final: <why>`, writes a marker, judges nothing and proposes nothing; the NEXT run finishes the marked day first. (The
@@ -50,8 +57,11 @@ from tbot.learning import change_ledger_door as door
 from tbot.market_calendar import ET, is_trading_day, session_for
 from tbot.ops import change_ledger as ledger
 from tbot.research import eod_review as er
+from tbot.research import practice_splits as ps
+from tbot.research import promotion_freeze as pf
 from tbot.research import rule_review as rr
 from tbot.research import rule_review_record as rec
+from tbot.research import trade_book as tb
 from tbot.storage.shadow import all_degraded_windows, load_shadow_predictions
 
 NICE = 19
@@ -160,6 +170,85 @@ def _week_lines(day: dt.date, practice: dict, ledger_rows: Sequence[door.LedgerR
     return lines
 
 
+class LearningInputs:
+    """What DR-LEARN reads beyond the old review, each ``None`` when it could not be read (said in the day file, never an empty list).
+    A plain class: the review's tests load this script by file path, and a dataclass looks its module up by name."""
+
+    def __init__(self, *, macd_readings=None, desk_readings=None, move_features=None, decision_features=None, postmortems=None, trips=None,
+                 lot_paths=None, lt_features=None, eligibility=None, notes=()):
+        self.macd_readings = macd_readings
+        self.desk_readings = desk_readings
+        self.move_features = move_features
+        self.decision_features = decision_features
+        self.postmortems = postmortems
+        self.trips = trips
+        self.lot_paths = lot_paths
+        self.lt_features = lt_features
+        self.eligibility = eligibility if eligibility is not None else {}
+        self.notes = tuple(notes)
+
+
+def _round_trips(conn: object) -> list | None:
+    try:
+        from tbot.storage.roundtrips import read_round_trips
+
+        read = read_round_trips(conn)
+    except Exception:                                       # one section must not take the record down
+        return None
+    return read[0] if read is not None else None
+
+
+def _read_learning_inputs(conn, day: dt.date, sessions: Sequence[dt.date], clock: dt.datetime) -> LearningInputs:
+    """Every read DR-LEARN needs, on the read-only connection. A table that cannot be read is ``None`` and is said."""
+    notes: list[str] = []
+
+    def safe(name: str, fn):
+        try:
+            return fn()
+        except Exception as exc:                            # sqlite3.Error, or a schema that is not ours
+            notes.append(f"{name} could not be read ({type(exc).__name__}): what needs it says so and shows no zero")
+            return None
+
+    first = sessions[0] if sessions else day
+    trips = _round_trips(conn)
+    if trips is None:
+        notes.append("the round trips could not be read")
+    wanted = None if trips is None else [t for t in trips if getattr(t, "venue", None) == "webull"
+                                           and (t.closed_on == day or (str((t.why_bought or {}).get("strategy") or "") == "long_term"
+                                                                       and t.closed_on >= ps.LONG_TERM_BREAK))]
+    eligibility: dict = {}
+    try:
+        from tbot.learning.tier_promotion import compute_eligibility
+
+        for strategy in er.SHADOW_STRATEGIES:
+            eligibility[strategy] = compute_eligibility(conn, strategy, now=clock)
+    except Exception as exc:
+        notes.append(f"the promotion progress could not be read ({type(exc).__name__})")
+    return LearningInputs(
+        macd_readings=safe("macd_rsi_bar", lambda: er.load_macd_readings(conn, first, day)),
+        desk_readings=safe("signal_desk_decision_features", lambda: er.load_desk_readings(conn, first, day)),
+        move_features=safe("shadow_decision_features", lambda: er.load_move_features(conn)),
+        decision_features=safe("shadow_decision_features", lambda: er.load_decision_features(conn, day)),
+        postmortems=safe("trade_postmortem", lambda: er.load_paper_cards(conn, day)),
+        trips=trips, lot_paths=er.load_lot_paths(conn, wanted) if wanted is not None else None,
+        lt_features=safe("long_term_decision_features", lambda: er.load_long_term_features(conn, ps.LONG_TERM_BREAK, day)),
+        eligibility=eligibility, notes=tuple(dict.fromkeys(notes)))
+
+
+def _long_term_lots(trips: Sequence, lot_paths: dict | None, day: dt.date) -> list:
+    """The closed `long_term` lots of the same-day regime as :class:`practice_splits.LotInput`, each with its recorded bids."""
+    out = []
+    for t in trips:
+        if getattr(t, "venue", None) != "webull" or str((t.why_bought or {}).get("strategy") or "") != "long_term":
+            continue
+        if not (ps.LONG_TERM_BREAK <= t.closed_on <= day):
+            continue
+        path = (lot_paths or {}).get((t.occ_symbol, t.closed_at))
+        out.append(ps.LotInput(t.closed_on, t.occ_symbol, t.opened_at, t.closed_at, float(t.entry_price), float(t.exit_price),
+                               int(t.quantity), float(t.net), tuple(path.samples) if path is not None else ()))
+    return out
+
+
 def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, log_path: Path, propose: bool
             ) -> tuple[int, list[Path]]:
     """Judge one session. Returns ``(exit code, files written)``."""
@@ -225,6 +314,7 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
         except Exception:
             silence = None
         bars_raw = er.load_macd_bars(conn, day)
+        learn = _read_learning_inputs(conn, day, sessions, clock)
         try:
             auto_rows = [dict(r) for r in conn.execute(
                 "SELECT id, strategy, key, old_value, new_value, independent_n, applied_at "
@@ -303,11 +393,34 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
             events_written.append(f"{cid}: money verdict {mv.verdict}")
         rows = list(door.read_ledger(data_dir).rows)
 
+    freeze = pf.read_freeze(data_dir)
+    clean_days = tuple(d for d in sessions if d <= day and d not in degraded_days)
+    # Fix round 1 (review N8): an unexpected row in a DR-LEARN part must not stop the run. The split list, the trade book and the paper
+    # replay are each wrapped; a part that fails gives nothing (no evidence step, no card, no proposal) and the day file says so, with the
+    # cause. The day file is still written, so a ledger row written by `_propose` below always has its day file.
+    split_results: dict[str, list] = {strategy: [] for strategy in er.SHADOW_STRATEGIES}
+    try:
+        split_inputs = rr.build_split_inputs(history, clean_days, windows, move_features=learn.move_features,
+                                             desk_readings=learn.desk_readings, macd_readings=learn.macd_readings)
+    except Exception as exc:
+        split_inputs = None
+        notes.append(f"the inputs of the fixed split list could not be built ({type(exc).__name__}: {str(exc)[:160]}): no split was "
+                     "tested and no evidence step is possible today (unknown, not 'no split passed')")
+    for strategy in er.SHADOW_STRATEGIES if split_inputs is not None else ():
+        try:
+            split_results[strategy] = ps.evaluate_splits(strategy, split_inputs, settings)
+        except Exception as exc:
+            notes.append(f"the fixed split list of {strategy} could not be evaluated ({type(exc).__name__}: {str(exc)[:160]}): no "
+                         "evidence step for it today (unknown, not 'no split passed')")
+    today_readings = [b for b in (learn.macd_readings or ()) if str(b.get("day")) == day.isoformat()]
+    rsi_today = [float(b["rsi"]) for b in today_readings if isinstance(b.get("rsi"), int | float) and not isinstance(b.get("rsi"), bool)
+                 and not er.reading_in_windows(b, windows)]       # a degraded reading is no reach (fix round 1, SHOULD-FIX-2)
     ctx = rr.StepContext(day=day, settings=settings, ledger=rows, verdicts=verdicts, window=sessions, practice=practice,
-                         degraded=review.quality.degraded, money=money, degraded_days=frozenset(degraded_days))
+                         degraded=review.quality.degraded, money=money, degraded_days=frozenset(degraded_days),
+                         splits=split_results, freeze=freeze)
     cond_of = {
-        "opening_drive": rr.drive_conditions(review.funnels.get("opening_drive")),
-        "signal_desk": rr.desk_conditions(review.funnels.get("signal_desk"), silence, settings),
+        "opening_drive": rr.drive_conditions(review.funnels.get("opening_drive"), settings),
+        "signal_desk": rr.desk_conditions(review.funnels.get("signal_desk"), silence, settings, rsi_today if learn.macd_readings is not None else None),
         "macd_rsi": rr.macd_conditions(bars, settings),
     }
     strategies: list[rec.StrategyDay] = []
@@ -323,15 +436,48 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
                 change_id = _propose(data_dir, day, clock, decision, rows)
         else:
             code_items.extend(decision.code_items)
+        code_items.extend(rr.widen_items(strategy, split_results[strategy]))      # a dial at its end: his word, whatever the day decided
         lock = rr.profit_lock(practice, strategy, [d for d in sessions if d <= day], degraded_days=degraded_days)
-        strategies.append(rec.StrategyDay(strategy, today, tuple(cond_of[strategy]), decision, change_id,
-                                          rec.default_window(practice, strategy, sessions), lock, lock.sample))
+        why = rec.why_facts(strategy, review=review, settings=settings, bars_today=today_readings,
+                            rows_today=[r for r in history if r.market_date == day])
+        strategies.append(rec.StrategyDay(
+            strategy, today, tuple(cond_of[strategy]), decision, change_id, rec.default_window(practice, strategy, sessions), lock,
+            lock.sample, tuple(split_results[strategy]), why, learn.eligibility.get(strategy), freeze.entry(strategy),
+            freeze.reason_for(strategy)))
     paper = tuple(er.paper_lines(review.paper_closed, review.funnels.get("long_term"), unreadable="trade_postmortem" in review.failed_reads))
+    try:
+        book = tb.build_cards(day, trips=learn.trips, postmortems=learn.postmortems, lot_paths=learn.lot_paths, rows=review.day_rows,
+                              features=learn.decision_features, macd_bars=today_readings, desk_readings=learn.desk_readings,
+                              long_term_features=learn.lt_features, settings=settings, windows=windows)
+    except Exception as exc:
+        book = None
+        notes.append(f"the trade book could not be built ({type(exc).__name__}: {str(exc)[:160]}): no card is listed (unknown, not 'no "
+                     "trade')")
+    paper_notes: list[str] = []
+    lots = []
+    break_days = [d for d in sessions if d >= ps.LONG_TERM_BREAK and d <= day]
+    try:
+        lots = _long_term_lots(learn.trips, learn.lot_paths, day) if learn.trips is not None else []
+        paper_results = tuple(ps.evaluate_long_term(lots, settings, break_days)) if learn.trips is not None else ()
+        proposals = tuple(rr.paper_proposals(day, paper_results, lots=len(ps.lot_windows(lots)), sessions=len(break_days)))
+    except Exception as exc:
+        paper_results, proposals = (), ()
+        paper_notes.append(f"the long_term replay could not be computed ({type(exc).__name__}: {str(exc)[:160]}): no paper proposal "
+                           "today (unknown, not 'no evidence')")
+    paper_notes.extend(rec.long_term_why(review, rec.why_facts("long_term", review=review, settings=settings)))
+    if learn.trips is None:
+        paper_notes.append("the round trips could not be read: no paper proposal was computed (unknown, not zero)")
+    elif not lots:
+        paper_notes.append(f"no closed `long_term` lot since the same-day regime began ({ps.LONG_TERM_BREAK:%d %b %Y}): nothing to replay")
+    paper_notes.extend(learn.notes)
+    freeze_lines = tuple(rec.freeze_lines(freeze, learn.eligibility, settings))
     record = rec.DayRecord(
         day=day, generated_at=clock, finality=finality, quality_text=review.quality.excluded_text if not review.quality.degraded
         else "; ".join(review.quality.reasons), sessions=tuple(sessions), strategies=tuple(strategies), ledger=tuple(rows),
         verdicts=verdicts, paper_lines=paper, notes=tuple(notes), week=tuple(_week_lines(day, practice, rows, verdicts, money)),
-        events_written=tuple(events_written), code_items=tuple(dict.fromkeys(code_items)), money=money)
+        events_written=tuple(events_written), code_items=tuple(dict.fromkeys(code_items)), money=money, book=book,
+        paper_results=paper_results, paper_proposals=proposals, paper_notes=tuple(paper_notes), freeze_lines=freeze_lines,
+        splits_k=sum(ps.splits_tested(r) for r in split_results.values()))
     md = out_dir / f"{day.isoformat()}.md"
     js = out_dir / f"{day.isoformat()}.json"
     _write_atomic(md, rec.render_markdown(record))
@@ -416,7 +562,11 @@ def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -
             if path.suffix in (".md", ".json") and not path.name.startswith("not_final"):
                 _write_atomic(dest / path.name, path.read_text(encoding="utf-8"))
         copied = ledger.export_copy(data_dir, dest / "ledger.jsonl")
-        print(f"copied the day files and {copied} ledger line(s) into {dest}; commit them when he says so")
+        freeze_file = pf.freeze_path(data_dir)
+        if freeze_file.is_file():                          # the freeze travels with the day files (DR-LEARN): a copy, never the original
+            _write_atomic(dest / pf.FREEZE_NAME, freeze_file.read_text(encoding="utf-8"))
+        print(f"copied the day files and {copied} ledger line(s){' and the freeze file' if freeze_file.is_file() else ''} into {dest}; "
+              "commit them when he says so")
     return code
 
 

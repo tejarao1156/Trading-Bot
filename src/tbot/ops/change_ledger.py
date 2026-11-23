@@ -26,8 +26,8 @@ from typing import Any
 
 from tbot.learning.change_ledger_door import EVENTS, LEDGER_NAME, SHADOW_KEY_OWNERS, read_ledger
 
-__all__ = ["CHECKED_KINDS", "KINDS", "REQUIRED", "SHADOW_KEY_OWNERS", "LedgerError", "append_change", "append_event",
-           "export_copy", "new_change_id"]
+__all__ = ["APPROVAL_NOTE", "CHECKED_KINDS", "KINDS", "REQUIRED", "SHADOW_KEY_OWNERS", "LedgerError", "append_approval", "append_change",
+           "append_event", "approval_of", "export_copy", "new_change_id"]
 
 KINDS = ("setting", "retro", "hand", "auto")
 CHECKED_KINDS = ("setting", "retro")
@@ -133,6 +133,45 @@ def append_event(data_dir: str | Path | None, change_id: str, event: str, at: dt
     if event in _AFTER and row.state not in _AFTER[event]:
         raise LedgerError(f"{event!r} cannot follow {row.state!r} for {change_id!r}")
     _append(path, {"type": "event", "change_id": change_id, "event": event, "at": stamp, "detail": dict(detail or {})})
+
+
+APPROVAL_NOTE = "approved"
+"""His approval of a proposed step (DR-LEARN fix round 1, SHOULD-FIX-0). His words, Sun 22 Nov 2026, 23:40:52 ET: "dont make any changes
+doreclty tell me what changes you are planning to make once i apoiorve go ahead". The review only PROPOSES (a `setting` row in the state
+`proposed`); he approves the day's list; only then may `scripts/apply_shadow_step.py` apply a row of it.
+
+**Stored as a `note` event with ``detail = {"note": "approved", "approved": true, "words": <his words>, "by": "operator", "list_day": ...}``,
+not as a new event name, said plainly.** The read door (`tbot.learning.change_ledger_door`) is loaded by the bot (`config_sync`, every
+boot) and counts an event name it does not know as a line it could not read; a new name would change a bot-loaded file and make a bot that
+runs older code complain about every approval. A `note` needs only the change line and moves no state, so the folding of the ledger, and
+the acknowledgement `config_sync` reads, are unchanged. Written only by `scripts/approve_shadow_steps.py` (his terminal)."""
+
+
+def append_approval(data_dir: str | Path | None, change_id: str, at: dt.datetime, *, words: str, list_day: str) -> None:
+    """Append his approval to one proposed `setting` row. Refuses (nothing written) a row that is not a `setting` row, a row that is no
+    longer ``proposed`` and empty words: an approval with no words of his is not an approval."""
+    if not isinstance(words, str) or not words.strip():
+        raise LedgerError("an approval needs his words, verbatim; nothing was written")
+    row = read_ledger(data_dir).by_id.get(change_id)
+    if row is None:
+        raise LedgerError(f"no change {change_id!r}: nothing was written")
+    if row.kind != "setting" or row.state != "proposed":
+        raise LedgerError(f"{change_id!r} is a {row.kind!r} row in the state {row.state!r}: only a proposed `setting` row is approved; "
+                          "nothing was written")
+    append_event(data_dir, change_id, "note", at, {"note": APPROVAL_NOTE, "approved": True, "words": words, "by": "operator",
+                                                   "list_day": list_day})
+
+
+def approval_of(row: Any) -> Any | None:
+    """His approval event of ``row`` (the first, by time), or ``None``. Only a `note` event that says ``approved`` with words counts:
+    a verdict, another note or an approval with no words is not his approval."""
+    for event in getattr(row, "events", ()):
+        detail = event.detail or {}
+        words = detail.get("words")
+        if (event.event == "note" and detail.get("note") == APPROVAL_NOTE and detail.get("approved") is True
+                and isinstance(words, str) and words.strip()):
+            return event
+    return None
 
 
 def new_change_id(day: str, strategy: str, key: str, existing: Mapping[str, Any]) -> str:

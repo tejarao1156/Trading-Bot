@@ -13,9 +13,12 @@ import pathlib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "tbot"
-NEW = ("tbot.research.rule_review", "tbot.research.rule_review_record", "tbot.ops.change_ledger", "tbot.learning.change_ledger_door")
+NEW = ("tbot.research.rule_review", "tbot.research.rule_review_record", "tbot.ops.change_ledger", "tbot.learning.change_ledger_door",
+       "tbot.research.practice_splits", "tbot.research.trade_book", "tbot.research.promotion_freeze")
 WRITER = "tbot.ops.change_ledger"
-REVIEW = ("tbot.research.rule_review", "tbot.research.rule_review_record")
+REVIEW = ("tbot.research.rule_review", "tbot.research.rule_review_record", "tbot.research.practice_splits", "tbot.research.trade_book",
+          "tbot.research.promotion_freeze")
+"""DR-LEARN (22 Nov 2026) added the last three: the splits, the trade book and the freeze read door are pure or read-only too."""
 FORBIDDEN_FOR_THE_NEW = (
     "tbot.storage.config_sync", "tbot.capital", "tbot.money", "tbot.engine", "tbot.broker", "tbot.risk", "tbot.paper_trading",
     "tbot.app", "tbot.web",

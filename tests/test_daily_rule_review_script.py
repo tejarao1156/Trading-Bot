@@ -64,7 +64,7 @@ def _fill(conn):
         _macd_bar(conn, _at(10, 5 * i + 5), near)
     for i in range(5):
         add_rejection(conn, at=_at(10, 10 + i), code="NO_CANDIDATE",
-                      detail="opening drive: the move +0.05% is inside the +/-0.15% trigger")
+                      detail="opening drive +0.14% from the open: +0.14% is inside the +/-0.15% threshold")
     # the drive's what-if row: graded, refused by the confidence gate
     add_prediction(conn, at=_at(10, 30), signal="opening_drive_confidence_refused", refusing_rule="CONFIDENCE_BELOW_THRESHOLD",
                    risk_allowed=False, right="C", resolve=("LOSS", -20.0))
