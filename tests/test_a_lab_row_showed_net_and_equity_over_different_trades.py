@@ -61,7 +61,8 @@ def _lab(*specs: BookSpec) -> StrategyLab:
 
 
 def _round_trip(lab: StrategyLab, book_id: str, i: int, *, entry: float, exit: float,
-                level: str | None, act_threshold: float = 0.0) -> float:
+                level: str | None, act_threshold: float = 0.0,
+                entry_fee: float = ENTRY_FEE, exit_fee: float = EXIT_FEE) -> float:
     """Write the ``open`` and ``close`` rows of one round trip, as the live loop does.
 
     ``level=None`` leaves the key out, which is a row written before the field existed.
@@ -73,20 +74,20 @@ def _round_trip(lab: StrategyLab, book_id: str, i: int, *, entry: float, exit: f
     lab.journal.append({
         "key": f"{book_id}|open|{occ}|{opened_at:%Y%m%dT%H%M}",
         "event": "open", "book": book_id, "ts": opened_at.isoformat(), "occ": occ,
-        "entry": entry, "quantity": 1, "fees": ENTRY_FEE, "friction": 0.0,
+        "entry": entry, "quantity": 1, "fees": entry_fee, "friction": 0.0,
         "spread": 0.05, "dte": 30, "delta": 0.4, "confidence": 0.6,
         "carried_by": "chart", "unusual": False, "theo": None,
         "act_threshold": act_threshold, "gates": "live", "trigger": "signal",
         "scheduled_at": "",
         **({"capability_level": level} if level is not None else {}),
     })
-    fees = ENTRY_FEE + EXIT_FEE
+    fees = entry_fee + exit_fee
     net = (exit - entry) * 100.0 - fees
     close = {
         "key": f"{book_id}|close|{occ}|{closed_at:%Y%m%dT%H%M}",
         "event": "close", "book": book_id, "ts": closed_at.isoformat(), "occ": occ,
         "opened_at": opened_at.isoformat(), "entry": entry, "exit": exit,
-        "quantity": 1, "fees": round(fees, 6), "exit_fees": EXIT_FEE, "spread": 0.05,
+        "quantity": 1, "fees": round(fees, 6), "exit_fees": exit_fee, "spread": 0.05,
         "friction": 0.0, "net": round(net, 2), "held_hours": 0.083,
         "reason": "target", "dte": 30, "delta": 0.4, "carried_by": "chart",
         "confidence": 0.6, "unusual": False, "theo": None,
@@ -247,6 +248,63 @@ def test_a_negative_unjudged_net_is_written_with_its_sign_before_the_dollar_sign
 
     assert "net -$76.30" in line, line
     assert "$-" not in line, line
+
+
+def _report_line(lab: StrategyLab, book_id: str) -> str:
+    lab.replay()
+    return next(ln for ln in lab.report().splitlines() if book_id in ln and "equity" in ln)
+
+
+def test_two_trades_outside_the_judged_set_were_written_as_2_trade():
+    """REVIEW-1 A4: the bracket's plural. Two left-out trades read "2 trades outside"."""
+    lab = _lab(_spec("T_a"))
+    _round_trip(lab, "T_a", 0, entry=1.00, exit=2.00, level="L2")
+    _round_trip(lab, "T_a", 1, entry=1.00, exit=2.00, level="L2")
+
+    line = _report_line(lab, "T_a")
+
+    assert "[2 trades outside the judged set, net +$197.40]" in line, line
+    assert "2 trade outside" not in line, line
+
+
+def test_a_zero_unjudged_net_was_written_with_a_minus_sign():
+    """REVIEW-1 A3: a trade outside the judged set that netted exactly $0 reads "+$0.00".
+
+    A zero is not a loss: "-$0.00" would tell the reader the left-out trade lost money.
+    The fixture is a round trip at one price with no fees, so its net is exactly 0.0.
+    """
+    from tbot.shadow_learning.research.lab import _signed_money
+
+    lab = _lab(_spec("T_a"))
+    net = _round_trip(lab, "T_a", 0, entry=2.00, exit=2.00, level="L2",
+                      entry_fee=0.0, exit_fee=0.0)
+    assert net == 0.0, "the fixture must net exactly zero"
+
+    line = _report_line(lab, "T_a")
+
+    assert "[1 trade outside the judged set, net +$0.00]" in line, line
+    assert "-$0.00" not in line, line
+    assert _signed_money(0.0) == "+$0.00"
+    assert _signed_money(-0.0) == "+$0.00", "a negative zero is still zero"
+
+
+def test_an_unjudged_net_of_a_thousand_dollars_lost_its_thousands_separator():
+    """REVIEW-1 A18: "+$1,098.70", as the page writes money, never "+$1098.70".
+
+    A real unjudged net reached $174.91 on 22 Nov; one big left-out trade crosses $1,000.
+    """
+    lab = _lab(_spec("T_a"), _spec("T_b"))
+    _round_trip(lab, "T_a", 0, entry=1.00, exit=12.00, level="L2")      # +1,098.70
+    _round_trip(lab, "T_b", 1, entry=12.00, exit=1.00, level="L2")      # -1,101.30
+
+    lab.replay()
+    lines = lab.report().splitlines()
+    line_a = next(ln for ln in lines if "T_a" in ln and "equity" in ln)
+    line_b = next(ln for ln in lines if "T_b" in ln and "equity" in ln)
+
+    assert "net +$1,098.70]" in line_a, line_a
+    assert "net -$1,101.30]" in line_b, line_b
+    assert "1098.70" not in line_a and "1101.30" not in line_b
 
 
 # --------------------------------------------------------------------------- N4
