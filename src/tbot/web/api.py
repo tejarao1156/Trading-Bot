@@ -9366,15 +9366,15 @@ _SWITCH_WHAT: dict[str, str] = {
         "step. A rate limit (HTTP 429) holds it for 60 seconds, then 120, 300 and 900 seconds when it repeats. A "
         "refused access (HTTP 401 or 403) holds it for 60 seconds. The chain scan keeps its own pause. It "
         "places no order. Off holds the read as before. A prod profile always sets this switch to OFF."),
+    "premarket_recorder_enabled": (
+        "Pre-market recorder. It records a gap reading before the open. It ships OFF because "
+        "its price source is not a live Webull feed. It only records."),
     "learning_archive_enabled": (
         "Learning archive. On, each change to the learning state is kept as a locked, versioned copy in the data folder. "
         "A lost file is put back at boot from the newest good copy, never an invented one. It holds opening_drive's lock "
         "(fail closed) when an older copy is put back or the working file is shorter than the archive. It does the same when "
         "the lessons are lost with no good copy, unless this is plainly a first start. It places no order and writes no setting. Off writes no new version and restores nothing, and the archive folder stays. It runs on every profile, "
         "with no prod pin. On is the default."),
-    "premarket_recorder_enabled": (
-        "Pre-market recorder. It records a gap reading before the open. It ships OFF because "
-        "its price source is not a live Webull feed. It only records."),
     "news_widened_direction_enabled": (
         "Widened news direction. On lets the wider headline wording decide the direction of a "
         "news story. Off keeps the old rules and records the wider reading beside them. Put "
