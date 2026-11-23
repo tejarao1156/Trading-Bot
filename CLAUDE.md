@@ -6353,6 +6353,12 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   `confident: no`. Research brief first (his rule of 22 Nov, "Every feature: research first" in Working practice): the brief for Phase 1 ended
   `confident: yes` before any code.
 
+  **Wave 4 (22-23 Nov 2026).** This is item 6 of the six items of wave 4. Each item is built on 22 and 23 Nov 2026 on its own branch
+  from `973d15e3` (the live `base_tsla`), through every gate of Working practice, and is joined on `ll/p23-w4-join` one at a time
+  (`git merge --no-ff`), only once the coordinator names its head as verified, for the go-live before the 09:30 ET open of Mon 23 Nov
+  2026. This item is `ll/p22-review-learns` at `523f3d32` (its fix round 1), merged at `28f29a6a`; it holds the money branch
+  (`56a5c850`, item 1), which the join had already merged. What the verifier found and the join are after the Rollback paragraph.
+
   **The operator's words (Eastern time, copied from the session transcript on 22 Nov 2026).** 22 Nov 2026, 14:02:51 ET: "what do you suggest
   on 6 it have to best and optimized to decrease wrong trades yyou look at previous trades and chanegs adn do based on it. main goal it to make
   it better" 14:04:48 ET: "yes, if no trades it have to look why no trades and try enhcing how and better we can do" 14:07:37 ET: "all the
@@ -6525,12 +6531,29 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
 
   **Rollback.** No settings row, no bot restart. `T_STAR` and `MIN_SIDE_WINDOWS` set high are NOT a rollback. Revert the commits newest first, the order
   applied to a throwaway clone of the head of this build (it applied with no conflict and the files it names were the text of the money head
-  `56a5c850` afterwards, the new files gone): `git revert --no-commit abef113c b5dc01cd c17946d3 93044960 ac08043d dde1bf07 17f14be4 3e182fba e11f88fa 3e60e847 bbd0261a 7b29f045 1eea825c e28db52a 5fd494c3 22d4a202 3cbeb558 1400788a 7629390b a130962f 441a6094`. (`c17946d3` is fix round 1 (the approval, the named value, the degraded readings, the card sentences, the wrapping) and `b5dc01cd` and `abef113c` its test fixes; `5fd494c3` pins the
+  `56a5c850` afterwards, the new files gone): `git revert --no-commit 66e19b75 abef113c b5dc01cd c17946d3 93044960 ac08043d dde1bf07 17f14be4 3e182fba e11f88fa 3e60e847 bbd0261a 7b29f045 1eea825c e28db52a 5fd494c3 22d4a202 3cbeb558 1400788a 7629390b a130962f 441a6094`. (`c17946d3` is fix round 1 (the approval, the named value, the degraded readings, the card sentences, the wrapping) and `b5dc01cd` and `abef113c` its test fixes; `5fd494c3` pins the
   money entry's own revert test at the money head, so it goes with the group, and `93044960` moves that pin from `50e21006` to `56a5c850` after the money branch's fix round 2 (the merge `22536809` brought that round in; the order applies with the merge in the history); `1eea825c` adds two review scripts to the reviewed readers of the
   `long_term` outcomes guard `7b29f045` adds the three new modules to the review's import guard, `bbd0261a` is an end-to-end test through the script and `3e60e847` writes a t of
   infinity as null and `e11f88fa` keeps the desk's recorded dollar near-miss windows apart from the RSI proxy in basis points; the freeze file and the ledger rows stay, and the old code reads neither.)
   **Deployment:** none for the bot (a script). The next "run the checks" writes the new day file. Nothing to clear. The proposed skill text is in
   `hunks/daily-review-SKILL.md`; the skill file is git-ignored and the coordinator copies it.
+
+  **What the verifier found, and the join (wave 4, 23 Nov 2026).** The independent verifier's report `VERIFY-1` (23 Nov 2026, 05:25 to
+  05:45 ET, at `523f3d32`, scope `56a5c850..523f3d32`) reads VERIFIED WITH NOTES, no blocking item: the approval gate, his named value,
+  the degraded readings and the four card sentences do what the fix round says, the old code is wrong on each case and the new code
+  right; its regression of 105 files: 1,667 passed, 79 skipped, 0 failed; 7 of 9 of its own mutants killed (the two survivors are test
+  gaps, its note N4); the stated revert order gives the text of `56a5c850`. Its notes N1, N2 and N3 are false or loose sentences, fixed at
+  the join as text only in join fix C (`66e19b75`): a session MUST NOT type or run the approval for him (the gate records his words and
+  does not lock), the day file lists `shadow_auto_promotion_enabled` only while a strategy is frozen, and `named_by_him_rows` is checked
+  before `protected_by_hand`, not first. Its notes N4 to N8 (test gaps, coverage and display) are not changed. The coordinator named
+  `523f3d32` verified on 23 Nov 2026. It merged at `28f29a6a` with no conflict, no hunk and no dead-symbol line beyond its own.
+  **`66e19b75` is first in the order above** (added at the join): it edits `scripts/approve_shadow_steps.py` and `docs/rules-daily/README.md`,
+  which the order reverts, and without it the order conflicts in both (tried on a clean copy of `66e19b75`). With it the order applies on a
+  clean copy of the join head, as `tests/test_review_learns_claude_md_entry.py` applies it at HEAD. **The whole item at the join**, applied
+  to a clean copy of `66e19b75`: `git revert --no-commit 66e19b75`, then every commit `git rev-list --no-merges 56a5c850..523f3d32` lists,
+  newest first (the order above plus this entry's own commits); the tree is then that of the join before this item, `8933e22a`. On a later
+  head the join's CLAUDE.md commit for this item goes first (its subject starts `CLAUDE.md (wave-4 join, item 6)`). Nothing loads in the bot
+  or the sidecar; the skill text `hunks/daily-review-SKILL.md` is copied by the coordinator at the go-live (the skill file is git-ignored).
 
   Files: `src/tbot/research/practice_splits.py`, `src/tbot/research/trade_book.py`, `src/tbot/research/promotion_freeze.py`,
   `src/tbot/research/rule_review.py`, `src/tbot/research/rule_review_record.py`, `src/tbot/research/eod_review.py`, `scripts/daily_rule_review.py`,
