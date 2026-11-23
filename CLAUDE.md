@@ -4739,6 +4739,12 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
 - **Opening-drive shadow arms: the drive's own ADX as a rule feature (vocabulary 3), one ADX arm and a paired
   reader (DRIVE-ARMS, 22 Nov 2026); shadow only, record only; not locked to paper in code.**
 
+  **Wave 4 (22-23 Nov 2026).** This is item 2 of the six items of wave 4. Each item is built on 22 and 23 Nov 2026 on its own branch
+  from `973d15e3` (the live `base_tsla`), through every gate of Working practice, and is joined on `ll/p23-w4-join` one at a time
+  (`git merge --no-ff`), only once the coordinator names its head as verified, for the go-live before the 09:30 ET open of Mon 23 Nov
+  2026. This item is `ll/p22-drive-arms` at `fc3ed206`, merged at `2d82ad52`. What the verifier found and the join are after the
+  Rollback paragraph of this entry.
+
   **The operator's words (Eastern time, from the coordinator's hand-off of 22 Nov 2026 and the research brief
   under it, which quote his messages; not re-checked against the session transcript by this build).**
   22 Nov 2026, 13:04:53 ET: "do it in shqdow only do research on how we can enhace the rules make sure you
@@ -4866,6 +4872,20 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   run; the fix round's commits are in the list). Nothing to clear at deployment, no restart needed for the rules package (the bot does not load it);
   the reader is a script. A registered `opening_drive@adx20` would be stale after a revert (its vocabulary is
   gone): retire it first.
+
+  **What the verifier found, and the join (wave 4, 23 Nov 2026).** The independent verifier's report `VERIFY-1` (23 Nov 2026, 00:00
+  to 05:25 ET, at `fc3ed206`) reads VERIFIED WITH NOTES, no blocking defect: every finding of `REVIEW-1` is fixed and held by tests;
+  of 69 planted defects 62 were caught (the 7 survivors are 2 equivalent, 1 near-equivalent and 4 test gaps around correct code);
+  `drive_adx5` equals the drive's `od_adx` on 451 of 451 rows; the three quotations above are exact against the session transcript
+  (the verifier's check, and the integrator's again at the join). **Its section 2, said plainly: the three pinned rule hashes change
+  at this join.** Items 3 and 4 of wave 4 each add one `DEFAULTS` key, and the freeze stores every `DEFAULTS` key, so `validate`
+  prints other hashes and the reader refuses every arm, while the tests stay green on the old pins. The addendum of its section 2 is
+  done on the join head after items 3 and 4 are merged and before the full suite; the dated sentence after the "Not claimed" sentence
+  of the fix round says so when it is done. The coordinator named `fc3ed206` verified on 23 Nov 2026. It merged at `2d82ad52` with no
+  conflict, no hunk and no dead-symbol line. **Rollback of the whole item at the join**, applied to a clean copy of the merge
+  `2d82ad52`: `git revert --no-commit` of every commit `git rev-list --no-merges 973d15e3..fc3ed206` lists (the ten of the order
+  above, newest first); the tree is then that of the join before this item, `8e199b13`. On a later head the join's CLAUDE.md commits
+  for this item go first (their subjects start `CLAUDE.md (wave-4 join, item 2)`).
 
   Files: `src/tbot/shadow_learning/rules/vocabulary.py`, `src/tbot/shadow_learning/rules/features.py`,
   `src/tbot/shadow_learning/rules/schema.py`, `src/tbot/research/od_arms.py`, `scripts/od_arms_report.py`,
