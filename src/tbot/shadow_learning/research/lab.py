@@ -1945,6 +1945,27 @@ class LabBook:
         """
         return [t for t in self.trades if t.usable_for_learning]
 
+    def outside_the_judged_set(self) -> list[LabTrade]:
+        """The trades that `metrics`, `cleared_live_bar` and `readiness` leave out.
+
+        The exact complement of :meth:`taken_while_healthy`: a round trip taken
+        below L3, or at a level that was never recorded. Unknown is not healthy,
+        so a row from before the field existed is in this list.
+
+        S8 of the Shadow-tab fixes (22 Nov 2026). `equity` is the whole
+        portfolio, so it holds these trades; `metrics` (the TRADES and NET
+        columns) does not. On the live page `K0946_call_hold30m` read TRADES 21,
+        NET -$63.64 and EQUITY $5,111.27 on a $5,000 book, and nothing on the
+        row said that a 22nd trade, net +$174.91, was the difference. For a book
+        with no open position::
+
+            equity - capital - metrics.total_pnl == sum(t.net for t in this list)
+
+        (checked on a replay of the live journal: all 21 books that have trades,
+        to the cent). `BookStanding` carries the count and the net of this list.
+        """
+        return [t for t in self.trades if not t.usable_for_learning]
+
     def readiness(self, *, n_trials: int,
                   live_config: dict | None = None) -> Readiness:
         """The same gate every book is graded by, plus everything about the book
@@ -2005,7 +2026,8 @@ class LabBook:
                 f"was degraded -- the capability ladder below L3 -- or at a "
                 f"level that was never recorded. An outage is not a market "
                 f"condition, and a level that cannot be shown to have been "
-                f"healthy is not assumed to have been")
+                f"healthy is not assumed to have been. The {len(graded)} that "
+                f"remain are the ones the leaderboard counts and grades")
 
         extra: list[str] = []
         # The trades' own trigger, not only today's roster. `LabTrade.trigger`
@@ -2045,13 +2067,17 @@ class LabBook:
                 f"clock and a rule are never pooled: a schedule read as a "
                 f"prediction is a win rate about the time of day")
         if self.spec.is_exploring:
+            # N4 (22 Nov 2026): `cleared_live_bar` counts the judged trades, so
+            # the fraction divides by the judged count too -- the number the
+            # TRADES column shows. It divided by `len(self.trades)` and read
+            # "0 of 22" beside TRADES 21.
             strict = len(self.cleared_live_bar())
             extra.append(
                 f"this book explores: it acts at {self.spec.bar:.2f} against "
                 f"the desk's {LIVE.act_threshold:.2f} on the "
                 f"'{self.spec.gates}' gate profile, so its record is not a "
                 f"record of what the desk would have done. {strict} of "
-                f"{len(self.trades)} of its trades also cleared the live bar")
+                f"{len(graded)} of its judged trades also cleared the live bar")
         # Last in the list on purpose. `summary()` quotes ``failures[0]``, and
         # the qualifications above change what the record *means* -- a clock
         # chose the entries, or a looser bar admitted them. These do not: the
@@ -2127,6 +2153,15 @@ class LabBook:
         return out
 
 
+def _signed_money(amount: float) -> str:
+    """``+$173.70`` or ``-$76.30``: the sign in front of the dollar sign, always.
+
+    The page writes money one way (S23 of the Shadow-tab fixes): ``-$17.68``, never
+    ``$-17.68``.
+    """
+    return f"{'-' if amount < 0 else '+'}${abs(amount):,.2f}"
+
+
 @dataclass(frozen=True, slots=True)
 class BookStanding:
     """One row of the leaderboard, with the reason behind every number."""
@@ -2171,6 +2206,22 @@ class BookStanding:
     the desk. Zero on a book that is not exploring is not a defect -- see
     :attr:`is_exploring`, where the whole record already counts."""
 
+    unjudged_trades: int = 0
+    """How many closed trades of this book the row's ``metrics`` leave out.
+
+    S8 (22 Nov 2026). ``metrics`` -- the TRADES and NET columns -- counts only
+    the trades taken while the desk could act (L3 or L4); ``equity`` is the whole
+    portfolio. This is the count of the difference, from
+    :meth:`LabBook.outside_the_judged_set`. 0 is a measurement ("nothing left
+    out"), and it is the default so every older call site still builds."""
+
+    unjudged_net: float = 0.0
+    """The realised net after fees, in dollars, of those trades.
+
+    For a book with no open position, ``equity - capital - metrics.total_pnl``
+    equals this, so the three figures of a Lab row reconcile. An open position's
+    mark is NOT in it: this is closed trades only."""
+
     @property
     def is_exploring(self) -> bool:
         return self.spec.is_exploring
@@ -2181,6 +2232,12 @@ class BookStanding:
                 f"{self.metrics.n_trades:>3} trades  "
                 f"net ${self.metrics.total_pnl:>9,.2f}  "
                 f"equity ${self.equity:>9,.2f}")
+        if self.unjudged_trades:
+            # The bridge between `net` and `equity` on the same line: these
+            # trades are in the portfolio and not in the two figures before it.
+            head += (f"  [{self.unjudged_trades} "
+                     f"trade{'' if self.unjudged_trades == 1 else 's'} outside "
+                     f"the judged set, net {_signed_money(self.unjudged_net)}]")
         if self.spec.schedule is not None:
             # Ahead of the bar, because it is the larger qualification: a bar of
             # 0.00 read on its own looks like the loosest book on the board,
@@ -3295,6 +3352,9 @@ class StrategyLab:
         standings: dict[str, BookStanding] = {}
         for book in self.books:
             metrics = book.metrics()
+            # S8: what `metrics` left out, so the row's TRADES, NET and EQUITY
+            # reconcile. Read once; both fields come from the same list.
+            outside = book.outside_the_judged_set()
             verdict, reasons = eliminate_weak(metrics)
             spec = book.spec.strategy_spec()
             evaluations.append(Evaluation(spec=spec, metrics=metrics,
@@ -3307,7 +3367,9 @@ class StrategyLab:
                 open_positions=len(book.portfolio.open_positions),
                 executable_by_the_desk=(
                     book.spec.max_cost_per_contract <= ceiling),
-                cleared_live_bar=len(book.cleared_live_bar()))
+                cleared_live_bar=len(book.cleared_live_bar()),
+                unjudged_trades=len(outside),
+                unjudged_net=sum((t.net for t in outside), 0.0))
 
         ranked = rank_survivors(evaluations, min_sample=MIN_SAMPLE)
         if ranked:
