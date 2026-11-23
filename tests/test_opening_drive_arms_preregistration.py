@@ -27,7 +27,7 @@ NOTE = ROOT / "docs" / "research" / "opening-drive-arms-preregistration-2026-11-
 FENCE = re.compile(r"```json\n(.*?)\n```", re.S)
 FIXTURE = ROOT / "tests" / "fixtures" / "od_arms_freeze_2026_11_22.json"
 
-SEAL_COMMIT = "cb188df425fceaa83485e71d7af402fe0b1fa2f3"
+SEAL_COMMIT = "91c02f4025ac902c39e1e8a12cc7d9d1ca4b11b9"
 """The commit that made the note and the rule files final. A file named under ``sealed`` in the note must equal its version in
 this commit. Moving the seal is a visible edit of this line, in a commit of its own."""
 
