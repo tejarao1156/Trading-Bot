@@ -243,3 +243,55 @@ def test_the_freeze_command_goes_red_when_a_paper_strategy_is_accepted(monkeypat
 def test_the_marker_of_a_broken_freeze_goes_red_when_the_version_is_not_compared(monkeypatch):
     monkeypatch.setattr(rec, "freeze_lines", lambda freeze_, progress, settings: [])
     red(freeze.test_a_broken_freeze_was_not_said)
+
+
+# ------------------------------------------------------------------------------------------------------------ fix round 1 (23 Nov 2026)
+def test_the_approval_gate_goes_red_when_the_applier_does_not_read_it(monkeypatch, tmp_path, capsys):
+    """SHOULD-FIX-0: an applier that takes any row as approved applies a step he never approved."""
+    from tbot.learning import change_ledger_door as door
+    from tests import test_review_learns_fix_round1 as fix1
+
+    fake = door.Event("note", dt.datetime(2026, 11, 23, 22, 20, tzinfo=dt.UTC), {"words": "x"})
+    monkeypatch.setattr(ledger, "approval_of", lambda row: fake)
+    red(fix1.test_a_step_was_applied_before_he_approved_the_list, tmp_path, capsys)
+
+
+def test_his_named_value_goes_red_when_only_the_reversal_is_blocked(monkeypatch, tmp_path):
+    """SHOULD-FIX-1: with only `protected_by_hand` (the reversal), a split tightens his 44.3 to 43.6."""
+    from tests import test_review_learns_fix_round1 as fix1
+
+    monkeypatch.setattr(rr, "named_by_him_rows", lambda key, rows, now_day: [])
+    red(fix1.test_the_review_stepped_his_named_value_tighter, tmp_path)
+
+
+def test_a_degraded_reading_goes_red_when_the_window_is_not_read(monkeypatch):
+    """SHOULD-FIX-2: a placement that never finds a reading in a window lets degraded bars feed the splits and draws a clean card."""
+    from tests import test_review_learns_fix_round1 as fix1
+
+    monkeypatch.setattr(er, "reading_in_windows", lambda bar, windows: False)
+    red(fix1.test_a_split_read_a_macd_reading_inside_a_degraded_window)
+    red(fix1.test_a_signal_bar_inside_a_degraded_window_was_drawn_as_a_clean_card)
+
+
+def test_the_edge_goes_red_with_no_tolerance(monkeypatch):
+    """SHOULD-FIX-4: with no tolerance, 8.00 / 9.20 is not at the target for the card."""
+    from tests import test_review_learns_fix_round1 as fix1
+
+    monkeypatch.setattr(tb, "EDGE_TOLERANCE", 0.0)
+    red(fix1.test_a_target_sale_exactly_at_the_edge_had_no_fresh_bid_at_the_target)
+
+
+def test_the_long_term_readings_go_red_when_the_features_are_not_joined(monkeypatch):
+    """SHOULD-FIX-5: a card that never joins the recorded features says "not recorded" beside them."""
+    from tests import test_review_learns_fix_round1 as fix1
+
+    monkeypatch.setattr(tb, "_long_term_readings", lambda win, features: {})
+    red(fix1.test_a_refused_long_term_pick_said_not_recorded_beside_its_recorded_features)
+
+
+def test_the_paired_replay_goes_red_without_the_t(monkeypatch):
+    """SHOULD-FIX-6 (X09): a paired test with no t passes a noisy change."""
+    from tests import test_review_learns_fix_round1 as fix1
+
+    monkeypatch.setattr(ps, "T_STAR", -1e9)
+    red(fix1.test_the_paired_replay_passed_with_no_t)

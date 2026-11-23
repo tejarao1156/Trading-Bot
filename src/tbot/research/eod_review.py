@@ -1600,6 +1600,18 @@ def row_excluded(row: PredictionRow, windows: Sequence[Any]) -> bool:
     return False
 
 
+def reading_in_windows(bar: Mapping[str, Any], windows: Sequence[Any]) -> bool:
+    """Whether a stored `macd_rsi_bar` reading falls inside an excluded window: its close (``closes_at``) or its start (``bar_ts``) is
+    covered (DR-LEARN fix round 1, review SHOULD-FIX-2). A reading whose two stamps cannot be read is not placed and returns False (the
+    replay leaves a reading with no stamp out on its own)."""
+    for name in ("closes_at", "bar_ts"):
+        when = bar.get(name)
+        when = when if isinstance(when, dt.datetime) else _aware(when)
+        if when is not None and when.tzinfo is not None and any(w.covers(when) for w in windows):
+            return True
+    return False
+
+
 def drop_degraded(rows: Sequence[PredictionRow], windows: Sequence[Any]) -> list[PredictionRow]:
     """Rows decided or graded inside an excluded window are left out of any count and any judged record: an
     outage is not a market condition (CLAUDE.md section 5)."""

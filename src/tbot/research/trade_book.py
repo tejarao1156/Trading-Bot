@@ -180,9 +180,10 @@ def _paper_clauses(*, entry: float, exit_price: float, reason: str, path: Mappin
         clauses.append(Clause("V3", f"sold by the same-day rule at {_pct(move)}"))
     if reason == er.OPERATOR_SELL_REASON and move is not None:
         after = path.get("after_reached_target")
+        hits, total = path.get("after_at_target", 0), path.get("after_samples", 0)
         tail = ("no post-exit sample was recorded" if after is None else
-                f"after the sale the bid {'reached' if after else 'did not reach'} the target level in {path.get('after_samples', 0)} "
-                "sample(s) (hindsight, not a fill)")
+                f"after the sale the bid reached the target level in {hits} of {total} sample(s) (hindsight, not a fill)" if after else
+                f"after the sale the bid did not reach the target level in any of {total} sample(s) (hindsight, not a fill)")
         clauses.append(Clause("V4", f"operator Sell at {_pct(move)}; {tail}"))
     low, high = path.get("low_bid"), path.get("high_bid")
     won = exit_price > entry
@@ -222,12 +223,23 @@ def _paper_clauses(*, entry: float, exit_price: float, reason: str, path: Mappin
 
 
 # --------------------------------------------------------------------------------------------------------- paper cards
+EDGE_TOLERANCE = 1e-9
+"""The exits' own tolerance at an exact edge (`long_term_exits.EDGE_TOLERANCE` and `practice_splits.EDGE_TOLERANCE`, W2-MONEY M-1): a bid at
+exactly +15% (8.00 paid, 9.20 bid gives 0.1499999999999999) is at the target for the exit and the replay, so it is for the card too (DR-LEARN
+fix round 1, review SHOULD-FIX-4). A test pins that the three are equal."""
+
+
+def at_or_past_target(entry: float, bid: float, target: float) -> bool:
+    """``bid`` is at or past the target ``target`` (a fraction of ``entry``), to within :data:`EDGE_TOLERANCE`."""
+    return entry > 0 and (bid - entry) / entry >= target - EDGE_TOLERANCE
+
+
 def _fresh_at_target(entry: float, target: float | None, samples: Sequence[tuple[dt.datetime, float | None, float | None]],
                      closed_at: dt.datetime) -> dict[str, Any] | None:
     if target is None:
         return None
     fresh = [(at, bid) for at, bid, age in samples if bid is not None and age is not None and 0.0 <= age <= er.FRESH_QUOTE_AGE_S
-             and (bid - entry) / entry >= target]
+             and at_or_past_target(entry, bid, target)]
     if not fresh:
         return None
     at, bid = min(fresh, key=lambda f: f[0])
@@ -278,10 +290,10 @@ def _paper_card(trip: Any, *, posts: Sequence[Mapping[str, Any]], paths: Mapping
         if fresh is not None:
             path["first_fresh_at_target"] = fresh
         if reason == er.OPERATOR_SELL_REASON and target is not None:
-            level = entry * (1.0 + target)
+            path["after_level"] = entry * (1.0 + target)
             path["after_samples"] = len(path_obj.after)
-            path["after_reached_target"] = (None if not path_obj.after else
-                                            any(bid is not None and bid >= level for _m, bid in path_obj.after))
+            path["after_at_target"] = sum(1 for _m, bid in path_obj.after if bid is not None and at_or_past_target(entry, bid, target))
+            path["after_reached_target"] = None if not path_obj.after else path["after_at_target"] > 0
             path["hindsight"] = True
     # the reasoning sentence and the entry quote, from long_term_decision_features
     readings: dict[str, Any] = {}
@@ -320,8 +332,26 @@ def _tag(signal: str | None) -> str:
     return str(signal or "").replace("_below_bar", "").replace("_inverted", "")
 
 
+LT_JOIN_SECONDS = 2.0
+"""A refused `long_term` pick's `long_term_prediction` row and its `long_term_decision_features` row are written in the same cycle; the card
+joins them on the contract and a cycle time within this many seconds (DR-LEARN fix round 1, review SHOULD-FIX-5)."""
+
+
+def _long_term_readings(win: PredictionRow, long_term_features: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    near = []
+    for f in long_term_features:
+        at = er._aware(f.get("cycle_at")) if not isinstance(f.get("cycle_at"), dt.datetime) else f.get("cycle_at")
+        if f.get("occ_symbol") == win.occ_symbol and at is not None and abs((at - win.cycle_at).total_seconds()) <= LT_JOIN_SECONDS:
+            near.append((abs((at - win.cycle_at).total_seconds()), f))
+    if not near:
+        return {}
+    f = min(near, key=lambda x: x[0])[1]
+    return {k: f.get(k) for k in ("why", "direction", "dte", "target_dte", "delta", "cost", "spread_fraction", "fires_today", "quote_age_s")}
+
+
 def _practice_card(win: PredictionRow, *, group: Sequence[PredictionRow], kind: str, windows: Sequence[Any],
-                   features: Mapping[Any, Any] | None, desk_readings: Mapping[Any, Any] | None, settings: Mapping[str, Any]) -> TradeCard:
+                   features: Mapping[Any, Any] | None, desk_readings: Mapping[Any, Any] | None, settings: Mapping[str, Any],
+                   long_term_features: Sequence[Mapping[str, Any]] | None = None) -> TradeCard:
     strategy = _strategy(win)
     inside = [r for r in group if win.cycle_at <= r.cycle_at < win.resolve_after]
     graded = er.is_graded(win)
@@ -336,7 +366,13 @@ def _practice_card(win: PredictionRow, *, group: Sequence[PredictionRow], kind: 
         d = desk_readings.get((win.cycle_at, _tag(win.signal)))
         if d is not None:
             readings = {k: d.get(k) for k in ("chart_rsi", "direction", "confidence", "why")}
-    if not readings and strategy in ("opening_drive", "macd_rsi", "signal_desk"):
+    elif strategy == "long_term":
+        if long_term_features is None:
+            missing.append("the long_term decision features could not be read, so the readings it went in on are not shown")
+        else:
+            readings = _long_term_readings(win, long_term_features)
+    if not readings and strategy in ("opening_drive", "macd_rsi", "signal_desk", "long_term") and not (
+            strategy == "long_term" and long_term_features is None):
         missing.append("the readings it went in on were not recorded")
     spread = None
     if win.ask is not None and win.bid is not None and win.ask > 0:
@@ -371,7 +407,7 @@ def _practice_card(win: PredictionRow, *, group: Sequence[PredictionRow], kind: 
         went_text="; ".join(c.text for c in went), missing=tuple(missing))
 
 
-def _signal_card(bar: Mapping[str, Any]) -> TradeCard:
+def _signal_card(bar: Mapping[str, Any], *, windows: Sequence[Any] = ()) -> TradeCard:
     closes = er._aware(bar.get("closes_at"))
     ret60, ret30 = _num(bar.get("ret_60m_bp")), _num(bar.get("ret_30m_bp"))
     clauses: list[Clause] = []
@@ -388,8 +424,8 @@ def _signal_card(bar: Mapping[str, Any]) -> TradeCard:
     outcome = str(bar.get("best_outcome") or bar.get("outcome") or "")
     return TradeCard(
         strategy="macd_rsi", kind="signal_only", label=SIGNAL_LABEL, source=f"macd_rsi_bar {bar.get('day')} {bar.get('bar_ts')}",
-        independent=True, repeats=1, first_at=closes, last_at=closes, contract=bar.get("occ_symbol"),
-        side={"call": "C", "put": "P"}.get(str(bar.get("side") or "")), entered_at=closes, entry_price=_num(bar.get("entry_ask")),
+        independent=True, repeats=1, first_at=closes, last_at=closes, degraded=er.reading_in_windows(bar, windows) if windows else False,
+        contract=bar.get("occ_symbol"), side={"call": "C", "put": "P"}.get(str(bar.get("side") or "")), entered_at=closes, entry_price=_num(bar.get("entry_ask")),
         entry_basis="recorded ask" if _num(bar.get("entry_ask")) is not None else None, underlying_bp=ret60, signal="macd_rsi",
         refusing_rule=outcome or None,
         readings={k: bar.get(k) for k in ("rsi", "hist", "hist_prev", "adx", "close", "move_pct", "move_mult", "reason")},
@@ -439,7 +475,7 @@ def build_cards(day: dt.date, *, trips: Sequence[Any] | None, postmortems: Seque
         counts["practice_rows"] += len(group)
         for win in er.independent_rows(group):
             cards.append(_practice_card(win, group=group, kind=kind, windows=windows, features=features, desk_readings=desk_readings,
-                                        settings=settings))
+                                        settings=settings, long_term_features=long_term_features))
             counts["practice_windows"] += 1
     own_macd = [c for c in cards if c.strategy == "macd_rsi" and c.kind == "own"]
     for bar in macd_bars:
@@ -453,7 +489,7 @@ def build_cards(day: dt.date, *, trips: Sequence[Any] | None, postmortems: Seque
         if any(c.contract == bar.get("occ_symbol") and bar.get("occ_symbol") and closes is not None and c.entered_at is not None
                and abs((c.entered_at - closes).total_seconds()) <= 600 for c in own_macd):
             continue                                       # the bar has an own row: that card holds it
-        cards.append(_signal_card(bar))
+        cards.append(_signal_card(bar, windows=windows))     # a bar inside a degraded window is listed and marked (fix round 1)
         counts["macd_signal_bars"] += 1
     return TradeBook(day, tuple(cards), counts, tuple(notes))
 
@@ -480,7 +516,8 @@ def _line(card: TradeCard) -> str:
     else:
         money = "not recorded" if card.net is None else f"{_money(card.net)} {card.fee_basis}"
     why = ", ".join(f"{k} {v:.4g}" if isinstance(v, float) else f"{k} {v}" for k, v in card.readings.items() if v is not None
-                    and k not in ("why", "od_why", "mr_reason", "reason"))[:120] or ("not recorded" if card.kind != "paper" else "-")
+                    and k not in ("why", "od_why", "mr_reason", "reason"))[:120] or (
+        "-" if card.kind == "paper" else "not read" if any("could not be read" in m for m in card.missing) else "not recorded")
     repeats = f" [{card.repeats} rows in this window]" if card.repeats > 1 else ""
     flags = "".join([" DEGRADED" if card.degraded else "", " graded early" if card.graded_early else ""])
     refused = f" refused by {card.refusing_rule}" if card.refusing_rule and card.kind != "paper" else ""

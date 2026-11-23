@@ -209,7 +209,10 @@ def _step_text(decision: rr.StepProposal | rr.NoStep) -> list[str]:
                 f"Condition: {decision.condition} (n={decision.condition_count}). Why: {decision.reason}.",
                 f"Expected effect: {decision.expected_effect}. Direction: {decision.cite}.",
                 f"Rollback: `{decision.rollback}`. Evidence label: {decision.evidence.get('label', 'I')}.",
-                "Applied only by `scripts/apply_shadow_step.py <change id>` (one writer), which recomputes the value."]
+                "Not applied until he approves this day's list (his words, Sun 22 Nov 2026, 23:40:52 ET: \"dont make any changes "
+                "doreclty tell me what changes you are planning to make once i apoiorve go ahead\"): he records it in his own terminal "
+                "with `scripts/approve_shadow_steps.py <change id> --words \"...\"`; only then `scripts/apply_shadow_step.py <change id>` "
+                "(one writer, dry run first) applies it, and it recomputes the value."]
     lines = [f"**No step:** {decision.reason}."]
     if decision.no_lever:
         lines.append("No lever: " + " | ".join(decision.no_lever))

@@ -127,7 +127,8 @@ def test_a_shadow_practice_trade_was_listed_without_the_readings_it_entered_on()
     desk = {(OPEN + dt.timedelta(hours=2), "mean_reversion"): {"chart_rsi": 43.1, "direction": "up", "confidence": 0.2, "why": "w"}}
     out = book(rows=rows, features=features, desk=desk)
     drive = next(c for c in out.cards if c.strategy == "opening_drive")
-    assert drive.readings["od_move"] == -0.0123 and drive.readings["od_adx"] == 21.0 and not drive.missing[:0]
+    assert drive.readings["od_move"] == -0.0123 and drive.readings["od_adx"] == 21.0
+    assert not any("readings" in m for m in drive.missing), drive.missing
     desk_card = next(c for c in out.cards if c.strategy == "signal_desk")
     assert desk_card.readings["chart_rsi"] == 43.1
     none = book(rows=rows)                                   # no readings were given: the card says so
@@ -227,9 +228,8 @@ def test_a_trade_verdict_named_a_cause_the_prices_do_not_show():
     paid = book(trips=[t], posts=[post(move_usd=150.0, spread_usd=-5.0, decay_usd=-5.0, volatility_usd=-5.0)], paths=_paths(_path(7.9, 8.2), t)).cards[0]
     assert "V7" in clause_ids(paid) and "the stock move paid +$150.00" in paid.went_text
     costly = book(trips=[t], posts=[post(move_usd=20.0, spread_usd=-30.0, decay_usd=-20.0, volatility_usd=-10.0)], paths=_paths(_path(7.9, 8.2), t)).cards[0]
-    assert "V9" in [c.cid for c in costly.went] or "took +$60.00" not in costly.went_text
     cost_text = [c.text for c in costly.went if c.cid == "V9"]
-    assert not cost_text or "took +$60.00" in cost_text[0].replace("$60.00", "+$60.00") or "took" in cost_text[0]
+    assert cost_text and "took +$60.00" in cost_text[0], costly.went_text      # fix round 1: the old two assertions could not fail
     lost = book(trips=[t], posts=[post(move_usd=-90.0, spread_usd=-5.0)], paths=_paths(_path(7.9, 8.2), t)).cards[0]
     assert "V8" in clause_ids(lost) and "cost" in lost.went_text
     unknown = book(trips=[t], posts=[post(status="unavailable", why='["no book"]', move_usd=None)], paths=_paths(_path(7.9, 8.2), t)).cards[0]

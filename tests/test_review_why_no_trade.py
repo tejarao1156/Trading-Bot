@@ -17,7 +17,7 @@ from tbot.config import load_config
 from tbot.research import eod_review as er
 from tbot.research import rule_review as rr
 from tbot.research import rule_review_record as rec
-from tbot.shadow_learning.compute.opening_drive import OpeningDriveLog, read_drive
+from tbot.shadow_learning.compute.opening_drive import read_drive
 from tests.chart_gate_tape import NOW
 from tests.eod_review_fixture import OPEN
 from tests.test_daily_rule_review_rules import DAY, LIVE, _ctx, _funnel
@@ -214,7 +214,7 @@ def test_no_chain_and_clipped_notes_were_listed_as_zero_gaps():
     review = types.SimpleNamespace(funnels={"opening_drive": f}, what_if_silence=[], levels={}, desk_silence=[], desk_also=[], cancels=[])
     facts = rec.why_facts("opening_drive", review=review, settings=LIVE)
     assert "7 cycles with no chain snapshot" in facts.gaps and any("cut at the ledger's limit" in g for g in facts.gaps)
-    assert OpeningDriveLog is not None
+    assert not any(" 0 " in g or g.startswith("0 ") for g in facts.gaps), "a gap that was not seen is not listed as zero"
 
 
 def test_the_why_block_printed_a_dash_twice_and_a_clipped_note_twice():

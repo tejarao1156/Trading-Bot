@@ -44,16 +44,24 @@ run the checks you have to run it"). There is no startup job. These are two comm
    - **Frozen for promotion.** A frozen strategy gets no step (the file says "frozen for promotion"); its progress toward the bar (30 trades, 5
      days, 80% wins, an average of $0 or better) is in every strategy's block, and "FREEZE BROKEN" means its parameter version moved. Only
      `./.venv/bin/python scripts/review_freeze.py freeze <strategy> --words "<his words>"` (dry run, then `--apply`) writes the freeze, and only
-     when he says so. Never write the freeze file by hand. List `shadow_auto_promotion_enabled` false for his one-row yes while any strategy is frozen.
-4. For each proposed step: `./.venv/bin/python scripts/apply_shadow_step.py <change id> --dry-run`, then the same without `--dry-run`.
-   This is the ONE applier. It takes a change id and no value. It refuses a prod profile, a paper or denied key, a `*_mode` or
-   `*_enabled` key, a strategy whose mode is not `shadow`, and a stale proposal. The row takes effect at the next start of the bot.
-   Never switch a shadow strategy off (his 19:44:20 words: "Not stopping it").
+     when he says so. Never write the freeze file by hand. List `shadow_auto_promotion_enabled` false for his one-row yes (frozen or not, since 23 Nov 2026: it is put to him as a proposal; nothing changes it without his word).
+4. **Propose the day's list and stop** (his words, Sun 22 Nov 2026, 23:40:52 ET: "dont make any changes doreclty tell me what changes
+   you are planning to make once i apoiorve go ahead"). Show him every proposed step (change id, key, old -> new, reason, rollback),
+   every paper proposal (step 5), any freeze item, and, as a proposal, the row `shadow_auto_promotion_enabled` false (shadow
+   auto-promotion writes a shadow value with no human step). Apply NOTHING before his go-ahead for that list. He records it himself, in
+   his own terminal: `./.venv/bin/python scripts/approve_shadow_steps.py <change id> ... --words "<his words>"` (it needs a terminal
+   and his typed confirmation; never run it for him). Only after that, for each approved step:
+   `./.venv/bin/python scripts/apply_shadow_step.py <change id> --dry-run`, then the same without `--dry-run`. This is the ONE
+   applier. It takes a change id and no value. It refuses a row with no approval of his, a prod profile, a paper or denied key, a
+   `*_mode` or `*_enabled` key, a strategy whose mode is not `shadow`, and a stale proposal. The row takes effect at the next start of
+   the bot. Never switch a shadow strategy off (his 19:44:20 words: "Not stopping it"). A value he named (his 44.3) is never stepped,
+   in either direction.
 5. List every proposed PAPER (`long_term`) change by name for his one-word yes: section 5 of the day file prints each proposal (only
    `long_term_stop_fraction` and `long_term_target_dte` can appear) with its evidence, its replay (hindsight on recorded bids: not a fill model),
    its rollback and the `config_sync` command to run if he says yes. Never apply one, never write one as a ledger row.
    The rows he holds (20, 46, 49, Q12, VIX, 52) are not proposed again until he raises them.
 6. Copy the record into the repo, and commit and push with the night's docs only when he says so:
    `./.venv/bin/python scripts/daily_rule_review.py --export-to docs/rules-daily` (copies the day files and `ledger.jsonl`).
-7. Read the clock with `date` for every time you write. Report what was run, what was proposed and applied, what has no lever, which
-   strategy the profit lock left alone, which step was `money_lost`, and what needs his yes. Say what you could not verify.
+7. Read the clock with `date` for every time you write. Report what was run, what was proposed (and, only after his go-ahead for the
+   list, what was applied), what has no lever, which strategy the profit lock left alone, which step was `money_lost`, and what needs
+   his yes. Say what you could not verify.

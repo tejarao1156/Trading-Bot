@@ -79,7 +79,9 @@ His decisions of 21 Nov 2026 (times ET, from the transcript; the record is in `d
      confirm in the morning**; one constant, `rule_review.TRIAL_ROWS_PROTECTED_FOR_EVER`, puts everything back to "for ever").
      *For ever:* his 44.3 of 21 Nov 19:00:26 ET (his line 12: "Okay, I approve 1. ... Okay, you can do it."), and any later change he makes
      by hand (a `hand` row: a change the settings record shows with no ledger row of its own). From 44.3 the only looser step is 45.0,
-     which would undo his change: it is never taken. *The 10-session window:* the 18 Nov 14:19 ET rows and the 19 Nov 06:17 ET rows
+     which would undo his change: it is never taken. **A value he NAMED (a ledger row marked `named_by_him`: the 44.3) is not stepped in
+     EITHER direction** (amended 23 Nov 2026, DR-LEARN fix round 1: the first build blocked only the reversal, so a split could tighten
+     his 44.3 to 43.6). A `hand` row keeps the older rule: only the reversal of its direction is blocked. *The 10-session window:* the 18 Nov 14:19 ET rows and the 19 Nov 06:17 ET rows
      (the bot set them under his 14:18 ET words "and just try making the rules more lenient so that it trades will know which is good
      and which is bad, right?" and "every day at the end of the day we'll make sure that we tune it", so they are meant to be tuned
      daily) and shadow auto-promotion's writes. The LATEST protected change of a key decides, and only the OPPOSITE of its direction is
@@ -123,7 +125,14 @@ His decisions of 21 Nov 2026 (times ET, from the transcript; the record is in `d
      reads, and what was left out. Under 10 trades is "noisy", under 30 "still noisy". One regime, modelled dollars: a money verdict is a
      hypothesis, not a finding. The sweep is fragile (one early row moves a day by hundreds of dollars): read the raw rows beside it.
 5. **One writer** (line 7): the review proposes and writes a change-log row BEFORE the change (reason, expected effect, check,
-   rollback); then the change is applied with `config_sync --set` (dry run first). Shadow settings only.
+   rollback). Shadow settings only. **Then it stops: nothing is applied before he approves that day's list** (his words, Sun 22 Nov
+   2026, 23:40:52 ET: "dont make any changes doreclty tell me what changes you are planning to make once i apoiorve go ahead"; amended
+   23 Nov 2026, DR-LEARN fix round 1). The session shows him the day's whole list (the shadow steps, the paper proposals, a freeze item,
+   and the `shadow_auto_promotion_enabled` item) and waits. His go-ahead is written down by him, in his own terminal, with his words:
+   `./.venv/bin/python scripts/approve_shadow_steps.py <change id> ... --words "<his words>"` (it needs a terminal, and he types the
+   day of the list to confirm; a session cannot run it for him). Only then is each approved step applied with
+   `scripts/apply_shadow_step.py` (dry run first), which refuses a `proposed` row that has no approval of his. A value he named himself
+   (a ledger row marked `named_by_him`: his 44.3 of `macd_rsi_rsi_low`) is never stepped by the review in EITHER direction.
 6. **A shadow strategy is never switched off** (19:44:20): "update the parameters and rerun it again. Not stopping it." Three losing days in a
    row (read on the money sample, the same rows as the lock) is a report line AND a trigger to change its parameters (a step aimed at the losses, never a failed step from the last 10 days,
    never a key whose step is not judged yet). It fires on the day the third losing traded session is completed, not on later no-trade days.
@@ -171,7 +180,9 @@ His decisions of 21 Nov 2026 (times ET, from the transcript; the record is in `d
    trade book: a card for every paper lot and every independent practice window, with the contract, the entry and exit, the money (paper
    AFTER fees, practice BEFORE fees: always said), the readings it went in on, the path and the cost split where they were recorded, and
    one sentence of what the recorded prices show went right or wrong (a fixed vocabulary of 12 clauses written by code, never by a model).
-   The JSON holds every card. A repeat row is counted in its window, never listed as a trade; a degraded row is listed and marked.
+   The JSON holds every card. A repeat row is counted in its window, never listed as a trade; a degraded row is listed and marked (a
+   `macd_rsi` signal bar inside a degraded window too; fix round 1). The fixed split list does not read a stored MACD/RSI reading inside
+   a degraded window: it is dropped before the replay, and the bar after it replays as unknown.
 10. **Frozen for promotion** (14:13:07 ET, 22 Nov 2026: "yes"). Promotion needs 30 trades over 5 days on ONE parameter version, and every
     step of this review bumps the version. To promote a shadow strategy, it is frozen first: `./.venv/bin/python scripts/review_freeze.py
     freeze <strategy> --words "<his words>"` (dry run first; `--apply` writes `<data_dir>/rules-daily/promotion_freeze.json`). Only that
@@ -195,8 +206,14 @@ to five minutes after that day's own close, from the exchange calendar):
    option book, the bar record and the log. It writes only the data folder: `<data_dir>/rules-daily/<date>.md` and `.json`, and the
    change ledger `<data_dir>/change_ledger.jsonl` (the change row BEFORE any change, the verdicts, the boot check of earlier rows). It
    **never writes a setting**. If the day is not final it says so and writes a marker; run it again later.
-2. Read the day file. For each `proposed` step the file names, look at it first:
+2. Read the day file. **Propose the day's list to him and stop** (rule 5; his words, Sun 22 Nov 2026, 23:40:52 ET: "dont make any
+   changes doreclty tell me what changes you are planning to make once i apoiorve go ahead"): every `proposed` step with its change id,
+   old and new value, reason and rollback; every paper proposal of section 5; any freeze item; and, as a proposal, the row
+   `shadow_auto_promotion_enabled` false (shadow auto-promotion writes a shadow value with no human step; its own entry in CLAUDE.md
+   section 5). Apply nothing before his go-ahead for that list. He records it himself, in his own terminal:
+   `./.venv/bin/python scripts/approve_shadow_steps.py <change id> ... --words "<his words>"`. Then, for each approved step:
    `./.venv/bin/python scripts/apply_shadow_step.py <change id> --dry-run`, then without `--dry-run`. This is the ONE applier (his line 7: "a").
+   It refuses a `proposed` row with no approval of his (a dry run too).
    It takes a change ID and no value: it recomputes the value, refuses a prod profile, a real-money credential, a paper or denied key, a
    `*_mode` or `*_enabled` key, a strategy whose mode is not `shadow` (read fresh from the table), and a stale proposal, and it runs
    `config_sync --set` (dry run first). The row takes effect at the next start of the bot (the 06:00 restart), never mid-session.

@@ -103,6 +103,7 @@ __all__ = [
     "money_noise",
     "money_text",
     "morning_retry_time",
+    "named_by_him_rows",
     "next_session_after",
     "paper_proposals",
     "profit_lock",
@@ -1373,6 +1374,17 @@ def is_named_by_him(row: LedgerRow) -> bool:
     return TRIAL_ROWS_PROTECTED_FOR_EVER or row.kind == "hand" or row.evidence.get("named_by_him") is True
 
 
+def named_by_him_rows(key: str, rows: Iterable[LedgerRow], *, now_day: dt.date) -> list[LedgerRow]:
+    """The outside rows of ``key`` (dated ``now_day`` or earlier) that record a value he NAMED (``evidence["named_by_him"]``: his 44.3 of
+    `macd_rsi_rsi_low`, line 12, 21 Nov 2026, 19:00:26 ET). **A key with such a row is never stepped by the review in EITHER direction**
+    (DR-LEARN fix round 1, review SHOULD-FIX-1: the first build blocked only the opposite of his direction, so a split could tighten his 44.3
+    to 43.6). :func:`protected_by_hand` is unchanged and still says which direction a reversal would take; :func:`_why_not_this_key`, the one
+    check every step passes (the evidence step, rule 4 and rule 6), refuses both directions for these keys first. A `hand` row keeps the
+    older rule (only the reversal of its direction is blocked): this fix is scoped to the value he named."""
+    return [r for r in rows if r.key == key and r.kind in OPERATOR_KINDS and r.evidence.get("named_by_him") is True
+            and _row_day(r) <= now_day]
+
+
 def protected_by_hand(key: str, rows: Iterable[LedgerRow], settings: Mapping[str, Any], *, now_day: dt.date,
                       window: Sequence[dt.date] = ()) -> set[str]:
     """The directions (``"looser"``, ``"tighter"``) this review may NOT step ``key`` in, because the operator (or anyone else
@@ -1597,6 +1609,9 @@ def _why_not_this_key(strategy: str, key: str, direction: str, cond: Condition, 
             return ("a step of this key in this direction was tried in the last 10 sessions and lost money (its money verdict, "
                     "`money_lost`)")
         return "a step of this key in this direction was tried in the last 10 sessions and did not work"
+    if named_by_him_rows(key, ctx.ledger, now_day=ctx.day):
+        return ("his own value, named by him (a ledger row marked `named_by_him`, the 44.3 of his line 12): this review never steps it, "
+                "in either direction (DR-LEARN fix round 1)")
     protected = protected_by_hand(key, ctx.ledger, ctx.settings, now_day=ctx.day, window=ctx.window)
     if direction in protected:
         return ("this value was set outside this review (his own decision for ever, a trial row for the 10-session window); this "
@@ -1836,7 +1851,10 @@ def build_split_inputs(history: Sequence[Any], days: Sequence[dt.date], windows:
       recorded move is left out;
     * S7, S8, S9: the desk's PLAIN what-if windows (no mirror rows), by signal: ``mean_reversion`` joined to the chart RSI of the view
       (``desk_readings``), ``macd_cross`` as a whole stream;
-    * S2 to S6: the stored `macd_rsi_bar` readings of the clean sessions.
+    * S2 to S6: the stored `macd_rsi_bar` readings of the clean sessions, **less every reading inside a degraded window**
+      (:func:`tbot.research.eod_review.reading_in_windows`; DR-LEARN fix round 1, review SHOULD-FIX-2: the first build filtered by clean
+      SESSION only, so a reading inside a window of a clean session fed S2 to S8). A dropped reading is not invented back: the bar after it
+      has no predecessor in the table and replays as ``unknown``, and a bar whose bar one hour later was dropped has no grade.
     A reader that could not be read (``None``) gives an empty stream: the split then says it has no window, never a made-up one."""
     clean = tuple(days)
     drive_rows, _b = split_windows("opening_drive", history, clean, windows)
@@ -1855,7 +1873,7 @@ def build_split_inputs(history: Sequence[Any], days: Sequence[dt.date], windows:
             if isinstance(rsi, int | float) and not isinstance(rsi, bool):
                 desk_rsi.append(ps.Obs(r.market_date, r.cycle_at, float(rsi), r.pnl_dollars, r.right[:1]))
     keep = {d.isoformat() for d in clean}
-    macd = [b for b in (macd_readings or ()) if str(b.get("day")) in keep]
+    macd = [b for b in (macd_readings or ()) if str(b.get("day")) in keep and not er.reading_in_windows(b, windows)]
     return ps.SplitInputs(days=clean, drive=tuple(drive), macd_bars=tuple(macd), desk_rsi=tuple(desk_rsi), desk_cross=tuple(desk_cross))
 
 
