@@ -4,7 +4,9 @@ The mistake. The Lab row of ``A_short`` showed TRADES 37 and, in its text, ``36 
 exited``. The header read ``568 traded, 482 exited``. Those two words are heartbeat CYCLE
 counts: one outcome per book per cycle (``lab_heartbeat.OUTCOMES``). A cycle that opens
 two positions counts once. The TRADES column counts closed round trips. A reader put the
-two side by side and found them different.
+two side by side and found them different. (In that journal the gap of 36 against 37 is a
+lost heartbeat row, not a cycle that opened two positions: no book ever did. The cycle
+count is a lower bound. Corrected at the wave-4 join, 23 Nov 2026.)
 
 The fix is words, in ``lab_heartbeat.sentence``: ``traded`` is written as "cycles opened a
 position" and ``exited`` as "cycles closed a position and opened none". The second keeps the

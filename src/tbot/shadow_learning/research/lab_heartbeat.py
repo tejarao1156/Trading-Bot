@@ -390,7 +390,11 @@ S9 of the Shadow-tab fixes (22 Nov 2026). The Lab row of ``A_short`` showed TRAD
 and, in its text, ``36 traded, 26 exited``. Those are cycle counts, one outcome per
 book per cycle: a cycle that opens two positions counts once, and a cycle that both
 closes and opens reads ``traded`` (see :data:`OUTCOMES`). The TRADES column counts
-closed round trips. A reader took the two for one thing.
+closed round trips. A reader took the two for one thing. The cause of 36 against 37 is
+NOT a cycle that opened two positions: no book of that journal ever did. One open of
+``A_short`` has no heartbeat row (its five-minute bucket was lost when a process stopped,
+:meth:`Heartbeat.record`), so the cycle count is a lower bound (VERIFY-1 of this change,
+note 2; corrected at the wave-4 join, 23 Nov 2026).
 
 The words follow a unit, :data:`CYCLE_UNIT` for one book and :data:`BOOK_CYCLE_UNIT`
 for the whole lab (fix round 1, REVIEW-1 F1). "a position" and not "one" (F2): a cycle
