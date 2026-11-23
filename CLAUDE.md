@@ -3931,8 +3931,11 @@ out first (DR-MONEY alone conflicts in `src/tbot/research/rule_review.py`; after
   decision) are not changed. The coordinator named `147fc276` verified on 23 Nov 2026. At the join: `484e0e39`, the merge, with no
   conflict; `18f0840c`, both hunks (`git apply --check` first, then `hunks/app-py.patch` and `hunks/app-py-2.patch` with `git apply`)
   and the five `# pending G-HELDKEEP` lines and the plain `set_held_keep_trying` line taken out of the baseline
-  (`scripts/validate_requirements.py --dead` exits 0). **Rollback of the whole item at the join**, applied to a clean copy of
-  `c83f6891`: `git revert --no-commit c83f6891 18f0840c`, then every commit `git rev-list --no-merges 973d15e3..147fc276` lists,
+  (`scripts/validate_requirements.py --dead` exits 0). After the full suite of 23 Nov 2026: join fix D (`6a6846e1`, test only),
+  because `test_the_commits_named_in_the_entry_exist` ran `git cat-file` with no skip and failed in the suite's `git archive` export
+  (rc 128, as on an export of `147fc276` alone); it now skips when there is no git history, as the drive-arms entry test does.
+  **Rollback of the whole item at the join**, applied to a clean copy of `c83f6891`: `git revert --no-commit c83f6891 18f0840c`
+  (on a later head `6a6846e1` first), then every commit `git rev-list --no-merges 973d15e3..147fc276` lists,
   newest first (13, its documentation commits among them); the tree is then that of the join before this item, `e34a5e5c`. The item's
   commits alone, without `18f0840c` first, conflict in `scripts/dead_symbols_baseline.txt` (tried). On a later head the join's
   CLAUDE.md commit for this item goes first (its subject starts `CLAUDE.md (wave-4 join, item 3)`). **Go-live:** the bot loads it,
