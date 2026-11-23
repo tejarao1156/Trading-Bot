@@ -163,14 +163,14 @@ def test_a_change_was_written_before_its_ledger_row(tmp_path, capsys):
 
     class Spy(Runner):
         def __call__(self, args):
-            events_seen.append([e.event for e in door.read_ledger(tmp_path).rows[0].events])
+            events_seen.append([e.event for e in door.read_ledger(tmp_path).rows[0].events if e.event != "note"])   # his approval is a note
             return super().__call__(args)
 
     code, runner, out = _run(tmp_path, CID, runner=Spy(), capsys=capsys, rows={"signal_desk_macd_cross_floor": 0.2})
     assert code == 0, out
     assert events_seen == [["planned"], ["planned"]], "both the dry run and the write ran after `planned`"
     (row,) = door.read_ledger(tmp_path).rows
-    assert row.state == "written" and [e.event for e in row.events] == ["planned", "written"]
+    assert row.state == "written" and [e.event for e in row.events if e.event != "note"] == ["planned", "written"]
     assert runner.calls[0][:3] == ["--set", "signal_desk_macd_cross_floor=0.214", "--note"] or "--set" in runner.calls[0]
     assert "--dry-run" in runner.calls[0] and "--dry-run" not in runner.calls[1]
     assert any(CID in part for part in runner.calls[1]), "the change id travels in the note"

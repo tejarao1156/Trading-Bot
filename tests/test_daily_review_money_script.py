@@ -235,8 +235,11 @@ def test_the_script_stepped_a_strategy_in_profit(macd):
         assert "lost on each of its last 3 traded sessions" in decision["reason"]
         assert steps == [], "no ledger row: nothing was proposed"
     else:
-        assert decision["kind"] == "step" and decision["intent"] == "tighter", decision
-        assert len(steps) == 1
+        # DR-LEARN fix round 1 (SHOULD-FIX-1): the losses are calls, so rule 6 aims at `macd_rsi_rsi_low`, his named 44.3, which the
+        # review never steps in either direction. The profit lock is NOT why: the strategy reached rule 6 and the key check refused it.
+        assert decision["kind"] == "no_step" and "profit lock" not in decision["reason"], decision
+        assert "lost on each of its last 3 traded sessions" in decision["reason"] and "either direction" in decision["reason"], decision
+        assert steps == [], "his named value: no ledger row"
 
 
 def test_the_day_file_hid_the_profit_lock(macd):

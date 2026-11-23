@@ -95,7 +95,7 @@ def test_the_split_rule_stepped_the_operators_protected_value(tmp_path):
     looser = result("S2", "looser", old=44.3, new=45.0, reach=3)
     out = rr.decide("macd_rsi", today=today(), conditions=[], ctx=ctx_for(looser, rows=rows, settings=MACD_SETTINGS | {"macd_rsi_rsi_low": 44.3}))
     assert isinstance(out, rr.NoStep), out
-    assert any("outside this review" in b or "hand" in b for b in out.blocked), out.blocked
+    assert any("outside this review" in b or "hand" in b or "either direction" in b for b in out.blocked), out.blocked
 
 
 def test_a_step_for_a_dial_at_its_limit_was_proposed_by_decide():
