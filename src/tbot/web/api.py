@@ -13292,9 +13292,11 @@ def create_app(state: DashboardState) -> FastAPI:
             # checked" and is rendered as that, never as healthy.
             "mirror": getattr(state, "mirror_status", None),
             # LEARNING-ARCHIVE (22 Nov 2026): what the locked, versioned archive of the learning state holds. `None` is "no
-            # archive in this process" (a reporting process, or the switch off), never "healthy". `stale` is true when the newest
-            # lessons.json version is older than the working file by more than five minutes. Read from the archive's own
-            # in-memory manifest: no file is opened on the request path.
+            # archive in this process" (a reporting process, or the switch off), never "healthy". `stale` is true when the working
+            # lessons.json was written more than five minutes after the last instant the archive CONFIRMED it (a new version, or a save
+            # or a sweep that found the same bytes; fix round 1, S2), so a quiet restart or a weekend is not stale. Read from the
+            # archive's in-memory manifest, with one `stat` of lessons.json; the manifest is read again only when its size changed
+            # (another process appended to it).
             "learning_archive": _learning_archive_status(state),
             "last_heartbeat": (state.last_heartbeat.isoformat()
                                if state.last_heartbeat else None),

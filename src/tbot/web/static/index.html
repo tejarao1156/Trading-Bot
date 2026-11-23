@@ -2548,8 +2548,9 @@ function mirrorCell(m){
 }
 
 // LEARNING-ARCHIVE (22 Nov 2026): the locked, versioned archive of the learning state, off `/api/resilience` `learning_archive`.
-// Absent is "no archive in this process" (a reporting process, or the switch off), never "healthy". Amber when the newest
-// lessons.json version is older than the working file by more than five minutes (`stale`): a save the archive did not take.
+// Absent is "no archive in this process" (a reporting process, or the switch off), never "healthy". Amber when the working
+// lessons.json was written more than five minutes after the last instant the archive confirmed it (`stale`: a new version, or a
+// save or a sweep that found the same bytes): a save the archive did not take. A quiet restart or a weekend is not stale.
 // There is no third copy off this machine yet, and the cell says so.
 function archiveCell(a){
   if(!a) return '<span class="muted">none in this process</span>';
