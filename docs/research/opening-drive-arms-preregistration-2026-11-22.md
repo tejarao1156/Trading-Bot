@@ -130,22 +130,22 @@ whoever moves the seal can still change the rule, and git history shows it.
     "rules/seed/opening_drive@adx20.json": "b6e61f0bb9cb74f58a5c0edf12b288c4cdfcf6f764322c139c2198ff37acd57a",
     "rules/seed/opening_drive@base.json": "d95abd9b6870684fbd4e9a100a66b9815e2a00b6d44ff0aefaffc341831c263b",
     "rules/versions/opening_drive@inverse.json": "ed15a198bbd900f0da6361ac6980946aed0bd1e8b8e5ce868abeac0c9fe92df8",
-    "tests/fixtures/od_arms_freeze_2026_11_22.json": "af1f20265266a5a0f5f8e6ac7071525053f0edf1a0816519b1c9eed76c2ae1ce"
+    "tests/fixtures/od_arms_freeze_2026_11_22.json": "decd5c85a82acfb7d30679bea3d208b809d979bcb4b440742856fac2742943c9"
   },
   "registered": {
     "opening_drive@base": {
       "version": 1,
-      "rule_hash": "d4241b6e12d42ae86fdc4b42e48ffa87cb0d143b6035d01e35d47a7a8cb79f96",
+      "rule_hash": "0926186872188994dad212a31e277332eeda14d130a26dfbb2e3f0f1997eab34",
       "blocks_sha256": "1c945c34a231cec30e4220c91a236b32ce77e639d2011615ea2cb6c68ffc5670"
     },
     "opening_drive@adx20": {
       "version": 1,
-      "rule_hash": "96260d771aef5eb9a7f37bd13a21e3668da95b1950344b77c9e2831cc96a7efc",
+      "rule_hash": "b7fef9e69079cfa1b23c09eb5d273ed1ac02a2c05d6e6214418f9c4c3bb92bfb",
       "blocks_sha256": "9c394d9e5b5caee01df9baa3a2947af65b04779f627b16f749cdb7faf6866a06"
     },
     "opening_drive@inverse": {
       "version": 2,
-      "rule_hash": "9f9caa003352918d6ee4d1087f45a9b7c15aa57d16777bf1ae2b5b36e6bfff23",
+      "rule_hash": "a00f299d37eed955c539f7406079bf1ea9cad10205104a54aded51aa396ad988",
       "blocks_sha256": "8012c02fcce0a3596a93a6013bf1ff0f58c11059418c786b302041b9d3526f5f"
     }
   },
@@ -200,3 +200,43 @@ About 1.5 independent windows a session. The pass rule counts sessions. Register
 - That the history numbers prove which change helped.
 - That the two git-ignored sources named above can be opened from a fresh clone.
 - That the pins of section 6 will equal what `register` prints on Monday: they are the values under the freeze of 22 Nov. If the freeze moved, the reader refuses until the pins are replaced (section 3).
+
+## 11. Addendum of 23 Nov 2026 (the wave-4 join)
+
+Written on Mon 23 Nov 2026 at 05:42 ET (clock read with `date`) by the integrator of wave 4, on the join branch `ll/p23-w4-join`, before any
+registration. Nothing above is edited except the four values this section names: the three pinned rule hashes in section 6 (and in
+`od_arms.PREREGISTERED`) and the sha256 of the fixture in `sealed`. The steps are those of the independent verifier's report (VERIFY-1,
+section 2, steps 0 to 6).
+
+**What moved, and why.** Two `DEFAULTS` keys joined the code at the wave-4 join: `held_read_keep_trying` (true; the item HELD-READ-EVERY-5S)
+and `learning_archive_enabled` (true; the item LEARNING-ARCHIVE). The freeze stores every resolved `DEFAULTS` key, so the registered rule hash
+of each of the three files moved. The rule files, their blocks hashes, K, the looks, the level, the floors, the seed and every other constant
+of section 6 are unchanged.
+
+| Rule | Pin under the freeze of 22 Nov (replaced) | Pin under the freeze of 23 Nov (now, in the block of section 6) |
+|---|---|---|
+| `opening_drive@base` version 1 | d4241b6e12d42ae86fdc4b42e48ffa87cb0d143b6035d01e35d47a7a8cb79f96 | 0926186872188994dad212a31e277332eeda14d130a26dfbb2e3f0f1997eab34 |
+| `opening_drive@adx20` version 1 | 96260d771aef5eb9a7f37bd13a21e3668da95b1950344b77c9e2831cc96a7efc | b7fef9e69079cfa1b23c09eb5d273ed1ac02a2c05d6e6214418f9c4c3bb92bfb |
+| `opening_drive@inverse` version 2 | 9f9caa003352918d6ee4d1087f45a9b7c15aa57d16777bf1ae2b5b36e6bfff23 | a00f299d37eed955c539f7406079bf1ea9cad10205104a54aded51aa396ad988 |
+
+**The fixture now holds the freeze of 23 Nov 2026; its file name keeps the first date.** It was written by `build_frozen` (the call that
+`register` makes) from the live settings cache, read only, at 05:41 ET on 23 Nov 2026, in a clean environment (no `TBOT_*` variable). It is the
+freeze of 22 Nov plus exactly two lines, `"held_read_keep_trying": true` and `"learning_archive_enabled": true`. Its sha256 in `sealed` is now
+decd5c85a82acfb7d30679bea3d208b809d979bcb4b440742856fac2742943c9 (it was af1f20265266a5a0f5f8e6ac7071525053f0edf1a0816519b1c9eed76c2ae1ce).
+Checked: `rule_loop.py validate` on the join head printed the three new hashes, and `validate_rule` under the new fixture gives the same three
+rule hashes and the unchanged blocks hashes. A new seal (a commit of its own) follows this one.
+
+**His later words.** Section 1, reading 4, says he has not decided running the nightly loop or registering any rule. The session transcript
+holds two later messages of 22 Nov 2026 that bear on both (note N-A of the verifier). 13:32:44 ET: "maybe go with 1 and anyway after eod we
+will run right to optimize the parameetrs", his answer to the bot's first question of 13:30:36 ET (run the nightly learning loop by hand each
+evening after 16:20 ET). 13:33:14 ET: "when running the evenin update we can add this to that", his answer to the bot's question of 13:33:05 ET
+(may I register the control and the ADX test before 09:30 tomorrow?). **Readings, said plainly.** The first is read as: the nightly loop is run
+by hand after the close. The second is read as: the registration is done at the evening update of Mon 23 Nov, with his yes to that evening's
+list, and not before the open. He wrote neither "yes" nor "register". Section 1 stays as the record of what was known when it was written. This
+addendum registers nothing.
+
+**The order of the evening (a trap).** The freeze holds every setting row of the live settings cache. A `config_sync --set` of a shadow dial (the
+evening daily review, `scripts/apply_shadow_step.py`) between the writing of the fixture and the last `register` changes all three hashes again.
+So: run every shadow `--set` of the evening before the re-check, or after the third `register`; run `rule_loop.py validate` on the three files
+right before registering and compare each printed hash with the pins; register from a clean environment (a `TBOT_*` key of the settings in the
+shell changes the hashes too). If a hash differs, stop: a new addendum with a new seal, before the first paired session.

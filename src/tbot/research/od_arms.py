@@ -106,13 +106,13 @@ class Expected:
 
 PREREGISTERED: Mapping[str, Expected] = MappingProxyType({
     "opening_drive@base": Expected(
-        1, "d4241b6e12d42ae86fdc4b42e48ffa87cb0d143b6035d01e35d47a7a8cb79f96",
+        1, "0926186872188994dad212a31e277332eeda14d130a26dfbb2e3f0f1997eab34",
         "1c945c34a231cec30e4220c91a236b32ce77e639d2011615ea2cb6c68ffc5670"),
     "opening_drive@adx20": Expected(
-        1, "96260d771aef5eb9a7f37bd13a21e3668da95b1950344b77c9e2831cc96a7efc",
+        1, "b7fef9e69079cfa1b23c09eb5d273ed1ac02a2c05d6e6214418f9c4c3bb92bfb",
         "9c394d9e5b5caee01df9baa3a2947af65b04779f627b16f749cdb7faf6866a06"),
     "opening_drive@inverse": Expected(
-        2, "9f9caa003352918d6ee4d1087f45a9b7c15aa57d16777bf1ae2b5b36e6bfff23",
+        2, "a00f299d37eed955c539f7406079bf1ea9cad10205104a54aded51aa396ad988",
         "8012c02fcce0a3596a93a6013bf1ff0f58c11059418c786b302041b9d3526f5f"),
 })
 """The registered identity of the three rules (the pre-registration's JSON block holds the same values; a test holds the two
