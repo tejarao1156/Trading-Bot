@@ -10,6 +10,8 @@ import pathlib
 import re
 import subprocess
 
+import pytest
+
 import tbot.config as cfg
 import tbot.data.webull_chain as wc
 import tbot.data.webull_held_read as whr
@@ -94,10 +96,15 @@ def test_the_rollback_was_not_one_row():
 
 
 def test_the_commits_named_in_the_entry_exist():
-    """Every 8-hex-digit commit in the rollback sentence is in this repository's history."""
+    """Every 8-hex-digit commit in the rollback sentence is in this repository's history.
+
+    In a `git archive` export there is no history and nothing to look up: the test skips there, as the other entry tests
+    do (join fix D of wave 4, 23 Nov 2026: the full suite runs on an export, where `git cat-file` answers 128)."""
     block = ENTRY[ENTRY.index("**Rollback.**"):ENTRY.index("**Deployment.**")]
     hashes = re.findall(r"`([0-9a-f]{8})`", block)
     assert len(hashes) >= 3, block
+    if subprocess.run(["git", "rev-parse", "--git-dir"], cwd=ROOT, capture_output=True).returncode != 0:
+        pytest.skip("no git history here (an export): the commits cannot be looked up")
     for h in hashes:
         done = subprocess.run(["git", "cat-file", "-e", f"{h}^{{commit}}"], cwd=ROOT, capture_output=True)
         assert done.returncode == 0, f"{h} is not a commit of this repository"
