@@ -27,7 +27,7 @@ NOTE = ROOT / "docs" / "research" / "opening-drive-arms-preregistration-2026-11-
 FENCE = re.compile(r"```json\n(.*?)\n```", re.S)
 FIXTURE = ROOT / "tests" / "fixtures" / "od_arms_freeze_2026_11_22.json"
 
-SEAL_COMMIT = "SEAL-NOT-SET"
+SEAL_COMMIT = "cb188df425fceaa83485e71d7af402fe0b1fa2f3"
 """The commit that made the note and the rule files final. A file named under ``sealed`` in the note must equal its version in
 this commit. Moving the seal is a visible edit of this line, in a commit of its own."""
 
@@ -84,8 +84,7 @@ def test_a_sealed_file_changed_after_the_seal():
     together passes every text pin. The seal is a commit: the sealed files must equal their version in it."""
     if _git("rev-parse", "--git-dir") is None:
         pytest.skip("no git history here (an export): the seal cannot be read")
-    if SEAL_COMMIT == "SEAL-NOT-SET":
-        pytest.skip("the seal is set in the next commit")
+    assert SEAL_COMMIT != "SEAL-NOT-SET", "the seal was never set"
     kind = _git("cat-file", "-t", SEAL_COMMIT)
     assert kind is not None and kind.strip() == b"commit", (
         f"the seal commit {SEAL_COMMIT} is not in this history (a rebase or a squash?): the seal must be set again, in a commit "
