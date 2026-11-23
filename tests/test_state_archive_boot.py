@@ -292,16 +292,25 @@ def test_a_boot_with_a_read_only_archive_folder_died(tmp_path):
     seed_lessons(tmp_path)
     build(env(tmp_path)).close()
     root = archive_root(tmp_path)
-    root.chmod(0o500)
+    locked = [root, root / "versions", root / "quarantine", *root.glob("versions/*"), *root.glob("quarantine/*")]
+    for folder in locked:
+        folder.chmod(0o500)                                       # nothing can be added anywhere in the archive
+    (root / "MANIFEST.jsonl").chmod(0o400)
     try:
+        before = sorted(p.name for p in root.rglob("*") if p.is_file())
         app = build(env(tmp_path))
         try:
             assert app.learning.save() is True
+            (tmp_path / "macd_rsi.json").write_text('{"fires": {}}')
             app._run_state_archive(dt.datetime.now(dt.UTC))
+            assert app.state_archive.status()["last_error"], "a folder that cannot be written was not reported"
         finally:
             app.close()
     finally:
-        root.chmod(0o700)
+        for folder in reversed(locked):
+            folder.chmod(0o700)
+        (root / "MANIFEST.jsonl").chmod(0o600)
+    assert sorted(p.name for p in root.rglob("*") if p.is_file()) == before, "something was written into a read-only archive folder"
 
 
 # ------------------------------------------------------------------ who may write
@@ -432,21 +441,23 @@ def test_the_dashboard_reads_the_archive_the_loop_writes(tmp_path):
         app.close()
 
 
-def test_the_blue_green_script_copies_no_archive_and_the_candidate_makes_its_own(tmp_path):
-    """The blue-green script copies only top-level *.json files, so the archive folder (and the .bak) is not copied; the
-    candidate archives into its scratch folder and writes nothing to the live one (see the data-dir test above)."""
+def test_the_candidate_made_its_own_archive_in_its_scratch_folder(tmp_path):
+    """The blue-green script copies only top-level *.json files (`tests/test_state_archive_fix_round_1.py` reads the real script). The candidate
+    builds in its scratch folder with `dry_run` true: its archive is its own, it sets no flag, and the live archive is not touched."""
     live, scratch = tmp_path / "live", tmp_path / "scratch"
     live.mkdir()
     scratch.mkdir()
     seed_lessons(live)
     build(env(live)).close()
+    live_manifest = (archive_root(live) / "MANIFEST.jsonl").read_bytes()
     for p in live.glob("*.json"):
         shutil.copy(p, scratch / p.name)
     assert not (scratch / "learning-archive").exists()
     candidate = build(env(scratch))
     candidate.close()
-    assert versions_of(scratch, "lessons.json") and not any(p.is_relative_to(scratch) is False for p in [candidate.state_archive.root])
-    assert {m["seq"] for m in map(json.loads, (archive_root(live) / "MANIFEST.jsonl").read_text().splitlines())}
+    assert versions_of(scratch, "lessons.json")
+    assert candidate.state_archive.root == archive_root(scratch)
+    assert (archive_root(live) / "MANIFEST.jsonl").read_bytes() == live_manifest, "the candidate wrote the live archive"
 
 
 def test_the_old_hand_copies_are_named_when_the_pair_is_gone(tmp_path, logs):

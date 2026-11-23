@@ -544,12 +544,15 @@ def test_the_drive_got_its_prior_back_when_the_whole_data_folder_was_empty_but_t
     # nothing in the ledger: a genuine first start, and the drive keeps learning from its prior
     clean = make(data).restore_missing(lambda: (0, []), now=at(1))
     assert clean.first_start and clean.lock_cause is None
-    # the ledger could not be read: unknown is not a loss, and it is not a crash
+    # the ledger could not be read: NOT a first start. Fix round 1 (S3, 22 Nov 2026): this line used to say "unknown is not a loss" and
+    # assert `first_start`; section 2 of CLAUDE.md and the W3-DRIVELOCK entry say a lock that cannot read its state fails closed, and a
+    # ledger that cannot answer is the one case where the code cannot tell a first start from a lost record. The cost of the closed
+    # answer is a held shadow strategy.
     def broken():
         raise RuntimeError("no such table: fill")
     unknown = make(data).restore_missing(broken, now=at(2))
-    assert unknown.first_start and unknown.lock_cause is None
-    # no witness given at all
+    assert unknown.lock_cause and not unknown.first_start
+    # no witness given at all (a test-only call; `app._restore_state_archive` always passes one)
     assert make(data).restore_missing(now=at(3)).first_start
 
 

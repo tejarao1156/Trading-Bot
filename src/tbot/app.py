@@ -4264,8 +4264,10 @@ class Application:
         archive = getattr(self, "state_archive", None)
         if archive is None or self.read_only:
             return
-        swept = archive.sweep(now, budget_s=ARCHIVE_CYCLE_SWEEP_BUDGET_S)
-        daily = archive.daily_set(now)
+        # The archive reads its own wall clock: a version is stamped when it is CAPTURED, not with the cycle's start (a sweep late in a cycle
+        # would otherwise carry an earlier stamp than a save the hook took before it; fix round 1, N5). `now` is the cycle's clock.
+        swept = archive.sweep(None, budget_s=ARCHIVE_CYCLE_SWEEP_BUDGET_S)
+        daily = archive.daily_set(None)
         wrote = [*swept.written, *daily.written]
         if wrote:
             log.info("learning archive: %d new version(s): %s", len(wrote), ", ".join(wrote))
@@ -13670,12 +13672,14 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     dashboard.learning = learning.summary()
     dashboard.learning_loop = learning
     # DRIVE-LOCK (21 Nov 2026): say, at every start, what the drive's gate will do with the judged record on disk.
-    report_drive_lock(config, learning.calibration, path=OPENING_DRIVE, prior=OPENING_DRIVE_CONFIDENCE,
-                      unreadable=getattr(learning, "lock_unreadable", None))
-    # LEARNING-ARCHIVE: a restore that could not tell a first start from a lost record holds the drive (`lock_unreadable`); the
-    # boot sweep makes the state this boot started with a version; the boot line says what the archive holds. Never raises.
+    # LEARNING-ARCHIVE: a restore that could not tell a first start from a lost record holds the drive (`lock_unreadable`). That is told
+    # to the loop BEFORE the drive's boot line is written, so the one `drive lock:` line of a boot already says what the gate will do
+    # (fix round 1, N6: it said the lock was fine and the archive then said the drive was HELD).
     if archive_restore is not None:
         learning.note_state_restore(archive_restore)
+    report_drive_lock(config, learning.calibration, path=OPENING_DRIVE, prior=OPENING_DRIVE_CONFIDENCE,
+                      unreadable=getattr(learning, "lock_unreadable", None))
+    # The boot sweep makes the state this boot started with a version; the boot line says what the archive holds. Never raises.
     if state_archive is not None:
         state_archive.sweep(reason="boot", budget_s=5.0)
     report_learning_archive(

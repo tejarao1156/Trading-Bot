@@ -159,6 +159,8 @@ SIZE_CAP_BYTES = 1 << 30
 """Over this the archive logs ERROR and stops adding lab-journal copies first."""
 FREE_DISK_FLOOR_BYTES = 5 << 30
 """Under this much free disk the archive skips with an ERROR and never blocks a save."""
+DAILY_RETRY_S = 3600.0
+"""A daily-set name that failed (the disk floor, a locked SQLite file, an error) is tried again after this many seconds, not at every cycle."""
 WARN_EVERY_S = 3600.0
 """One WARNING per cause per this many seconds."""
 STALE_AFTER_S = 300.0
@@ -414,6 +416,9 @@ class StateArchive:
         self.last_error: str | None = None
         self.last_sweep_at: dt.datetime | None = None
         self._last_status: dict[str, Any] | None = None
+        self._confirmed: dict[str, dt.datetime] = {}          # the last instant a name's working file was CONFIRMED (a version, or identical bytes)
+        self._daily_failed: dict[tuple[str, str], float] = {}  # (date, name) -> monotonic time of the last failed daily attempt
+        self._tail_ok = True                                   # the manifest ends with a newline (or is empty)
 
     # ------------------------------------------------------------------ small helpers
     @property
@@ -573,6 +578,7 @@ class StateArchive:
             self._warn_once("manifest-read", "learning archive: the manifest cannot be read (%s)", exc)
             return
         self._manifest_size = len(raw)
+        self._tail_ok = (not raw) or raw.endswith(b"\n")
         bad = 0
         for line in raw.decode("utf-8", "replace").splitlines():
             if not line.strip():
@@ -619,12 +625,17 @@ class StateArchive:
         self._load_manifest()
         rec = {"seq": self._next_seq, **record, "writer": {"pid": os.getpid(), "program": self._writer}}
         line = (json.dumps(rec, separators=(",", ":")) + "\n").encode("utf-8")
+        if not self._tail_ok:
+            line = b"\n" + line                 # a torn last line (a short write, a crash): end it, so this record is not glued to it
         fd = os.open(self.manifest_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         try:
-            os.write(fd, line)
+            view = memoryview(line)
+            while view:                         # `os.write` may write less than asked (a full disk): write the rest, never a torn line
+                view = view[os.write(fd, view):]
             os.fsync(fd)
         finally:
             os.close(fd)
+        self._tail_ok = True
         if not self._manifest_flag_done:
             self._lock_version_file(self.manifest_path, append_only=True)
             self._manifest_flag_done = self._flags_enabled() is True
@@ -702,8 +713,10 @@ class StateArchive:
                       "parsed": False if reason != "replaced_by_restore" else None, "why": why})
         return CaptureResult(tracked.name, "quarantined", file, sha, False, why or reason)
 
-    def capture(self, tracked: Tracked, data: bytes, *, reason: str, now: dt.datetime | None = None) -> CaptureResult:
-        """Make ``data`` a new version of ``tracked`` when it is good and differs from the newest one. Never raises."""
+    def capture(self, tracked: Tracked, data: bytes, *, reason: str, now: dt.datetime | None = None,
+                mode: int | None = None) -> CaptureResult:
+        """Make ``data`` a new version of ``tracked`` when it is good and differs from the newest one. Never raises.
+        ``mode`` is the permission bits of the working file, kept in the manifest so a restore gives the file its ORIGINAL mode."""
         try:
             at = self._aware(now, self._clock())
             if not self._room_for(len(data)):
@@ -711,17 +724,18 @@ class StateArchive:
             with self._exclusive() as got:
                 if not got:
                     return CaptureResult(tracked.name, "skipped", detail="another writer or an unusable folder")
-                return self._capture_locked(tracked, data, reason=reason, at=at)
+                return self._capture_locked(tracked, data, reason=reason, at=at, mode=mode)
         except Exception as exc:
             self._warn_once(f"capture-{tracked.name}", "learning archive: could not capture %s (%s: %s); the save is not affected",
                             tracked.name, type(exc).__name__, exc)
             return CaptureResult(tracked.name, "error", detail=f"{type(exc).__name__}: {exc}")
 
-    def _capture_locked(self, tracked: Tracked, data: bytes, *, reason: str, at: dt.datetime) -> CaptureResult:
+    def _capture_locked(self, tracked: Tracked, data: bytes, *, reason: str, at: dt.datetime, mode: int | None = None) -> CaptureResult:
         self._adopt_orphans()
         sha = self._sha(data)
         good = self._good_versions(tracked.name)
         if good and good[-1].get("sha256") == sha:
+            self._confirmed[tracked.name] = at          # the working file holds what the newest version holds: confirmed now
             return CaptureResult(tracked.name, "unchanged", good[-1].get("file"), sha, True)
         if good:
             # A clock that went back (a host clock step) must not make an OLDER version the newest: versions are ordered by their
@@ -754,7 +768,10 @@ class StateArchive:
                                 "reason": reason, "parsed": True}
         if summary is not None:
             line["summary"] = summary
+        if mode is not None:
+            line["mode"] = f"{stat.S_IMODE(mode):04o}"
         self._append(line)
+        self._confirmed[tracked.name] = at
         return CaptureResult(tracked.name, "written", file, sha, True)
 
     def on_save(self, name: str, data: bytes, now: dt.datetime | None = None) -> CaptureResult | None:
@@ -762,7 +779,10 @@ class StateArchive:
         tracked = self._by_name.get(name)
         if tracked is None:
             return None
-        result = self.capture(tracked, data, reason="save", now=now)
+        mode: int | None = None
+        with contextlib.suppress(OSError):
+            mode = os.stat(self.path_of(tracked)).st_mode
+        result = self.capture(tracked, data, reason="save", now=now, mode=mode)
         if result.status in ("written", "unchanged"):
             with contextlib.suppress(OSError):
                 st = os.stat(self.path_of(tracked))
@@ -804,16 +824,25 @@ class StateArchive:
         return data
 
     def capture_file(self, tracked: Tracked, *, reason: str, now: dt.datetime | None = None) -> CaptureResult:
-        """Read ``tracked`` from the data folder and capture it. Never raises."""
+        """Read ``tracked`` from the data folder and capture it. The disk floor and the size cap are looked at BEFORE the file is read and
+        compressed (a 28 MB journal is not gzipped every cycle while the disk is low). Never raises."""
+        path = self.path_of(tracked)
+        mode: int | None = None
         try:
+            st = path.stat()
+            mode = st.st_mode
+            if st.st_size > 0 and not self._room_for(st.st_size):
+                return CaptureResult(tracked.name, "skipped", detail="the free-disk floor or the size cap")
             data = self._read_source(tracked)
+        except FileNotFoundError:
+            return CaptureResult(tracked.name, "skipped", detail="absent or empty")
         except Exception as exc:
             self._warn_once(f"read-{tracked.name}", "learning archive: could not read %s (%s: %s)", tracked.name,
                             type(exc).__name__, exc)
             return CaptureResult(tracked.name, "error", detail=f"{type(exc).__name__}: {exc}")
         if data is None:
             return CaptureResult(tracked.name, "skipped", detail="absent or empty")
-        return self.capture(tracked, data, reason=reason, now=now)
+        return self.capture(tracked, data, reason=reason, now=now, mode=mode)
 
     # ------------------------------------------------------------------ sweeps
     def sweep(self, now: dt.datetime | None = None, *, reason: str = "sweep", budget_s: float | None = None,
@@ -874,7 +903,9 @@ class StateArchive:
             key = market_date(at).isoformat()
             self._load_manifest()
             done = self._daily_done.setdefault(key, set())
-            todo = [t for t in self._daily() if t.name not in done]
+            mono = time.monotonic()
+            todo = [t for t in self._daily() if t.name not in done
+                    and mono - self._daily_failed.get((key, t.name), -DAILY_RETRY_S) >= DAILY_RETRY_S]
             if todo:
                 for tracked in todo:
                     if tracked.gzip_copy and self._bytes >= self.policy.size_cap_bytes:
@@ -896,6 +927,7 @@ class StateArchive:
                         return result
                     else:
                         result.errors.append(f"{tracked.name}: {got.detail}")
+                        self._daily_failed[(key, tracked.name)] = mono       # one more try in DAILY_RETRY_S, not at every cycle
                 if all(t.name in done for t in self._daily()):
                     with self._exclusive() as got_lock:
                         if got_lock:
@@ -923,10 +955,12 @@ class StateArchive:
             vroot = self.root / "versions"
             if not vroot.is_dir():
                 return
-            by_dir = {t.dirname: t for t in [*self._tracked, *self._folder_files()]}
             for folder in sorted(vroot.iterdir()):
-                tracked = by_dir.get(folder.name)
-                if tracked is None or not folder.is_dir():
+                if not folder.is_dir():
+                    continue
+                # the name of a folder is the tracked name with `/` turned into `__`; a deleted rule file has no working file to list
+                tracked = self.tracked(folder.name.replace("__", "/")) or self._by_name.get(folder.name)
+                if tracked is None:
                     continue
                 for stale in folder.glob(".*.tmp"):
                     with contextlib.suppress(OSError):
@@ -997,6 +1031,12 @@ class StateArchive:
         try:
             at = self._aware(now, self._clock())
             self._load_manifest()
+            if not plan_only and (self.root / "versions").is_dir():
+                # Adopt a version file the manifest does not name (a lost manifest, a crash between the file and its line) BEFORE the
+                # restore looks at the archive. Only when the archive folder exists: a boot with no archive makes no folder here.
+                with self._exclusive() as got:
+                    if got:
+                        self._adopt_orphans()
             self._older_restore_note(report, plan_only=plan_only)
             self._restore_lessons(report, ledger_witness, at, plan_only)
             for tracked in [*self._tracked, *self._folder_names_in_manifest()]:
@@ -1025,19 +1065,25 @@ class StateArchive:
         return report
 
     def _count_floor(self, name: str) -> int | None:
-        """The resolved-lesson count below which a ``lessons.json`` is an anomaly (a capture) or short (R7): the count of the
-        newest good version. After a restore BY COMMAND that is the operator's own choice of an older, shorter version, so the
-        floor restarts there: the versions captured since that restore, or the restored version itself when nothing has been
-        captured since. Without this a deliberate roll-back to fewer lessons would be flagged at every boot and every later save
-        would be quarantined. Versions captured before the restore stay in the archive, good, for the restore command."""
+        """The resolved-lesson count below which a ``lessons.json`` is an anomaly (a capture) or short (R7): the count of the newest good
+        version. The floor RESTARTS at a restore of an older version (by command, or at a boot because a newer one failed its checks: the
+        restored count is what the bot holds now) and at a ``forget`` (a deliberate shorter file). Without it every later save was
+        quarantined and R7 fired at every boot until the count caught up. Versions captured before the restart stay in the archive, good,
+        for the restore command. After a restart with nothing captured yet, the floor is the restored version's own count."""
         good = self._good_versions(name)
-        last = next((r for r in reversed(self._restores) if r.get("name") == name and r.get("by") == "command"), None)
-        if last is None:
+        last = next((r for r in reversed(self._restores) if r.get("name") == name
+                     and (r.get("by") == "command" or r.get("older_than_newest") is True)), None)
+        last_seq = int(last.get("seq") or 0) if last else 0
+        forget_seq = self._forget_seq.get(name, 0)
+        base = max(last_seq, forget_seq)
+        if base == 0:
             return _newest_count(good)
-        since = [v for v in good if int(v.get("seq") or 0) > int(last.get("seq") or 0)]
+        since = [v for v in good if int(v.get("seq") or 0) > base]
         if since:
             return _newest_count(since)
-        return _newest_count([v for v in good if str(v.get("file")) == str(last.get("file"))])
+        if last is not None and last_seq >= forget_seq:
+            return _newest_count([v for v in good if str(v.get("file")) == str(last.get("file"))])
+        return None
 
     def _folder_names_in_manifest(self) -> list[Tracked]:
         out: list[Tracked] = []
@@ -1061,7 +1107,7 @@ class StateArchive:
     def _put_back(self, tracked: Tracked, path: Path, data: bytes, line: dict, at: dt.datetime, *, by: str,
                   older: bool) -> None:
         body = gzip.decompress(data) if tracked.gzip_copy else data
-        _write_working_file(path, body, mode=0o444 if tracked.name.startswith("rules/") else 0o600)
+        _write_working_file(path, body, mode=_restore_mode(tracked.name, line.get("mode")))
         self._append({"kind": "restore", "name": tracked.name, "file": line.get("file"), "sha256": line.get("sha256"),
                       "captured_at_of_version": line.get("captured_at"), "restored_at": at.isoformat(),
                       "market_date": market_date(at).isoformat(), "by": by, "older_than_newest": older,
@@ -1157,6 +1203,11 @@ class StateArchive:
     def _no_good_lessons(self, report: RestoreReport, state: str, bak: Path, bak_ok: bool,
                          ledger_witness: Callable[[], tuple[int, list[str]]] | None, plan_only: bool) -> None:
         had_versions = bool(self._good_versions(LESSONS))
+        if had_versions and bak_ok:
+            # the loader reads the good backup, but an archive that went bad must not be silent (`verify` finds it; nothing runs it)
+            detail = "every archived version of lessons.json failed its checks; the backup parses, so the loader reads it"
+            report.items.append(RestoreItem(LESSONS, "archive_unusable", detail))
+            return
         if bak_ok:
             return                                   # LearningLoop.load reads the backup
         if had_versions:
@@ -1168,12 +1219,24 @@ class StateArchive:
             return                                   # the loop's own damage rule flags a file that exists and cannot be read
         # nothing anywhere: a first start, or a lost record? Only the ledger can tell (R4)
         fills, names = 0, []
+        unreadable: str | None = None
         if ledger_witness is not None:
             try:
                 fills, names = ledger_witness()
             except Exception as exc:
-                log.warning("learning archive: the ledger could not be asked whether this is a first start (%s)", exc)
+                unreadable = f"{type(exc).__name__}: {exc}"
         hand = sorted(p.name for p in self._lessons_path.parent.glob(LESSONS + ".bak.*")) if self._lessons_path.parent.is_dir() else []
+        if unreadable is not None:
+            # Fail closed (section 2, W3-DRIVELOCK): a ledger that cannot answer cannot tell a first start from a lost record, and the
+            # open answer hands the drive its prior back. The cost of the closed answer is a held shadow strategy.
+            log.error("learning archive: the ledger could not be asked whether this is a first start (%s)%s", unreadable,
+                      "; the drive is held" if self.policy.ledger_witness_fails_closed else "; Q3 is off, so it is read as a first start")
+            if self.policy.ledger_witness_fails_closed:
+                cause = (f"lessons.json, its backup and the archive are all missing, and the ledger could not be asked whether this is "
+                         f"a first start ({unreadable}): a first start and a lost record cannot be told apart")
+                report.lock_cause = report.lock_cause or cause
+                report.items.append(RestoreItem(LESSONS, "ledger_unreadable", cause))
+                return
         if fills > 0:
             who = ", ".join(sorted(names)[:5]) or "unknown strategies"
             detail = (f"lessons.json, its backup and the archive are all missing, but the ledger holds {fills} real fill(s) of "
@@ -1213,9 +1276,15 @@ class StateArchive:
                                         "nothing of it is pruned", name)
                         continue
                     for line in drop:
-                        removed.setdefault(name, []).append(str(line.get("file")))
                         if apply:
-                            self._remove_version(tracked, line, reason="retention")
+                            try:
+                                self._remove_version(tracked, line, reason="retention")
+                            except Exception as exc:
+                                # a file whose flag cannot be cleared (written by sudo, a system flag) stays; the rest of the pass goes on
+                                self._warn_once(f"prune-stuck-{name}", "learning archive: %s/%s could not be removed (%s: %s); it stays "
+                                                "and the retention goes on", name, line.get("file"), type(exc).__name__, exc)
+                                continue
+                        removed.setdefault(name, []).append(str(line.get("file")))
                 for name in sorted(self._quarantined):
                     tracked = self.tracked(name)
                     live = self._live_quarantine(name)
@@ -1223,9 +1292,14 @@ class StateArchive:
                     if tracked is None or not extra:
                         continue
                     for line in extra:
-                        removed.setdefault(name, []).append("quarantine/" + str(line.get("file")))
                         if apply:
-                            self._remove_version(tracked, line, reason="retention", quarantine=True)
+                            try:
+                                self._remove_version(tracked, line, reason="retention", quarantine=True)
+                            except Exception as exc:
+                                self._warn_once(f"prune-stuck-q-{name}", "learning archive: a quarantine file of %s could not be removed "
+                                                "(%s: %s); it stays", name, type(exc).__name__, exc)
+                                continue
+                        removed.setdefault(name, []).append("quarantine/" + str(line.get("file")))
         except Exception as exc:
             self._warn_once("prune", "learning archive: the retention step failed (%s: %s)", type(exc).__name__, exc)
         return removed
@@ -1254,7 +1328,8 @@ class StateArchive:
 
     def _remove_version(self, tracked: Tracked, line: dict, *, reason: str, quarantine: bool = False) -> None:
         path = self._version_path(tracked.name, str(line.get("file")), quarantine=quarantine)
-        _clear_user_flags(path)
+        if not _clear_user_flags(path):
+            raise PermissionError(f"the immutable flag of {path.name} could not be cleared")
         with contextlib.suppress(FileNotFoundError):
             os.chmod(path, 0o600)
             path.unlink()
@@ -1301,8 +1376,11 @@ class StateArchive:
             working_mtime: dt.datetime | None = None
             with contextlib.suppress(OSError):
                 working_mtime = dt.datetime.fromtimestamp(self._lessons_path.stat().st_mtime, _UTC)
-            stale = bool(newest_at is not None and working_mtime is not None
-                         and (working_mtime - newest_at).total_seconds() > STALE_AFTER_S)
+            # Stale: the working file was written after the last instant the archive CONFIRMED it (a new version, or a save or a sweep that
+            # found the same bytes). The newest version's stamp alone said STALE after every quiet restart and every weekend.
+            basis = max([x for x in (newest_at, self._confirmed.get(LESSONS)) if x is not None], default=None)
+            stale = bool(basis is not None and working_mtime is not None
+                         and (working_mtime - basis).total_seconds() > STALE_AFTER_S)
             last = self._restores[-1] if self._restores else None
             return {
                 "enabled": True, "path": str(self.root), "names": len(names), "versions": count,
@@ -1483,6 +1561,19 @@ def _classify_lessons(path: Path) -> tuple[str, bytes | None, int | None]:
         return "unreadable", raw, None
     resolved = obj.get("resolved")
     return "valid", raw, len(resolved) if isinstance(resolved, list) else 0
+
+
+def _restore_mode(name: str, recorded: object) -> int:
+    """The mode a restored working file gets: its ORIGINAL mode (recorded at capture), so the nightly loop can append to a restored
+    ``rules/registry_log.jsonl`` and a halt latch stays what the bot wrote. Only the write-once registered rules are 0444. A line with no
+    recorded mode (a version captured before the mode was recorded) gets 0600; a recorded mode always keeps the owner's read and write bits."""
+    if name.startswith("rules/registered/"):
+        return 0o444
+    try:
+        recorded_bits = int(str(recorded), 8) & 0o777
+    except (TypeError, ValueError):
+        return 0o600
+    return recorded_bits | 0o600
 
 
 def _write_working_file(path: Path, body: bytes, *, mode: int = 0o600) -> None:

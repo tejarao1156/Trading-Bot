@@ -97,3 +97,19 @@ def test_the_page_drew_a_key_the_api_does_not_serve(tmp_path):
     out = run_page(f"__out = archiveCell({js(served)});", tmp_path=tmp_path)
     assert "1 versions of 1 files" in out and "newest lessons.json version" in out and "STALE" not in out
     assert "locked with mode 0444 only" in out and "off-machine copy: none configured" in out
+
+
+def test_the_page_was_amber_after_a_save_that_changed_nothing(tmp_path):
+    """S2 through the API: a save with the same bytes 44 hours later (a quiet restart) is not a save the archive did not take."""
+    state = DashboardState(config={"data_dir": str(tmp_path)})
+    archive = _archive(tmp_path)
+    state.learning_archive = archive
+    body = (tmp_path / LESSONS).read_bytes()
+    later = NOW + dt.timedelta(hours=44)
+    (tmp_path / LESSONS).write_bytes(body)
+    os.utime(tmp_path / LESSONS, (later.timestamp(), later.timestamp()))
+    assert archive.on_save(LESSONS, body, now=later).status == "unchanged"
+    served = TestClient(create_app(state)).get("/api/resilience").json()["learning_archive"]
+    assert served["stale"] is False
+    out = run_page(f"__out = archiveCell({js(served)});", tmp_path=tmp_path)
+    assert "STALE" not in out and "#5fd97a" in out
