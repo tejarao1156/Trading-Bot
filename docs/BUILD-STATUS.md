@@ -711,3 +711,439 @@ Where the rest is: [finished work](audit/archive/COMPLETED.md) · [everything st
   trades lose money counts as "did not work", so a different step is tried); (b) a shadow strategy in profit over its last 10 sessions is
   not stepped, even after three losing days (this amends rule 6 of `docs/rules-daily/README.md`, his 21 Nov 19:44:20 ET words, by his
   newer words). Shadow only; no paper setting. Research brief first ("confident: yes" before any build), then every gate.
+- **Sun 22 Nov 2026, 12:14:07 ET, his words (copied from the session):** "why dont you research on why it is losing money and why dotn you
+  do necessary enhancemnets?" (about opening_drive, asked at item 2). Read as a request: a fresh read-only research on why opening_drive
+  loses money, with the data since 29 Oct that the October studies did not have, and a ranked list of enhancements with their evidence.
+  Any enhancement goes to shadow first and through every gate (CLAUDE.md "Every feature: research first"); paper only on his word.
+  Item 2 stays open (as built: locked if the mark cannot be read).
+- **Sun 22 Nov 2026, 12:35:01 ET, research done: why opening_drive loses money** (`docs/audit/research/opening-drive-why-it-loses-2026-11-22.md`,
+  local only). The loss is direction: after the trigger TSLA moved the right way in 22 of 51 independent windows (43%); break-even needs
+  54%; a right call won +$27 a window, a wrong call lost $32. On 1,754 sessions of tape the opening move is a coin flip (50.7%). Paper
+  record: 62 Webull trades -$693.12 plus 1 simulator trade -$65.08 (63, -$758.20). Pre-registered tests: high relative volume made it
+  worse (-29.9 bp against -4.8 bp); an ADX flat-day skip was +11 bp better than the skipped days but under the 18 bp cost hurdle (credence
+  4%). No candidate has evidence; best is "keep it locked and recording" (confident: yes). Noted: the earn-back bar (80% wins) cannot be
+  met by this ticket even with perfect direction; that rule is his.
+- **Sun 22 Nov 2026, 13:04:53 ET, his words (copied from the session):** "do it in shqdow only do research on how we can enhace the rules
+  make sure you make no mistakes. do you any on this?" (after the opening_drive research). Read as: enhance opening_drive's rules in
+  SHADOW only (no paper change), research first, every gate; "do you any on this?" = does the bot have ideas. Plan: each candidate of
+  the research (ADX flat-day skip, a later start, a larger move, fewer fires) as a separate shadow ARM replayed every night beside an
+  unchanged control, so the strategy's own record is not reset. Research brief first (`confident: yes` before any build).
+- **Sun 22 Nov 2026, 13:07:08 ET, his words (copied from the session):** "make sure you look at previous chnages what you made for this
+  opening drive, and depending on it make changes to this. you go it right i want to make it work good". Added to the shadow-arms
+  research: a dated history of every change to opening_drive (the section 4 overrides, the 29 Oct lock, the 18-19 Nov shadow rows,
+  auto-promotion writes, the daily review's change ledger) with what followed each; no arm repeats a change that already failed, and
+  each arm says which past change it builds on or avoids.
+- **Sun 22 Nov 2026, 13:09:06 ET, his words (copied from the session):** "go on and update we can test post tomorrow if not working when can
+  change rules tomoorw evening". Read as: go ahead with the daily-review money check and the opening_drive shadow arms through every
+  gate tonight, so that Mon 23 Nov's session is recorded and judged after the close; if they do not work, the shadow rules change Mon
+  evening. The three money-check settings take their defaults (`PROFIT_LOCK_COVERS_LOOSEN` False, `MONEY_WINDOW_SESSIONS` 5, "lost AND
+  worse than before"); he can change each Mon evening. Item 2 stays as built. Shadow only; no paper setting; nothing merges in market hours.
+- **Sun 22 Nov 2026, 13:20:06 ET, item 3 (row 175), his words (copied from the session):** "can we do it for all? have 2 to 3 copies, one is
+  running copy and locked one which stores the versions of it. what say". Read as a new feature that replaces the A/B choice of item 3:
+  for every strategy's learning state, a running copy plus a protected, versioned archive; on boot, if both working files are lost, restore
+  from the newest good archived version (said loudly in the log); a first start only on a truly empty install. Research first
+  (`confident: yes` before any build). It changes the bot's boot path, so it goes live only while flat and outside market hours. Until it
+  is live, item 3 stays as built (a fresh start).
+- **Sun 22 Nov 2026, 13:25:39 ET, research done: opening_drive shadow arms** (`docs/audit/research/opening-drive-shadow-arms-2026-11-22.md`,
+  local only; section 3 is the dated history he asked for). The live drive runs the 13 Oct values (eight changes went live together on
+  14 Oct, so the record cannot separate them). Four candidates repeat a past state and get no arm: a larger move (0.30% was live until
+  13 Oct), a later start (09:46 before 5 Oct), the chart-gate veto (13 Oct form), one fire a day (FRIDAY-MODE, reversed 28 Oct).
+  Recommended: rule files for the nightly learning loop, each arm one field away from an unchanged control `opening_drive@base`
+  (A0); A1 `opening_drive@adx20` needs a small code change (the drive's own ADX as a feature: the loop's `adx5` is another number and is
+  unreadable before 09:36); A3 `opening_drive@inverse` is already registered (19 Nov); A2 puts-only not advised. A rule counts only
+  sessions after it is registered. The loop has never run. confident: no as one block (needs his word: run the loop each evening,
+  register, the ADX dead-family exception); yes for registering A0 with a committed pre-registration and the paired reader script.
+- **Sun 22 Nov 2026, 13:28:01 ET, his words:** "cool creating new copy everytime thats great". The archive design: a NEW read-only version at
+  every save (never an edit of an old one); retention removes the oldest; a restore first archives the copy it replaces. Also told: the
+  opening_drive lock follows its paper record, which cannot move while it is off paper, so shadow results never reach it; proposed way back
+  (separate item, research and his word first): a shadow test that passes its pre-registered rule is reported, and his yes lets opening_drive
+  back on paper with that rule only, under a new version.
+- **Sun 22 Nov 2026, 13:29:44 ET, decision 3 of the opening_drive shadow tests, his words:** "that shoukld work" (after "what is adx?" and the
+  explanation). Read as yes to ONE dead-family exception: one ADX test, `opening_drive@adx20`, the threshold fixed at 20 and never tuned,
+  with its stated reason (the 22 Nov report: +11 bp against skipped days, same sign in three samples, each under the floor). Decisions 1
+  (run the nightly loop by hand each evening), 2 (register the tests) and 4 (no puts-only test) still wait for his word. The small code
+  change (the drive's own ADX as a rule feature) is built now through every gate; nothing is registered without decision 2.
+- **Sun 22 Nov 2026, 13:32:44 ET, decision 1, his words:** "maybe go with 1 and anyway after eod we will run right to optimize the parameetrs".
+  Read as yes to decision 1: the coordinator runs `scripts/rule_loop.py nightly` by hand each trading evening after 16:20 ET until he
+  installs the LaunchAgent. "after eod we will run ... to optimize the parameters" is read as the daily review (with the money check),
+  which tunes the shadow strategies' own settings each evening. Decision 2 (register the control and the ADX test) is NOT read as given:
+  asked again. Decision 4 (puts-only) stays no.
+- **Sun 22 Nov 2026, 13:33:14 ET, decision 2, his words:** "when running the evenin update we can add this to that". Read as: register the
+  control (`opening_drive@base`) and the ADX test (`opening_drive@adx20`, once it has passed every gate) as part of the evening update
+  after the close, not before the open. So the tests count from the first session after that evening (Tue 24 Nov if registered Mon 23
+  Nov evening); Mon 23 Nov does not count for them. The evening update, each trading day after 16:20 ET: the daily review with the money
+  check, the nightly learning loop by hand, and (Mon only) the registration; then a report to him.
+- **Sun 22 Nov 2026, 13:35:06 ET, research done: the versioned learning-state archive** (`docs/audit/research/learning-state-versioned-archive-2026-11-22.md`,
+  local only; confident: yes). Key finding: `lessons.json` (178 KB, 100 lessons) cannot be rebuilt from the ledger (the `reflection` table
+  has 0 rows); its `.bak` is rewritten at every save and shutdown, so it guards a torn write, not a wrong one; no off-machine copy exists
+  (Time Machine has no destination). Design: `<data_dir>/learning-archive/`, a new version at every save (his choice 13:28:01 ET), locked
+  with mode 0444 plus the `uchg` file flag (tested: 0444 alone does not stop a replace or unlink), an append-only manifest, retention
+  newest 30 + 14 days + one a day for 120 days (about 150 MB worst case), restore in `build()` before any loader, fail closed when the ledger
+  shows trades but no learning state exists. Six questions for him, each with a default; the build starts on the defaults. It changes the
+  bot's boot path: it goes live only after every gate, while flat, outside market hours (earliest Mon 23 Nov after 16:05 ET).
+- **Sun 22 Nov 2026, 13:37:36 ET, item 4 (row 19), his words (copied from the session):** "it have to keep on trying never stop trying it have
+  to try every 5 sec for holding items". Read as his word for a PAPER change (one setting area, the held-contract read): while a lot is
+  held, the bot reads that contract's price every 5 s and never stops, including through a timeout pause. One exception is the
+  coordinator's reading, to confirm with him: a rate-limit answer (HTTP 429) is obeyed for a short wait, then the 5 s reads resume (CLAUDE.md
+  section 8: the vendor's terms are respected). Research first (`confident: yes` before any build); go-live only while flat, outside market
+  hours. Mon 23 Nov runs with the wave-3 behaviour (row 19 as built).
+- **Sun 22 Nov 2026, about 13:39:34 ET, his words:** "yes and next item" = yes to the exception: a rate-limit answer (HTTP 429) is obeyed with a
+  short wait (about 60 s), then the 5 s held reads resume; held contracts no longer wait out the 15-minute block. Sent to the research.
+- **Sun 22 Nov 2026, 13:42:54 ET, item 5 (line 66), his words (copied from the session):** "we are not having overnight trades 1st, you are keep
+  tracking on the stock price once the market opens you look into the data befor eyou buy, what is the issue. i dont want that rule to be
+  there remove it it have to trade all year". Read as his word for a PAPER change, wider than line 66: `long_term` on paper is not blocked
+  by R17's Tesla event windows at all (earnings and deliveries, both halves: the window and the "contract lives through the report" half),
+  so it can trade every session of the year; the same-day sale stays. Real money unchanged (`R17_PINNED`, full blackout). This supersedes,
+  for `long_term` on paper, his 19 Oct choice of a 14:00 cut-off on a report day (R17-SAME-DAY); CLAUDE.md asks that a conflict be said
+  before building, and it was said to him. Research first (`confident: yes` before any build), every gate; go-live only while flat, outside
+  market hours; the first window it affects opens 30 Dec 2026.
+- **Sun 22 Nov 2026, 13:51:15 ET, research done: held prices every 5 s, never stop** (`docs/audit/research/held-read-every-5s-2026-11-22.md`,
+  local only). confident: yes for design A (key `held_read_keep_trying`, paper true, prod pinned false): the held read and the held watch
+  never go silent on a timeout, a connection error or a 5xx (at most one 5 s step); a 429 makes the held path wait 60 s, then resume at 5 s
+  (a repeated 429 with no answer between: 120, 300, 900 s, ERROR); 401/403 every 60 s with a red alarm; the in-cycle read gets one retry;
+  the shared 900 s breaker still applies to the scan and everything else. Honest limit: the loop is one thread, so it reads about 5-6 times a
+  held minute, not 12; a literal every-5-s needs a worker thread (his question Q1, default no). Design B (sell between cycles) is NOT
+  built: measured gain about zero on 4 sales; measure it offline first (his question Q2, default no). Build of A started; app.py goes
+  in a hunk (the archive build holds app.py).
+- **Sun 22 Nov 2026, 13:58:20 ET, item 4, his words:** "go with your recommendation" (after asking "for item 4 which once do you think is best
+  without causing anyharsm"). Read as: design A with one loop (about 5-6 held reads a minute, never stopping; one sell path; no worker
+  thread; no selling between cycles). The bot records every held price check and every stop or target crossing; a second worker is
+  researched only if those records show a missed or late sale. Item 6 (line 67) still waits for his word.
+- **Sun 22 Nov 2026, 14:00:18 ET, research done: long_term on paper not blocked by R17** (`docs/audit/research/long-term-r17-exempt-2026-11-22.md`,
+  local only; confident: yes, "no code before he has seen question 3"). Found on HEAD: R17's spanning half refuses long_term's one 28-day
+  pick for 17-19 sessions before each report (72 of the next 251 sessions with a perfect calendar; the first run Tue 29 Dec to Fri 22 Jan);
+  from Thu 28 Jan the stale calendar closes 207 of 251 sessions. Design: `long_term_r17_exempt` (paper True, prod pinned False), only for a
+  real-tier long_term BUY with the same-day sale on and `earnings_blackout_mode` same_day; keeps the FOMC/CPI/jobs windows and a report
+  released inside the session; lifts the earnings window, the report-day 14:00 cut-off, deliveries, the spanning half and the stale calendar
+  for long_term only. Measured risk: report days move less in session (median 87 bp against 143 bp); the night after a report gaps 5% or more
+  in 20 of 32; a sale that fails on a report day can cost up to the open long_term money, capped at $2,000 by R21 (his question 3, shown to
+  him before any code). Since 18 Nov, 3 of 3 long_term same-day sales filled at the first offer.
+- **Sun 22 Nov 2026, item 6 (line 67), his words (copied from the session):** 14:02:51 ET: "what do you suggest on 6 it have to best and
+  optimized to decrease wrong trades yyou look at previous trades and chanegs adn do based on it. main goal it to make it better"; 14:04:48 ET:
+  "yes, if no trades it have to look why no trades and try enhcing how and better we can do". Read as: (b) a shadow-only practice record of
+  every signal, taken and refused, for each shadow strategy; NOT (a) (wider limits add wrong trades); the evening review moves one rule one
+  step in the direction the last 10 days of practice trades and past changes show (tighten where losing trades cluster; loosen where
+  refused signals would have won); on a day with no trade it says WHY (which rule refused, the nearest miss, bad data) before choosing a
+  step; each step judged by money (the money check). This amends rule 4 of docs/rules-daily/README.md ("no trade -> loosen", his 21 Nov
+  words) by his newer words. Shadow only. Research first; it builds on the money check (ll/p22-money-verdict).
+- **Sun 22 Nov 2026, 14:07:37 ET, his words:** "all the trades have to be looked by every day eod". Added to the item-6 research and to the
+  evening update: every trade of the session is reviewed one by one, paper (long_term) and every shadow practice trade (taken and refused):
+  entry and exit with times, prices and reasons, net, why it entered, and what went right or wrong, from recorded data. The review writes
+  only its day file; paper changes are listed for his one-word yes (rule 7).
+- **Sun 22 Nov 2026, 14:07:58 ET, his words:** "this rule applies to all stargtegies". Read (and shown to him as a table) as: the evening review
+  looks at every trade of all four strategies; the learn-from-trades steps apply to all four, with long_term's paper changes listed for
+  his one-word yes; "trade all year" applies to long_term on paper AND to the three shadow strategies in shadow only (practice trades, no
+  orders; their exemption never carries into paper orders without his word). **14:10:43 ET, item 5 question 3, his words:** "it is just paper
+  money right thats fine we can risk it" = yes to the risk: a long_term sale that fails on a report day may hold through the report night,
+  at most the open long_term money ($2,000, R21). The R17 build starts after the held-read build (both edit engine.py and config.py); it is
+  needed before Tue 29 Dec 2026, the first session it changes. Defaults kept: the FOMC windows stay; a report inside the session stays
+  refused; no 14:00 cut-off on report day for long_term; the stale-calendar alarm stays loud; no reset of long_term counters.
+- **Sun 22 Nov 2026, 14:13:07 ET, his words:** "1. we asked to ignore 5 min check right we went on with 7 to 8 per min. and yes". (1) Confirms
+  item 4 as one loop, no true every-5-s worker; the coordinator corrected the figure: the research measured about 5-6 held reads a minute,
+  not 7-8. (2) Item 7 (line 68): yes: while daily tuning runs, a shadow strategy cannot be promoted to paper (promotion needs 30 trades
+  over 5 days on one version); to promote, its rules are frozen first; the 10-day look-back reads across versions with each change marked.
+- **Sun 22 Nov 2026, 14:14:07 ET, handover check (his question "whaever enhacnements i am suggesting ar eyou uodating the build file and the
+  passing on to working agent?").** Every item is in this file with his words and in the build-file box (rows 186-194). Passed to the
+  working agents: history of changes -> shadow-arms research; "new copy every time" -> archive research; the 429 exception -> held-read
+  research; "every trade every evening" -> item-6 research. Gap found and closed: "all strategies" and line 68 were not yet with the item-6
+  research; sent at 14:14:07. Queued, not yet with an agent (no agent started): item 5's build (after the held-read build) carries his $2,000 yes
+  and the shadow-strategies extension from this file. Laptop on battery at 41% at 14:13 ET.
+- **Sun 22 Nov 2026, 14:15:00 ET, item 8 (line 69) and a wider rule, his words (copied from the session):** "all data done for the day i ahev to
+  be stored in both local and shared db so that we dont lose it". Read as his yes for the shared Postgres (RULES-10: his decision): (1) item 8:
+  send schema v24 (one empty table, one empty column) to the shared database; (2) every table and every learning-state file the bot keeps
+  is copied to the shared database each day, so the shared copy is the off-machine copy. Measured read-only at 14:1x ET: the mirror copies
+  14 of 64 tables (137,274 rows); 34 tables with data (363,648 rows, incl. shadow_prediction, long_term_prediction, news) are on this Mac
+  only; gex_levels (15,082 rows) is never copied (no unique key). Research first; the shared database's size and plan limits are unknown
+  (the URL is a secret and is not read).
+- **Sun 22 Nov 2026, 14:23:13 ET, research done: the review learns from past trades** (`docs/audit/research/review-learns-from-trades-2026-11-22.md`,
+  local only; confident: yes for Phase 1, the review part; Phase 2, new recording in the bot, confident: no, its own brief later). Phase 1:
+  a per-trade book (a card per paper lot and per practice window, 12 fixed right/wrong clauses from recorded prices); "why no trade" per
+  strategy; a fixed list of 9 shadow splits (S1-S9, one dial each) plus 2 long_term proposal-only splits (stop fraction, target DTE); a
+  split acts only with at least 5 windows a side over 3 sessions, one-sided t >= 2.0, sign holds with any session removed; one step a day;
+  never a deny-list dial, the 44.3 or a dial at its end; a freeze file written only by an operator command. Simulated noise-driven steps
+  about 3-8.5% of days. Real data now: 7 of 10 allowed dials are at their ends; the drive's split zone holds 0-3 windows (today: no step).
+  Builds on the money check (same files): Phase 1 starts after the money check merges. His exact words for its CLAUDE.md entry: 14:07:37
+  ET "all the trades have to be looked by every day eod"; 14:07:58 ET "this rule applies to all stargtegies"; 14:13:07 ET item 7 "... and yes".
+- **Sun 22 Nov 2026, 14:27:47 ET, his words:** "advice on all\"" = the advice on the 8 questions of the item-6 build: (1) the review part first,
+  bot recording later; (2) a split acts only with 5+ windows a side over 3+ sessions; (3) a dial at its end is listed "widen?" for his word,
+  never widened; (4) `opening_drive_first_entry_min` is NOT added (it repeats a pre-5-Oct change); (5) long_term proposals only for the stop
+  fraction and target DTE (take-profit, cost cap, capital and give-back stay held); (6) a freeze only on his word "freeze", by an operator
+  command; (7) `shadow_auto_promotion_enabled` false while any strategy is frozen (one row, set with the freeze); (8) every trade listed.
+- **Sun 22 Nov 2026, 14:29:07 ET, his words:** "try running agenst max in paralle". Started 6 more agents at 14:3x ET, each file-disjoint from the
+  running builds or read-only: the item-6 Phase 1 build (stacked on the money branch), and five read-only researches: the bot recording of
+  refused signals (item-6 Phase 2), a long_term opening rule (plan rows 70-71), the way back for opening_drive (row 191), an offline test of
+  selling between cycles (design B), and the 18 Shadow-tab fixes (row 77). Held back on purpose: the item-5 R17 build (it edits engine.py and
+  config.py, which the held-read build is editing; CLAUDE.md: one shared file to one group). Machine at 14:29 ET: load 3.1, 66% memory
+  free, swap free 1.0 GB, battery 36% and discharging.
+- **Sun 22 Nov 2026, 14:33:17 ET, research done: all data in the shared database** (`docs/audit/research/all-data-in-shared-db-2026-11-22.md`, local
+  only). confident: no until he answers Q1-Q3 (the size of the build); steps 0-4 and 6 become yes on the defaults if he accepts them. Found:
+  the copy list is hand-kept and no test fails when a table is missing; 24 local-only tables have composite keys the mirror cannot take
+  today; gex_levels needs a unique index on the SHARED side; the ledger grows about 3-3.5 MB of values a session day (about 100 MB a month
+  in Postgres); a backfill is about 196 MB; the option-book files grow about 8.5 MB a day; the blue-green candidate (dry run, a copy of the
+  ledger) must never copy; 2 rejection rows already in the shared database hold the paper account id. Asked him: the database's host, plan
+  and size limit, who can read it; option-book files and logs (defaults: not into the database).
+- **Sun 22 Nov 2026, 14:41:48 ET, research done: the way back for opening_drive** (`docs/audit/research/opening-drive-way-back-2026-11-22.md`, local
+  only; confident: no as one block; yes for S0, the pass bar written into the arms' pre-registration, and S2, two safety fixes). Two gaps
+  found in today's code: (1) `opening_drive_mode` has NO prod pin (`config.py:1920-1926`): only the override is pinned; (2) shadow
+  auto-promotion has no tier guard (`shadow_auto_promotion.py:186, 494-540`): it could tune a strategy that is in act mode, i.e. a paper
+  setting with no human step. Design: the override stays the only release; his yes runs one command that applies only the passing arm's
+  rule; a -$300 paper breaker and the lock's own 30-window refusal re-lock it; the 80% bar replaced by a bar this ticket can reach (needs his
+  word, fixed before the arms are registered Mon 23 Nov evening). Nothing can pass before Thu 7 Jan 2027. S2 edits config.py, which the
+  held-read build holds: it builds after that merge.
+- **Sun 22 Nov 2026, 14:42:58 ET, research done: selling between cycles, offline** (`docs/audit/research/sell-between-cycles-offline-2026-11-22.md`,
+  local only; rule pre-registered 14:35:19 ET before the script existed). 29 lots, 21 independent: insufficient. In the current regime B
+  sells 4 of 7 rung lots about 40 s earlier, price effect about zero (+$1.7 or -$2.3 a contract, intervals across 0); B would also have sold
+  into the 10 Nov 09:30 opening print (-$125 to -$165 a lot). Recommendation: do not build B; re-run the same script, unchanged, after about
+  8 more sessions (by Wed 3 Dec), counting only lots after act mode; the day design A ships is a regime break. Supports his item-4 choice.
+- **Sun 22 Nov 2026, 14:43:52 ET, research done: an opening rule for long_term (plan rows 70-71)** (`docs/audit/research/long-term-opening-rule-2026-11-22.md`,
+  local only; pre-registered 14:33:57 ET). Waiting 15 or 30 minutes, or requiring the move to hold 5 or 10 minutes: on 2,014 tape sessions
+  +15 to +21 bp, but none passes after the Holm correction (p 0.06 to 0.21), and the wrong-direction share barely moves (50.6% to 48.6-49.4%);
+  the recorded Webull bars point the other way. On the 29 real lots (insufficient), each rule would have dropped early WINNERS (net +$173
+  to +$434). Recommendation: change nothing on paper (90%); optional record-only shadow test `long_term@wait15` in the nightly loop (about
+  6%), registered only on his word. confident: no for a paper change.
+- **Sun 22 Nov 2026, 14:45:09 ET, research done: the 18 Shadow-tab problems** (`docs/audit/research/shadow-tab-fixes-2026-11-22.md`, local only;
+  confident: yes). All 18 still wrong on the live page, plus 4 new (N1-N4). The core fix is one rule for "own" (allowed, resolved, not in an
+  outage), so the glance numbers change (opening_drive 37W/433L becomes 23W/84L): he is told before the merge. Three file-disjoint groups:
+  G1 Lab (lab.py, lab_heartbeat.py) started now; G2 API and G3 PAGE wait for the held-read and archive builds (both edit api.py; the
+  archive build edits index.html). Display only: no new control, route or POST.
+- **Sun 22 Nov 2026, 14:50:37 ET, research done: the bot records refused shadow signals (item-6 Phase 2)** (`docs/audit/research/shadow-refusal-records-2026-11-22.md`,
+  local only; confident: yes for B1-B3; needs his go for bot code). Found: 10-20 Nov, 1,013 opening_drive fire cycles, 451 rows, 562 cycles
+  with no stored cause (20 Nov: 328 fires, 14 rows); the drive's arms wrote nothing since 29 Oct; 9 of 23 macd_rsi signals have no priced
+  row. Design: B1 the drive's arms also while it is locked (at most 6 rows a day); B2 a new table that says why a fire left no row (schema
+  v25, held back from the shared database until the shared-copy build); B3 a macd_rsi what-if row per refused signal (cap 20 a day, prod
+  pinned off); the desk needs no bot code (replayed offline). It edits app.py, config.py, the schema and the page: it builds after today's
+  builds of those files merge, then one restart outside market hours. **A slip, reported by the researcher:** its timing script called
+  `reprice`, which may have fetched the public Treasury yield-curve CSV once (the bot's own agent string, no personal data); the bot itself
+  fetches that file every cycle.
+- **Sun 22 Nov 2026, 14:53:39 ET, his words:** "can you add this to backlog and lets waiut until rnning things are done". Read as: the bot
+  recording of refused shadow signals (item-6 Phase 2) goes to the BACKLOG (no go yet); no new agent starts until the running ones finish
+  (the money check's checker; the builds of the ADX test, the learning archive, the never-stop held reads, the review that learns from
+  trades, the Shadow-tab Lab group). Approved but queued, started only after that and after telling him: the item-5 R17 build, the
+  Shadow-tab groups G2 and G3. Still waiting for his answers: the shared database's host and size, the two safety fixes, wait15.
+- **Sun 22 Nov 2026, 14:59:41 ET, his words:** "once done merge all and restart". Read as his go for wave 4 (the six running pieces: the money
+  check, the ADX shadow test, the learning archive, the never-stop held reads, the review that learns from trades, the Shadow-tab Lab
+  group): each through its adversarial review, fix round and independent verifier; then one join (money first is not needed: none places
+  an order, but the held-read change is on the exit path and joins last), CLAUDE.md entries, the full suite on the join head, the go-live
+  checks on ledger copies, the docs commit, a rollback branch, blue-green, and ONE restart while flat, outside 09:30-16:00 ET on a trading
+  day and outside 05:45-06:15 ET; the sidecar restarted too; then the push. If not ready before Mon 05:45 ET, the go-live waits for Mon after
+  16:05 ET with the book flat. The queued approved pieces (item 5 R17, Shadow-tab G2/G3) start after this go-live, and he is told.
+- **Sun 22 Nov 2026, 15:02:45 ET, the money check: VERIFIED WITH NOTES** (`~/tbot-wt/p22-money-verdict/VERIFY-1.md`). 74 own mutants: 55 caught, 19
+  survived, all test gaps (18 closed by probe tests in scratch; 1 equivalent); no blocking defect; 1,368 passed, 0 failed; the lock reads
+  "not in profit" for the drive, the desk and macd_rsi on real data; the old reader and config_sync skip the new verdict word; no bot- or
+  sidecar-loaded file changed; the revert order applies clean. Fix round 2 sent: the 18 tests onto the branch, two stray hunk files off the
+  branch, one CLAUDE.md figure (94 rows -$3,077 vs the script's 91 rows -$2,870). Then a narrow delta check.
+- **Sun 22 Nov 2026, 15:08:11 ET, the ADX shadow test is built** (branch `ll/p22-drive-arms`, head `fc1b9f0d`, 5 commits; confident: yes). The new
+  feature `drive_adx5` equals the drive's own `od_adx` on 451 of 451 ledger rows (max difference 0.0); 2,485 rule tests and 781 others pass;
+  23 of 23 mutants killed; the pre-registration (K=2: adx20 and the registered inverse) is hash-locked; nothing registered. Adversarial
+  review started.
+- **Sun 22 Nov 2026, 15:13:28 ET, the never-stop held reads are built** (branch `ll/p22-held-keep-trying`, head `8dac6f27`, 8 commits, plus
+  `hunks/app-py.patch` for the join; confident: yes). Model (scripted venue): reads per held minute 6/5/4 (healthy/flapping/dead: the
+  one-thread limit); a 429 leaves 1 minute without a fresh price instead of 15; worst 60 s 45 requests. 110 new tests pass (2 JOIN_HUNK
+  tests fail by design until the app.py hunk is applied); 5,681 regression tests pass. Not built: a worker thread, design B. At the join:
+  apply the hunk, remove five baseline lines, and the held-read boot line still prints row 19's rule (update it in the hunk). Adversarial
+  review started.
+- **Sun 22 Nov 2026, 15:27:53 ET:** (1) the ADX shadow test's review: MERGE AFTER FIXES, 1 blocking (two new reader functions with no caller:
+  `--dead` exits 1, the full suite would go red at the join) and 5 should-fix (no fixed look rule: a null false-pass of about 7% between
+  the 30th and 60th session; the fade arm on its 19 Nov freeze; the reader does not print or check the rule hash it read; 4 surviving
+  mutants; the pre-registration pins the seed files, not the registered file). Proved sound: the old rules and seeds are byte-identical,
+  `drive_adx5` equals `od_adx` 451/451. Fix round sent (two fixed looks at sessions 30 and 60; one shared freeze for all three rules at
+  Monday's registration). (2) `~/tbot-wt/guarded_pytest.sh`: the open (09:05-09:46) and close (15:25-16:05) blocks now apply on weekdays
+  only (they had stopped every test run on this Sunday afternoon); the load, memory and bot-log checks are unchanged; backup
+  `guarded_pytest.sh.before-weekday-windows`.
+- **Sun 22 Nov 2026, 15:28:30 ET, the never-stop held reads: review = MERGE AFTER FIXES, no blocking.** R4's send-order counting could not be
+  broken (a random property run with held 429s); no order site added; the 30 s and 2 s bounds still apply at the decision; the pin holds at
+  every door; with the key off the old branch runs; the hunk applies. Should-fix: S1 four static sentences (boot line, from_env, DEAD FEED,
+  docstring) still describe row 19's rule while the key is on; S2 the entry's quotes: his words are 13:39:22 ET "yes and next item" and
+  13:58:20 ET "go with your recommendation" (closes Q1 and Q2); S3 a held failure episode never ends on a flat book (a false ERROR). Notes:
+  the exit requote keeps trying for every paper strategy (undeclared), the in-cycle retry can take about 13 s, 403 wording, one test gap.
+  Fix round sent.
+- **Sun 22 Nov 2026, 15:33:56 ET, the test runner, second fix:** my 15:27 change covered only the start check; the in-run watchdog still stopped a
+  run at the weekday open/close window on a Sunday (held-read run at 15:32:16, exit 124; a review-learns run at 15:24). The watchdog now
+  applies on weekdays only too (backup `guarded_pytest.sh.before-weekday-watchdog`). Six runner processes queued before the edits were still
+  executing the old file (none held the lock, none had started a test): I stopped them (TERM) so no bash process misreads the changed file,
+  and told each builder to run the same command again. No test result was lost.
+- **Sun 22 Nov 2026, 15:37:37 ET, SAFE STOP, his words:** "you have to safe stop all now". Done by 15:39:36 ET: the six builders stopped (TaskStop);
+  every test run and every leftover agent shell stopped (one stopped agent's background shell had started a new run; stopped); the shared
+  test lock is free; the validation board loop (`validate_features.py --loop 20`, cwd ~/tbot-wt) and the heartbeat stopped. Work saved:
+  four branches were fully committed (money `56a5c850`, archive `28cbb41b`, review-learns `5d729595`, Shadow-tab Lab `f08628ef`); two
+  unfinished fix rounds saved as marked WIP commits (ADX test `623e6bd6`, held reads `0a22c793`). Left RUNNING on purpose: the bot (PID
+  86395, wave-3 code `a97625df`, flat, market closed; the 06:00 restart boots the same code) and the sidecar (PID 87364). Nothing was
+  merged, pushed or restarted. Wave 4 resumes only on his go.
+- **Sun 22 Nov 2026, 23:06:48 ET, resume (his word: "continue").** A miss of the 15:39 safe stop found and closed: the second validation loop
+  `validate_features.py --verify-loop` (PID 2016, cwd ~/tbot-wt) kept running and ran its own unguarded pytest (23:06 ET). Stopped now, to be
+  restarted after the wave-4 go-live (`cd ~/tbot-wt && nohup /usr/bin/python3 -u validate_features.py --verify-loop > validate_verify.out 2>&1 &`,
+  output path assumed). Laptop on mains power; bot flat.
+- **Sun 22 Nov 2026, 23:07:24 ET, wave 4 resumed:** the six builders resumed with their context (money: finish fix round 2; ADX and held reads:
+  finish fix round 1 from the WIP commits; archive, review-learns, Shadow-tab Lab: continue building). Heartbeat restarted. Target: the
+  wave-4 go-live before 05:30 ET Mon (outside 05:45-06:15); if any gate slips, Mon after 16:05 ET with the book flat.
+- **Sun 22 Nov 2026, 23:12:18 ET, the learning archive is built** (branch `ll/p22-learning-archive`, head `28cbb41b`, 5 commits; confident: yes).
+  950 passed, 0 failed; 125 new tests; 28 planted defects each caught by its named test (the builder wrote the code before the tests and
+  says so); three real defects found by the first runs and fixed. First boot on a copy of the live files: 21 versions, 0.3 MB. Adversarial
+  review started; it checks especially that a restore can never re-impose a halt he cleared or unlock opening_drive, and that the boot can
+  never fail because of the archive.
+- **Sun 22 Nov 2026, 23:18:12 ET, the review that learns from trades is built** (branch `ll/p22-review-learns`, head `5d729595`, stacked on the
+  money branch at 50e21006; confident: yes, Phase 1). 1,188 passed, 0 failed; 31 in-memory mutant tests (the builder wrote code while its
+  first run waited in the queue, and says so); on the 20 Nov ledger: 8 paper-lot cards, 16 practice windows, no split passed, no step, no
+  paper proposal. Money fix round 2 is done (`56a5c850`: tests and text only, no source change since the verified 50e21006; a narrow re-check
+  running). Next: the builder merges 56a5c850 into its branch (a merge commit, no rewrite), then the adversarial review.
+- **Sun 22 Nov 2026, 23:23:31 ET, the Shadow-tab Lab group G1 is built** (branch `ll/p22-shadowtab-lab`, head `f08628ef`, 2 commits; confident: yes).
+  S8 (trades outside the judged set: equity - capital - net equals the new figure to the cent on all 21 books of a copy of lab_events.jsonl),
+  S9 (cycles worded as cycles, not trades), N4 (the judged count as the denominator). 18 new tests red on 973d15e3, then green; 1,913 related
+  tests pass. An API hunk for G2 is ready (untracked). Adversarial review started.
+- **Sun 22 Nov 2026, 23:27:04 ET, the money check is READY for the join** (`ll/p22-money-verdict` at `56a5c850`): verified (VERIFY-1, no blocking);
+  fix round 2 added tests and text only (no source or script change since the verified 50e21006, checked with git diff); the narrow
+  re-check ran every money test file through the guard: 106 tests, 1 skipped, 0 failed, exit 0.
+- **Sun 22 Nov 2026, 23:34:50 ET, his words (copied from the session):** "Did you look at the Friday's trading stats from paper and paper trading
+  and shadow trading? And what do you get from that? Were you able to do an analysis of those trades and enhance the rules for each and every
+  strategy just like we always do? Can you do a deep research on it, and can you parallelly add that to the table and parallelly working on
+  it, parallelly work on it?" Answered: the 20 Nov rule review exists (`docs/rules-daily/2026-11-20.md`, 21:33 ET, provisional, no refuter);
+  its one change (macd_rsi_rsi_low 44.3) went live 22 Nov 02:25 ET; its code gaps went into waves 2-3. Started in parallel, read-only: a deep
+  per-strategy research of Fri 20 Nov and the week 16-20 Nov for long_term (paper), macd_rsi and signal_desk (shadow), and an independent
+  refuter of the 20 Nov review (opening_drive's deep research was done today). Paper changes come to him for his word.
+- **Sun 22 Nov 2026, 23:39:42 ET, the learning archive: review = MERGE AFTER FIXES, no blocking.** Held up: the boot never failed or slowed in
+  every fault tried; real `uchg`/`uappnd` behave as claimed; `config_cache.json` holds no credential (key names only read); the page
+  payload is a clean whitelist; the revert is clean and `chflags -R nouchg,nouappnd` then `rm -rf` clears the folder; the live bot reports
+  dry_run false; the candidate and reporting processes write no archive. Should-fix: S1 restored rules files read-only (the nightly loop's
+  append fails); S2 a false amber STALE after any quiet restart; S3 R4 read "ledger could not be asked" as a first start (must fail closed);
+  the 120-day retention rule unpinned. Fix round sent.
+- **Sun 22 Nov 2026, 23:40:52 ET, his words (copied from the session), a standing rule:** "dont make any changes doreclty tell me what changes you
+  are planning to make once i apoiorve go ahead". Read as: no change reaches the live bot without his approval of the list first: no merge
+  or restart, no setting row (shadow or paper), no rule registration, no daily-review step. The evening review PROPOSES its shadow steps
+  and lists its paper proposals; they are applied only after his approval of that day's list (this supersedes, for shadow rows, the
+  standing permission read from his 18 Nov words in SHADOW-DAILY-TUNING). It also supersedes "once done merge all and restart" (14:59:41 ET):
+  the wave-4 merge and restart wait for his approval of the final list. Building, reviewing and checking in separate worktrees continue
+  (nothing there reaches the live bot).
+- **Sun 22 Nov 2026, 23:46:33 ET, his words (copied from the session):** "what ia approved go with it i asked you to tell me rules changes based on
+  the fridays trading day right once done tell me what changes are you making to rules and how does it can effect the trading tomorrow".
+  Read as: (1) plan A is approved: the wave-4 merge and ONE restart go ahead once all six pieces pass every gate; (2) the rule changes from
+  Friday's trading come to him as ONE list (per strategy: the change, why from Friday and the history, the effect on Mon 23 Nov's trading,
+  the undo) when the four Friday analyses finish (about 00:45 ET); nothing is applied before his yes; approved before 05:30 ET they go in
+  before the restart, else at the next safe restart.
+- **Sun 22 Nov 2026, 23:50:00 ET, Friday analysis 1 of 4 done: signal_desk** (`docs/audit/research/friday-2026-11-20-signal-desk.md`, local only;
+  pre-registered 23:38:31 ET). Friday: 0 own trades, 105 what-if rows; plain mean_reversion -$162 (6 windows, 0 wins), mirror +$547 (TSLA fell
+  6.2%: drift, not signal); 19-20 Nov 215 rows, 12 windows, -$171 blended. The desk makes no own trade because of the chart cap (0.264), not
+  the 0.33 bar; no edge over the day's base rate over 18 sessions (+1.1 points, t 0.35). Recommendation: no change to any desk dial (75%).
+  **A correction for the join:** the money brief's blended desk figure +$59 (Friday +$205) does NOT reproduce; the repo's own
+  `window_practice` gives -$171 (Friday -$25): the money check's CLAUDE.md entry text must be corrected before the merge.
+- **Sun 22 Nov 2026, 23:50:10 ET, Friday analysis 2 of 4 done: macd_rsi** (`docs/audit/research/friday-2026-11-20-macd-rsi.md`, local only;
+  pre-registered 23:38/23:44 ET; 14 of 14 predictions held). Fri: 6 call signals, 0 orders, one priced row (-$15); the cost gate stopped 5 of
+  6 (the 6th at 15:44 in the flatten window); a correction to the 20 Nov review: the best-cycle friction was $3-$5, not the last cycle's
+  $15. 44.3 vs 45 changes nothing (the same 65 signals on 1,259 replayed bars). The 18 Nov loosening made 5x more signals that read
+  -34 bp per hour-window against +4 for the old line (n=25: a lead, not a finding). Recommendation: no change to the signal rule (any dial
+  change adding edge: 3%); optional: stop recording ungradeable 15:40 signals (`macd_rsi_last_signal_min` 385 -> 365, his word).
+- **Sun 22 Nov 2026, 23:53:16 ET, Friday analysis 3 of 4 done: long_term** (`docs/audit/research/friday-2026-11-20-long-term.md`, local only;
+  pre-registered 23:37:42 ET). Fri 20 Nov: 8 lots, 8 wins, +$768.94 after fees (5 windows, noisy); a one-way down day (TSLA -6.59%), all puts;
+  exits 5 targets, 2 operator Sells, 1 same-day sale, 0 stops. Week 16-20 Nov: 17 lots, 12 wins, +$130.77. The +15% target is the money rule:
+  14 of 14 won, +$2,743.10: do not touch. His 5 manual Sells (19-20 Nov) sold below the plain target path in hindsight (+$334 against about
+  +$455 after slot limits; n=5). The 5 losers: overnight gaps 57% (fixed 19 Nov by the same-day sale), wrong direction at entry 41%.
+  Recommendation: change NOTHING in paper (85%). Shadow option: register 7 long_term seed arms in the nightly loop (his command). Noted: the
+  log at 09:11:04 ET (old wave-2 process, one minute before the restart) refused a settings row `long_term_gate_first_shadow_enabled`
+  ("no such setting") that sits in the shared settings table; to trace (the blue-green candidate booted 09:10-09:11).
+- **Sun 22 Nov 2026, 23:53:58 ET, Friday analysis 4 of 4 done: the independent check of the 20 Nov review** (`docs/audit/research/friday-2026-11-20-refutation.md`,
+  local only). Verdict: RELIABLE WITH CORRECTIONS (about 150 figures re-derived). Wrong: W1 Sell click-to-fill is 35.2 s and 13.2 s on 20
+  Nov (41.5/49.9/58.4 s on 19 Nov), not 24/16 s; W2 the mirror outage counts (1,156 lines 00:31-06:00; the evening outage 17:12:51-21:33 was
+  missed); W3 R21 was never the sole blocker (all 75 R21 refusals also failed R14 and R15); W4 G16 wrong (lot 86 was hot band); nits. R2
+  (44.3): safe and a no-op on the record, but not a sound step on the evidence then (n=1). Missed: the in-session order d807 (11:42-11:44,
+  outcome unknown, two ERROR lines: the PAPER-1 fault later fixed in wave 2), five host sleeps after the close, 23 cycles over the ingest
+  budget. All four analyses agree: no rule change for any strategy is supported by Friday's data. The list goes to him for his word.
+- **Mon 23 Nov 2026, 23:57:17 ET, the never-stop held reads: fix round 1 done** (`147fc276`, 13 commits; two app.py hunks). 19 fix-round tests red on
+  the old code, then green; 5,796 regression tests pass; the join simulation passes with both hunks; 9 of 9 mutants killed (incl. the
+  review's three). S1 texts true in both key states; S2 his words exact (13:37:36, 13:39:22, 13:54:39 question, 13:58:20); S3 a failure
+  episode ends after 300 s; the retry is capped at 4 s (worst bounded case 9 s, 1 s over the lane's room: stated). The independent verifier
+  started.
+- **Mon 23 Nov 2026, 00:00:34 ET, the ADX shadow test: fix round 1 done** (`fc3ed206`, 10 commits). B1 wired (`--dead` exit 0); exactly two looks
+  (paired sessions 30 and 60, 0.025 each, Holm over K; a null simulation gives 0.043 for the two looks against 0.14 for a nightly read);
+  one freeze for the control, the ADX arm and a NEW fade v2; the reader prints and checks version, hash and schema; 22 of 22 reader mutants
+  killed; a SEAL commit locks the pre-registration. Caveat: the pinned hashes hold only if the freeze at Monday's registration equals the
+  22 Nov freeze; tonight's join adds config keys, so an addendum commit may be needed after the join and before Tue 24 Nov's session (the
+  independent verifier checks this and writes the steps).
+- **Mon 23 Nov 2026, 00:1x ET, SAFE STOP, his words:** "safe stop". Done by 00:21:22 ET: five agents stopped (the Lab review, the review-learns
+  review, the archive fix round, the held-read verifier, the ADX verifier); every test run (10 queued runners, 2 pytest) and wait loop stopped;
+  the lock is free; the heartbeat stopped after one last write. Work saved: the archive fix round as a WIP commit `7700ddee` (not reviewed,
+  tests may fail); the other five branches clean (money `56a5c850` READY; ADX `fc3ed206`; held reads `147fc276`; review-learns `f6e90713`;
+  Lab `f08628ef`). Left RUNNING: the bot (PID 86395, wave-3 code, flat; the 06:00 restart boots the same code) and the sidecar. Nothing was
+  merged, pushed or restarted: wave 4 did NOT go live; Monday's session runs on wave 3. The Friday rule list still waits for his word.
+  Laptop on battery (80% at 00:00).
+- **Mon 23 Nov 2026, 04:18:25 ET, resume (his word: "continue").** On mains power, bot flat (PID 86395, wave 3). Wave 4 cannot pass every gate before
+  05:45 ET, so its go-live moves to Mon after 16:05 ET with the book flat (the plan's fallback; his approval of plan A stands). Plan: 04:20 to
+  09:05 ET the five open pieces finish their gates (ADX and held-read verifiers re-run; archive fix round then verifier; review-learns
+  review, fix, verifier; Lab review and verifier); then one join and the full suite before 09:05 ET (the suite script refuses 09:05-16:05).
+  No build, review or merge 09:30-16:00 ET. Mon session runs wave 3; the 06:00 restart boots a97625df. After 16:05: the go-live, then the
+  evening update (the review proposes; nothing applied without his yes). The Friday rule list still waits for his word (default: no change).
+- **Mon 23 Nov 2026, his words (copied from the session):** 04:18:27 ET "let me know once what changes you are planning to make for rules"; 04:18:27
+  ET "confim i confirm you can make changes". Read as his yes to the Friday rule list as shown: NO rule change for long_term, opening_drive,
+  macd_rsi or signal_desk (all four analyses agree); so nothing is applied and Monday's session trades on the same rules. The three optional
+  extras (register 7 long_term shadow arms; the Sell button shows the rule's target; stop recording ungradeable 15:40 macd_rsi signals) were
+  offered as "add 1, 2 or 3" and were not named, so they are NOT applied; asked once more.
+- **Mon 23 Nov 2026, his words (copied from the session):** 04:28:40 ET "we fixed from mon to thurs and after friday we didnt rihht i wan ttiu to check on
+  friday and compare how it chanhes and what all changes can we make"; 04:33:32 ET "look at these i am sleeping make sure you are 100% confident and found
+  all gaps and everything for ythis if you are sure then fix and add. all the runninhg items try completing my tmw market open"; 04:34:27 ET "make sure
+  make no misyakes nefore market opens restart and make sure all are worlimng and bit is started". **Readings, said plainly:** (1) the Friday check is a
+  comparison of each change of Mon 16 to Thu 19 Nov against Friday's session, every gap, and what can change; a rule change is made only at his 100%
+  bar, and none is applied without his yes of the list (his standing rule of 22 Nov). (2) "try completing ... market open" and "before market opens
+  restart" are read as his go for the wave-4 go-live BEFORE today's open (it was set for after 16:05): every item that passes every gate by about
+  07:45 ET joins; the full suite runs on the join head before 09:05 ET; ONE restart while flat by about 09:15 ET, outside 05:45-06:15; the bot and the
+  sidecar checked working before 09:30. An item that has not passed every gate stays out and goes live after 16:05 ("make no mistakes"). (3) 04:31 ET:
+  the test guard (`~/tbot-wt/guarded_pytest.sh`, my tooling, not the bot) refused every run from 04:20 because the bot's pre-market chain reads are
+  refused; that check now applies 09:00-16:05 on weekdays only; the four stopped waiting runs were re-queued by their agents.
+- **Mon 23 Nov 2026, 05:17 ET, test tooling (mine, not the bot):** `~/tbot-wt/guarded_pytest.sh` now allows TWO guarded runs at a time (slots
+  `pytest-one-at-a-time.lock` and `pytest-slot-2.lock`, at most 4 pytest processes) outside 09:00-16:05 ET on weekdays; ONE in that window, as before.
+  Why: one slot with no queue starved the wave-4 join's run for 35 minutes (04:43-05:18) behind the checkers' mutant runs; 8 cores, load 2.2, 74% free
+  memory, the bot idle before the open. The load (24) and memory (20%) limits still apply. Installed as a new file (`mv`), so running copies kept their
+  bytes; the waiting copies (old code) were stopped and re-launched under the new guard at 05:18:38 ET (none held a lock). Backups:
+  `guarded_pytest.sh.before-session-chain-check`, `.before-two-slots`.
+- **Mon 23 Nov 2026, 04:48 ET, the Friday gap check** is done (`docs/audit/research/friday-gap-status-2026-11-23.md`, local; summary and the 17 open
+  items in `docs/rules-daily/2026-11-20-compare.md` section 4). Today's Monday plan got a dated update at its top (04:50 ET).
+- **Mon 23 Nov 2026, 05:26 ET, wave 4:** the ADX shadow test is VERIFIED WITH NOTES at `fc3ed206` (62 of 69 planted defects caught; 7 survivors are
+  equivalent or test gaps around correct code; REVIEW-1's B1 and S1-S5 fixed and held). Sent to the join. Its pinned hashes change when the held-read
+  and archive items join (each adds one config key); the verifier's rehearsed addendum (VERIFY-1.md section 2) is done on the join head before the
+  full suite; registration waits for tonight's list and his yes. The Lab fix round is done (`af4d551f`) and the review-learns fix round is done
+  (`523f3d32`, an approval record now gates `apply_shadow_step.py`); both are with their independent verifiers.
+- **Mon 23 Nov 2026, 05:36 ET, wave 4:** never-stop held reads VERIFIED WITH NOTES at `147fc276` with its two `app.py` hunks (68 of 77 planted
+  defects caught; no new order site; 429 ladder 0 mismatches over 600 timelines; R4 send order 0 differences over 2,900 runs; key OFF byte-identical
+  to `973d15e3` over 800 scenarios; prod held off at every door). Sent to the join with two text fixes (T4 minute, T6 360 an hour).
+- **Mon 23 Nov 2026, 05:38 ET, wave 4:** the learning-state archive is VERIFIED WITH NOTES at `b6e987a6` (119 files: 1,974 passed, 0 failed; 29 of 35
+  mutants killed, the survivors cannot raise the drive's confidence; real-data copy: restore keeps the drive at 0.1857 or holds it at 0.0; boot adds
+  under 20 ms). Joined as it is. Its V-1 (money path, NOT a regression: a missing lessons.json plus a SHORTER, newer lessons.json.bak hands the drive its
+  0.55 prior; the base does the same; `opening_drive_mode` is shadow, so no order) goes to a fix round 2 now; it joins this morning only if verified by
+  about 07:30 ET, else tonight.
+- **Mon 23 Nov 2026, 05:40 ET, wave 4:** Shadow-tab Lab G1 is VERIFIED WITH NOTES at `af4d551f` with its API hunk (84 files: 1,592 passed, 0 failed;
+  15 of 15 mutants caught; on a copy of the live journal every row's trades, net and equity reconcile on all 27 books). Sent to the join. Notes carried
+  into the entry: the tested rollback order (hunk first); "N cycles opened a position" is a lower bound (13 heartbeat rows lost); the header's book count
+  is the roster while its sums include two retired books (older than the branch).
+- **Mon 23 Nov 2026, 05:43 ET, wave 4:** review-learns (DR-LEARN) is VERIFIED WITH NOTES at `523f3d32` (approval gate: 35 of 35 probes; his 44.3 never
+  stepped either way; 105 files, 1,667 passed, 0 failed; real-data figures match SQL). **All six wave-4 items are verified.** Note carried: the approval
+  gate records his words and does NOT lock (a session could type the approve command through a pseudo-terminal): the texts say "must not", not
+  "cannot". Next: the join's last merges, the ADX pin addendum, the full suite; the archive's V-1 fix round 2 joins only if verified in time.
+- **Mon 23 Nov 2026, 06:06:26 ET, boot check of the 06:00 restart (written 06:06 ET):** PID 96300 (started 06:00:01) on `973d15e3` (wave 3); since 06:00
+  0 Traceback, 0 ERROR; `replayed 192 fills from the ledger: cash $3280.57, 0 open`; Webull sandbox armed; 14 cycles; sidecar running; GET / 200.
+- **Mon 23 Nov 2026, 06:08 ET, wave 4 join:** all six items joined at `e1357c94` (with text join fixes A-C and the ADX pin addendum, his 22 Nov 13:32:44
+  and 13:33:14 ET words added). Full suite (05:53-06:06 ET): 23,286 passed, 98 skipped, 6 xfailed, **4 failed**, each from an item's new code meeting an
+  older guard, none from the merges: (1) a guard on where the desk shadow-bar key is read (the offline review reads it for its day file); (2) the
+  "nothing reads the raw feature table into a decision" guard: the review's evidence splits DO read the move at the fire to choose a PROPOSED shadow
+  step (applied only after his approval), so it is listed in a new, named set with that reason, not as "display"; (3) an entry test that needs git
+  fails in an export (skip as its sibling does); (4) the archive's new switch had no description on the Switches page. Fixes D-G applied with proofs on
+  `973d15e3`; the full suite runs once more on the final head. The 06:00 restart was healthy (06:06 check above).
+- **Mon 23 Nov 2026, 06:15 ET, wave 4:** the archive's fix round 2 is VERIFIED WITH NOTES at `ea32f13b` (V-1 fixed: on a copy of the real data a missing
+  lessons.json with a shorter, newer, markless .bak now gives the drive 0.1857 with the lock flagged, where the base gives 0.55; V-2 and V-4 hold the drive
+  at 0.0; no false alarm on the normal one-save lag). Open, not a regression (the base does the same): N-1, every archived version failing its checks
+  plus a short .bak still gives the prior (the versions are 0444 and immutable on this host). Sent to the join; then the final full suite.
+- **Mon 23 Nov 2026, GO-LIVE RECORD: wave 4 is LIVE (written 06:39:36 ET).** Under his words of 04:33:32 ET ("all the runninhg items try completing my tmw
+  market open") and 04:34:27 ET ("make sure make no misyakes nefore market opens restart and make sure all are worlimng and bit is started"), and plan A
+  (22 Nov 23:46:33 ET). Six items, each through research, build, adversarial review, fix round and an independent verifier (all VERIFIED WITH NOTES):
+  the daily-review money check (`56a5c850`), the opening_drive ADX shadow test (`fc3ed206`, pins re-done on the join head; NOT registered), never-stop
+  held reads (`147fc276` + 2 app.py hunks), the learning-state archive (`b6e987a6` + fix round 2 `ea32f13b`), Shadow-tab Lab G1 (`af4d551f` + API hunk),
+  the review learns from trades (`523f3d32`). Join `ll/p23-w4-join` = `69bb3cd6` (join fixes A-G). Full suite on `69bb3cd6` (06:19:37-06:32:08 ET):
+  **23,299 passed, 100 skipped, 6 xfailed, 0 failed, 0 errors**; the git-history tests in the worktree: 286 passed. Pre-checks on copies: ledger
+  integrity ok, schema 24 (no migration), the drive 0.1857 with the join's code; secret scan clean.
+  Steps: 06:35:21 `base_tsla` fast-forwarded to `69bb3cd6` (flat `[]`, on mains 100%, no overlap with the uncommitted docs); rollback branch
+  `ll/w4-rollback-1123` = `45feb749` (one revert commit; whole tree = `973d15e3`); 06:35:45-06:37:17 blue-green check PASSED (boots, 2 cycles, Webull
+  armed, replay ok, 16/16 endpoints 200); **06:37:51 `launchctl kickstart -k` while flat; new PID 17096**. Boot: 0 Traceback, 0 ERROR, 16 usual
+  WARNINGs; `replayed 192 fills ... 0 open`; Webull sandbox armed; `held_read_keep_trying ON (paper only)`; held read act; entry read ON read_resend;
+  `drive lock: ... 0.19 against the 0.33 acting bar`; `learning archive: ON; 21 names, 21 versions, 0.3 MB ... locked with uchg`; `state_archive verify`:
+  21 versions, 0 problems; GET / and /api/status, /api/switches, /api/lab, /api/resilience 200; positions `[]`. The sidecar (PID 87364) was NOT restarted
+  (no item touches src/tbot/llm) and is running. The daily-review skill text was copied to `.claude/skills/daily-review/SKILL.md`. No settings row, no
+  version mark. **Rollback:** `git merge --ff-only ll/w4-rollback-1123`, then `launchctl kickstart -k gui/$(id -u)/ai.wybe.tbot` while flat.
+  **Tonight, each on his yes:** the ADX registration (step 0 again; no shadow `config_sync --set` before the third register; from `env -i`); the review's
+  list (the approve command needs his terminal). Open: archive N-1 and N-2 (not regressions); the 17 Friday gaps; the Lab "at least N cycles" wording;
+  OpenRouter answered 404 to two sidecar chat requests at 04:21 ET (a model id may be gone: to check).

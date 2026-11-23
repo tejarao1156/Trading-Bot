@@ -6,6 +6,28 @@ items, then adds the after-close findings). Sections 5 to 10 of the 20 Nov plan 
 Nothing here is built without the operator's word: his 20 Nov 14:30:02 ET words "once done let me know dont start building"
 hold phases B and C.
 
+## Update of Mon 23 Nov 2026, 04:50 ET (read this first; the text below stays as written on 20 Nov)
+
+A read-only gap check of this morning (`docs/audit/research/friday-gap-status-2026-11-23.md`, local) found this plan stale:
+
+1. **What is live now.** Waves 1, 2 and 3 went live on 21 and 22 Nov (`base_tsla` `973d15e3`, wave 3 at 22 Nov 09:12 ET). So rows 7, 10, 11,
+   12, 16 to 19, 22, 29, 30 and 57, listed below as "to do" or "waiting", are LIVE. Monday is their first session. Wave 4 (six items) goes live
+   this morning before the open only if every item passes every gate (his words, 04:34:27 ET: "make sure make no misyakes nefore market opens
+   restart and make sure all are worlimng and bit is started"); an item that is not ready goes live after 16:05.
+2. **S1, corrected baseline (refuter W1).** "24-44 s" is click to the `applied_at` stamp. Click to FILL was 35 s and 13 s on 20 Nov and 41, 50 and 58 s
+   on 19 Nov. The board's V20-sell already reads `seconds_to_fill`. The venue's own order-to-fill time (11 to 13 s on 20 Nov) is not cut by the lane.
+3. **S4.** Row 19 (the held read through a timeout-only pause) is LIVE, not "your word". Baseline 1 of 19 held reads sent (20 Nov).
+4. **New in-session checks (the wave-3 records, no baseline yet):** the `long_term` entry read (`long_term: entry read ON, read_resend.` at boot;
+   `entry read (read_resend): ...` lines; `meta.long_term.entry_read` on each entry order; cancels per fill against 2.0); R22 refusals in
+   `long_term_prediction`; `long_term_gate_first` rows; the held read through a timeout-only pause (its INFO line); the desk's
+   `signal_desk_silence` and `shadow_prediction_also` rows (first data today). Section 2 and 4 of the gap file give each check.
+5. **Morning steps done:** M4 at 04:49 ET (`agy --hub` was at 0% CPU; it was stopped and the Antigravity app relaunched it at once: left
+   running, 0% CPU, no language server); M3 browser schedule started 04:49 (06:10, 10:00, 13:00, 15:50, 16:10); M5 Webull monitor started
+   04:49 (it records from 09:28). M1: the Mac is on mains power (90% at 04:45); keep the lid open (a closed lid sleeps the Mac, which stops
+   the bot; `caffeinate -dim` prevents idle sleep only).
+6. **Open with no plan:** 17 items, listed in section 8 of the gap file and in `docs/rules-daily/2026-11-20-compare.md` section 4. They are
+   added to the plan as research rows after the go-live; none is built in market hours.
+
 ## 0. State at hand-off (20 Nov, evening)
 
 | Item | State |

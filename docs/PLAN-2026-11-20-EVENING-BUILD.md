@@ -5,30 +5,30 @@ deleted, row numbers unchanged. Older open rows are carried in `docs/PLAN-2026-1
 recorded with your words in `docs/BUILD-STATUS.md`.
 
 <!-- LIVE-STATUS:START -->
-**Last ping:** 2026-11-22 12:04:59 ET · **Live bot:** up (PID 86395), last cycle 9s ago · **Laptop:** **on battery**, 74% · **Load:** 6.0 · **Test processes:** 0 · **Free disk:** 89 GB · **Free swap:** 1.5 GB
+**Last ping:** 2026-11-23 06:39:44 ET · **Live bot:** up (PID 17096), last cycle 23s ago · **Laptop:** on power, 100% · **Load:** 1.9 · **Test processes:** 0 · **Free disk:** 73 GB · **Free swap:** 1.5 GB
 
-**Plan: 97% complete, ETA 14:04 ET** (% and ETA are estimates: time used against each step's planned time; a running step shows at most 95% until it is done)
+**Plan: 99% complete, ETA 07:39 ET** (% and ETA are estimates: time used against each step's planned time; a running step shows at most 95% until it is done)
 
 | # | Step | Status | % complete | ETA (ET) | Agent activity | Note |
 |---|---|---|---|---|---|---|
-| | **RUNNING (1)** | | | | | |
-| 186 | New feature (his yes 22 Nov): daily review judges a change by money too; a strategy in profit over 10 sessions is not stepped. Research brief first, then build with every gate | running | 6% | 13:01 | — |  |
-| | **NEXT IN LINE (2)** | | | | | |
-| 135 | Research (to start): an opening rule for long_term (lines 70-71: wait N minutes after the open; the move must hold), on past sessions' recorded opens; then your word | waiting | 0% | 12:44 | — |  |
-| 137 | Dashboard part 2: the 18 Shadow tab inconsistencies + your UI plan (line 74): research, then build | waiting | 0% | 14:04 | — |  |
-| | **NEXT IN LINE: waits for you (11)** | | | | | |
-| 22 | Your action: plug in the laptop and keep the lid open for Monday's session (it slept twice on 22 Nov, 9 and 82 min) | your action | — | — | — | the bot misses the session if the Mac sleeps |
+| | **NEXT IN LINE (1)** | | | | | |
+| 198 | Wave 4: join + fixes D-G + archive round 2, then the FINAL FULL SUITE (start by 07:00), then go-live (rollback branch, blue-green, ONE bot restart while flat) by 09:15 | waiting | 0% | 07:39 | — |  |
+| | **NEXT IN LINE: waits for you (14)** | | | | | |
 | 23 | Your actions: section C of this file (.env line, nightly loop, ledger backup job, alerts, startup jobs) | your action | — | — | — | I give the exact commands |
 | 24 | Your action: rows 42 (uninstall ngrok, cloudflared) and 43 (disable the Antigravity extension) | your action | — | — | — |  |
 | 60 | Your action: read the 2027 CPI and jobs-report dates on bls.gov in a browser (the site refuses automated reading); before 10 Dec | your action | — | — | — |  |
 | 99 | Your action: a startup job (LaunchAgent) for the model sidecar scripts/llm_shadow.py --serve; it does not restart after a reboot (I give the exact commands) | your action | — | — | — |  |
 | 111 | HELD by you (18:28 ET): row 20 $500 cap + $1,000 capital; row 46 R6 vs take-profit; row 49 stale-price Sell; Q12 give-back; Q4 VIX; row 52 the six readings | held | — | — | — |  |
 | 116 | PAPER-2 default stop at Webull: ON HOLD by you (3b skipped, 3c set aside) until you pick a level | held | — | — | — |  |
-| 124 | Your word, line 66: allow long_term (paper) on the ~16 days before a report when its contract expires after the report? | your word | — | — | — |  |
-| 128 | Your words, lines 67-69: shadow loosening blocked (67), daily tuning vs promotion (68), v24 to the shared Postgres (69) | your word | — | — | — |  |
-| 161 | For your morning check: if the drive lock loses its mark, it fails CLOSED (opening_drive stays locked, ERROR logged); my reading of CLAUDE.md section 2; one constant to change | your word | — | — | — |  |
-| 175 | For your morning check: if BOTH lessons files are deleted, the drive lock reads it as a first start (opening_drive could earn the 0.55 prior again); closing that would also stop a brand-new strategy from learning. Your call | your word | — | — | — |  |
-| | **DONE (122): listed in `docs/PLAN-2026-11-20-EVENING-BUILD-DONE.md`** | | | | | |
+| 189 | Mon 23 Nov evening update (after 16:20 ET): daily review with the money check; register the control + the ADX test (his word 13:3x); the nightly learning loop by hand; report to you; tests count from Tue 24 Nov | scheduled | — | — | — |  |
+| 191 | opening_drive way back: research done; 2 safety gaps found (no prod pin on opening_drive's mode; auto-promotion can tune a strategy that trades on paper); the pass bar needs your word before Mon evening's registration | your word | — | — | — |  |
+| 193 | Item 5 (paper): long_term trades all year (+ the 3 shadow strategies in shadow); your yes to the $2,000 paper risk; BUILD starts after the wave-4 go-live (same files), live Mon after 16:05 ET | scheduled | — | — | — |  |
+| 195 | All data in the shared database: research done; needs your answer: which service hosts it and its size limit (default 500 MB free plan); option-book files and logs not copied (defaults) | your word | — | — | — |  |
+| 196 | BACKLOG (his word 14:5x ET): the bot records every refused shadow signal (item 6 part 2); research done, confident yes; start only on his go | backlog | — | — | — |  |
+| 197 | Selling between cycles (design B): not built; the same offline test re-runs about Wed 3 Dec (about 8 more sessions) | later | — | — | — |  |
+| 205 | Desk day file: print plain and mirror what-if rows apart (new gap C1, measured before 04:41): research brief now, build after 16:05 with every gate | scheduled | — | — | — |  |
+| 206 | 17 open gaps of the Friday check (O1-O17, compare file section 4): one research brief each, after the go-live; none built in market hours | scheduled | — | — | — |  |
+| | **DONE (141): listed in `docs/PLAN-2026-11-20-EVENING-BUILD-DONE.md`** | | | | | |
 <!-- LIVE-STATUS:END -->
 
 ## A. Answered 19:54:12 ET: "Whatever I told you, yes" = my advice on every line below (47 not now; 52-56 yes; 58-65 defaults)
