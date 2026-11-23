@@ -194,10 +194,14 @@ def test_the_shadow_bar_moved_the_desk_fingerprint():
 
 def test_the_key_is_read_only_where_it_is_meant_to_be():
     """The key names appear as literals only in config, the settings bounds, the recorder, the
-    boot report and the Switches page text: not in the news path, the drive, macd_rsi or
-    long_term."""
+    boot report, the Switches page text and (since the wave-4 join) the offline daily review's
+    why-no-trade line: not in the news path, the drive, macd_rsi or long_term."""
     allowed = {"config.py", "storage/config_table.py", "learning/shadow.py", "app.py",
-               "learning/desk_shadow_bar_boot.py", "web/api.py"}
+               "learning/desk_shadow_bar_boot.py", "web/api.py",
+               # The offline daily review (not loaded by the bot; checked by the DR-LEARN verifier) prints the desk's
+               # shadow bar in the day file's why-no-trade line. Added deliberately at the wave-4 join (join fix E,
+               # 23 Nov 2026).
+               "research/rule_review_record.py"}
     found = set()
     for path in SRC.rglob("*.py"):
         text = path.read_text()
