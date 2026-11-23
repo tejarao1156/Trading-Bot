@@ -54,7 +54,9 @@ def _refused(raw, tmp_path, **kw) -> str:
 
 
 def test_the_vocabulary_knows_two_versions_and_the_newest_is_two():
-    assert vocab.VOCABULARY_VERSIONS == (1, 2) and vocab.VOCABULARY_VERSION == 2
+    # 22 Nov 2026 (opening-drive shadow arms): vocabulary 3 added the feature drive_adx5 and nothing else; the rungs are as
+    # they were (tests/test_rule_vocabulary_3.py holds version 3)
+    assert vocab.VOCABULARY_VERSIONS == (1, 2, 3) and vocab.VOCABULARY_VERSION == 3
     assert vocab.RUNG_KINDS["floor_ride"] == ("profile", ("g1",))
     assert vocab.RUNG_SINCE == {"floor_ride": 2}
 
@@ -131,8 +133,8 @@ def test_a_vocabulary_2_rule_registered_and_read_back(tmp_path):
 
 
 def test_the_vocabulary_version_a_rule_names_must_be_one_this_code_knows(tmp_path):
-    reason = _refused(good_rule(vocabulary=3), tmp_path)
-    assert "vocabulary" in reason and "1, 2" in reason
+    reason = _refused(good_rule(vocabulary=4), tmp_path)
+    assert "vocabulary" in reason and "1, 2, 3" in reason
     assert "vocabulary" in _refused(good_rule(vocabulary=0), tmp_path)
     assert "vocabulary" in _refused(good_rule(vocabulary=True), tmp_path)
 
@@ -222,12 +224,12 @@ def test_a_v2_rule_became_a_paper_setting(tmp_path):
 
 
 def test_the_old_vocabulary_test_pins_a_version_this_code_now_knows():
-    """The v1-only test of ``test_rule_schema`` named version 2 as the unknown one; it names 3 now."""
+    """The v1-only test of ``test_rule_schema`` named version 2 as the unknown one, then 3; it names 4 now."""
     text = (pathlib.Path(__file__).resolve().parent / "test_rule_schema.py").read_text()
-    assert "good_rule(vocabulary=2)" not in text
+    assert "good_rule(vocabulary=2)" not in text and "good_rule(vocabulary=3)" not in text
 
 
 def test_a_registered_rule_with_an_unknown_version_was_re_read_as_valid(tmp_path):
-    raw = _arm(vocabulary=3)
+    raw = _arm(vocabulary=4)
     out = sc.validate_rule(raw, frozen=frozen_for_tests(tmp_path, live_seed_rows()))
     assert isinstance(out, sc.Refusal)

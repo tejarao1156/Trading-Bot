@@ -337,8 +337,9 @@ class _Check:
         return value
 
 
-def _condition(c: _Check, raw: Any, where: str, scope: str) -> dict[str, Any] | None:
-    """One ``{feature, op, value}``. ``scope`` is ``entry`` or ``hold``."""
+def _condition(c: _Check, raw: Any, where: str, scope: str, version: int = 1) -> dict[str, Any] | None:
+    """One ``{feature, op, value}``. ``scope`` is ``entry`` or ``hold``; ``version`` is the vocabulary version the file
+    names (a feature newer than it is refused, as a rung is: a file keeps the version it names)."""
     node = c.obj(raw, where, "condition")
     if node is None or any(k not in node for k in FIELDS["condition"]):
         return None
@@ -347,6 +348,10 @@ def _condition(c: _Check, raw: Any, where: str, scope: str) -> dict[str, Any] | 
     if feature is None:
         c.bad(f"{where}.feature", f"{name!r} is not a feature; the vocabulary has "
               f"{sorted(vocab.FEATURES)}")
+        return None
+    since = vocab.FEATURE_SINCE.get(name, 1)
+    if since > version:
+        c.bad(f"{where}.feature", f"{name!r} needs vocabulary {since}, and this file says vocabulary {version}")
         return None
     if feature.scope not in (scope, "both"):
         c.bad(f"{where}.feature", f"{name!r} is a {feature.scope}-only feature, not an {scope} "
@@ -382,7 +387,7 @@ def _grid_value(c: _Check, value: Any, where: str, feature: vocab.Feature) -> tu
     return (normal,)
 
 
-def _entry(c: _Check, raw: Any) -> dict[str, Any] | None:
+def _entry(c: _Check, raw: Any, version: int = 1) -> dict[str, Any] | None:
     node = c.obj(raw, "entry", "entry")
     if node is None:
         return None
@@ -416,7 +421,7 @@ def _entry(c: _Check, raw: Any) -> dict[str, Any] | None:
             c.bad("entry.conditions", f"{len(raw_conditions)} conditions; at most 3 are allowed")
         else:
             for i, item in enumerate(raw_conditions):
-                cond = _condition(c, item, f"entry.conditions[{i}]", "entry")
+                cond = _condition(c, item, f"entry.conditions[{i}]", "entry", version)
                 if cond is not None:
                     conditions.append(cond)
 
@@ -504,7 +509,7 @@ def _render_value(value: Any) -> str:
     return repr(value) if isinstance(value, float) else str(value)
 
 
-def _on_target(c: _Check, raw: Any, rungs: list[dict[str, Any]]) -> str | None:
+def _on_target(c: _Check, raw: Any, rungs: list[dict[str, Any]], version: int = 1) -> str | None:
     if raw == "sell":
         return "sell"
     match = _HOLD.match(raw) if isinstance(raw, str) else None
@@ -522,7 +527,7 @@ def _on_target(c: _Check, raw: Any, rungs: list[dict[str, Any]]) -> str | None:
                 value = token
         except ValueError:
             value = token
-    cond = _condition(c, {"feature": name, "op": op, "value": value}, "exit.on_target", "hold")
+    cond = _condition(c, {"feature": name, "op": op, "value": value}, "exit.on_target", "hold", version)
     if cond is None:
         return None
     if not any(r["kind"] == "target" for r in rungs):
@@ -574,7 +579,7 @@ def _exit(c: _Check, raw: Any, version: int = 1, base: str | None = None) -> dic
         else:
             out["agree"] = node["agree"]
     if "on_target" in node:
-        out["on_target"] = _on_target(c, node["on_target"], rungs)
+        out["on_target"] = _on_target(c, node["on_target"], rungs, version)
     _floor_ride_rules(c, out, base)
     if out.get("overnight") is False and isinstance(out.get("max_hold_minutes"), int) \
             and out["max_hold_minutes"] > SESSION_MINUTES:
@@ -583,12 +588,20 @@ def _exit(c: _Check, raw: Any, version: int = 1, base: str | None = None) -> dic
     return out
 
 
-def _oldest_version(exit_: Mapping[str, Any]) -> int:
-    """The oldest vocabulary version that can say what ``exit_`` says: the newest ``RUNG_SINCE`` among its rungs
-    (1 when none of them is newer than version 1)."""
+def _oldest_version(exit_: Mapping[str, Any], entry: Mapping[str, Any] | None = None) -> int:
+    """The oldest vocabulary version that can say what the rule says: the newest ``RUNG_SINCE`` among the exit's rungs and
+    the newest ``FEATURE_SINCE`` among the entry's conditions and the exit's ``hold_while`` feature (1 when nothing in
+    them is newer than version 1)."""
     rungs = exit_.get("rungs")
     kinds = [r.get("kind") for r in rungs if isinstance(r, Mapping)] if isinstance(rungs, list) else []
-    return max([1, *(vocab.RUNG_SINCE.get(kind, 1) for kind in kinds)])
+    needed = [vocab.RUNG_SINCE.get(kind, 1) for kind in kinds]
+    names = [cond.get("feature") for cond in ((entry or {}).get("conditions") or []) if isinstance(cond, Mapping)]
+    hold = exit_.get("on_target")
+    match = _HOLD.match(hold) if isinstance(hold, str) else None
+    if match is not None:
+        names.append(match.group(1))
+    needed += [vocab.FEATURE_SINCE.get(name, 1) for name in names if isinstance(name, str)]
+    return max([1, *needed])
 
 
 def _floor_ride_rules(c: _Check, out: Mapping[str, Any], base: str | None) -> None:
@@ -909,7 +922,7 @@ def _validate(raw: dict[str, Any], frozen: FrozenConfig | None,
               f"this rule's origin is {origin!r} (put where the idea came from in stated_reason)")
 
     # entry first: instrument and paper_setting depend on it.
-    entry = _entry(c, node.get("entry")) if "entry" in node else None
+    entry = _entry(c, node.get("entry"), file_version or 1) if "entry" in node else None
     base = entry["base"] if entry else None
     direction = entry["direction"] if entry else None
 
@@ -930,7 +943,7 @@ def _validate(raw: dict[str, Any], frozen: FrozenConfig | None,
             risk = _risk(c, value)
     exit_ = _exit(c, node.get("exit"), file_version or 1, base) if "exit" in node else None
     if file_version is not None and exit_ is not None:
-        needed = _oldest_version(exit_)
+        needed = _oldest_version(exit_, entry)
         if file_version > needed:
             # 22 Nov review, S5: the version is in the hash, so a v2 copy of a v1 rule would register beside it
             # (two slots, two trials, one piece of evidence judged twice). The oldest version that can say what
