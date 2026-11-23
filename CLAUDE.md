@@ -5837,7 +5837,9 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   rows apart: 8 windows, +$474). The research brief printed -$332 for the desk: that figure leaves out the old-window cut. `macd_rsi` has
   one trade, -$15. **These figures are fragile, said plainly (the adversarial review of 22 Nov, `REVIEW-1`, measured it).** They are one
   regime, 9 to 20 Nov, modelled rows. The greedy sweep re-selects every later window when one early row goes: on 19 Nov, 7 flagged rows
-  of 94 move the desk from -$170 to +$100 (a $270 swing), while that day's 94 raw plain rows sum to -$3,077. The drive reads -$21
+  of 94 move the desk from -$170 to +$100 (a $270 swing), while that day's raw plain rows sum to -$3,077 (94 rows, with the
+  capability-level degraded windows left in). The script's own sample also drops those windows: 91 rows, -$2,870, and the same 7
+  flagged rows of 91. The day file prints the script's figure. The drive reads -$21
   (15 windows) when the rows are swept first and cut after; the code cuts the old-window rows, THEN sweeps (a test pins the order).
   Only the sign "not in profit" is the same in every variant of the sweep (only the sign is stable, not the size), and the sign is all
   the lock reads. After the fix round the raw rows are shown too, and for the drive they disagree with its sweep: over its 4 clean
@@ -5857,7 +5859,12 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   disagree in sign. N-4: the texts say "the clean sessions of its last 10", and a look-back with every session degraded is unknown,
   not "not in profit over its last 0 sessions". N-5: a look-back with no session of the look-back before the step has an unknown before
   side: `insufficient`, not a loss. A `money_lost` on n=1 is kept (the brief's risk 1; the noise label says "noisy"). N-6: the hand-off
-  file is not on the branch.
+  file, the research brief and the old skill copy are not on the branch (`hunks/daily-review-SKILL.md`, the proposed skill text, is).
+  **Fix round 2 (22 Nov 2026, after the independent verifier's `VERIFY-1`: VERIFIED WITH NOTES, no blocking defect).** The verifier put
+  74 defects back; 19 survived the tests. Eighteen are now killed by one test each, in `tests/test_daily_review_money_fix_round2.py`
+  (the window, the equal and zero cases, the stored event's session, the marker, the JSON lock, and what the script hands to the
+  review); the nineteenth is equivalent (a streak needs three clean traded sessions with a money record, so the sample is never
+  unknown in that branch). The code did not change. The figure of the desk's raw rows named two row sets and now states both.
 
   **Not claimed.** Any edge. That a money verdict is a finding: its dollars are modelled and hold no fee, 14.2% of the 19 Nov grades flip
   on the next fresh bid, it is one regime, and no row says which setting let a trade through. That a few trades prove anything: a
@@ -5873,7 +5880,7 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   sidecar loads: in a fresh interpreter `import tbot.app` does not load `tbot.research.rule_review` (checked 22 Nov 2026). No paper
   (`long_term`) key is touched.
 
-  **Rollback.** No settings row. `git revert --no-commit ffac0154 87a83986 78706de6 7a71d277 f9c3ee34 92e38677 156be424 f4b9b35f 55e47aff 10c4884a b2fcfb6b` (newest first; applied
+  **Rollback.** No settings row. `git revert --no-commit 2c586480 a8d74b9a ffac0154 87a83986 78706de6 7a71d277 f9c3ee34 92e38677 156be424 f4b9b35f 55e47aff 10c4884a b2fcfb6b` (newest first; applied
   clean on a scratch clone at the head that carries this entry, by `tests/test_daily_review_money_claude_md_entry.py`; it leaves
   `src/tbot/research/rule_review.py`, `src/tbot/research/rule_review_record.py`, `scripts/daily_rule_review.py`,
   `docs/rules-daily/README.md` and the two older test files the fix round touched as at `973d15e3`). The commit that adds this entry and its test is text only: find it with `git log
@@ -5888,7 +5895,8 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   because the streak reads the money sample; each helper says why).
   Tests: `tests/test_daily_review_money_sample.py`, `tests/test_daily_review_money_verdict.py`,
   `tests/test_daily_review_profit_lock.py`, `tests/test_daily_review_money_script.py`,
-  `tests/test_daily_review_money_fix_round.py`, `tests/test_daily_review_money_claude_md_entry.py`. Tests named after the mistake:
+  `tests/test_daily_review_money_fix_round.py`, `tests/test_daily_review_money_fix_round2.py`,
+  `tests/test_daily_review_money_claude_md_entry.py`. Tests named after the mistake:
   `test_the_desks_mirror_rows_made_the_desk_look_profitable`, `test_a_row_graded_by_the_old_window_counted_in_a_money_sum`,
   `test_an_experiment_arm_counted_as_the_drives_trade`, `test_own_and_what_if_rows_were_added_into_one_net`,
   `test_a_what_if_row_counted_as_a_macd_rsi_trade`, `test_a_money_figure_said_nothing_about_fees_or_its_basis`,
