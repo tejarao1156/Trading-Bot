@@ -5759,6 +5759,12 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   no order. Research brief first (his rule of 22 Nov, "Every feature: research first" in Working practice): it ended `confident: yes`
   before any code.
 
+  **Wave 4 (22-23 Nov 2026).** This is item 1 of the six items of wave 4. Each item is built on 22 and 23 Nov 2026 on its own branch
+  from `973d15e3` (the live `base_tsla`), through every gate of Working practice, and is joined on `ll/p23-w4-join` one at a time
+  (`git merge --no-ff`), only once the coordinator names its head as verified, for the go-live before the 09:30 ET open of Mon 23 Nov
+  2026. This item is `ll/p22-money-verdict` at `56a5c850`, merged at `d5bd1fb9`. What the verifier found and the join are at the end of
+  this entry.
+
   **The operator's words (Eastern time, copied from the session transcript on 22 Nov 2026).** 22 Nov 2026, 11:55:47 ET: "what do you
   think it is good and do you take the previous chnages into consifderation aswell so that you understand what chanegs you made
   previously depeling on it and you can check how market performed if that st=rategy is working or not if working good else if not
@@ -5826,7 +5832,16 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   the same per trade, is `money_ok`.
 
   **What the real data says (measured by the builder, read only, 22 Nov 2026 about 12:35 ET; label M; one regime; modelled rows).** On the
-  10 sessions of 9 to 20 Nov (1,845 rows), the old blended counts read the drive at +$9 (21 windows) and the desk at +$59 (12 windows).
+  10 sessions of 9 to 20 Nov (1,845 rows), the old blended counts read the drive at +$9 (21 windows). **The blended desk figure has no
+  single value (corrected at the join, 23 Nov 2026; measured read-only by the coordinator about 05:00 ET).** The desk has what-if rows
+  on 19 and 20 Nov only. Its plain rows (`mean_reversion_below_bar`) and its mirror rows (`mean_reversion_inverted_below_bar`) are
+  opposite bets, and on 20 Nov 10 of its 105 rows tie on (`resolve_after`, `cycle_at`), so `independent_rows` keeps whichever row comes
+  first in input order: 20 Nov is 6 windows, 1 win, -$25 with the plain rows first, and 6 windows, 2 wins, +$205 with the mirror rows
+  first; 19 Nov is -$146 either way. Over 19 and 20 Nov the blended desk is therefore -$171 (12 windows, 2 wins: the order of the hand
+  record of 20 Nov, `docs/rules-daily/2026-11-20.md` section 1a, and of its refuter) or +$59 (12 windows, 3 wins: the order of the
+  money brief, of this builder and of its verifier). The first text of this entry gave +$59 as "the" blended desk figure: it is one of
+  the two row orders. The same figures are in the Friday desk note, `docs/audit/research/friday-2026-11-20-signal-desk.md` section 0
+  items 4 to 6 (local only). That is why the money sample counts the desk's plain rows only and reports the mirror apart.
   The money sample reads the drive at -$371 (17 windows, 5 wins, -$21.82 a trade) and the desk at -$62 (12 windows, 2 wins; its mirror
   rows apart: 8 windows, +$474). The research brief printed -$332 for the desk: that figure leaves out the old-window cut. `macd_rsi` has
   one trade, -$15. **These figures are fragile, said plainly (the adversarial review of 22 Nov, `REVIEW-1`, measured it).** They are one
@@ -5840,7 +5855,8 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   sessions its 14 windows sum -$177 while its 365 raw counted rows sum +$4,617 (the raw rows overlap, so that sum is a sanity check,
   not a count of trades); the desk's 174 raw rows sum -$4,085, in line with its sweep. The lock needs both above zero, so the drive is
   "not in profit": that is the stricter reading, not a finding that the drive loses. With the blended counts a lock would
-  freeze both strategies on noise; with the money sample it freezes neither. The review's own whole-day rule marks 6 of those 10
+  freeze the drive (+$9) on noise, and the desk too in one of its two row orders (+$59; at -$171, the other order, it would not);
+  with the money sample it freezes neither. The review's own whole-day rule marks 6 of those 10
   sessions degraded; skipped as well, the money sample covers 4 sessions (drive n=14, -$177; desk n=12, -$62).
 
   **Fix round 1 (22 Nov 2026, after `REVIEW-1`: MERGE AFTER FIXES, no blocking finding).** F-1: a test pins the order of the cut and
@@ -5882,6 +5898,18 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   `PROFIT_LOCK_COVERS_LOOSEN = False` and a very large `MONEY_WINDOW_SESSIONS` are NOT rollbacks. The ledger keeps any `money_*` event
   it holds; the old code skips the word, so nothing is deleted and nothing breaks. **Deployment:** none for the bot. The next "run the
   checks" uses the new code. Copy `hunks/daily-review-SKILL.md` to `.claude/skills/daily-review/SKILL.md` (git-ignored).
+
+  **What the verifier found, and the join (wave 4, 23 Nov 2026).** The independent verifier's report `VERIFY-1` (22 Nov 2026, 13:40 to
+  about 14:40 ET, at `50e21006`) reads VERIFIED WITH NOTES, no blocking defect: of its 74 mutants 55 were caught and 19 survived (18
+  test gaps, each now killed by one test of fix round 2; one equivalent); the code of `973d15e3` and the bot-side door skip a money
+  word; its own real-data figures equal the entry's; its note 2 (two untracked files on the branch) was done in `06cd2fd5`. The
+  coordinator named `56a5c850` (fix round 2) verified on 23 Nov 2026. It merged at `d5bd1fb9` with no conflict, no hunk and no
+  dead-symbol line. At the join the desk sentences of the real-data paragraph were corrected (the blended desk figure depends on row
+  order). **Rollback of the whole item at the join**, applied to a clean copy of the merge `d5bd1fb9`: `git revert --no-commit` of every
+  commit `git rev-list --no-merges 973d15e3..56a5c850` lists (21, newest first; its text commits and the hand-off's add and removal
+  among them); the tree is then that of `973d15e3`. The item's own order above (13 commits) also applies on `d5bd1fb9` and leaves only
+  this entry and its test. On a later head the join's CLAUDE.md commit for this item goes first (its subject starts `CLAUDE.md
+  (wave-4 join, item 1)`).
 
   Files: `src/tbot/research/rule_review.py`, `src/tbot/research/rule_review_record.py`, `scripts/daily_rule_review.py`,
   `docs/rules-daily/README.md`, `hunks/daily-review-SKILL.md`, `tests/test_learn_rich_shadow.py` (one sentence in `KNOWN_READERS`),
