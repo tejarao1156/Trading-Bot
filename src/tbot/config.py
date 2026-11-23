@@ -876,7 +876,7 @@ DEFAULTS: dict[str, Any] = {
     "held_read_mode": "act",
     # --- the held read that keeps trying (HELD-READ-EVERY-5S, 22 Nov 2026, paper account only) ---
     # The operator, Sun 22 Nov 2026, 13:37:36 ET: "it have to keep on trying never stop trying it have to try
-    # every 5 sec for holding items"; and about 13:4x ET, to a short wait after "too many requests", "yes and
+    # every 5 sec for holding items"; and 13:39:22 ET, to a short wait after "too many requests", "yes and
     # next item" (a reading, not his word about this key: CLAUDE.md section 4, HELD-READ-EVERY-5S). With this ON
     # the held read -- the idle-gap watch and the engine's in-cycle read -- stops for only two things: a rate limit
     # (HTTP 429: 60 s, then 120, 300, 900 s when repeated with no answer between, from the instant the 429 was

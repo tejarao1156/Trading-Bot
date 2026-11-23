@@ -7,7 +7,7 @@ own decision and rests on no measured edge, so it is paper only and enforced at 
 pattern of ``tests/test_manual_close_fast_lane_config.py``).
 
 The operator's words, Sun 22 Nov 2026, 13:37:36 ET: "it have to keep on trying never stop trying it
-have to try every 5 sec for holding items", and, about 13:4x ET, "yes and next item" (a short wait,
+have to try every 5 sec for holding items", and, 13:39:22 ET, "yes and next item" (a short wait,
 about a minute, after "too many requests", then back to every 5 seconds).
 
 Each test is named after the mistake it prevents.

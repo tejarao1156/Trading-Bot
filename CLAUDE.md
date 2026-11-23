@@ -3888,7 +3888,7 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   host every 5 s, and a request has no wall (F-N4): a DNS stall holds the one loop thread. Row 19 and the old watch stopped after the first failure of a gap.
 
   **Risks.** (1) More requests during trouble: a steady read keeps asking a host that is timing out, one in flight, each bounded 5 s, at most 12 a minute from the watch plus one or two before each exit
-  decision (and, with the fast lane, up to four more for a Sell). That is the point, and it is the cost: about 340 an hour through an outage, where row 19 sent 6 to 14. (2) A 429 caused by the held reads
+  decision (and, with the fast lane, up to four more for a Sell). That is the point, and it is the cost: about 360 an hour through an outage (the entry's own model: 60 held requests in 10 minutes of timeouts, 40 from the watch and 20 in-cycle, against 6 with the key off), where row 19 sent 6 to 14. (2) A 429 caused by the held reads
   themselves: steady polling can reach a limit a burst did not. Worst case in any 60 s, scan 33 + watch 12 + in-cycle 2 + lane 4 = about 51, which is 85% of the oldest vendor figure in the notes (60) and 21% of the
   cap (240). The two real 429s were scan bursts. The board rule that a 429 on a held request is an R4 rollback trigger stands, and a held-originated 429 is more likely at a steady 5 s. (3) The ladder is a guess at "proper
   retry logic"; Webull's IP-block warning has no threshold or length. (4) About 33 s of every 60 s (the cycle and the last 5.5 s of a gap) stay blind: the page can still show an old mark in that window. (5) The retry

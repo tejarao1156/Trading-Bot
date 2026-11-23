@@ -5,7 +5,7 @@ THE MISTAKE. The held read (HELD-WATCH-ACT, row 19) stopped for three reasons th
 said stop": the shared pause (a run of timeouts, a connection error, a 5xx), its own ladder (3
 timeouts in a row, then 30 s ... 900 s) and a 429 (900 s for every reader, so every held position was
 unpriced for a quarter of an hour). The operator, 22 Nov 2026, 13:37:36 ET: "it have to keep on
-trying never stop trying it have to try every 5 sec for holding items", and about 13:4x ET: "yes and
+trying never stop trying it have to try every 5 sec for holding items", and 13:39:22 ET: "yes and
 next item" to a short wait (about a minute) after "too many requests", then back to every 5 seconds.
 
 Every test is named after a way this could have been built wrong. No network, no sleeping: the SDK
