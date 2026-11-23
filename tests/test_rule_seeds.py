@@ -2,7 +2,7 @@
 
 Each is a file the schema can express, with its stated reason. They are NOT registered by
 anyone yet: this test validates every one and registers them all into an empty store to
-prove the nine controls, two candidates and eleven observed rules fit together (no
+prove the nine controls, two candidates and ten observed rules fit together (no
 duplicate hash, no cap exceeded). ``long_term@stop25`` and ``long_term@dte21`` were added on 21 Nov 2026
 (L3-2) and ``long_term@floor_ride`` (L3-3, vocabulary 2): the shadow arms of plan rows 41, 64 and 65. ``long_term@flat1540`` was deleted on 18 Nov 2026 (it equals the
 base once the same-day rule is the live rule) and ``long_term@overnight``, the rule paper ran
@@ -39,9 +39,8 @@ SEEDS = sorted(SEED_DIR.glob("*.json"))
 DEAD = real_dead_families()
 
 
-def test_the_seed_folder_holds_the_twenty_two_files_the_schema_can_express():
+def test_the_seed_folder_holds_the_twenty_one_files_the_schema_can_express():
     assert [p.stem for p in SEEDS] == sorted([
-        "opening_drive@adx20",
         "long_term@base", "opening_drive@base", "macd_rsi@base", "long_term@overnight",
         "long_term@target20", "long_term@stop25", "long_term@dte21", "long_term@floor_ride",
         "long_term@one_a_day", "long_term@trendhold", "opening_drive@trendhold",
@@ -79,10 +78,10 @@ def test_only_the_one_a_day_seed_names_a_paper_setting():
     assert all(v is None for v in named.values())
 
 
-def test_the_seed_statuses_are_nine_controls_two_candidates_eleven_observed():
+def test_the_seed_statuses_are_nine_controls_two_candidates_ten_observed():
     from collections import Counter
     counts = Counter(json.loads(p.read_text())["status_wanted"] for p in SEEDS)
-    assert counts == {"control": 9, "candidate": 2, "observed": 11}
+    assert counts == {"control": 9, "candidate": 2, "observed": 10}
 
 
 def test_every_seed_registers_into_an_empty_store(tmp_path):
@@ -93,10 +92,10 @@ def test_every_seed_registers_into_an_empty_store(tmp_path):
                                   trials_json=trials, now=NOW)
         assert isinstance(done, store.Registration), (path.stem, getattr(done, "reason", ""))
     status = store.status(root, trials_json=trials)
-    assert (status.candidates, status.observed, status.controls) == (2, 11, 9)
-    assert status.trial_count.loop_trials == 13, "nine controls are not trials"
+    assert (status.candidates, status.observed, status.controls) == (2, 10, 9)
+    assert status.trial_count.loop_trials == 12, "nine controls are not trials"
     assert status.problems == () and status.orphans == ()
-    assert len(store.registered_rules(root)) == 22
+    assert len(store.registered_rules(root)) == 21
 
 
 def test_the_trendhold_seeds_hold_while_the_trend_holds():
@@ -238,15 +237,12 @@ def test_the_floor_ride_arm_was_refused_by_the_validator(rows, tmp_path):
 
 
 def test_the_v1_seeds_all_kept_vocabulary_1():
-    """Every seed names the oldest vocabulary that can say it: 2 for the one file that uses the ``floor_ride`` rung, 3 for the
-    one that uses ``drive_adx5`` (22 Nov 2026), 1 for the rest."""
-    newer = {"long_term@floor_ride": 2, "opening_drive@adx20": 3}
     for path in SEEDS:
         raw = json.loads(path.read_text())
-        assert raw["vocabulary"] == newer.get(path.stem, 1), path.stem
+        assert raw["vocabulary"] == (2 if path.stem == "long_term@floor_ride" else 1), path.stem
 
 
 def test_no_arm_was_given_a_paper_setting():
-    for name in ("long_term@stop25", "long_term@dte21", "long_term@floor_ride", "opening_drive@adx20"):
+    for name in ("long_term@stop25", "long_term@dte21", "long_term@floor_ride"):
         raw = json.loads((SEED_DIR / f"{name}.json").read_text())
         assert raw["paper_setting"] is None, name

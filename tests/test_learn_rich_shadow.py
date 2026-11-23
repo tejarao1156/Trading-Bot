@@ -783,11 +783,8 @@ KNOWN_READERS = {
         "row, the arm rows, the confidence refusal, the desk's <tag>_below_bar rows) or a risk-refused "
         "row is a what-if stream, never a strategy's own record; for the drive and the desk only "
         "(rule_review.WHAT_IF_COUNTS_FOR) a graded what-if row answers the review's 'traded or not', "
-        "labelled what-if and counted by independent windows. Since 22 Nov 2026 the same rows also give "
-        "a MONEY sample (rule_review.day_money): it leaves out the desk's _inverted mirror rows "
-        "(reported apart, never counted), the drive's experiment arms and rich-lifted rows (by name) and "
-        "rows graded by the old window (graded_before_hold_ended), and never adds own and what-if rows. "
-        "It writes no learning state: a day file and change-ledger rows in the data folder"),
+        "labelled what-if and counted by independent windows. It writes no learning state: a day file "
+        "and change-ledger rows in the data folder"),
     "src/tbot/learning/tier_promotion.py": (
         "the promotion gate: filters on the EXACT real strategy tags "
         "(opening_drive/macd_rsi/long_term/strategy_space/the five signal_desk sub-signals) -- "

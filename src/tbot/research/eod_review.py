@@ -529,49 +529,6 @@ def classify_drive(detail: str) -> tuple[str, bool]:
     return "unclassified", False
 
 
-_DRIVE_INSIDE = re.compile(r"([+-]\d+(?:\.\d+)?)% is inside the \+/-(\d+(?:\.\d+)?)% threshold")
-DRIVE_DATA_NOT_TRADEABLE = ("too low to price a trade", "no data-quality assessment")
-DRIVE_REFIRE_BLOCKED = ("already fired", "a re-entry needs", "momentum draining", "extended by only", "the same signal",
-                        "the opening-drive log")
-DRIVE_DATA_GAP = ("no Webull 1-minute bars", "no bar stamped at the official open", "no five-minute bars")
-"""Pieces of the drive's own notes (`opening_drive.read_drive`, `OpeningDriveLog.blocked`, `app._opening_drive_intents`). A guard test
-builds the real texts from that code and fails if these stop matching (the 20 Nov lesson: a test that types the text it parses proves
-nothing)."""
-
-
-def parse_drive_move_note(detail: str) -> tuple[float, float] | None:
-    """``(move, threshold)`` as fractions of the open from a drive note that says the move stayed inside the trigger
-    (``+0.12% is inside the +/-0.15% threshold``), else ``None``. A note cut at the ledger's limit is not read when the clause is not
-    in it. The nearest miss of the day and the reach of a looser trigger (DR-LEARN, G-D3)."""
-    match = _DRIVE_INSIDE.search(detail)
-    if match is None:
-        return None
-    return float(match.group(1)) / 100.0, float(match.group(2)) / 100.0
-
-
-def classify_drive_detail(detail: str) -> str:
-    """What a drive note SAYS, one word, beside the stage of :func:`classify_drive`: ``data_not_tradeable`` (the cycle's data accuracy
-    or its assessment was missing: a data refusal, not the rule saying no), ``refire_blocked``, ``drive_data_gap`` (no bars, no open),
-    ``inside_trigger``, ``refused_confidence``, ``fired`` (the move cleared the trigger and no refusal clause follows), ``outside_window``, ``clipped`` or ``other``. The order is the order the code stops a fire."""
-    if any(p in detail for p in DRIVE_DATA_NOT_TRADEABLE):
-        return "data_not_tradeable"
-    if any(p in detail for p in DRIVE_DATA_GAP):
-        return "drive_data_gap"
-    if _DRIVE_INSIDE.search(detail) or "is inside the +/-" in detail:
-        return "inside_trigger"
-    if _CONF_REFUSAL.search(detail):
-        return "refused_confidence"
-    if any(p in detail for p in DRIVE_REFIRE_BLOCKED):
-        return "refire_blocked"
-    if "clears +/-" in detail:
-        return "fired"
-    if "outside the" in detail and "ET window" in detail:
-        return "outside_window"
-    if is_clipped(detail):
-        return "clipped"
-    return "other"
-
-
 def classify_desk(detail: str) -> tuple[str, dict[str, str]]:
     """``(stage, {signal: "view" | "below_bar" | "no_view"})`` for a signal-desk note."""
     body = detail.split("signal desk:", 1)[-1]
@@ -648,12 +605,6 @@ class Funnel:
     sole: dict[str, int] = field(default_factory=dict)
     prediction_rows: int = 0
     note: str = ""
-    sub: Counter[str] = field(default_factory=Counter)
-    """The drive's notes by what they SAY (:func:`classify_drive_detail`): a data refusal, a re-fire block and a data gap are counted
-    apart from the stage, so a day with data refusals does not read "no refusal condition recorded" (DR-LEARN, 22 Nov 2026)."""
-    drive_moves: list[tuple[dt.datetime, float, float]] = field(default_factory=list)
-    """``(cycle, move, threshold)`` of every drive note that said the move stayed inside the trigger (:func:`parse_drive_move_note`):
-    the nearest miss of the day, and the reach of a looser trigger. Fractions of the open, move signed."""
 
 
 def build_funnels(rejections: Sequence[Rejection], bars: Sequence[Mapping[str, Any]],
@@ -683,10 +634,6 @@ def build_funnels(rejections: Sequence[Rejection], bars: Sequence[Mapping[str, A
             note = mine[0].detail
             if strategy == "opening_drive":
                 stage, read = classify_drive(note)
-                fun.sub[classify_drive_detail(note)] += 1
-                moved = parse_drive_move_note(note)
-                if moved is not None:
-                    fun.drive_moves.append((cycle, moved[0], moved[1]))
             elif strategy == "signal_desk":
                 stage, seen = classify_desk(note)
                 read = stage != UNKNOWN_CLIPPED
@@ -756,128 +703,6 @@ def load_macd_bars(conn: sqlite3.Connection, day: dt.date) -> list[dict[str, Any
         "SELECT bar_ts, closes_at, status, side, reason, outcome, outcome_detail, occ_symbol, entry_ask" + best +
         " FROM macd_rsi_bar WHERE day = ? ORDER BY bar_ts", (day.isoformat(),)).fetchall()
     return [dict(r) for r in rows]
-
-
-MACD_READING_COLUMNS = ("day", "bar_ts", "closes_at", "status", "side", "reason", "rsi", "hist", "hist_prev", "adx", "close", "move_pct",
-                        "move_mult", "outcome", "occ_symbol", "ret_30m_bp", "ret_60m_bp", "bid_30m", "bid_60m")
-
-
-def load_macd_readings(conn: sqlite3.Connection, first: dt.date, last: dt.date) -> list[dict[str, Any]]:
-    """Every `macd_rsi_bar` row from ``first`` to ``last`` (Eastern days, inclusive) with the NUMERIC readings (`rsi`, `hist`, `hist_prev`,
-    `adx`, `close`) and the stored grades. The table holds them for every bar, not only a signal bar (678 of 678 no-signal bars of the last
-    ten sessions on the ledger of 22 Nov), so the review can replay any RSI or ADX line on them (`practice_splits.replay_macd_bars`). A
-    table that cannot be read raises ``sqlite3.Error``: the caller says "could not be read", never an empty look-back."""
-    best = ", best_outcome" if _has_column(conn, "macd_rsi_bar", "best_outcome") else ""
-    rows = conn.execute(
-        f"SELECT {', '.join(MACD_READING_COLUMNS)}{best} FROM macd_rsi_bar WHERE day >= ? AND day <= ? ORDER BY day, bar_ts",
-        (first.isoformat(), last.isoformat())).fetchall()
-    return [dict(r) for r in rows]
-
-
-def load_desk_readings(conn: sqlite3.Connection, first: dt.date, last: dt.date) -> dict[tuple[dt.datetime, str], dict[str, Any]]:
-    """``(cycle_at, signal_name) -> {chart_rsi, direction, confidence, why}`` of the desk's decision features from ``first`` to ``last``
-    (`signal_desk_decision_features`). A desk what-if row ``<tag>_below_bar`` joins on ``(cycle_at, <tag>)``. Raises ``sqlite3.Error``."""
-    out: dict[tuple[dt.datetime, str], dict[str, Any]] = {}
-    for row in conn.execute(
-            "SELECT cycle_at, signal_name, direction, confidence, why, chart_rsi, chart_macd_histogram FROM signal_desk_decision_features "
-            "WHERE market_date >= ? AND market_date <= ?", (first.isoformat(), last.isoformat())):
-        at = _aware(row["cycle_at"])
-        if at is not None:
-            out[(at, str(row["signal_name"]))] = {k: row[k] for k in row.keys() if k not in ("cycle_at", "signal_name")}  # noqa: SIM118 -- sqlite3.Row: `in` tests values
-    return out
-
-
-DECISION_FEATURE_COLUMNS = ("od_move", "od_adx", "od_macd_hist", "od_ema", "od_rsi", "od_close", "od_why", "od_quote_age_s",
-                            "mr_rsi", "mr_hist", "mr_hist_prev", "mr_adx", "mr_move_pct", "mr_move_mult", "mr_reason")
-
-
-def load_decision_features(conn: sqlite3.Connection, day: dt.date) -> dict[tuple[dt.datetime, str, str], dict[str, Any]]:
-    """``(cycle_at, occ_symbol, signal) -> the drive's and MACD/RSI's readings`` of one Eastern day (`shadow_decision_features`): the
-    "why in" of a practice trade card. Raises ``sqlite3.Error``."""
-    out: dict[tuple[dt.datetime, str, str], dict[str, Any]] = {}
-    cols = ", ".join(DECISION_FEATURE_COLUMNS)
-    for row in conn.execute(f"SELECT cycle_at, occ_symbol, signal, {cols} FROM shadow_decision_features WHERE market_date = ?",
-                            (day.isoformat(),)):
-        at = _aware(row["cycle_at"])
-        if at is not None:
-            out[(at, str(row["occ_symbol"]), str(row["signal"]))] = {c: row[c] for c in DECISION_FEATURE_COLUMNS}
-    return out
-
-
-def load_long_term_features(conn: sqlite3.Connection, first: dt.date, last: dt.date) -> list[dict[str, Any]]:
-    """`long_term_decision_features` rows from ``first`` to ``last`` (Eastern days): the reasoning sentence, DTE, delta, cost, spread and
-    quote age of each pick, newest last. Raises ``sqlite3.Error``."""
-    rows = conn.execute(
-        "SELECT cycle_at, occ_symbol, direction, dte, target_dte, delta, cost, spread_fraction, fires_today, why, quote_age_s "
-        "FROM long_term_decision_features WHERE market_date >= ? AND market_date <= ? ORDER BY cycle_at",
-        (first.isoformat(), last.isoformat())).fetchall()
-    return [dict(r) for r in rows]
-
-
-PAPER_CARD_COLUMNS = ("entry_order_id", "exit_order_id", "occ_symbol", "quantity", "strategy", "opened_at", "closed_at", "status", "why",
-                      "gross", "fees", "net", "move_usd", "volatility_usd", "decay_usd", "spread_usd", "venue_fill_usd", "unexplained_usd",
-                      "spot_in", "spot_out", "iv_in", "iv_out", "delta_in", "entry_gap_s", "exit_gap_s", "conditions_json")
-
-
-def load_paper_cards(conn: sqlite3.Connection, day: dt.date) -> list[dict[str, Any]]:
-    """The day's closed paper lots from `trade_postmortem` WITH the cost split (move, volatility, decay, spread, venue fill, unexplained),
-    the entry conditions and the order ids that join a round trip to its post-mortem. `load_paper_closed` selects none of them. Raises
-    ``sqlite3.Error``."""
-    rows = conn.execute(f"SELECT {', '.join(PAPER_CARD_COLUMNS)} FROM trade_postmortem WHERE market_date = ? ORDER BY closed_at",
-                        (day.isoformat(),)).fetchall()
-    return [dict(r) for r in rows]
-
-
-@dataclass(frozen=True, slots=True)
-class LotPath:
-    """A paper lot's own bids while it was held and after it was sold (RD20-3's data, structured)."""
-
-    samples: tuple[tuple[dt.datetime, float | None, float | None], ...] = ()
-    """``(cycle_at, bid, quote_age_s)`` from `position_price_snapshot`."""
-    after: tuple[tuple[float, float | None], ...] = ()
-    """``(minutes since the sale, bid)`` from `post_exit_price_trace`: hindsight, never a fill."""
-
-
-def load_lot_paths(conn: sqlite3.Connection, trips: Sequence[Any] | None) -> dict[tuple[str, dt.datetime], LotPath] | None:
-    """``(occ_symbol, closed_at) -> LotPath`` for each Webull round trip of ``trips``, with the same windows and filters as
-    :func:`excursion_lines` (a sample inside the hold, one minute of margin before the entry; a post-exit sample within 120 s of the sale).
-    ``None`` when ``trips`` is ``None`` or the tables cannot be read: the caller says "no path was recorded", never an empty path."""
-    if trips is None:
-        return None
-    lots = [t for t in trips if getattr(t, "venue", None) == "webull"]
-    if not lots:
-        return {}
-    try:
-        lo = min(t.opened_at for t in lots).astimezone(dt.UTC).isoformat()
-        hi = (max(t.closed_at for t in lots) + dt.timedelta(minutes=1)).astimezone(dt.UTC).isoformat()
-        occs = sorted({t.occ_symbol for t in lots})
-        marks = ",".join("?" for _ in occs)
-        snap_rows = conn.execute(
-            f"SELECT occ_symbol, cycle_at, bid, quote_age_s FROM position_price_snapshot WHERE occ_symbol IN ({marks}) "
-            "AND cycle_at >= ? AND cycle_at <= ? ORDER BY cycle_at", (*occs, lo, hi)).fetchall()
-        post_rows = conn.execute(
-            f"SELECT occ_symbol, closed_at, minutes_since_exit, bid FROM post_exit_price_trace WHERE occ_symbol IN ({marks}) "
-            "AND closed_at >= ? AND closed_at <= ? ORDER BY minutes_since_exit", (*occs, lo, hi)).fetchall()
-    except sqlite3.Error:
-        return None
-    snaps: dict[str, list[tuple[dt.datetime, float | None, float | None]]] = {}
-    for r in snap_rows:
-        at = _aware(r["cycle_at"])
-        if at is not None:
-            snaps.setdefault(r["occ_symbol"], []).append((at, r["bid"], r["quote_age_s"]))
-    posts: dict[str, list[tuple[dt.datetime, float, float | None]]] = {}
-    for r in post_rows:
-        closed = _aware(r["closed_at"])
-        if closed is not None:
-            posts.setdefault(r["occ_symbol"], []).append((closed, float(r["minutes_since_exit"]), r["bid"]))
-    out: dict[tuple[str, dt.datetime], LotPath] = {}
-    for trip in lots:
-        mine = tuple((at, bid, age) for at, bid, age in snaps.get(trip.occ_symbol, [])
-                     if trip.opened_at - dt.timedelta(minutes=1) <= at <= trip.closed_at)
-        after = tuple((minutes, bid) for closed, minutes, bid in posts.get(trip.occ_symbol, [])
-                      if abs((closed - trip.closed_at).total_seconds()) <= 120.0)
-        out[(trip.occ_symbol, trip.closed_at)] = LotPath(mine, after)
-    return out
 
 
 def _has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
@@ -1595,18 +1420,6 @@ def row_excluded(row: PredictionRow, windows: Sequence[Any]) -> bool:
     excluded window: a decision made while the system was degraded is as suspect as an outcome it could not
     grade (CLAUDE.md section 5)."""
     for when in (row.cycle_at, row.outcome_at):
-        if when is not None and when.tzinfo is not None and any(w.covers(when) for w in windows):
-            return True
-    return False
-
-
-def reading_in_windows(bar: Mapping[str, Any], windows: Sequence[Any]) -> bool:
-    """Whether a stored `macd_rsi_bar` reading falls inside an excluded window: its close (``closes_at``) or its start (``bar_ts``) is
-    covered (DR-LEARN fix round 1, review SHOULD-FIX-2). A reading whose two stamps cannot be read is not placed and returns False (the
-    replay leaves a reading with no stamp out on its own)."""
-    for name in ("closes_at", "bar_ts"):
-        when = bar.get(name)
-        when = when if isinstance(when, dt.datetime) else _aware(when)
         if when is not None and when.tzinfo is not None and any(w.covers(when) for w in windows):
             return True
     return False
@@ -2574,11 +2387,6 @@ class DayReview:
     """Entry and exit spread at the fill (GA-C17)."""
     break_even: Sequence[str] = ()
     """Break-even win rate and operator-Sell net, the day against every other day (GA-C22)."""
-    day_rows: Sequence[PredictionRow] = ()
-    """Every prediction row of the Eastern day, both tables, outside no window (the trade book of DR-LEARN reads them: the review
-    already loaded them, so no second reader of the tables exists)."""
-    macd_bars: Sequence[Mapping[str, Any]] = ()
-    """The day's usable `macd_rsi_bar` rows (outside every degraded window), as `load_macd_bars` read them."""
 
 
 # ---------------------------------------------------------------------------- the bot's own log
@@ -3181,7 +2989,7 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
              if strategy_of_row(r) == "opening_drive" and kind_of_row(r) == "what_if"],
             move_features, day),
         spreads=spread_lines(fill_spreads, day, long_term_order_ids(round_trips)),
-        break_even=break_even_lines(round_trips, day), day_rows=tuple(rows), macd_bars=tuple(usable_bars))
+        break_even=break_even_lines(round_trips, day))
 
 
 def _bump_or(conn: sqlite3.Connection, change: Change) -> dt.datetime:

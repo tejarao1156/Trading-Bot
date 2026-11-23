@@ -280,7 +280,7 @@ def test_a_condition_with_no_dial_was_given_a_step_on_another_key():
     """The top condition of every shadow strategy has no dial (20 Nov 2026). The review says so; it never substitutes a dial."""
     conds = [rr.Condition("drive.confidence_gate", "refused by the confidence gate", 64),
              rr.Condition("drive.move_inside_threshold", "the move stayed inside the trigger", 10,
-                          ("opening_drive_move_threshold",), {"opening_drive_move_threshold": 3})]
+                          ("opening_drive_move_threshold",), {"opening_drive_move_threshold": None})]
     out = rr.choose_step("opening_drive", conds, _ctx())
     assert isinstance(out, rr.StepProposal) and out.key == "opening_drive_move_threshold"
     assert out.condition == "drive.move_inside_threshold" and out.new < out.old
@@ -319,7 +319,7 @@ def test_a_failed_step_was_proposed_again_within_ten_sessions(tmp_path):
     rows = _ledger_rows(tmp_path, _change())                      # a looser floor step on 20 Nov, written and live
     verdicts = {rows[0].change_id: rr.Verdict(rows[0].change_id, "no_effect", "still no practice trade")}
     cond = rr.Condition("desk.below_act_bar", "views under the bar", 300, ("signal_desk_macd_cross_floor",),
-                        {"signal_desk_macd_cross_floor": 3})
+                        {"signal_desk_macd_cross_floor": None})
     out = rr.choose_step("signal_desk", [cond], _ctx(rows, verdicts))
     assert isinstance(out, rr.NoStep) and any("did not work" in b for b in out.blocked)
     fine = rr.choose_step("signal_desk", [cond], _ctx(rows, {rows[0].change_id: rr.Verdict(rows[0].change_id, "worked", "")}))
@@ -332,7 +332,7 @@ def test_the_same_key_was_stepped_on_the_next_no_trade_day(tmp_path):
     verdicts = {rows[0].change_id: rr.Verdict(rows[0].change_id, "no_effect", "x")}
     cond = rr.Condition("desk.mean_reversion_rsi_band", "RSI band", 40,
                         ("signal_desk_mean_reversion_rsi_low", "signal_desk_mean_reversion_rsi_high"),
-                        {k: 3 for k in ("signal_desk_mean_reversion_rsi_low", "signal_desk_mean_reversion_rsi_high")})
+                        {k: None for k in ("signal_desk_mean_reversion_rsi_low", "signal_desk_mean_reversion_rsi_high")})
     settings = {**LIVE, "signal_desk_mean_reversion_rsi_low": 44.5, "signal_desk_mean_reversion_rsi_high": 60.0}
     out = rr.choose_step("signal_desk", [cond], _ctx(rows, verdicts, settings=settings))
     assert isinstance(out, rr.StepProposal) and out.key == "signal_desk_mean_reversion_rsi_high" and out.new < 60.0
@@ -363,16 +363,9 @@ def test_a_shadow_strategy_was_switched_off_by_the_review():
     assert isinstance(out, rr.NoStep) and "never switches a strategy off" in out.reason
 
 
-def _own_day(day, n, wins, net):
-    """One own session of `macd_rsi`. It carries its money record: since fix round 1 of the money build (22 Nov 2026) the losing
-    streak reads the money sample, and a `DayPractice` with no money record is unknown, not a loss."""
-    return rr.DayPractice("macd_rsi", day, n, wins, net, 0, 0, 0.0,
-                          money=rr.DayMoney("macd_rsi", day, n, wins, net, 0, 0, 0.0, own_raw_n=n, own_raw_net=net))
-
-
 def test_three_losing_days_switched_the_strategy_off_instead_of_a_step():
     days = WINDOW[-3:]                                    # the streak is completed TODAY (a no-trade day loosens: fix round B2)
-    practice = {("macd_rsi", d): _own_day(d, 1, 0, -10.0) for d in days}
+    practice = {("macd_rsi", d): rr.DayPractice("macd_rsi", d, 1, 0, -10.0, 0, 0, 0.0) for d in days}
     today = practice[("macd_rsi", DAY)]
     assert rr.losing_streak(practice, "macd_rsi", WINDOW) == days
     settings = {**LIVE, "macd_rsi_rsi_high": 60.0}                     # not his value of 18 Nov (55.0), so not protected
@@ -386,9 +379,9 @@ def test_three_losing_days_switched_the_strategy_off_instead_of_a_step():
 
 def test_a_flat_session_between_losses_counted_as_a_streak():
     d = WINDOW[-4:-1]
-    practice = {("macd_rsi", d[0]): _own_day(d[0], 1, 0, -10.0),
-                ("macd_rsi", d[1]): _own_day(d[1], 0, 0, 0.0),                                    # no trade: skipped
-                ("macd_rsi", d[2]): _own_day(d[2], 1, 1, 4.0)}
+    practice = {("macd_rsi", d[0]): rr.DayPractice("macd_rsi", d[0], 1, 0, -10.0, 0, 0, 0.0),
+                ("macd_rsi", d[1]): rr.DayPractice("macd_rsi", d[1], 0, 0, 0.0, 0, 0, 0.0),        # no trade: skipped
+                ("macd_rsi", d[2]): rr.DayPractice("macd_rsi", d[2], 1, 1, 4.0, 0, 0, 0.0)}
     assert rr.losing_streak(practice, "macd_rsi", WINDOW) == []
 
 

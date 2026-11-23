@@ -55,16 +55,13 @@ def _raw(path: Path, *lines: dict) -> None:
             handle.write(json.dumps(line, sort_keys=True) + "\n")
 
 
-def _forge(path: Path, *, cid, key, strategy, old, new, kind="retro", intent="looser", state="written", approved=False):
+def _forge(path: Path, *, cid, key, strategy, old, new, kind="retro", intent="looser", state="written"):
     stamp = AFTER_CLOSE.astimezone(dt.UTC).isoformat()
     _raw(path, {"type": "change", "change_id": cid, "kind": kind, "strategy": strategy, "key": key, "old": old, "new": new,
                 "intent": intent, "reason": "forged", "expected_effect": "x", "rollback": "x", "proposed_at": stamp,
                 "by": "operator", "day": "2026-11-23", "evidence": {}, "schema": 1})
     for event in {"proposed": (), "planned": ("planned",), "written": ("planned", "written")}[state]:
         _raw(path, {"type": "event", "change_id": cid, "event": event, "at": stamp, "detail": {}})
-    if approved:                       # his approval of the day's list (DR-LEARN fix round 1), as `approve_shadow_steps.py` writes it
-        _raw(path, {"type": "event", "change_id": cid, "event": "note", "at": stamp,
-                    "detail": {"note": "approved", "approved": True, "words": "go ahead", "by": "operator", "list_day": "2026-11-23"}})
 
 
 # ------------------------------------------------------------------------------------------------------ S1: the applier
@@ -108,7 +105,7 @@ def test_the_applier_still_applies_an_honest_row(tmp_path, capsys):
     new = er.next_value("opening_drive_move_threshold", 0.0015, "looser")
     cid = "2026-11-23-opening_drive-opening_drive_move_threshold-1"
     _forge(tmp_path, cid=cid, key="opening_drive_move_threshold", strategy="opening_drive", old=0.0015, new=new, kind="setting",
-           state="proposed", approved=True)
+           state="proposed")
     table = {"opening_drive_mode": "shadow", "macd_rsi_mode": "shadow", "signal_desk_mode": "shadow", "opening_drive_move_threshold": 0.0015}
     code, runner, out = _apply(tmp_path, cid, table, capsys)
     assert code == 0 and any("--set" in c for c in runner.calls), out

@@ -352,17 +352,6 @@ the same category `schema.sql`'s own `CREATE TABLE` already sits in (that file i
 scanned here at all, since this scan is `*.py`-only) -- this is its one `.py`-file
 counterpart."""
 
-REVIEW_PROPOSAL_READERS = {"scripts/daily_rule_review.py"}
-"""The offline daily review (DR-LEARN, wave 4, 23 Nov 2026; reviewed, and checked by its independent verifier). It loads
-`tbot.research.eod_review.load_move_features` and `load_decision_features` (the script names this table as the label of
-those two loads). The move at the fire is NOT display only: the script passes it into
-`tbot.research.rule_review.build_split_inputs`, and split S1 uses it to choose a PROPOSED shadow step. A step is applied only
-after the operator approves the day's list (`scripts/approve_shadow_steps.py`) and then only by `scripts/apply_shadow_step.py`,
-on shadow settings only, never a paper key. The decision features feed the day file's trade-book cards (display). So
-`eod_review.load_move_features`, listed under `DISPLAY_READERS`, now also feeds these proposals through this script. Not a
-decision path of the bot: it is a script the bot does not run, and no module of the order path imports the review
-(`tests/test_rule_review_cannot_reach_the_live_desk.py`). Added deliberately at the wave-4 join (join fix F)."""
-
 DECISION_PATH_FILES = (
     "src/tbot/engine.py", "src/tbot/paper_trading/compute/long_term.py",
     "src/tbot/shadow_learning/compute/opening_drive.py", "src/tbot/shadow_learning/compute/macd_rsi.py",
@@ -378,7 +367,7 @@ def test_nothing_reads_the_raw_feature_table_into_a_decision_yet():
         for p in base.rglob("*.py"):
             if NEEDLE in p.read_text():
                 found.add(str(p.relative_to(ROOT)))
-    allowed = WRITERS | DISPLAY_READERS | TUNER_READERS | ADVISORY_READERS | SCHEMA_READERS | REVIEW_PROPOSAL_READERS
+    allowed = WRITERS | DISPLAY_READERS | TUNER_READERS | ADVISORY_READERS | SCHEMA_READERS
     extra = found - allowed
     assert not extra, (
         f"a new reader of shadow_decision_features decided something about it, with no "

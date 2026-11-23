@@ -155,7 +155,7 @@ from tbot.data.webull_chain import (
     usable_quote_stamp,
 )
 from tbot.data.webull_chain import SOURCE_NAME as WEBULL_CHAIN_SOURCE_NAME
-from tbot.data.webull_held_read import HeldReader, held_read_request_words
+from tbot.data.webull_held_read import HeldReader
 from tbot.data.webull_quotes import (
     CONNECT_TIMEOUT_S,
     MAX_SYMBOLS_PER_REQUEST,
@@ -195,7 +195,6 @@ from tbot.learning.precedent import PrecedentBook
 from tbot.learning.premarket import PremarketRecorder
 from tbot.learning.premarket import boot_line as premarket_boot_line
 from tbot.learning.rule_loop_boot import report_rule_loop_switches
-from tbot.learning.state_archive_boot import report_learning_archive
 from tbot.learning.tier_promotion import STRATEGY_MODE_KEYS, promoted_strategies
 from tbot.llm.catalog import ModelCatalog
 from tbot.llm.client import OpenRouterClient
@@ -210,14 +209,10 @@ from tbot.ops.cadence import (
     span_text,
 )
 from tbot.ops.health import CadenceSource, CapabilityLadder, SourceRegistry
-from tbot.ops.held_keep_trying import apply_held_keep_trying, report_held_keep_trying
 from tbot.ops.hostclock import HostClock, gap_threshold_s, hidden_seconds, real_host_clock
 from tbot.ops.instance_lock import LOCK_WAIT_S, acquire_for_process
 from tbot.ops.instance_lock import lock_dir_for as _lock_dir_for_impl
 from tbot.ops.notify import Notifier, build_notifier
-from tbot.ops.state_archive import CYCLE_SWEEP_BUDGET_S as ARCHIVE_CYCLE_SWEEP_BUDGET_S
-from tbot.ops.state_archive import FINAL_SWEEP_BUDGET_S as ARCHIVE_FINAL_SWEEP_BUDGET_S
-from tbot.ops.state_archive import StateArchive
 from tbot.ops.supervisor import Checkpoint, Restart, Supervisor, Watchdog
 from tbot.paper_trading.compute.long_term import LONG_TERM, LongTermDirection
 from tbot.paper_trading.compute.long_term import contract_cost as long_term_contract_cost
@@ -1836,9 +1831,6 @@ class Application:
     service owns: ``lessons.json`` and its one ``.bak`` generation, the lab's
     heartbeat and the option book. See ``close``.
     """
-    state_archive: object | None = None
-    """The learning archive (LEARNING-ARCHIVE, 22 Nov 2026), or ``None`` (a reporting process, or `learning_archive_enabled`
-    off). Written only by the service: the sweep after the tick (`_run_state_archive`) and the bounded final sweep in `close`."""
     webull_chain_armed: bool = False
     """Whether this host's environment armed the `webull_chain` switch --
     ``"chain" in webull_armed_for(env)`` at `build` time (N8, design §2.1).
@@ -2623,17 +2615,6 @@ class Application:
                     self._run_big_moves_nightly(at)
         except Exception:
             log.exception("big-moves nightly pass failed; trading unaffected")
-
-        # LEARNING-ARCHIVE (22 Nov 2026): the sweep of the state files (one stat each; a checksum and a new locked version only when
-        # a file changed) and, from 16:30 ET, the once-a-day set. A class-O step: skipped with less than 4 s of tail room, and
-        # forced after 5 skips in a row. It writes only under `<data_dir>/learning-archive/`; no order, no setting.
-        try:
-            with self._step("state_archive"):
-                if self._tail_may_run("state_archive", tail_started, need=TAIL_LOCAL_MIN_ROOM_S, resumable=True,
-                                      present=getattr(self, "state_archive", None) is not None):
-                    self._run_state_archive(at)
-        except Exception:
-            log.exception("the learning archive sweep failed; trading unaffected")
 
         if self.dashboard is not None:
             # LEARNING-LOOP T3.5, R3a-F4: the LIVE strategy tier for the page's global strip.
@@ -3621,12 +3602,7 @@ class Application:
         if not self._watch_symbols():
             self._watch_status("idle", "no open long position at this venue")
             return "book flat"
-        # HELD-READ-EVERY-5S (22 Nov 2026): with held_read_keep_trying ON the builder's gate is None (the loop keeps its
-        # step through a pause or a wait, and a tick that may not send says why on its reading); OFF it is
-        # `hold_reason()`, exactly. A builder without `watch_gate_reason` (a test double) gives `hold_reason()`.
-        builder = hw.builder
-        why = (builder.watch_gate_reason() if hasattr(builder, "watch_gate_reason")
-               else builder.hold_reason())
+        why = hw.builder.hold_reason()
         if why is not None:
             self._watch_status("stopped", why)
             return why
@@ -4263,20 +4239,6 @@ class Application:
         else:
             log.info("drive-earn-back: opening_drive not yet eligible -- %s",
                      "; ".join(snapshot.reasons) or "no reason given")
-
-    def _run_state_archive(self, now: dt.datetime) -> None:
-        """LEARNING-ARCHIVE (22 Nov 2026): sweep the state files and, from 16:30 ET, take the daily set. Skipped in a reporting
-        process and without an archive. Says one INFO line when a version was written. Never raises."""
-        archive = getattr(self, "state_archive", None)
-        if archive is None or self.read_only:
-            return
-        # The archive reads its own wall clock: a version is stamped when it is CAPTURED, not with the cycle's start (a sweep late in a cycle
-        # would otherwise carry an earlier stamp than a save the hook took before it; fix round 1, N5). `now` is the cycle's clock.
-        swept = archive.sweep(None, budget_s=ARCHIVE_CYCLE_SWEEP_BUDGET_S)
-        daily = archive.daily_set(None)
-        wrote = [*swept.written, *daily.written]
-        if wrote:
-            log.info("learning archive: %d new version(s): %s", len(wrote), ", ".join(wrote))
 
     def _run_big_moves_nightly(self, now: dt.datetime) -> None:
         """PD-2 (21 Nov 2026): once a trading day, after the close, record the day's big fast moves of the
@@ -5889,14 +5851,6 @@ class Application:
                 log.exception("the host wake poll could not be stopped")
         if writers and self.learning is not None:
             self.learning.save()
-        # LEARNING-ARCHIVE: a bounded final sweep of the other state files (never the daily set), after the lessons were saved
-        # (that save already made its version). It can never hold a shutdown for more than its budget.
-        archive = getattr(self, "state_archive", None)
-        if writers and archive is not None:
-            try:
-                archive.sweep(reason="close", budget_s=ARCHIVE_FINAL_SWEEP_BUDGET_S)
-            except Exception:
-                log.exception("the learning archive's final sweep failed; the shutdown goes on")
         # The lab's heartbeat is written when a five-minute bucket closes, so
         # the last bucket of a run is still open here. Without this flush a
         # `--once` evaluation records no heartbeat at all and the final five
@@ -9837,50 +9791,6 @@ def _seed_todays_spend(engine, conn, *, now: dt.datetime) -> None:
                  if left_out else "")
 
 
-def _make_state_archive(config: dict, *, read_only: bool) -> StateArchive | None:
-    """The learning archive (LEARNING-ARCHIVE, 22 Nov 2026), or ``None``. A reporting process (``read_only``) builds none: it
-    creates no folder, no version, no flag and restores nothing. Off with ``learning_archive_enabled`` not exactly true. The path
-    comes ONLY from ``config["data_dir"]`` (a blue-green candidate and a test get their own folder). The immutable flag is set
-    only while ``dry_run`` is exactly false, read when a file is locked (``--once`` forces ``dry_run`` after the build). Never
-    raises: an archive that cannot be made is logged and the boot goes on as before."""
-    try:
-        if read_only:
-            return None
-        if config.get("learning_archive_enabled") is not True:
-            return None
-        return StateArchive(
-            config["data_dir"], flags_enabled=lambda: config.get("dry_run") is False,
-            lessons_path=Path(config["sqlite_path"]).with_name("lessons.json"), writer="tbot")
-    except Exception:
-        log.exception("the learning archive could not be made; the bot boots without it")
-        return None
-
-
-def _ledger_real_fills(conn) -> tuple[int, list[str]]:
-    """How many entry fills the ledger holds that an order tagged with a strategy produced, and which strategies. The witness
-    of R4: ``lessons.json``, its backup and the archive are all missing; real fills mean this is a lost record, not a first
-    start. Read only."""
-    rows = conn.execute(
-        "SELECT strategy, COUNT(DISTINCT fill_id) FROM ("
-        " SELECT f.fill_id AS fill_id,"
-        "        CASE WHEN json_valid(oe.payload_json) THEN json_extract(oe.payload_json, '$.meta.strategy') END AS strategy"
-        "   FROM fill AS f JOIN order_events AS oe ON oe.order_id = f.order_id"
-        "  WHERE f.qty > 0) WHERE strategy IS NOT NULL AND strategy != '' GROUP BY strategy").fetchall()
-    return sum(int(n) for _s, n in rows), sorted(str(s) for s, _n in rows)
-
-
-def _restore_state_archive(archive: StateArchive | None, conn):
-    """Before any loader reads a file: put back what is missing (R1 to R7 of the research brief). ``None`` without an
-    archive. Never raises."""
-    if archive is None:
-        return None
-    try:
-        return archive.restore_missing(lambda: _ledger_real_fills(conn))
-    except Exception:
-        log.exception("the learning archive's boot restore failed; the bot boots as before")
-        return None
-
-
 def _seed_r7_exempt_friction(engine, conn, *, now: dt.datetime) -> None:
     """Recover, from the ledger, the friction of today's ``long_term`` fills.
 
@@ -11486,16 +11396,12 @@ def _report_held_read(config: dict, built_in: dict, rows: dict, env,
             mode = config.get("held_read_mode")
             what = ("it may SELL a held long_term lot's stop or target off that read"
                     if mode == "act" else "it is sent and logged and decides nothing")
-            # HELD-READ-EVERY-5S, fix round 1 (S1): say the rule IN FORCE. `keep` is the reader's state (True with
-            # held_read_keep_trying on, False off, None when the reader does not say: a test double), so the request
-            # count and the pause words are true in both states and a reader that says nothing gets both rules.
-            keep = reader.keeps_trying if hasattr(reader, "keeps_trying") else None
             line = (f"held read: ON, {mode}. When a held long_term lot has no chain quote fresher "
                     f"than {bound:.0f}s, ONE batched read of its contract is sent just before the "
-                    f"exit stage (at most {held_read_request_words(keep)} a cycle, none on a healthy cycle, "
+                    f"exit stage (at most one option request a cycle, none on a healthy cycle, "
                     f"counted on the shared option-snapshot window the scan and the watch count on "
                     f"({SNAPSHOT_REQUESTS_PER_60S} a minute since R4) and never waited for, skipped "
-                    f"when the window has no room, or when {held_read_pause_words(keep)}); {what}, off the printed bid "
+                    f"when the window has no room, or when {held_read_pause_words()}); {what}, off the printed bid "
                     f"of a two-sided quote the venue stamped (the stamp no more than {MAX_STAMP_AHEAD_S:.0f}s ahead of "
                     f"this machine's clock and no more than {bound:.0f}s old at the decision), "
                     f"through the same exit decision and the same order path as every other "
@@ -12146,13 +12052,6 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # read) is made to say what is actually running, so a stale `false` row for
     # it cannot make the page report "switched off" of a shadow that is on.
     config["exit_arms_enabled"] = bool(config["exit_arms_shadow_enabled"])
-    # LEARNING-ARCHIVE (22 Nov 2026): put back a state file that is missing, BEFORE any loader below reads one (the first loaders
-    # are the drive log, the trial registry, the lab journal and the halt latches, far below). Made HERE, after the settings
-    # overlay, so `learning_archive_enabled` (a settings row is its rollback) and `dry_run` are read from the final configuration
-    # the application holds. The instance lock is already held (`main()` takes it before `build()`), so no predecessor can still
-    # be writing. A reporting process builds none. The report is given to the loop after `learning.load()`.
-    state_archive = _make_state_archive(config, read_only=read_only)
-    archive_restore = _restore_state_archive(state_archive, conn)
     # F4: the effective cost-gate ceiling and the source of each of its four values, at every
     # boot, and an ERROR when a stale row or variable has made the ceiling refuse most entries.
     _report_cost_gate(config, _built_in, _settings_rows, _merged_env)
@@ -13523,12 +13422,6 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         """
         return apply_tuned_row(settings, key, value, note=note)
 
-    # HELD-READ-EVERY-5S (22 Nov 2026, paper only): switch the Webull reader's keep-trying mode BEFORE the held reader
-    # and the watch are used, and say at boot what it is (value, source, what it does). The reader's flag is OFF unless
-    # this turns it on, so a prod profile, a reporting process and the rollback row all run row 19's gate. Never raises.
-    held_keep_trying = apply_held_keep_trying(config, measured_quotes, read_only=read_only)
-    report_held_keep_trying(config, _built_in, _settings_rows, _merged_env, applied=held_keep_trying,
-                            read_only=read_only, quotes_present=measured_quotes is not None)
     held_reader = _build_held_reader(config, webull_chain_builder, measured_quotes, exit_rules,
                                      read_only=read_only)
     _report_held_read(config, _built_in, _settings_rows, _merged_env, held_reader,
@@ -13666,7 +13559,6 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # the ledger is never written. Safe across threads because
         # `storage.db.connect` opens `check_same_thread=False`.
         conn=conn)
-    learning.archive = state_archive             # before `load`: a restatement it saves is captured too
     restored = learning.load()
     if restored:
         log.info("restored %d prior lessons across %d event classes",
@@ -13688,21 +13580,8 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     dashboard.learning = learning.summary()
     dashboard.learning_loop = learning
     # DRIVE-LOCK (21 Nov 2026): say, at every start, what the drive's gate will do with the judged record on disk.
-    # LEARNING-ARCHIVE: a restore that could not tell a first start from a lost record holds the drive (`lock_unreadable`). That is told
-    # to the loop BEFORE the drive's boot line is written, so the one `drive lock:` line of a boot already says what the gate will do
-    # (fix round 1, N6: it said the lock was fine and the archive then said the drive was HELD).
-    if archive_restore is not None:
-        learning.note_state_restore(archive_restore)
     report_drive_lock(config, learning.calibration, path=OPENING_DRIVE, prior=OPENING_DRIVE_CONFIDENCE,
                       unreadable=getattr(learning, "lock_unreadable", None))
-    # The boot sweep makes the state this boot started with a version; the boot line says what the archive holds. Never raises.
-    if state_archive is not None:
-        state_archive.sweep(reason="boot", budget_s=5.0)
-    report_learning_archive(
-        state_archive.status() if state_archive is not None else None, archive_restore,
-        enabled=state_archive is not None,
-        off_reason=("a reporting process" if read_only else "learning_archive_enabled is not true"))
-    dashboard.learning_archive = state_archive
 
     # The per-contract record. Built here and called from `_record_history`,
     # which is the only thing that makes it a feature: `parquet_dir` has been
@@ -13754,7 +13633,6 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         webull_chain_armed=webull_chain_armed,
         bar_stage=bar_stage, cadence=cadence,
         checkpoint=ckpt, learning=learning, lab=lab, conn=conn, mirror=mirror,
-        state_archive=state_archive,
         apply_shadow_auto_promotion_row=_apply_shadow_auto_promotion_row,
         option_book=option_book,
         market_detail_log=market_detail_log,

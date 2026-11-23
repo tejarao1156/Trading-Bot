@@ -32,18 +32,15 @@ def _script():
 
 
 def _change(tmp_path, *, key="signal_desk_macd_cross_floor", strategy="signal_desk", old=0.2, new=0.214, intent="looser",
-            cid=CID, kind="setting", raw=False, approved=True):
+            cid=CID, kind="setting", raw=False):
     """``raw=True`` writes the line into the file as a person who edits it by hand would: the writer refuses a key off the allow-list
-    (fix round, S2), and the applier must refuse it too. ``approved`` (DR-LEARN fix round 1): a `proposed` setting row carries his approval
-    of the day's list, as `scripts/approve_shadow_steps.py` writes it; ``approved=False`` leaves it unapproved (the applier refuses it)."""
+    (fix round, S2), and the applier must refuse it too."""
     change = {
         "change_id": cid, "kind": kind, "strategy": strategy, "key": key, "old": old, "new": new, "intent": intent,
         "looser_sign": 1, "reason": "test", "expected_effect": "test", "rollback": "test", "condition": "test",
         "evidence": {}, "proposed_at": AFTER_CLOSE, "by": "daily_rule_review", "day": "2026-11-23"}
     if not raw:
         ledger.append_change(tmp_path, change)
-        if approved and kind == "setting":
-            ledger.append_approval(tmp_path, cid, AFTER_CLOSE, words="go ahead", list_day="2026-11-23")
         return
     import json
 
@@ -163,14 +160,14 @@ def test_a_change_was_written_before_its_ledger_row(tmp_path, capsys):
 
     class Spy(Runner):
         def __call__(self, args):
-            events_seen.append([e.event for e in door.read_ledger(tmp_path).rows[0].events if e.event != "note"])   # his approval is a note
+            events_seen.append([e.event for e in door.read_ledger(tmp_path).rows[0].events])
             return super().__call__(args)
 
     code, runner, out = _run(tmp_path, CID, runner=Spy(), capsys=capsys, rows={"signal_desk_macd_cross_floor": 0.2})
     assert code == 0, out
     assert events_seen == [["planned"], ["planned"]], "both the dry run and the write ran after `planned`"
     (row,) = door.read_ledger(tmp_path).rows
-    assert row.state == "written" and [e.event for e in row.events if e.event != "note"] == ["planned", "written"]
+    assert row.state == "written" and [e.event for e in row.events] == ["planned", "written"]
     assert runner.calls[0][:3] == ["--set", "signal_desk_macd_cross_floor=0.214", "--note"] or "--set" in runner.calls[0]
     assert "--dry-run" in runner.calls[0] and "--dry-run" not in runner.calls[1]
     assert any(CID in part for part in runner.calls[1]), "the change id travels in the note"

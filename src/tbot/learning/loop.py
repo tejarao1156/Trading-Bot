@@ -270,14 +270,6 @@ class LearningLoop:
     # judged record of its own is governed by it. No file at all is a first start and sets nothing.
     lock_unreadable: str | None = None
 
-    # The state archive (LEARNING-ARCHIVE, 22 Nov 2026; `tbot.ops.state_archive`): duck-typed, NO import, so this module reaches
-    # nothing it did not reach before. `save` hands it the exact bytes it just wrote (`archive.on_save("lessons.json", bytes)`):
-    # one new locked version per content-changing save. `None` in a reporting process, in the repair script and in a test that
-    # wires none. Every call is guarded: the archive can never fail a save.
-    archive: object | None = None
-    # The archive version `lessons.json` was put back from at this boot, or None (read by the boot line and the tests).
-    restored_from: str | None = None
-
     # ---------------------------------------------------------------- record
     def record(self, *, decision_id: str, now: dt.datetime, occ_symbol: str,
                direction: str, confidence: float, event_class: str,
@@ -2150,43 +2142,10 @@ class LearningLoop:
             self._keep_previous()
             self._write_atomically(self.path, body)
             self.floor_marks_unsaved = False
-            self._archive_saved(body)
             return True
         except Exception as exc:
             log.warning("could not save lessons: %s", exc)
             return False
-
-    def _archive_saved(self, body: str) -> None:
-        """Hand the bytes just written to the state archive, which makes them a new locked version when they differ from the
-        newest one (LEARNING-ARCHIVE). The working file is already written: nothing here can fail the save, and it never
-        raises. The same bytes as `_write_atomically` wrote (UTF-8 text)."""
-        archive = self.archive
-        if archive is None or self.path is None:
-            return
-        try:
-            archive.on_save(self.path.name, body.encode("utf-8"))        # type: ignore[attr-defined]
-        except Exception:
-            log.debug("the state archive could not take this save", exc_info=True)
-
-    def note_state_restore(self, report: object) -> None:
-        """After `load`: take what the boot restore (`StateArchive.restore_missing`) found (LEARNING-ARCHIVE). A `lock_cause` on the
-        report (the ledger shows real fills but lessons.json, its backup and the archive are gone; an older archived version was
-        put back; the working file is shorter than the archive) is flagged through the SAME fail-closed path a damaged pair uses
-        (`lock_unreadable`, saved with the lessons, so a restart does not open the lock). A restored file sets
-        `floor_marks_unsaved`, so the first `_learn` saves once. Never raises."""
-        try:
-            cause = getattr(report, "lock_cause", None)
-            if isinstance(cause, str) and cause and not self.lock_unreadable:
-                self._flag_lock_unreadable(cause)
-            elif isinstance(cause, str) and cause:
-                log.error("learning archive: %s (the lock was already flagged: %s)", cause, self.lock_unreadable)
-            if getattr(report, "lessons_restored", False):
-                self.floor_marks_unsaved = True
-                self.restored_from = getattr(report, "lessons_source", None)
-            if cause and not getattr(report, "lessons_restored", False):
-                self.floor_marks_unsaved = True      # the flag itself must reach lessons.json
-        except Exception:
-            log.exception("could not take the archive's restore report")
 
     @staticmethod
     def _write_atomically(path: Path, body: str) -> None:

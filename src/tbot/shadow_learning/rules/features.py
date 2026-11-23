@@ -13,11 +13,7 @@ for every reading here, and both come from CLAUDE.md:
 
 The five-minute readings are the MACD/RSI strategy's own (``read_five``) and the chart's own
 (``read_regime``), called on the same closed one-minute bars the live book serves, so a feature
-cannot drift from the strategy it is named for. ``drive_adx5`` (vocabulary 3) is the opening drive's own
-ADX(14), ``trend_strength_reading``, on the same closed five-minute bars the drive's chart input holds
-(``interpret._drive_chart``): the number the drive records as ``od_adx``, not ``adx5``. The two differ: ``adx5`` reads
-gap-adjusted closes and is unknown until the day's first five-minute bar has closed, while the drive's reads raw high, low and
-close and is readable at 09:31, when it is the previous session's last value. The four session features (move from the open,
+cannot drift from the strategy it is named for. The four session features (move from the open,
 minute of the day, position in the session range, spot against the session VWAP) are new code and
 are tested against hand arithmetic.
 
@@ -38,7 +34,7 @@ from typing import Any
 from tbot.compute.regime import Momentum, Regime, read_regime
 from tbot.data.bars import Bar, BarSeries
 from tbot.market_calendar import ET, session_for
-from tbot.shadow_learning.compute import macd_rsi, opening_drive
+from tbot.shadow_learning.compute import macd_rsi
 from tbot.shadow_learning.compute.macd_rsi import BarReading
 from tbot.shadow_learning.rules import vocabulary
 from tbot.storage.bar_book import BarBook, RecordedVersion
@@ -192,15 +188,6 @@ def compute_bar_features(one_minute: Sequence[Bar], *, now: dt.datetime,
         why = f"the five-minute chart is {five.state}: {five.why}"
         for name in ("rsi5", "macd_hist5", "macd_hist_slope5", "adx5"):
             unknown(name, why)
-    # vocabulary 3: the drive's own ADX(14), off the SAME closed five-minute bars the drive's chart input holds. A reading
-    # that cannot be made is unknown (``None``), never ``adx5`` and never 0.0.
-    drive_adx = opening_drive.trend_strength_reading(BarSeries(symbol, "5m", list(five_bars)), now=now,
-                                                     config=dict(config))
-    if drive_adx is not None and _finite(drive_adx.adx):
-        values["drive_adx5"] = float(drive_adx.adx)
-    else:
-        unknown("drive_adx5", "the drive's own ADX(14) cannot be read from the closed five-minute bars (too few bars, "
-                              "a stale or holed chart, an unusable bar, or trend_strength_enabled is off)")
     regime = read_regime(BarSeries(symbol, "5m", list(five_bars)), now=now, source="webull")
     if regime.is_known:
         values["momentum_regime"] = regime.momentum.value

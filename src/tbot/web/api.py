@@ -56,7 +56,6 @@ from tbot.data.events import (
     is_in_event_window,
     upcoming_events,
 )
-from tbot.data.held_read import HELD_REFUSED_WORDS
 from tbot.data.news import (
     DEFAULT_HALF_LIFE_S,
     HALF_LIFE_S,
@@ -1262,12 +1261,6 @@ class DashboardState:
 
     opening_drive_log: object | None = None
     """The persisted once-daily log, so the drive cannot fire twice in a day."""
-
-    learning_archive: object | None = None
-    """The learning archive (LEARNING-ARCHIVE, 22 Nov 2026), or ``None`` (a reporting process, or the switch off).
-
-    **Writer / cycle.** ``app.build`` assigns it once. **Reader / seen.** ``/api/resilience`` serves its ``status()`` as
-    ``learning_archive`` and the resilience panel draws one line from it. Read only here: the page cannot write the archive."""
 
     macd_rsi: dict | None = None
     """The MACD/RSI strategy's state as of its last cycle, or ``None`` before any cycle published.
@@ -3432,33 +3425,6 @@ def _public_lock_detail(seen: instance_lock.Peek) -> str:
     if sep:
         return f"could not be determined ([{tail})"
     return "could not be determined (the lockfile could not be read)"
-
-
-_LEARNING_ARCHIVE_SERVED = ("enabled", "names", "versions", "bytes", "quarantined", "newest_lessons_at", "newest_lessons_age_s",
-                            "newest_lessons_reason", "stale", "locked", "busy")
-"""The keys of the archive's own status the page may be given. NOT served: the folder's absolute path (it carries the operator's
-account name, and this page sits behind a public tunnel), the text of a last error (it can name a path) and the off-machine
-destination (a future path): the page gets ``off_machine`` as the word ``configured`` or ``None``, and ``broken`` as a bool."""
-
-
-def _learning_archive_status(state: Any) -> dict[str, Any] | None:
-    """What the page may be told about ``state.learning_archive``, or ``None`` when this process has no archive. Never raises."""
-    archive = getattr(state, "learning_archive", None)
-    if archive is None:
-        return None
-    try:
-        raw = archive.status()
-        if not isinstance(raw, dict):
-            return None
-        out: dict[str, Any] = {k: raw[k] for k in _LEARNING_ARCHIVE_SERVED if k in raw}
-        out["off_machine"] = "configured" if raw.get("off_machine") else None
-        out["broken"] = bool(raw.get("broken"))
-        last = raw.get("last_restore")
-        out["last_restore"] = ({"name": last.get("name"), "at": last.get("at"), "by": last.get("by")}
-                               if isinstance(last, dict) else None)
-        return out
-    except Exception:
-        return None
 
 
 def _data_dir_owner(state: DashboardState) -> dict[str, Any]:
@@ -9360,21 +9326,9 @@ _SWITCH_WHAT: dict[str, str] = {
         "fresh read the pass sends nothing, and the next cycle sells the lot. Off makes the "
         "request wait for the next cycle. It needs manual_close_enabled and held_read_mode act. "
         "A prod profile always sets this switch to OFF."),
-    "held_read_keep_trying": (
-        "Held read that keeps trying, paper only. On, the price check for a held lot does not stop for a slow "
-        "host. A timeout, a connection error or a server error holds nothing, so the read tries again at the next "
-        "step. A rate limit (HTTP 429) holds it for 60 seconds, then 120, 300 and 900 seconds when it repeats. A "
-        "refused access (HTTP 401 or 403) holds it for 60 seconds. The chain scan keeps its own pause. It "
-        "places no order. Off holds the read as before. A prod profile always sets this switch to OFF."),
     "premarket_recorder_enabled": (
         "Pre-market recorder. It records a gap reading before the open. It ships OFF because "
         "its price source is not a live Webull feed. It only records."),
-    "learning_archive_enabled": (
-        "Learning archive. On, each change to the learning state is kept as a locked, versioned copy in the data folder. "
-        "A lost file is put back at boot from the newest good copy, never an invented one. It holds opening_drive's lock "
-        "(fail closed) when an older copy is put back or the working file is shorter than the archive. It does the same when "
-        "the lessons are lost with no good copy, unless this is plainly a first start. It places no order and writes no setting. Off writes no new version and restores nothing, and the archive folder stays. It runs on every profile, "
-        "with no prod pin. On is the default."),
     "news_widened_direction_enabled": (
         "Widened news direction. On lets the wider headline wording decide the direction of a "
         "news story. Off keeps the old rules and records the wider reading beside them. Put "
@@ -11043,11 +10997,6 @@ def _watch_health_row(state: DashboardState, now: dt.datetime) -> dict[str, Any]
             status = "degraded" if gone_quiet or watch.skipped else "healthy"
         else:
             status = "unknown"
-        # HELD-READ-EVERY-5S (22 Nov 2026): a refusal of access means no held price check can work. It is the one
-        # reading drawn RED (the producer, ``WebullQuotes``, shares the words through ``tbot.data.held_read``); a
-        # rate-limit wait is "degraded" like any tick that sent nothing. Words only: no new field, route or control.
-        if HELD_REFUSED_WORDS in " ".join(x for x in (watch.reason, watch.skipped) if x):
-            status = "dead"
         parts = [f"held watch {watch.state}"]
         if watch.reason:
             parts.append(watch.reason)
@@ -13309,13 +13258,6 @@ def create_app(state: DashboardState) -> FastAPI:
             # `None` means the loop has not published one, which is "nobody has
             # checked" and is rendered as that, never as healthy.
             "mirror": getattr(state, "mirror_status", None),
-            # LEARNING-ARCHIVE (22 Nov 2026): what the locked, versioned archive of the learning state holds. `None` is "no
-            # archive in this process" (a reporting process, or the switch off), never "healthy". `stale` is true when the working
-            # lessons.json was written more than five minutes after the last instant the archive CONFIRMED it (a new version, or a save
-            # or a sweep that found the same bytes; fix round 1, S2), so a quiet restart or a weekend is not stale. Read from the
-            # archive's in-memory manifest, with one `stat` of lessons.json; the manifest is read again only when its size changed
-            # (another process appended to it).
-            "learning_archive": _learning_archive_status(state),
             "last_heartbeat": (state.last_heartbeat.isoformat()
                                if state.last_heartbeat else None),
             "idle_s": round(wd.idle_s, 1) if wd else None,
@@ -14595,13 +14537,6 @@ def create_app(state: DashboardState) -> FastAPI:
                     "target": s.spec.target_fraction,
                     "trades": s.metrics.n_trades,
                     "net": round(s.metrics.total_pnl, 2),
-                    # S8 (22 Nov 2026): `trades` and `net` count the judged
-                    # trades only (taken at L3 or L4); `equity` is the whole
-                    # book. These two say what the first two left out. For a
-                    # book with no open position:
-                    # equity - capital - net == unjudged_net. Additive keys.
-                    "unjudged_trades": s.unjudged_trades,
-                    "unjudged_net": round(s.unjudged_net, 2),
                     "equity": round(s.equity, 2),
                     "open_positions": s.open_positions,
                     # "hand" for the 24 books this repo declares directly, "model" for

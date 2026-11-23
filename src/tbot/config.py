@@ -49,8 +49,6 @@ __all__ = [
     "EXIT_FILL_RANGES",
     "EXIT_FILL_ROLLBACK",
     "GIVEBACK_RANGES",
-    "HELD_READ_KEEP_TRYING_PINNED",
-    "HELD_READ_KEEP_TRYING_ROLLBACK",
     "HELD_READ_MODES",
     "HELD_READ_PINNED",
     "HELD_READ_ROLLBACK",
@@ -58,7 +56,6 @@ __all__ = [
     "HELD_WATCH_MODES",
     "HELD_WATCH_RANGES",
     "HELD_WATCH_ROLLBACK",
-    "LEARNING_ARCHIVE_ROLLBACK",
     "LONG_TERM_ENTRY_READ_MODES",
     "LONG_TERM_ENTRY_READ_PINNED",
     "LONG_TERM_ENTRY_READ_ROLLBACK",
@@ -121,7 +118,6 @@ __all__ = [
     "auto_promoted_rows",
     "enforce_profile",
     "env_set_keys",
-    "held_keep_trying_on",
     "load_config",
     "local_database_path",
     "paper_loss_halts_off",
@@ -875,24 +871,6 @@ DEFAULTS: dict[str, Any] = {
     #       profile, or any real-money venue's credentials, runs `off` whatever a row or a line
     #       says (`HELD_READ_PINNED`).
     "held_read_mode": "act",
-    # --- the held read that keeps trying (HELD-READ-EVERY-5S, 22 Nov 2026, paper account only) ---
-    # The operator, Sun 22 Nov 2026, 13:37:36 ET: "it have to keep on trying never stop trying it have to try
-    # every 5 sec for holding items"; and 13:39:22 ET, to a short wait after "too many requests", "yes and
-    # next item" (a reading, not his word about this key: CLAUDE.md section 4, HELD-READ-EVERY-5S). With this ON
-    # the held read -- the idle-gap watch and the engine's in-cycle read -- stops for only two things: a rate limit
-    # (HTTP 429: 60 s, then 120, 300, 900 s when repeated with no answer between, from the instant the 429 was
-    # recorded) and a refusal of access (HTTP 401 or 403: 60 s). A timeout, a connection error or a server error
-    # holds nothing: the next read is the next step (5 s in the idle gap). The shared pause and the held path's own
-    # ladder do not hold it; the chain scan, the listing, the stock print and the entry read keep every pause. The
-    # in-cycle read asks ONCE more after a failed request. No order site is added: the exit decision is still
-    # `long_term_exits.decide`, once per lot per cycle. NOT claimed: every 5 s for the whole minute (one thread: about
-    # 5 to 6 reads a minute), any edge, or that the vendor allows this rate. A new key, so no stale row can outrank it.
-    #
-    # **Paper only, and enforced:** a prod profile, or any real-money venue's credentials, runs `False` whatever a row
-    # or a line says (`HELD_READ_KEEP_TRYING_PINNED`), and `tbot.ops.held_keep_trying` checks the exact profile again.
-    # Rollback is one row to **set**, not clear: `held_read_keep_trying` False (or
-    # `TBOT_HELD_READ_KEEP_TRYING=false`), then a restart (`HELD_READ_KEEP_TRYING_ROLLBACK`).
-    "held_read_keep_trying": True,
     "chain_poll_seconds": 120,
     "news_poll_seconds": 60,
     # How many news feeds may be in flight at once, and the wall clock for the
@@ -2554,11 +2532,6 @@ DEFAULTS: dict[str, Any] = {
     # no deploy and is one row to SET, not clear: `run_now_trigger_enabled` false, then a
     # restart.
     "run_now_trigger_enabled": True,
-    # --- the learning archive (LEARNING-ARCHIVE, 22 Nov 2026) --- CLAUDE.md section 6. A folder inside the data folder with a
-    # NEW locked version of `lessons.json` at every save and of the other state files every cycle (`tbot.ops.state_archive`).
-    # It places no order and reads no setting; it runs on every profile (no pin). Rollback needs no deploy and is one row to
-    # SET, not clear: `learning_archive_enabled` false, then a restart (the archive folder and its flags stay as they are).
-    "learning_archive_enabled": True,
     # --- the nightly learning loop and the Apply gate (LEARNING-LOOP, 17 Nov 2026) ---
     # CLAUDE.md section 5 (LEARNING-LOOP) and section 7 (the dashboard's write controls). Two
     # switches, each with its own pin and rollback row below.
@@ -2747,35 +2720,6 @@ stale ``off`` and a row at this value is always the operator going back.
 :func:`standing_rollback_rows` names it (and a ``shadow`` row) so :mod:`tbot.storage.config_sync`
 leaves it through a bare ``--apply``. Then a restart.
 """
-
-HELD_READ_KEEP_TRYING_PINNED: dict[str, Any] = {"held_read_keep_trying": False}
-"""Keys a PROD profile runs at exactly this value, whatever any source says (HELD-READ-EVERY-5S, 22 Nov 2026).
-
-A held read that keeps trying sends a request to the venue's market-data host at every step through a slow host and
-waits only a minute after a rate limit. It is the paper account's own decision (the operator's, 22 Nov 2026) and rests
-on no measured edge, so a prod profile, or any real-money venue's credentials, runs it OFF at every door (a ``TBOT_*``
-line, a settings row and the boot's own path), judged with ``is not`` so a ``1``, a string or ``None`` is replaced by
-the real boolean. A separate dict from :data:`PROD_PINNED`, as :data:`HELD_READ_PINNED` is. :func:`enforce_profile`
-applies it after the environment AND after the settings table."""
-
-HELD_READ_KEEP_TRYING_ROLLBACK: dict[str, Any] = {"held_read_keep_trying": False}
-"""The one row that puts the held read back exactly as row 19 left it (HELD-READ-EVERY-5S): the key false, then a restart.
-
-A row to **keep**, not to clear: the built-in default is ``True``, so deleting the ``False`` row re-seeds it and
-silently undoes the rollback. The key is NEW, so no old default can have seeded a stale ``False``.
-:func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync` leaves it through a bare ``--apply``."""
-
-
-def held_keep_trying_on(config: Mapping[str, Any]) -> bool:
-    """Whether the held read keeps trying for this configuration (HELD-READ-EVERY-5S).
-
-    Fail-closed, and the one reader the boot wiring and its line share: ON only when ``held_read_keep_trying`` **is**
-    ``True`` (a ``1``, a string or a missing key is not) AND the profile **is** ``paper`` (a missing, misspelt or
-    ``prod`` profile reads as not paper). A second lock behind :data:`HELD_READ_KEEP_TRYING_PINNED`, as
-    ``Engine._held_read_mode`` is behind ``HELD_READ_PINNED``."""
-    return (config.get("held_read_keep_trying") is True
-            and config.get("profile") == PAPER)
-
 
 PROD_HELD_WATCH: dict[str, Any] = {
     "mode_ceiling": "publish",
@@ -3692,17 +3636,6 @@ is: the built-in default (``True``) IS the paper decision, so deleting the ``Fal
 re-seeds ``True`` and silently undoes the rollback. :func:`standing_rollback_rows` names it
 so :mod:`tbot.storage.config_sync` leaves it."""
 
-LEARNING_ARCHIVE_ROLLBACK: dict[str, Any] = {"learning_archive_enabled": False}
-"""The one row that turns the learning archive off (LEARNING-ARCHIVE, 22 Nov 2026): the switch false.
-
-A row to **keep**, not to clear, for the reason :data:`RUN_NOW_TRIGGER_ROLLBACK`'s is: the built-in default (``True``) IS the
-decision, so deleting the ``False`` row re-seeds ``True`` and silently undoes the rollback. The key is NEW, so no old default can
-have seeded a stale ``False``. :func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync` leaves it. The switch
-stops FUTURE captures and restores only: the archive folder, its versions and their flags stay as they are (clear the flags
-with ``python -m tbot.ops.state_archive unlock --apply`` before deleting them). There is no pin: the archive has no profile
-logic and runs on every profile.
-"""
-
 RULE_LOOP_PINNED: dict[str, Any] = {"rule_loop_enabled": False}
 """Keys a PROD profile runs at exactly this value, whatever any source says
 (LEARNING-LOOP T3.4, 17 Nov 2026).
@@ -4548,7 +4481,7 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # LEARNING-LOOP (17 Nov 2026): the way back is one row per switch (the nightly loop off; the
     # Apply gate lifted), both NEW keys with no stale seeded copy. A bare `--apply` would delete
     # either and re-seed the paper default (True) under the rollback. A bool only, judged with `is`.
-    for rollback in (RULE_LOOP_ROLLBACK, RULE_PROMOTION_GATE_ROLLBACK, LEARNING_ARCHIVE_ROLLBACK):
+    for rollback in (RULE_LOOP_ROLLBACK, RULE_PROMOTION_GATE_ROLLBACK):
         kept |= frozenset(k for k, v in rollback.items() if k in rows and rows[k] is v)
     # DESK-SHADOW-BAR (18 Nov 2026): the way back is one row (the what-if switch false), a NEW key
     # with no stale seeded copy; a bare `--apply` would delete it and re-seed the paper default
@@ -4564,11 +4497,6 @@ def standing_rollback_rows(config: Mapping[str, Any],
                       if k in rows and type(rows[k]) is str and rows[k] == v)
     if type(rows.get("held_read_mode")) is str and rows["held_read_mode"] == "shadow":
         kept |= frozenset({"held_read_mode"})
-    # HELD-READ-EVERY-5S (22 Nov 2026): the way back is one row (`held_read_keep_trying` false), a NEW key with no
-    # stale seeded copy; a bare `--apply` would delete it and re-seed True under the operator's rollback. A bool
-    # only, judged with `is`, so a `0` is not the operator going back.
-    kept |= frozenset(k for k, v in HELD_READ_KEEP_TRYING_ROLLBACK.items()
-                      if k in rows and rows[k] is v)
     # LONG-TERM-ENTRY-READ (wave 3, plan row 16): the way back is one row (`off`), a NEW key with no stale
     # seeded copy. The built-in default is `read_resend`, so a bare `--apply` would delete an `off`, `shadow`
     # or `read` row and re-seed the default under the operator's choice: all three are kept. A string only,
@@ -4980,15 +4908,6 @@ def enforce_profile(cfg: dict[str, Any],
                     "prod: %s=%r is the paper account's held-contract read; using %r. Selling "
                     "a held lot off a read the chain scan did not produce is paper-only",
                     key, cfg[key], pinned)
-                cfg[key] = pinned
-        # HELD-READ-EVERY-5S (22 Nov 2026): a held read that keeps trying is the paper account's own decision and
-        # rests on no measured edge. A prod profile (or any real-money venue's credentials) runs it OFF at every
-        # door, judged with `is not` so a `1`, a string or `None` is replaced by the real boolean.
-        for key, pinned in HELD_READ_KEEP_TRYING_PINNED.items():
-            if key in cfg and cfg[key] is not pinned:
-                log.warning(
-                    "prod: %s=%r is the paper account's keep-trying held read; using %r. A held read that "
-                    "keeps trying through a pause is paper-only", key, cfg[key], pinned)
                 cfg[key] = pinned
         # LONG-TERM-ENTRY-READ (wave 3, plan row 16): pricing a `long_term` entry off a fresh read and
         # sending it once more after a cancel is the paper account's own decision. A prod profile (or any

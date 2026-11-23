@@ -338,8 +338,7 @@ def test_a_puts_negative_delta_was_read_as_a_low_delta():
 # --------------------------------------------------------------------------- dead families
 def test_a_dead_family_feature_was_searched():
     dead = learner.dead_features()
-    # 22 Nov 2026 (vocabulary 3): the drive's own ADX is in the same dead family as adx5, so the learner may not split on it
-    assert dead == {"rsi5", "macd_hist5", "macd_hist_slope5", "adx5", "drive_adx5", "momentum_regime",
+    assert dead == {"rsi5", "macd_hist5", "macd_hist_slope5", "adx5", "momentum_regime",
                     "move_from_open_pct", "vwap_gap_pct", "session_range_pos", "minute_of_day"}
     names = {v.name for v in learner.allowed_variables()}
     assert names == {"delta", "iv", "dte", "cost"}

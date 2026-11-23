@@ -32,9 +32,6 @@ HUNKS = ROOT / "hunks"
 
 BOOT_OLD = "when the window has no room or a breaker is open"
 BOOT_MARK = "{held_read_pause_words()}"
-# HELD-READ-EVERY-5S, fix round 1 (S1): hunks/app-py-2.patch makes the boot line read the rule in force, so once it is applied
-# the line holds this form instead. Both forms say the reader's rule; the real-line check below accepts either.
-BOOT_MARK_2 = "{held_read_pause_words(keep)}"
 BOOT_NEW = 'f"when the window has no room, or when {held_read_pause_words()}); {what}, off the printed bid "'
 BOOT_IMPORT = "    WebullQuotes,\n    held_read_pause_words,\n    open_basis_from_reader,\n"
 PAGE_MARK = "is said in the \\\"held read:\\\" line of the boot log. "
@@ -67,11 +64,9 @@ def _apply(rel: str, patch: str) -> str:
 
 
 def test_the_held_read_boot_sentence_said_a_breaker_stops_it():
-    on_disk = (ROOT / "src/tbot/app.py").read_text()
-    text = on_disk if BOOT_MARK_2 in on_disk else _patched("src/tbot/app.py", "H-heldread-boot-sentence.patch", BOOT_MARK)
+    text = _patched("src/tbot/app.py", "H-heldread-boot-sentence.patch", BOOT_MARK)
     assert BOOT_OLD not in text, "the boot line still says any breaker stops the read"
-    assert BOOT_NEW in text or BOOT_NEW.replace("held_read_pause_words()", "held_read_pause_words(keep)") in text, \
-        "the boot line does not read the rule from the reader"
+    assert BOOT_NEW in text, "the boot line does not read the rule from the reader"
     assert BOOT_IMPORT in text, "app.py does not import held_read_pause_words"
     # the prefix the board matches is unchanged, and so is the rest of the line
     assert 'f"held read: ON, {mode}. When a held long_term lot has no chain quote fresher "' in text
@@ -84,7 +79,7 @@ def test_the_boot_sentence_was_static_and_false_after_the_rollback():
     rollback (the constant False) it says any shared pause holds the read. When ``app.py`` already
     holds the hunk, the real boot line is checked; else the hunk text and the function are."""
     text = (ROOT / "src/tbot/app.py").read_text()
-    if BOOT_MARK in text or BOOT_MARK_2 in text:
+    if BOOT_MARK in text:
         from types import SimpleNamespace
 
         from tbot.app import _report_held_read

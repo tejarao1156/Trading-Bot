@@ -346,21 +346,6 @@ REVIEWED_READERS: dict[str, tuple[str, str, dict[str, int]]] = {
         "(SHADOW_STRATEGIES), so long_term is never tuned from them (GR-5 row 9).",
         {"names 'long_term_prediction' in code": 1, "uses LONG_TERM_PREDICTION_TABLE": 4},
     ),
-    "scripts/daily_rule_review.py": (
-        OTHER,
-        "The daily review's command (DR-LEARN, 22 Nov 2026) calls compute_eligibility for each of the three shadow strategies "
-        "(`er.SHADOW_STRATEGIES`) to print its promotion progress, and for no other: long_term is never asked. The progress line "
-        "is display only and decides nothing; the review's `long_term` section reads its own lots from the round trips since the "
-        "same-day regime began on 19 Nov 2026 and names no outcome from this table.",
-        {"uses compute_eligibility": 2},
-    ),
-    "scripts/review_freeze.py": (
-        OTHER,
-        "The freeze command (DR-LEARN, 22 Nov 2026) calls compute_eligibility for the ONE shadow strategy it is asked to freeze, "
-        "to print its promotion progress and to record the parameter version found. It refuses long_term before it asks. Display "
-        "and a recorded version number only; it decides nothing from any outcome.",
-        {"uses compute_eligibility": 2},
-    ),
     "src/tbot/web/trades_view.py": (
         DISPLAY,
         "Shows every row with its own gate. A window that spans 19 Nov 2026 mixes the two meanings "
