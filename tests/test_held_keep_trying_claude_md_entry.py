@@ -30,12 +30,16 @@ MARK = "*Amended 22 Nov 2026 (HELD-READ-EVERY-5S"
 
 
 def test_the_operators_words_were_paraphrased_inside_quote_marks():
-    """His first message is quoted exactly, with its time. The second is quoted exactly, and the entry says that its
-    minute is NOT recorded here (a reading, not a transcript copy), so nobody takes "13:4x" for a time."""
+    """His three messages are quoted exactly, each with its time from the session transcript (fix round 1, S2): 13:37:36 ET the
+    order, 13:39:22 ET "yes and next item" (the rate-limit exception), 13:58:20 ET "go with your recommendation", which the
+    entry reads as one loop with no worker thread and no selling between cycles and so closes the brief's Q1 and Q2. No guessed
+    minute and no "not recorded" remain."""
     assert ("13:37:36 ET" in ENTRY and
             "\"it have to keep on trying never stop trying it have to try every 5 sec for holding items\"" in ENTRY)
-    assert "\"yes and next item\"" in ENTRY
-    assert "13:4x ET" in ENTRY and "NOT in this branch" in ENTRY
+    assert "13:39:22 ET" in ENTRY and "\"yes and next item\"" in ENTRY
+    assert "13:58:20 ET" in ENTRY and "\"go with your recommendation\"" in ENTRY
+    assert "13:4x" not in ENTRY and "NOT in this branch" not in ENTRY and "no answer is on record" not in ENTRY
+    assert "closes the brief's questions Q1 and Q2" in ENTRY
     assert "Readings, said plainly" in ENTRY
 
 
@@ -55,7 +59,8 @@ def test_the_numbers_in_the_entry_were_not_the_constants():
     assert "**60 s**, then **120 s, 300 s and 900 s**" in ENTRY
     assert wq.HELD_RATE_LIMIT_FORGET_S == 1800.0 and "more than 1800 s ago" in ENTRY
     assert wq.HELD_AUTH_RETRY_S == 60.0 and "waits 60 s, writes an ERROR" in ENTRY
-    assert whr.HELD_RETRY_WITHIN_S == 8.0 and "only within 8 s of the first request's start" in ENTRY
+    assert whr.HELD_RETRY_WITHIN_S == 4.0 and "only within 4 s of the first request's start" in ENTRY
+    assert wq.HELD_EPISODE_GAP_S == 300.0 and "no held read failed for 300 s" in ENTRY
     assert wc.WATCH_UNKNOWN_SCAN_REQUESTS == 40 and "as 40 requests" in ENTRY
     assert wq.HELD_EPISODE_ERROR_AFTER_S == 300.0 and "ONE ERROR after 300 s" in ENTRY
     assert wq.HELD_EPISODE_SUMMARY_S == 60.0 and "one INFO summary a minute" in ENTRY
@@ -75,9 +80,9 @@ def test_the_entry_said_the_constants_were_locked_to_paper_when_they_are_not():
 def test_the_entry_did_not_tell_the_integrator_about_the_app_hunk():
     """``src/tbot/app.py`` is not edited here. The entry names the patch, what it holds, the baseline lines to remove and the
     tests that fail until it is applied."""
-    assert "hunks/app-py.patch" in ENTRY and "`patch -p1`" in ENTRY
+    assert "hunks/app-py.patch" in ENTRY and "hunks/app-py-2.patch" in ENTRY and "`patch -p1`" in ENTRY
     assert "`_watch_gate` asking `builder.watch_gate_reason()`" in ENTRY
-    assert "four `# pending G-HELDKEEP` lines" in ENTRY and "plain `set_held_keep_trying` line" in ENTRY
+    assert "five `# pending G-HELDKEEP` lines" in ENTRY and "plain `set_held_keep_trying` line" in ENTRY
     assert "`test_JOIN_HUNK_app_py_*`" in ENTRY and "a green suite without them is not a finished join" in ENTRY
     assert (ROOT / "hunks" / "app-py.patch").is_file()
 
@@ -116,3 +121,17 @@ def test_the_entry_said_the_retry_added_an_order():
     app = (ROOT / "src" / "tbot" / "app.py").read_text()
     assert engine.count("broker.submit(") == 3 and engine.count("OrderIntent(") == 2
     assert app.count("broker.submit(") == 0 and app.count("OrderIntent(") == 4
+
+
+def test_the_entry_hid_what_the_fix_round_changed():
+    """Fix round 1 declares what the review found and the choices made: the exit requote keeps trying for every paper
+    strategy's lot (N1), the retry is capped at 4 s and ``LANE_MIN_ROOM_S`` is not retuned, with the worst case (N2), the
+    ladder keeps the brief's "any answer resets" and a flapping vendor keeps it at 60 s (N5), a held 429 keeps the scan blind
+    longer (N6), 403 is drawn as refused access, not as a key fault (N7), the failure episode ends after a quiet gap (S3)."""
+    assert "exit requote" in ENTRY and "every paper strategy" in ENTRY and "only `long_term` trades on paper" in ENTRY
+    assert "capped" in ENTRY and "`LANE_MIN_ROOM_S`" in ENTRY and "9 s" in ENTRY and "6.2 s" in ENTRY
+    assert "flapping" in ENTRY and "any answer resets" in ENTRY
+    assert "t+960" not in ENTRY and "60 s longer" in ENTRY
+    assert "refused access" in ENTRY and "a block" in ENTRY
+    assert "refused credential" not in ENTRY, "the entry still calls a 403 a refused credential"
+    assert "an unclassified failure" in ENTRY and "new episode" in ENTRY
