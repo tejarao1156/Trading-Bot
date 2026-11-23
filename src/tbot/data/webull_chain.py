@@ -2755,7 +2755,7 @@ class WebullChainBuilder:
     def _loop_hold_reason(self) -> str | None:
         """The gate of the held option request in :meth:`refresh`: the reader's watch-loop gate
         (:meth:`WebullQuotes.watch_loop_hold_reason`: the strict one with the mode OFF, the held read's own wait and
-        refused-credential hold with it ON), or :meth:`hold_reason` for a reader that has none. Never raises."""
+        refused-access hold with it ON), or :meth:`hold_reason` for a reader that has none. Never raises."""
         try:
             if callable(getattr(self._reader, "watch_loop_hold_reason", None)):
                 return self._reader.watch_loop_hold_reason()
@@ -2926,7 +2926,7 @@ class WebullChainBuilder:
             received_at = elapsed_at()
             if keep and not got:
                 # HELD-READ-EVERY-5S: a request that failed says how long and why the held price is old
-                # (the failure episode), or why the next one waits (a rate limit, a refused credential)
+                # (the failure episode), or why the next one waits (a rate limit, a refusal of access)
                 words = self._reader.held_status_words() if hasattr(
                     self._reader, "held_status_words") else None
                 words = words or self._loop_hold_reason()

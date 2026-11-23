@@ -2,7 +2,7 @@
 
 ``held_read_keep_trying`` makes the held read -- the idle-gap watch between cycles and the engine's in-cycle read --
 keep trying: a timeout, a connection error or a server error holds nothing, a rate limit (HTTP 429) holds it 60 s
-(then 120, 300, 900 s when repeated with no answer between) and a refused credential (HTTP 401 or 403) holds it
+(then 120, 300, 900 s when repeated with no answer between) and a refusal of access (HTTP 401 or 403) holds it
 60 s. The behaviour lives in the Webull reader module (the gate and the state), ``tbot.data.webull_held_read``
 (the in-cycle retry) and ``tbot.data.webull_chain`` (the idle loop's gate). This module is the paper-only switch
 between them and the configuration, and the line that says at every boot what is on and where the value came from:
@@ -91,7 +91,7 @@ def report_held_keep_trying(config: Mapping[str, Any], built_in: Mapping[str, An
                 f"read tries once more after a failed request. The shared pause and the held read's own ladder no "
                 f"longer hold it. A rate limit (HTTP 429, from any request) holds it "
                 f"{HELD_RATE_LIMIT_LADDER_S[0]:.0f} s, counted from the answer, and then {ladder} s when repeated with "
-                f"no answer between; a refused credential (HTTP 401 or 403) holds it {HELD_AUTH_RETRY_S:.0f} s and is "
+                f"no answer between; a refusal of access (HTTP 401 or 403) holds it {HELD_AUTH_RETRY_S:.0f} s and is "
                 f"drawn red. The chain scan, the listing, the stock print and the entry read keep every pause (900 s "
                 f"after a 429). One request in flight at a time; the in-cycle read counts on the shared option window "
                 f"({SNAPSHOT_REQUESTS_PER_60S} a minute), and the idle-gap watch keeps its own ceiling of 12 a minute. "

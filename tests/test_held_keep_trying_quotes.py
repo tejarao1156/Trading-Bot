@@ -360,16 +360,24 @@ def test_an_authorisation_error_was_retried_every_5_seconds(make, caplog):
     assert q.held_hold_reason() is None
     assert len(q.held_snapshot(_symbols(1))) == 1
     errors = [r for r in _held_lines(caplog) if r.levelno >= logging.ERROR]
-    assert errors and "credentials" in errors[0].getMessage()
+    assert errors and "refused access" in errors[0].getMessage()
     assert q._failures == 1, "the shared reader did not hear the refusal"
     assert all(not consumer_hits(r.getMessage()) for r in errors), [consumer_hits(r.getMessage()) for r in errors]
 
 
-def test_the_page_words_name_the_credentials_and_the_wait():
+def test_the_page_words_name_the_refused_access_and_the_wait():
+    """The red words say what was refused and do not blame the key alone: a 403 can be a key, a permission or a block of
+    the source address (fix round 1, N7). A 401 is the credentials."""
     q, _api, _clock = _on(lambda n, c: _Forbidden() if n == 1 else None)
     q.held_snapshot(_symbols(1))
     why = q.held_hold_reason()
     assert why is not None and HELD_REFUSED_WORDS in why and "60s" in why.replace(" ", ""), why
+    assert "HTTP 403" in why and "a block" in why and "a permission" in why and "a key" in why, why
+    assert "API key is fixed" not in why, "a 403 was drawn as a key fault alone"
+    q, _api, _clock = _on(lambda n, c: _Unclassified() if n == 1 else None)
+    q.held_snapshot(_symbols(1))
+    why = q.held_hold_reason()
+    assert why is not None and HELD_REFUSED_WORDS in why and "HTTP 401" in why and "credentials" in why, why
     q, _api, _clock = _on(lambda n, c: _rate_limited() if n == 1 else None)
     q.held_snapshot(_symbols(1))
     why = q.held_hold_reason()
@@ -528,6 +536,92 @@ def test_a_restart_remembered_a_rate_limit_wait():
     fresh, _api2, _clock2 = _on(lambda n, c: None)
     assert fresh.held_hold_reason() is None and fresh.held_status_words() is None
     assert fresh._held_429_streak == 0 and fresh._held_rate_limit_until is None
+
+
+# ============================================================ S3: an episode ends after a quiet gap
+def test_a_flat_book_made_a_false_error(caplog):
+    """Fix round 1, S3. 11:00 ET one held timeout, the lot sells, nothing is held for 3 hours, then a new lot and one more
+    timeout at 14:00: the episode of 11:00 is over. It must not write ``no answer for ... 180m`` at ERROR."""
+    q, _api, clock = _on(lambda n, c: _timeout())
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        q.held_snapshot(_symbols(1))
+        clock.t += 3 * 3600.0
+        q.held_snapshot(_symbols(1))
+    lines = _held_lines(caplog)
+    assert not [r for r in lines if r.levelno >= logging.ERROR], [r.getMessage() for r in lines]
+    assert [r.levelno for r in lines if "no answer from" in r.getMessage()] == [logging.WARNING, logging.WARNING], \
+        "the second failure did not start a new episode"
+    ended = [r.getMessage() for r in lines if "ended" in r.getMessage()]
+    assert ended and "no held read" in ended[0], ended
+    assert q.held_status_words() == "no answer for 0s, 1 attempt(s); last: read timeout"
+    for r in lines:
+        assert consumer_hits(r.getMessage()) == [], r.getMessage()
+
+
+def test_the_status_words_outlived_the_episode():
+    """The page's words ("no answer for 18s ...") clear when no held read has failed for ``HELD_EPISODE_GAP_S``."""
+    assert wq.HELD_EPISODE_GAP_S == 300.0 and "HELD_EPISODE_GAP_S" in wq.__all__
+    q, _api, clock = _on(lambda n, c: _timeout())
+    q.held_snapshot(_symbols(1))
+    clock.t += wq.HELD_EPISODE_GAP_S
+    assert q.held_status_words() is not None, "the words cleared inside the gap"
+    clock.t += 1.0
+    assert q.held_status_words() is None, "the words outlived a quiet gap"
+
+
+def test_a_failing_episode_did_not_end_while_reads_kept_failing(caplog):
+    """The gap is measured from the LAST failure: a read that fails every minute for an hour is one episode, and its
+    ERROR at 300 s is still written."""
+    q, _api, clock = _on(lambda n, c: _timeout())
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        for _ in range(8):
+            q.held_snapshot(_symbols(1))
+            clock.t += 60.0
+    lines = _held_lines(caplog)
+    assert [r.levelno for r in lines if "no answer from" in r.getMessage()] == [logging.WARNING]
+    assert len([r for r in lines if r.levelno == logging.ERROR]) == 1
+
+
+# ============================================================ N4: the scan's answer ends a run of 429s
+def test_a_scan_answer_did_not_reset_the_rate_limit_streak():
+    """Fix round 1, N4. Scan 429, 61 s later the scan is answered, then another scan 429: the held wait is 60 s (the first
+    rung), not 120 s. Only an answered OPTION request ends the run: a stock print's answer does not."""
+    q, _api, clock = _on(lambda n, c: None)
+    _scan_fail(q, _rate_limited())
+    clock.t += 61.0
+    q._record_success("stock_snapshot", forget=True, sent=q._clock())
+    assert q._held_429_streak == 1, "a stock print's answer ended a run of option 429s"
+    q._record_success("snapshot", forget=True, sent=q._clock())
+    assert q._held_429_streak == 0, "the scan's option answer did not reset the 429 streak"
+    _scan_fail(q, _rate_limited())
+    clock.t += 59.0
+    assert q.held_hold_reason() is not None
+    clock.t += 1.0
+    assert q.held_hold_reason() is None, "the second 429 waited more than the first rung"
+
+
+# ============================================================ S1: the reader's boot sentence, in both states
+def test_the_reader_boot_line_said_row_19s_rule_while_the_key_was_on(caplog, monkeypatch):
+    """Fix round 1, S1. ``from_env`` logs the rule at construction, before the key is applied, so the sentence must be true
+    in BOTH states: row 19's rule, and that with ``held_read_keep_trying`` on only a rate-limit wait or a refused-access
+    hold skips the read. Called with a known state the words are that state's rule alone."""
+    env = {"TBOT_WEBULL_CHAIN": "1", "WEBULL_DATA_APP_KEY": "k" * 12, "WEBULL_DATA_APP_SECRET": "s" * 12}
+    for through in (True, False):
+        monkeypatch.setattr(wq, "HELD_READ_THROUGH_TIMEOUT_PAUSE", through)
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger=LOGGER):
+            assert wq.WebullQuotes.from_env(env) is not None
+        said = [r.getMessage() for r in caplog.records if r.getMessage().startswith("webull quotes: the in-cycle held read")]
+        assert said == ["webull quotes: the in-cycle held read is skipped when " + wq.held_read_pause_words()], said
+        line = said[0]
+        assert "held_read_keep_trying" in line and "rate-limit wait" in line and "refused-access hold" in line, line
+        assert ("timeouts alone did not open it" in line) is through
+        assert consumer_hits(line) == [], consumer_hits(line)
+    on, off, unknown = wq.held_read_pause_words(True), wq.held_read_pause_words(False), wq.held_read_pause_words()
+    assert "rate-limit wait" in on and "refused-access hold" in on and "no longer hold" in on
+    assert "the held read's own pause is open" not in on and "timeouts alone" not in on
+    assert "held_read_keep_trying" not in off and "the held read's own pause is open" in off
+    assert off in unknown and "held_read_keep_trying" in unknown and "401" not in unknown.replace(off, "")
 
 
 # ============================================================ robustness

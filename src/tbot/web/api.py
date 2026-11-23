@@ -9331,7 +9331,7 @@ _SWITCH_WHAT: dict[str, str] = {
         "Held read that keeps trying, paper only. On, the price check for a held lot does not stop for a slow "
         "host. A timeout, a connection error or a server error holds nothing, so the read tries again at the next "
         "step. A rate limit (HTTP 429) holds it for 60 seconds, then 120, 300 and 900 seconds when it repeats. A "
-        "refused credential (HTTP 401 or 403) holds it for 60 seconds. The chain scan keeps its own pause. It "
+        "refused access (HTTP 401 or 403) holds it for 60 seconds. The chain scan keeps its own pause. It "
         "places no order. Off holds the read as before. A prod profile always sets this switch to OFF."),
     "premarket_recorder_enabled": (
         "Pre-market recorder. It records a gap reading before the open. It ships OFF because "
@@ -11004,7 +11004,7 @@ def _watch_health_row(state: DashboardState, now: dt.datetime) -> dict[str, Any]
             status = "degraded" if gone_quiet or watch.skipped else "healthy"
         else:
             status = "unknown"
-        # HELD-READ-EVERY-5S (22 Nov 2026): a refused credential means no held price check can work. It is the one
+        # HELD-READ-EVERY-5S (22 Nov 2026): a refusal of access means no held price check can work. It is the one
         # reading drawn RED (the producer, ``WebullQuotes``, shares the words through ``tbot.data.held_read``); a
         # rate-limit wait is "degraded" like any tick that sent nothing. Words only: no new field, route or control.
         if HELD_REFUSED_WORDS in " ".join(x for x in (watch.reason, watch.skipped) if x):

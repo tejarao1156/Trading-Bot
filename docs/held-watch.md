@@ -226,7 +226,7 @@ section 5 is roughly four weeks away.
 With `held_read_keep_trying` ON (paper only) the watch no longer goes silent for a slow host. The
 idle loop keeps its 5 s step through a shared pause, a run of timeouts, a connection error or a
 server error. It stops sending for two reasons only: a rate limit (HTTP 429: 60 s, then 120, 300
-and 900 s when repeated with no answer between, counted from the answer) and a refused credential
+and 900 s when repeated with no answer between, counted from the answer) and a refusal of access
 (HTTP 401 or 403: 60 s, drawn red on the health row). A tick that may not send says why on its
 reading. The stock print keeps the strict gate, and so does the chain scan. Without a scan count
 (after a restart) it assumes 40 requests. One request needs one request of the shared window (the

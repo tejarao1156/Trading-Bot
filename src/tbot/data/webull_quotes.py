@@ -191,6 +191,7 @@ __all__ = [
     "HELD_AUTH_RETRY_S",
     "HELD_EPISODE_ERROR_AFTER_S",
     "HELD_EPISODE_ERROR_EVERY_S",
+    "HELD_EPISODE_GAP_S",
     "HELD_EPISODE_SUMMARY_S",
     "HELD_RATE_LIMIT_FORGET_S",
     "HELD_RATE_LIMIT_LADDER_S",
@@ -732,11 +733,18 @@ HELD_RATE_LIMIT_FORGET_S = 1800.0
 HELD_EPISODE_SUMMARY_S = 60.0
 HELD_EPISODE_ERROR_AFTER_S = 300.0
 HELD_EPISODE_ERROR_EVERY_S = 900.0
+HELD_EPISODE_GAP_S = 300.0
 """The held read's log is one line per EPISODE of failures, not one per request: a WARNING when it starts, an INFO
 summary every :data:`HELD_EPISODE_SUMMARY_S`, ONE ERROR once it has gone :data:`HELD_EPISODE_ERROR_AFTER_S` with no answer
 (and one every :data:`HELD_EPISODE_ERROR_EVERY_S` after), an INFO when it ends. At 12 reads a minute a per-request line
 would be 700 lines an hour (CLAUDE.md, the 56,669-warnings rule). No line starts with ``held read:`` (the board counts
-those) and none holds a phrase the monitor, the digest or ``why_no_order.sh`` reads."""
+those) and none holds a phrase the monitor, the digest or ``why_no_order.sh`` reads.
+
+**An episode also ends after a quiet gap** (fix round 1, S3): when no held read failed for :data:`HELD_EPISODE_GAP_S` (the book
+went flat, the session ended, nothing was held). A failure after the gap starts a NEW episode (a WARNING, not the old episode's
+ERROR "no answer for 180m"), and the page words (:meth:`WebullQuotes.held_status_words`) clear. The gap is measured from the
+LAST failure, so reads that fail every minute for an hour are one episode. 300 s is the ERROR threshold: a gap that long is a
+different episode by any reading."""
 
 
 @dataclass(slots=True)
@@ -752,24 +760,39 @@ class HeldSnapshotOutcome:
     kind: str | None = None
 
 
-def held_read_pause_words() -> str:
+def held_read_pause_words(keep_trying: bool | None = None) -> str:
     """The clause the held-read boot line and the log say about which open pause stops the in-cycle
     held read, read from :data:`HELD_READ_THROUGH_TIMEOUT_PAUSE` so it stays true after the rollback
     (S3 of the review of 22 Nov 2026; completed in fix round 2). It names the held read's own pause
     (it opens on timeouts of held OR watch requests, 3 in a row, then 30 s and longer, and a refused
     held or watch request holds it 60 s) and every kind of failure that keeps the shared pause shut:
     a 401 and an unclassified error as well as a 429, a server error and a connection error, and
-    the 15 s hold after a slow request. Never raises."""
+    the 15 s hold after a slow request. Never raises.
+
+    **The state argument (fix round 1, S1).** ``False``: that rule alone (``held_read_keep_trying`` OFF, the rollback).
+    ``True``: the other rule alone (a rate-limit wait or a refused-access hold is open; the shared pause and the held read's
+    own pause no longer hold it). ``None`` (the default: the state is not known, as in the reader's own boot line, which
+    is written before the key is applied): row 19's rule AND the sentence that with the key ON only a rate-limit wait or a
+    refused-access hold skips the read, so the sentence is true in both states. The ``None`` text has no "401", so the
+    pins of row 19 (``("401" in words) is through``) hold."""
+    if keep_trying is True:
+        return ("a rate-limit wait (HTTP 429) or a refused-access hold (HTTP 401 or 403) is open; with "
+                "held_read_keep_trying on the shared pause and the held read's own pause no longer hold it")
     own = ("the held read's own pause is open (timeouts of held or watch requests, 3 in a row, then "
            "30 s and longer")
     if HELD_READ_THROUGH_TIMEOUT_PAUSE is True:
-        return (own + ", except that a hold set through a shared pause ends with that pause; a "
-                "refused held or watch request holds it 60 s), or the shared pause is open and "
-                "timeouts alone did not open it (a rate limit (HTTP 429), a server error, a 401, a "
-                "connection error or an unclassified error in the run that opened it, or the 15 s "
-                "hold after a slow request, keeps the read shut)")
-    return (own + "; a refused held or watch request holds it 60 s), or the shared pause is open, "
-            "whatever opened it")
+        off = (own + ", except that a hold set through a shared pause ends with that pause; a "
+               "refused held or watch request holds it 60 s), or the shared pause is open and "
+               "timeouts alone did not open it (a rate limit (HTTP 429), a server error, a 401, a "
+               "connection error or an unclassified error in the run that opened it, or the 15 s "
+               "hold after a slow request, keeps the read shut)")
+    else:
+        off = (own + "; a refused held or watch request holds it 60 s), or the shared pause is open, "
+               "whatever opened it")
+    if keep_trying is False:
+        return off
+    return (off + " (with held_read_keep_trying on, the paper default, only a rate-limit wait or a "
+            "refused-access hold skips the read)")
 
 
 _TIMEOUT_TYPE_NAMES = frozenset({
@@ -3090,7 +3113,7 @@ class WebullQuotes:
 
         With ``held_read_keep_trying`` OFF it is :meth:`watch_hold_reason`, exactly (any open shared breaker, any
         counting failure and the watch pause hold it). With it ON it is the held read's own gate
-        (:meth:`held_hold_reason`: a rate-limit wait or a refused-credential hold, nothing else). The watch's stock
+        (:meth:`held_hold_reason`: a rate-limit wait or a refused-access hold, nothing else). The watch's stock
         print and the entry read keep :meth:`watch_hold_reason` and :meth:`entry_hold_reason`. Never raises."""
         if self._held_keep_trying:
             return self.held_hold_reason()
@@ -3120,7 +3143,7 @@ class WebullQuotes:
         pause. A 429, a 5xx, a connection error and an unknown cause keep the read shut.
 
         **HELD-READ-EVERY-5S (22 Nov 2026, ``held_read_keep_trying`` ON).** The gate is only: the held read's own
-        wait after a rate limit, its 60 s hold after a refused credential, and "state unreadable"
+        wait after a rate limit, its 60 s hold after a refusal of access, and "state unreadable"
         (:meth:`_keep_trying_hold_reason`). The shared pause and the held path's own ladder do not hold it.
         """
         if self._held_keep_trying:
@@ -3305,7 +3328,7 @@ class WebullQuotes:
     def _held_batches_keep_trying(self, symbols: list[str],
                                   outcome: HeldSnapshotOutcome | None) -> dict[str, Snapshot]:
         """The held loop with ``held_read_keep_trying`` ON: the gate is :meth:`held_hold_reason` (the held
-        read's own wait after a rate limit and its hold after a refused credential, nothing else), one request
+        read's own wait after a rate limit and its hold after a refusal of access, nothing else), one request
         in flight at a time, and a failure is booked by kind (:meth:`_record_held_failure`): a timeout, a
         connection error or a server error is the held path's alone and holds nothing; the next read is the
         next step. The SDK call is :meth:`_held_request`, the same single site the old loop uses."""
@@ -3388,6 +3411,7 @@ class WebullQuotes:
     _held_ep_last: str = ""
     _held_ep_summary_at: float | None = None
     _held_ep_error_at: float | None = None
+    _held_ep_last_at: float | None = None
 
     @property
     def held_keep_trying(self) -> bool:
@@ -3406,6 +3430,7 @@ class WebullQuotes:
                 self._held_refused_until = None
                 self._held_ep_start = None
                 self._held_ep_attempts = 0
+                self._held_ep_last_at = None
 
     @staticmethod
     def _fmt_span(seconds: float) -> str:
@@ -3443,7 +3468,7 @@ class WebullQuotes:
                        "entry read keep their own pause.", self._held_429_streak, rung)
 
     def _keep_trying_hold_reason(self) -> str | None:
-        """The held gate with ``held_read_keep_trying`` ON: the rate-limit wait, the refused-credential hold, and
+        """The held gate with ``held_read_keep_trying`` ON: the rate-limit wait, the refused-access hold, and
         an unreadable state. Nothing else holds the held read. Never raises."""
         try:
             with self._breaker_lock:
@@ -3472,7 +3497,7 @@ class WebullQuotes:
           set (the next read is the next step). It counts in the failure EPISODE (:meth:`_held_note_failure`).
         * A 429 reaches the shared reader as for any request (it opens or extends the 900 s every other reader
           keeps), and :meth:`_record_failure` sets the held wait.
-        * A refused credential (HTTP 401 or 403) reaches the shared reader as today, holds the held read
+        * A refusal of access (HTTP 401 or 403) reaches the shared reader as today, holds the held read
           :data:`HELD_AUTH_RETRY_S` and is an ERROR.
         * Anything else (another status, an exception of our own) reaches the shared reader as today
           (unknown is the conservative case) and holds the held read :data:`WATCH_BACKOFF_S`.
@@ -3486,11 +3511,13 @@ class WebullQuotes:
         elif auth:
             self._record_failure(exc, n, "snapshot", sent=sent)
             self._held_refused_until = now + HELD_AUTH_RETRY_S
-            self._held_refused_words = (f"{HELD_REFUSED_WORDS} (HTTP {status}): no price check can work until the "
-                                        f"API key is fixed")
-            log.error("webull quotes: held keep-trying: %s (HTTP %d) on the held read; no price check can work "
-                      "until the API key is fixed. It tries again in %.0fs and every %.0fs after.",
-                      HELD_REFUSED_WORDS, status, HELD_AUTH_RETRY_S, HELD_AUTH_RETRY_S)
+            # The words name the status and what it can mean, and claim no cause: a 401 is the credentials, a 403 can be
+            # a key, a permission or a block of the source address (fix round 1, N7).
+            meaning = ("the credentials: no price check can work until the API key is fixed" if status == 401 else
+                       "a key, a permission or a block: no price check can work until access is restored")
+            self._held_refused_words = f"{HELD_REFUSED_WORDS} (HTTP {status}, {meaning})"
+            log.error("webull quotes: held keep-trying: %s (HTTP %d, %s) on the held read. It tries again in %.0fs and "
+                      "every %.0fs after.", HELD_REFUSED_WORDS, status, meaning, HELD_AUTH_RETRY_S, HELD_AUTH_RETRY_S)
         elif kind == FAILURE_UNCLASSIFIED:
             self._record_failure(exc, n, "snapshot", sent=sent)
             self._held_refused_until = now + WATCH_BACKOFF_S
@@ -3505,7 +3532,7 @@ class WebullQuotes:
     @_under_the_breaker_lock
     def _record_held_success(self) -> None:
         """A held request was answered (ONE answer, whatever it held), with ``held_read_keep_trying`` ON. It ends
-        the run of rate limits and the refused-credential hold, and the failure episode. It closes nothing on
+        the run of rate limits and the refused-access hold, and the failure episode. It closes nothing on
         the shared reader and extends nothing there: a held answer is no evidence the scan's pause is over."""
         self._held_429_streak = 0
         self._held_refused_until = None
@@ -3515,6 +3542,7 @@ class WebullQuotes:
             self._held_ep_start = None
             self._held_ep_attempts = 0
             self._held_ep_error_at = None
+            self._held_ep_last_at = None
 
     def _held_note_failure(self, now: float, kind: str, status: object) -> None:
         """One failed attempt in the held read's failure episode: a WARNING when it starts, an INFO summary
@@ -3522,8 +3550,20 @@ class WebullQuotes:
         :data:`HELD_EPISODE_ERROR_EVERY_S` after). Never one line per request."""
         label = {FAILURE_TIMEOUT: "read timeout", FAILURE_CONNECTION: "connection error",
                  FAILURE_SERVER: f"server error (HTTP {status})"}.get(kind, kind)
+        last_at = self._held_ep_last_at
+        if (self._held_ep_start is not None and last_at is not None
+                and now - last_at > HELD_EPISODE_GAP_S):
+            # S3: no held read failed for a quiet gap (a flat book, the close): that episode is over, with no answer.
+            # A failure now is a NEW episode, not the old one's "no answer for 180m".
+            log.info("webull quotes: held keep-trying: the failure episode ended with no answer: no held read failed for "
+                     "%s (it lasted %s, %d attempt(s))", self._fmt_span(now - last_at),
+                     self._fmt_span(last_at - self._held_ep_start), self._held_ep_attempts)
+            self._held_ep_start = None
+            self._held_ep_attempts = 0
+            self._held_ep_error_at = None
         self._held_ep_attempts += 1
         self._held_ep_last = label
+        self._held_ep_last_at = now
         start = self._held_ep_start
         if start is None:
             self._held_ep_start = now
@@ -3552,9 +3592,11 @@ class WebullQuotes:
             if not self._held_keep_trying:
                 return None
             with self._breaker_lock:
-                start = self._held_ep_start
+                start, last_at = self._held_ep_start, self._held_ep_last_at
                 if start is None:
                     return None
+                if last_at is not None and self._clock() - last_at > HELD_EPISODE_GAP_S:
+                    return None               # S3: no held read failed for a quiet gap, so the words are not true now
                 return (f"no answer for {self._fmt_span(self._clock() - start)}, {self._held_ep_attempts} "
                         f"attempt(s); last: {self._held_ep_last}")
         except Exception:

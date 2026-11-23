@@ -880,7 +880,7 @@ DEFAULTS: dict[str, Any] = {
     # next item" (a reading, not his word about this key: CLAUDE.md section 4, HELD-READ-EVERY-5S). With this ON
     # the held read -- the idle-gap watch and the engine's in-cycle read -- stops for only two things: a rate limit
     # (HTTP 429: 60 s, then 120, 300, 900 s when repeated with no answer between, from the instant the 429 was
-    # recorded) and a refused credential (HTTP 401 or 403: 60 s). A timeout, a connection error or a server error
+    # recorded) and a refusal of access (HTTP 401 or 403: 60 s). A timeout, a connection error or a server error
     # holds nothing: the next read is the next step (5 s in the idle gap). The shared pause and the held path's own
     # ladder do not hold it; the chain scan, the listing, the stock print and the entry read keep every pause. The
     # in-cycle read asks ONCE more after a failed request. No order site is added: the exit decision is still

@@ -124,13 +124,34 @@ def test_a_refused_request_was_asked_again_in_the_same_read(make):
 
 
 def test_the_retry_started_when_the_first_request_had_already_taken_too_long():
-    """The retry starts only within ``HELD_RETRY_WITHIN_S`` of the first request's start: a request
-    that hung 9 s leaves no time for a second one before the exit decision."""
-    held, _q, venue, _limiter, _clock, _log = _held(lambda n: _timeout(), cost_s=HELD_RETRY_WITHIN_S + 1.0)
+    """The retry starts only within ``HELD_RETRY_WITHIN_S`` (4 s) of the first request's start: a request that took
+    4 s or more leaves no time for a second one before the decision, and none is sent. A 3 s read timeout is inside."""
+    assert HELD_RETRY_WITHIN_S == 4.0
+    held, _q, venue, _limiter, _clock, _log = _held(lambda n: _timeout(), cost_s=HELD_RETRY_WITHIN_S + 0.5)
     assert held([OCC]).requests == 1 and len(venue.times) == 1
-    held, _q, venue, _limiter, _clock, _log = _held(lambda n: _timeout(), cost_s=5.0)
-    assert held([OCC]).requests == 2, "a 5 s timeout left no time for the retry"
-    assert HELD_RETRY_WITHIN_S == 8.0
+    held, _q, venue, _limiter, _clock, _log = _held(lambda n: _timeout(), cost_s=3.1)
+    assert held([OCC]).requests == 2, "a 3 s read timeout left no time for the retry"
+
+
+def test_the_retry_sum_did_not_fit_its_room():
+    """Fix round 1, N2. The first request fails, the retry fails too: what the read costs, against the Sell lane's room
+    (``LANE_MIN_ROOM_S``, 8 s: a pass starts only with that much left before the next cycle).
+
+    The CHOICE, said here and in the CLAUDE.md entry: the retry is CAPPED (it starts only within 4 s of the first
+    request's start) and ``LANE_MIN_ROOM_S`` is NOT retuned. The realistic bad pair, two 3 s read timeouts, costs about
+    6.2 s and fits the room. The bounded worst case (a first request that fails at just under 4 s, then a retry that
+    takes its full 2 s connect and 3 s read) is 9 s: 1 s more than the room, and the read has no wall of its own (F-N4)."""
+    from tbot.app import LANE_MIN_ROOM_S
+    from tbot.data.webull_quotes import CONNECT_TIMEOUT_S, READ_TIMEOUT_S
+
+    held, _q, venue, _limiter, clock, _log = _held(lambda n: _timeout(), cost_s=READ_TIMEOUT_S + 0.1)
+    t0 = clock.t
+    result = held([OCC])
+    spent = clock.t - t0
+    assert result.requests == 2 and len(venue.times) == 2
+    assert spent == pytest.approx(2 * (READ_TIMEOUT_S + 0.1)) and spent <= LANE_MIN_ROOM_S, spent
+    bounded_worst = HELD_RETRY_WITHIN_S + CONNECT_TIMEOUT_S + READ_TIMEOUT_S
+    assert bounded_worst == 9.0 and bounded_worst <= LANE_MIN_ROOM_S + 1.0, bounded_worst
 
 
 def test_the_retry_was_sent_without_a_request_to_spare():
@@ -192,6 +213,37 @@ def test_a_held_read_sent_through_a_rate_limit_wait():
     assert result.skipped and "rate limit" in result.skipped
     clock.t += 61.0
     assert held([OCC]).requests == 1
+
+
+# ===================================================================== S1: the reader's own words, in both states
+def test_the_reader_docstring_said_it_sends_at_most_one_request():
+    """Fix round 1, S1. The class and module docstrings of ``HeldReader`` said "at most one request": false with the key on.
+    Both states are said, and the properties the boot line reads are right."""
+    import tbot.data.webull_held_read as mod
+
+    flat = " ".join((HeldReader.__doc__ or "").split())
+    assert "two requests" in flat and "held_read_keep_trying" in flat and "one request" in flat, flat
+    modflat = " ".join((mod.__doc__ or "").split())
+    assert "held_read_keep_trying" in modflat and "two requests" in modflat
+    held_on, *_ = _held(lambda n: None, keep=True)
+    held_off, *_ = _held(lambda n: None, keep=False)
+    assert held_on.keeps_trying is True and held_off.keeps_trying is False
+    q = wq.WebullQuotes(app_key="k", app_secret="s")
+    q.set_held_keep_trying(True)
+    entry = HeldReader(q, _SpyLimiter(10, []), max_age_s=30.0, hold_reason=q.entry_hold_reason,
+                       snapshot=q.entry_snapshot)
+    assert entry.keeps_trying is False, "the entry read reported that it retries"
+    assert HeldReader(object(), _SpyLimiter(10, []), max_age_s=30.0).keeps_trying is False
+
+
+def test_the_boot_words_for_the_request_count_said_one_in_both_states():
+    from tbot.data.webull_held_read import held_read_request_words
+
+    assert held_read_request_words(False) == "one option request"
+    on = held_read_request_words(True)
+    assert "two option requests" in on and "failed" in on
+    unknown = held_read_request_words(None)
+    assert "one option request" in unknown and "held_read_keep_trying" in unknown and "two" in unknown
 
 
 # ===================================================================== no order site, one lot one order

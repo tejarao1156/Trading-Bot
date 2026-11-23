@@ -24,8 +24,8 @@ def _row(**over):
 
 
 def test_a_refused_credential_was_drawn_as_a_slow_tick():
-    row = _row(skipped=f"api.webull.com: {HELD_REFUSED_WORDS} (HTTP 401): no price check can work until the "
-                       f"API key is fixed; trying again in 40s (at 10:02:10 ET)")
+    row = _row(skipped=f"api.webull.com: {HELD_REFUSED_WORDS} (HTTP 401: the credentials): no price check can work "
+                       f"until the API key is fixed; trying again in 40s (at 10:02:10 ET)")
     assert row["status"] == "dead", row
     assert HELD_REFUSED_WORDS in row["detail"]
     stopped = _row(state="stopped", reason=f"{HELD_REFUSED_WORDS} (HTTP 403)")
@@ -63,3 +63,24 @@ def test_the_switches_page_had_no_words_for_the_new_key():
         assert len(sentence.split()) <= limit, (len(sentence.split()), sentence)
     for part in ("paper only", "60 seconds", "chain scan", "places no order", "prod profile always sets"):
         assert part in text, part
+
+
+def test_the_dead_feed_text_said_row_19s_rule_while_the_key_was_on():
+    """Fix round 1, S1. The red DEAD FEED strip is the operator's answer to "why is my lot not priced". It said which pauses
+    skip the held read as row 19 left them, which is false with ``held_read_keep_trying`` on (the paper default). Both states
+    are said, each under its own condition, and the pins of row 19 and of P6 stay true."""
+    import pathlib
+
+    html = (pathlib.Path(__file__).resolve().parents[1] / "src" / "tbot" / "web" / "static" / "index.html").read_text()
+    start = html.index("const deadFeedStops=")
+    block = html[start:html.index(";", html.index("See \\\"A HELD LOT CANNOT BE SOLD NOW", start))]
+    assert "With held_read_keep_trying off" in block and "With held_read_keep_trying on" in block, block
+    off_half = block[block.index("With held_read_keep_trying off"):block.index("With held_read_keep_trying on")]
+    on_half = block[block.index("With held_read_keep_trying on"):]
+    for must in ("its own pause is open", "rate limit (HTTP 429)", "a server error", "a 401", "an unclassified error",
+                 "a connection error"):
+        assert must in off_half, must
+    for must in ("rate-limit wait (HTTP 429)", "refused-access hold (HTTP 401 or 403)", "asks once more"):
+        assert must in on_half, must
+    assert "its own pause is open" not in on_half, "the key-on half repeated row 19's rule"
+    assert "one request for all held lots that need a quote" in block and "only while held_read_mode is act" in block

@@ -24,8 +24,15 @@ size is the builder's own cap, ``SNAPSHOT_REQUESTS_PER_60S``, which R4 raised to
 not claimed (CLAUDE.md section 2): a 429 opens the shared breaker for 900 s whatever the cap says.
 The request is counted BEFORE it is sent (so nothing below can forget it), goes out only when the
 window shows at least one request to spare, and never waits -- a full window is a skip, said in
-:attr:`HeldReadResult.skipped`. One request a cycle, at most: with no held lot short of a fresh
-quote it sends none.
+:attr:`HeldReadResult.skipped`. One request a cycle, at most, with ``held_read_keep_trying`` OFF; with it ON, up to
+two requests (the second only after a request that failed, see :data:`HELD_RETRY_WITHIN_S`). With no
+held lot short of a fresh quote it sends none.
+
+**Two rules for what holds it (fix round 1, S1).** The paragraph above about the watch breaker, the shared breaker and the
+unknown cause is row 19's rule, which is the rule with ``held_read_keep_trying`` OFF (the rollback). With it ON (the paper default)
+the read is held only by a rate-limit wait (HTTP 429) or a hold after a refusal of access (HTTP 401 or 403): the shared pause
+and the held path's own pause no longer hold it. ``held_read_request_words`` and
+the Webull reader's ``held_read_pause_words`` say the rule in force at boot.
 
 **R4's scan is finished before this runs.** ``Engine.tick`` calls the chain fetch synchronously,
 and R4's dispatcher (``_ask_parallel``) returns only when nothing is in flight, so no scan request
@@ -52,18 +59,22 @@ from tbot.data.webull_chain import SYMBOLS_PER_REQUEST, judge_held_quote
 
 log = logging.getLogger(__name__)
 
-__all__ = ["HELD_RETRY_WITHIN_S", "HeldReader"]
+__all__ = ["HELD_RETRY_WITHIN_S", "HeldReader", "held_read_request_words"]
 
-HELD_RETRY_WITHIN_S = 8.0
-"""The in-cycle read asks ONCE more after a failed request only when fewer than this many seconds have passed since
-the first request started (HELD-READ-EVERY-5S, ``held_read_keep_trying`` ON). A timeout costs at most 5 s (2 s connect
-plus 3 s read), so a retry normally starts at 5 s or less and the read is over by about 10 s, inside the tail budget
-the exit stage already has (N3a); a first request that hung 8 s or more leaves no time for a second one before the
-decision, and none is sent. At most TWO requests for one read, whatever happens to the second."""
+HELD_RETRY_WITHIN_S = 4.0
+"""The in-cycle read asks ONCE more after a failed request only when fewer than this many seconds have passed since the first
+request started (HELD-READ-EVERY-5S, ``held_read_keep_trying`` ON). **Fix round 1, N2: 4 s, not 8 s.** The reader's timeouts
+bound each socket operation (2 s connect, 3 s read), so a failed request ends at about 3 s (a read timeout after a fast
+connect) and at 5 s at the most. With 8 s the retry could start at 7.9 s and end at 13 s. With 4 s the read costs about 6.2 s in
+the realistic bad case (two read timeouts of 3 s and a little) and 9 s in the bounded worst case (a first request that fails at just
+under 4 s, then a retry that takes its full 2 s connect and 3 s read). The Sell lane starts a pass with 8 s of room
+(``LANE_MIN_ROOM_S``): the realistic case fits, the bounded worst case is 1 s over, and the read still has no wall of its own
+(F-N4). **The choice, said plainly: the retry is CAPPED and the lane's room is NOT retuned** (it is an ``app.py`` constant). A
+first request that fails between 4 s and 5 s gets no retry. At most TWO requests for one read, whatever happens to the second."""
 
 _RETRY_KINDS = ("timeout", "connection", "server")
 """The failure kinds worth one more request: a slow read, a connection error and a server error (the words of the Webull
-reader's ``classify_failure``). Never a rate limit (the held path waits), a refused credential (asking
+reader's ``classify_failure``). Never a rate limit (the held path waits), a refusal of access (asking
 again cannot fix it) or an unclassified failure; and never a venue that ANSWERED with no row."""
 
 
@@ -72,8 +83,21 @@ class _Limiter(Protocol):
     def record(self, now: dt.datetime) -> None: ...
 
 
+def held_read_request_words(keep_trying: bool | None = None) -> str:
+    """How many option requests one in-cycle read may send, in words for the held-read boot line (fix round 1, S1).
+    ``False`` (``held_read_keep_trying`` OFF): one. ``True``: two, the second only after a request that failed. ``None``
+    (the state is not known): both, so the sentence is true in either. Never raises."""
+    if keep_trying is False:
+        return "one option request"
+    if keep_trying is True:
+        return "two option requests (the second only after a request that failed)"
+    return ("one option request (two with held_read_keep_trying on, the paper default: the second only after a request "
+            "that failed)")
+
+
 class HeldReader:
-    """``(symbols) -> HeldReadResult``. Never raises, never waits, sends at most one request.
+    """``(symbols) -> HeldReadResult``. Never raises, never waits. It sends one request, or two requests with
+    ``held_read_keep_trying`` on (a second only after a request that failed: at most two, see :data:`HELD_RETRY_WITHIN_S`).
 
     ``reader`` is the shared Webull reader (``held_hold_reason`` and ``held_snapshot``);
     ``limiter`` the builder's own option-snapshot limiter; ``max_age_s`` the exits' own fresh-bid
@@ -99,6 +123,15 @@ class HeldReader:
         self._clock = clock
         self._hold_reason = hold_reason
         self._snapshot = snapshot
+
+    @property
+    def keeps_trying(self) -> bool:
+        """Whether this read retries after a failed request (``held_read_keep_trying`` ON in the reader, and the
+        exit-side default gate and snapshot): the state the held-read boot line prints. The ENTRY read never does."""
+        try:
+            return self._retries(self._reader)
+        except Exception:
+            return False
 
     def __call__(self, symbols: Iterable[str]) -> HeldReadResult:
         try:
@@ -208,7 +241,7 @@ class HeldReader:
     def _retry(self, reader: Any, hold_reason: Callable[[], str | None], batch: list[str],
                t0: float) -> Any:
         """The one retry, or ``None`` when it may not go: the first request started :data:`HELD_RETRY_WITHIN_S` or
-        more ago, the gate says wait (a 429 or a refused credential came in between), or the shared window has no
+        more ago, the gate says wait (a 429 or a refusal of access came in between), or the shared window has no
         request to spare. Counted on the window BEFORE it is sent, like the first."""
         if self._clock() - t0 >= HELD_RETRY_WITHIN_S:
             return None
