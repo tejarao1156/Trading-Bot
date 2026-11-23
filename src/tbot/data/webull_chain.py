@@ -149,6 +149,7 @@ __all__ = [
     "WARM_REQUESTS_PER_CYCLE",
     "WATCH_NOISE_RESERVE",
     "WATCH_SCANS_REMEMBERED",
+    "WATCH_UNKNOWN_SCAN_REQUESTS",
     "ChainReader",
     "HeldQuoteVerdict",
     "ListingRow",
@@ -535,6 +536,13 @@ WATCH_SCANS_REMEMBERED = 3
 """How many of the scan's last request counts the watch's reservation reads the LARGEST of. One
 short cycle (a breaker, a timeout, a cut batch) says little about what the next full one will ask,
 so a single small count must not open the door to the watch."""
+
+WATCH_UNKNOWN_SCAN_REQUESTS = 40
+"""The scan's own request count the held read assumes while no scan has asked yet, with ``held_read_keep_trying`` ON
+(HELD-READ-EVERY-5S, 22 Nov 2026). After a restart the count is unknown, and the idle-gap watch skipped every tick
+until a scan had asked ("the watch is not asked to guess"). Now it assumes the scan's measured worst case, about 40
+requests (27 median, 33 at the 99th percentile on 20 Nov), so the watch's share is still sized from what the scan needs
+and the held read does not wait for a scan. With the flag OFF the watch skips, as before."""
 
 LISTING_REQUESTS_PER_60S = 240
 """The same cap, tracked independently, for the option-contract-LIST
@@ -2722,6 +2730,39 @@ class WebullChainBuilder:
         except Exception:
             return "the reader's breaker state could not be read"
 
+    def _keeps_trying(self) -> bool:
+        """Is the reader's ``held_read_keep_trying`` mode ON (HELD-READ-EVERY-5S)? A reader without the flag, a fake
+        or an older one, reads as OFF. Never raises."""
+        try:
+            reader = self._reader
+            return hasattr(reader, "held_keep_trying") and reader.held_keep_trying is True
+        except Exception:
+            return False
+
+    def watch_gate_reason(self) -> str | None:
+        """Why the idle-gap loop must stop for the rest of this gap, or ``None`` (HELD-READ-EVERY-5S).
+
+        With ``held_read_keep_trying`` OFF it is :meth:`hold_reason`, exactly: one open breaker stops the watch for
+        the whole gap. With it ON it is ``None``: the loop keeps its 5 s step through a pause and through a wait,
+        and a tick that may not send says why on its reading (:meth:`refresh` returns the reader's words as
+        ``skipped``), so the held price keeps being asked for the moment the reader lets a request go. The stock
+        print keeps the strict gate (:meth:`hold_reason`), and so does the MACD/RSI watcher's chain gate.
+        Never raises."""
+        if self._keeps_trying():
+            return None
+        return self.hold_reason()
+
+    def _loop_hold_reason(self) -> str | None:
+        """The gate of the held option request in :meth:`refresh`: the reader's watch-loop gate
+        (:meth:`WebullQuotes.watch_loop_hold_reason`: the strict one with the mode OFF, the held read's own wait and
+        refused-access hold with it ON), or :meth:`hold_reason` for a reader that has none. Never raises."""
+        try:
+            if callable(getattr(self._reader, "watch_loop_hold_reason", None)):
+                return self._reader.watch_loop_hold_reason()
+            return self.hold_reason()
+        except Exception:
+            return "the reader's breaker state could not be read"
+
     def _scan_reserve(self) -> int | None:
         """The option requests the scan will want next: the largest of its last few counts that
         asked anything, or ``None`` before the first scan has asked.
@@ -2824,13 +2865,16 @@ class WebullChainBuilder:
             return result(skipped="the reader has no watch path")
         if not wanted:
             return result(skipped="nothing is held")
-        why = self.hold_reason()
+        keep = self._keeps_trying()
+        why = self._loop_hold_reason()
         if why is not None:
             return result(skipped=why)
         k_last = self._scan_reserve()
         if k_last is None:
-            return result(skipped="no scan has asked yet, so the scan's own request count, "
-                                  "which the reservation is sized from, is unknown")
+            if not keep:
+                return result(skipped="no scan has asked yet, so the scan's own request count, "
+                                      "which the reservation is sized from, is unknown")
+            k_last = WATCH_UNKNOWN_SCAN_REQUESTS      # HELD-READ-EVERY-5S: assume the scan's worst case
         share = watch_share(k_last, self._watch_cap, self._snapshot_cap, self._watch_noise)
         batches = [wanted[i:i + SYMBOLS_PER_REQUEST]
                    for i in range(0, len(wanted), SYMBOLS_PER_REQUEST)]
@@ -2852,10 +2896,17 @@ class WebullChainBuilder:
                            f"{self._watch_noise}, ceiling {self._watch_cap})")
                 break
             left = self._snapshot_limiter.remaining(at)
-            if left < 1 + self._watch_noise:
-                skipped = (f"the shared option window has {left} of {self._snapshot_cap} left, "
-                           f"under the {1 + self._watch_noise} the watch needs to leave the "
-                           f"scan its jitter")
+            # HELD-READ-EVERY-5S: with the mode ON the held request needs ONE request of the shared window (the
+            # window's own cap is absolute); OFF it leaves the scan its jitter as before.
+            needs = 1 if keep else 1 + self._watch_noise
+            if left < needs:
+                if keep:
+                    skipped = (f"the shared option window has {left} of {self._snapshot_cap} left, "
+                               f"and a held request needs one")
+                else:
+                    skipped = (f"the shared option window has {left} of {self._snapshot_cap} left, "
+                               f"under the {needs} the watch needs to leave the "
+                               f"scan its jitter")
                 break
             # Counted BEFORE the request, in memory first, exactly as `_ask` does: nothing
             # below may fail in a way that forgets this send.
@@ -2873,7 +2924,15 @@ class WebullChainBuilder:
             batch_asked.update(batch)
             answers.update({sym: ans for sym, ans in got.items() if sym in batch_asked})
             received_at = elapsed_at()
-            if self.hold_reason() is not None:
+            if keep and not got:
+                # HELD-READ-EVERY-5S: a request that failed says how long and why the held price is old
+                # (the failure episode), or why the next one waits (a rate limit, a refusal of access)
+                words = self._reader.held_status_words() if hasattr(
+                    self._reader, "held_status_words") else None
+                words = words or self._loop_hold_reason()
+                if words:
+                    skipped = words
+            if self._loop_hold_reason() is not None:
                 break                           # that answer failed and shut a breaker: stop
         self._watch_sends = [s for s in self._watch_sends
                              if s.timestamp() > wall_now.timestamp() - 120.0]

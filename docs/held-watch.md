@@ -220,3 +220,18 @@ section 5 is roughly four weeks away.
   base_tsla's, byte for byte. Paper and prod both run `publish`; prod may switch it off and never
   runs it faster than 5 s or above 12 requests a minute. **Not measured:** any live cadence. The
   design note's model is optimistic by about 10x.
+
+## Amended 22 Nov 2026: the watch keeps trying (HELD-READ-EVERY-5S, `held_read_keep_trying`)
+
+With `held_read_keep_trying` ON (paper only) the watch no longer goes silent for a slow host. The
+idle loop keeps its 5 s step through a shared pause, a run of timeouts, a connection error or a
+server error. It stops sending for two reasons only: a rate limit (HTTP 429: 60 s, then 120, 300
+and 900 s when repeated with no answer between, counted from the answer) and a refusal of access
+(HTTP 401 or 403: 60 s, drawn red on the health row). A tick that may not send says why on its
+reading. The stock print keeps the strict gate, and so does the chain scan. Without a scan count
+(after a restart) it assumes 40 requests. One request needs one request of the shared window (the
+8-request reserve is dropped), and its own ceiling of 12 a minute stays. OFF, everything above is
+the text of this file as it was. The paragraph "a 429 on it opens the shared breaker for 900 s
+exactly as the scan's would" still holds for the scan, the listing, the stock print and the entry
+read, and the 900 s is still set after a held 429; the held read alone goes back after the short
+wait. Entry: `CLAUDE.md` section 4, HELD-READ-EVERY-5S.

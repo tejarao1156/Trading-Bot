@@ -304,6 +304,12 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   unclassified error is still counted by the shared reader. Row 16's entry read (W3-MONEY-B) is counted on the same window,
   and only its 429 and its 401 or 403 reach the shared breaker.
 
+  *Amended 22 Nov 2026 (HELD-READ-EVERY-5S, `held_read_keep_trying`; the entry "The held read keeps trying" in section 4).* The
+  sentences "a 429 opens the reader's breaker for 900 s, a quarter hour with no option book and every held position unpriced" (this
+  entry and the request-rate entry above) no longer hold for a held position, paper only, with the key on. A 429 from any request still
+  opens the shared 900 s for the scan, the listing, the stock print and the entry read; the held read waits 60 s (then 120, 300 and 900 s
+  when 429s repeat with no answer between) and goes back. R4's send-order counting is unchanged. The text above stays as the record.
+
 
 - **Webull chain, 18 Nov 2026: the warm band reads `long_term`'s window first (item 9b) and a 429
   stops the sending at once (item 13); not locked to paper in code.** Two changes to
@@ -2245,6 +2251,11 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   second `HeldReader` over the same Webull reader and the same request window, `Engine.entry_reads`, reads the one contract
   of an allowed `long_term` candidate before the buy. It does not follow `held_read_mode` (its own key is
   `long_term_entry_read_mode`), and it never holds the exit read.
+  *Amended 22 Nov 2026 (HELD-READ-EVERY-5S; the entry "The held read keeps trying" below in this section).* With `held_read_keep_trying`
+  on (paper only), "that blinds this read too" (after a 429) and "the most one cycle sends is one request" no longer hold. After a 429 the read waits 60 s (then 120,
+  300 and 900 s when 429s repeat with no answer between), it asks once more after a request that failed with a timeout, a connection error
+  or a server error (at most 2 requests), and the idle-gap watch (it publishes only) keeps ticking through a shared pause. The engine
+  still never reads a watch tick, and `held_watch_mode: act` is still refused.
 
 - **`long_term` sells every lot the day it is bought (LONG-TERM-SAME-DAY, 18 Nov 2026), paper
   account only.** For paper `long_term` this supersedes the 27 Oct 2026 hold of "from 2 weeks to 1
@@ -2789,6 +2800,11 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   known limits: the page now draws `EXIT NOT FILLING`, `EXIT NOT SENT`, `HELD READ:` and `HELD READ FAILED:`
   from the newest cycle's errors, on the strip and under the lot's row. The text above stays as the record of
   20 Nov.
+
+  *Amended 22 Nov 2026 (HELD-READ-EVERY-5S; the entry "The held read keeps trying" in section 4).* The exit-only pass inherits the
+  new gate. With `held_read_keep_trying` on (paper only) the shared pause does not stop its read, and the read asks once more after a
+  failed request, so one pass can send 2 requests. **A Sell does not bypass a rate-limit wait:** the pass sends nothing while the held
+  read waits (60 s after the first 429, longer when 429s repeat), and the lot is sold when the wait ends or by the next cycle.
 
 - **Restart seed, a bounded lock for the Sell lane, stale Sell requests, the entry order's quote record,
   a rule verdict beside a manual Sell and the R6 spread line (G2 MONEY, 20-21 Nov 2026); not locked to paper
@@ -3743,6 +3759,161 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   `test_a_stock_only_recovery_then_a_slow_held_request_shut_the_held_read`,
   `test_the_held_line_said_the_held_path_counts_every_outcome`, `test_the_boot_sentence_was_static_and_false_after_the_rollback`,
   `test_the_held_gate_gained_a_second_caller`.
+
+  *Amended 22 Nov 2026 (HELD-READ-EVERY-5S; the entry "The held read keeps trying" below).* With `held_read_keep_trying` on
+  (paper only) the held path's own ladder (3 timeouts, then 30 s ... 900 s) and the shared pause no longer hold the held read,
+  a held server error holds nothing, and a 429 holds the held read 60 s (then 120, 300 and 900 s when 429s repeat with no answer
+  between), not the whole 900 s. `held_hold_reason` then returns only a rate-limit wait, a refused-access hold (60 s) and
+  "state unreadable". The rule of this entry is the rule with the key off (the rollback): its tests, for example
+  `test_a_429_inside_a_timeout_pause_kept_the_held_read_shut`, are unedited and run against a reader whose flag is off. The text
+  above stays as the record of 21 and 22 Nov.
+
+- **The held read keeps trying (HELD-READ-EVERY-5S, 22 Nov 2026); paper account only, and enforced.** One key,
+  `held_read_keep_trying`: `True` on paper, `False` on a prod profile at every door. With it on, the held read (the idle-gap
+  watch between cycles and the engine's own read before the exit stage) stops for two things only: a rate limit (HTTP 429)
+  and refused access (HTTP 401 or 403); a failure nobody can classify also holds it 60 s. It amends HELD-WATCH-ACT, the row-19 entry above, the N16 entry and the R4
+  entry (the dated pointers there). **It adds no order site and no new route, control or POST.**
+
+  **The operator's words (Eastern time, Sun 22 Nov 2026; copied from the session transcript on 22 Nov 2026, every minute and word checked
+  there).** 13:37:36 ET, asked how hard the held-contract read should retry in a timeout-only pause (it used its own ladder: 30 s, 60 s,
+  120 s ...): "it have to keep on trying never stop trying it have to try every 5 sec for holding items". 13:39:22 ET, to the bot's question
+  whether a rate-limit answer ("too many requests") should make the held read wait a short time, about a minute, and then go back to every
+  5 seconds, where today the answer stops every price check for 15 minutes: "yes and next item". 13:54:39 ET, asked which way to build it:
+  "for item 4 which once do you think is best without causing anyharsm". The bot recommended one loop (not a second worker) at 13:54:50 ET.
+  13:58:20 ET: "go with your recommendation".
+
+  **Readings, said plainly.** (1) "holding items" is read as every held contract, one batched request per read. The brief's
+  default (its question Q5) is the `long_term` lots and any lot with a pending Sell request, which is every lot that can be sold
+  today (the three other strategies are shadow). (2) "every 5 sec" is read as: a read starts every `held_watch_seconds` (5 s) while the
+  loop is free, and the engine's own read, with one retry, sits right before each exit decision. **It is NOT a read every 5 s through
+  the whole minute.** The loop has one thread. A cycle holds it for about 22 s of each minute, so the idle gaps give about 5 to 6
+  reads a minute (the brief measured 33 to 34 s between ticks across a cycle). The brief asked him (Q1) whether he wants a second worker
+  thread for price reads. **His 13:58:20 ET words "go with your recommendation" are read as one loop: no second worker thread, and no
+  selling between cycles (the bot's reply of 13:58:36 ET says so), so that his answer closes the brief's questions Q1 and Q2.** That reading is the
+  bot's, not a sentence of his about a thread. (3) "never stop trying" is read as: a timeout, a connection error or a
+  server error never silences the read for longer than one step. Refused access (HTTP 401 or 403) is the one other stop: 60 s,
+  and red on the page (the brief's Q4 default; not his word). (4) "yes and next item" (13:39:22 ET) is read as yes to a short wait after a rate limit,
+  and to nothing wider. The ladder for repeated rate limits (60, 120, 300, 900 s) is the brief's default (Q3), chosen because Webull warns
+  that repeated rejections "may result in temporary IP-level blocking"; it is a reading, not his word. (5) A paper setting needs his word one
+  setting at a time (21 Nov). The 13:37:36 and 13:39:22 messages are read as that word for this key. A reading, not his words about the key.
+
+  **Not built, on purpose.** (a) A worker thread for price reads (Q1): the only way to a true 5 s all minute; more risk, it needs its
+  own plan and review. Closed by his 13:58:20 ET answer, read as above. (b) Design B (Q2): selling between cycles off a 5 s read. The brief measured about zero price gain on the 4 sales it
+  could test and a change in how often the bot sells (half of the first crossings last 30 s or less); it needs his word and a pre-registered
+  measure (30 independent rung sales). Closed by the same answer, read as above. (c) The page fields `retry_at` and `failing_since`: the words travel in the existing `skipped` and `reason`
+  fields. (d) A webhook alarm. (e) A shorter pause for the chain scan: after ANY 429 the scan, the listing, the stock print and the entry read still
+  wait 900 s (Q6).
+
+  **Why (measured; the brief of 22 Nov 2026).** Before the in-cycle read the exit stage had no fresh price for a held lot in 43 to 98 percent
+  of lot-cycles (9 Nov 43%, 10 Nov 93%, 17 Nov 98%). The 17 Nov lot sat under its -20% stop line for about an hour and sold the next morning at
+  -33.1%. With `act` mode (18 Nov) the share fell to 7.8% and 6.2% (19 and 20 Nov). On those two days the read was wanted 49 times and sent 6 times:
+  all 43 skips had a shared pause open (52 openings on 19 Nov, 22 on 20 Nov, each "N consecutive timeouts"). The idle watch ticked 2.9, 3.8 and 4.3
+  times a held minute (17, 19, 20 Nov) because its gate stopped the whole idle period at any open or counting shared reader. Row 19 (live since 22 Nov
+  09:12 ET) removes the timeout-only cause for the in-cycle read; it has run in no session yet (22 Nov is a Sunday). In the whole log the real 429s from
+  the market-data host are two, both scan bursts (1 Oct and 13 Oct); none since.
+
+  **What changes.** The rule for ONE held request, with the key on (`WebullQuotes._record_held_failure`):
+  - **Answered:** ends the run of rate limits, the refused-access hold and the failure episode. It closes nothing and extends nothing on the shared
+    reader.
+  - **Timeout, connection error, server error (5xx):** holds nothing; the next read is the next step. It never moves the shared failure count, deadline,
+    cut-off, ladder or marks (R4's send-order counting is what it was), never the entry read's gate and never the held path's old pause (3 in a row, then
+    30 s ... 900 s: not set). The failure episode logs one WARNING at its start, one INFO summary a minute, ONE ERROR after 300 s (and one every 900 s after)
+    and one INFO when it ends; no line for each request, and none that starts with `held read:` or holds a phrase the monitor, the board or the digest reads.
+    **An episode ends after a quiet gap** (fix round 1, S3): when no held read failed for 300 s (`HELD_EPISODE_GAP_S`: the book went flat, the session ended). A failure
+    after the gap is a new episode (a WARNING, not the old episode's ERROR "no answer for 180m"), the old one is closed with one INFO line, and the page words
+    (`held_status_words`) clear. The gap is measured from the last failure, so reads that fail every minute for an hour are one episode.
+  - **Rate limit (HTTP 429), from ANY request** (the scan, the listing, a stock print, the entry read, a held request): the held read waits **60 s**, then
+    **120 s, 300 s and 900 s** when 429s repeat with no answer in between, counted from the instant the 429 was RECORDED (never from the send: the vendor counts
+    a request when it arrives, up to 5 s after our stamp). One WARNING each, an ERROR from the 4th in a row. A 429 recorded inside a wait that is running is the
+    same event (a request that was in flight when the venue said stop): it does not climb. A streak whose last wait ended more than 1800 s ago is forgotten.
+    A held request's own 429 reaches the shared reader as for any request and opens or extends the 900 s, so the scan, the listing, the stock print and the entry
+    read keep their 900 s. **A manual Sell does not bypass the wait.**
+  - **Refused access (HTTP 401 or 403):** the held read waits 60 s, writes an ERROR (no `HTTP Status:` text) and the page draws the held-watch health row RED.
+    The words name the status and claim no cause (fix round 1, N7): a 401 is "the credentials", a 403 is "a key, a permission or a block of the source address". The shared reader hears it as today.
+  - **Any other failure** (another status, an exception of our own): 60 s, and the shared reader hears it as today (unknown is the conservative case).
+  - **The idle loop.** `WebullChainBuilder.watch_gate_reason()` is `None` with the key on: the loop keeps its 5 s step through a pause or a wait, and a tick that
+    may not send says why in `skipped` (the page's words). `refresh` takes the held gate for the option request, reads an unknown scan count (after a restart) as 40
+    requests instead of skipping, and needs one request of the shared window (the 8-request reserve is dropped); its own ceiling of 12 a minute and its "the worst
+    case fits before the next cycle" rule stay. The stock print keeps the strict gate.
+  - **The exit requote keeps trying too, for every paper strategy's held lot** (fix round 1, N1; review finding). The EXIT-FILL requote (`app._make_exit_requote`, the read before an
+    in-cycle exit retry, any strategy) calls the same `refresh()`. With the key on it goes through a shared pause where it used to return `None` at once, and it can spend up to 5 s
+    (2 s connect, 3 s read) of the exit retry's time; `Engine._retry_exit_in_cycle` still drops the retry when less than `EXIT_RETRY_MIN_LEFT_S` (6 s) is left after the requote. (only `long_term`
+    trades on paper today, so no other strategy's exit meets this). **Accepted, not changed:** the requote stays on the held gate. No safety bound is lost: `Engine._requoted` still refuses an
+    answer that is not two-sided, not stamped, or not newer than the quote in hand.
+  - **The engine's read.** `HeldReader` asks ONCE more after a request that failed with a timeout, a connection error or a server error: only within 4 s of the first
+    request's start, only if the gate still says go and the shared window has a request to spare, counted on the window BEFORE it is sent. At most 2 requests. Never after a
+    venue that answered with no row, a 429, a refusal of access or an unclassified failure. **The retry is capped at 4 s and the Sell lane's room is NOT retuned** (fix round 1, N2; first build:
+    8 s, which could end at 13 s). The realistic bad pair, two read timeouts of 3 s and a little, costs about 6.2 s and fits the lane's 8 s (`LANE_MIN_ROOM_S`). The bounded worst case (a first
+    request that fails at just under 4 s, then a retry that takes its full 2 s connect and 3 s read) is 9 s, 1 s over the lane's room, and the read still has no wall of its own (F-N4);
+    a first request that fails between 4 s and 5 s gets no retry. `LANE_MIN_ROOM_S` is an `app.py` constant and is left as it is. The entry read (`entry_reads`) never retries. One held request is in flight at a time (a
+    try-acquire lock, never waited for).
+  - **The exit decision is untouched.** `long_term_exits.decide`, once per lot per cycle, through the one `broker.submit` (`broker.submit(` 3 and `OrderIntent(` 2 in
+    `engine.py`, 0 and 4 in `app.py`, eight SDK request sites in `webull_quotes.py`: the new loop reuses the one option-snapshot call, `_held_request`).
+
+  **The four things.** *Writer and its cycle:* `Application._watch_tick` (loop thread, idle gap, every 5 s) -> `WebullChainBuilder.refresh` -> `WebullQuotes.watch_snapshot`; in the cycle
+  `Engine._run_exits` -> `HeldReader` -> `WebullQuotes.held_snapshot_checked`. New state, memory only, under the breaker lock: the 429 wait, its streak, the refused hold, the failure
+  episode. *Reader and where it is seen:* the engine reads only its own read (`engine.py`, unchanged); the page reads the watch's reading (`/api/health`: the held-watch row is `dead`
+  for the refused-access words and `degraded` while a tick sends nothing; the Switches page says what the key is); the boot log (`held_read_keep_trying ON` or `OFF (why)`, with the value and its source).
+  *Across a restart:* nothing is relied on. The wait and the episode reset (the shared rate ledger still carries the vendor's window; a restart inside a 429 wait may send one request into
+  it, the class of risk N11 names). *Which venue:* reads go to the market-data host; orders go elsewhere. A lot at another venue is not read.
+
+  **Paper only, and enforced.** `HELD_READ_KEEP_TRYING_PINNED` holds a prod profile, or any real-money venue's credentials, at `False` at every door (a `TBOT_*` line, a settings row and
+  `enforce_profile` called again after the table), judged with `is not`. `held_keep_trying_on` and `apply_held_keep_trying` (`src/tbot/ops/held_keep_trying.py`) are a second lock (exact `True`,
+  exact `paper`, not a reporting process), and the reader's flag is `False` on every object nobody switched on, so a prod profile, a test and the rollback row all run row 19's gate.
+  **Not locked to paper in code, said plainly, for the constants:** the ladder, the 60 s, the 4 s, the 40 requests, the 300 s episode gap and the 1800 s are module constants: no settings row, no `TBOT_*` variable
+  and no pin of their own. They act only while the flag is on, which a prod profile cannot reach. A dial for a vendor limit invites a number below the vendor's window, so there is none.
+
+  **Four sentences said row 19's rule while the key was on; they now say the rule in force** (fix round 1, S1; each has a test in both states). (a) The held-read boot line of `app._report_held_read`
+  ("at most one option request a cycle ... skipped when <the pause words>"): `hunks/app-py-2.patch` makes it read `held_read_request_words(keep)` and `held_read_pause_words(keep)` from the reader's
+  state (`HeldReader.keeps_trying`; a reader that does not say gets both rules). (b) The reader's own boot line (`WebullQuotes.from_env`, logged before the key is applied): its words are true in both
+  states ("... skipped when <row 19's rule> (with held_read_keep_trying on, the paper default, only a rate-limit wait or a refused-access hold skips the read)"). (c) The DEAD FEED strip in `index.html`: one
+  sentence for the key off, one for the key on. (d) The `HeldReader` docstrings: one request, or two requests with the key on.
+
+  **Measured in a model, not on the venue** (`tests/test_held_keep_trying_model.py`: the real reader, builder and `HeldReader` over a fake venue and clock; one lot, one thread, a 22 s scan).
+  - A host that times out on every request for 10 minutes: OFF, the idle watch sent 0 held requests and the engine's read 6 (its own ladder); ON, the watch sent 40 (4 a minute: a timeout costs 3 s, so a step is about 8 s) and the engine's read 20 (one before each exit decision and one retry).
+  - A scan 429 at minute 2, then a healthy venue: OFF, the exit stage had no fresh price for 15 minutes (minutes 2 to 16); ON, for one (minute 2), and the scan sent nothing inside its 900 s.
+  - A host that times out for 5 minutes and then answers: the first exit stage after it is back has a fresh price at minute 5, ON and OFF alike. The model shows no gain there (row 19's reset already covers it).
+  - Reads per held minute: a healthy venue 6, a flapping one 5, a dead one 4 (one thread; a cycle takes 22 s of the minute). The held traffic in the worst 60 s is 8 requests (the watch, and the engine's read with its retry). With the Sell lane's 4 and one scan of 33 it is 45, against the oldest vendor figure in the notes (60) and the cap (240). The model's worst case with two scans at the edges of one window (a flapping venue) is 72: that is the model's burst placement, not a measurement.
+
+  **Not claimed.** Any edge: it changes WHETHER a price exists at the decision, not what the rules decide. That a sale is faster: a retry gives a price at the decision, it does not speed a sale that
+  already had one (the measured delay from the first read past the line to the sale was 43 to 54 s on 4 sales). A read every 5 s through the whole minute (one thread). That the vendor allows this
+  rate: the agreement text accepted when the app key was created was never read, and the repository's notes (24 and 27 Sep) leave "rolling or fixed window" unverified. That 60 s is exactly right: it is the
+  smallest wait that clears either reading of the vendor's "N per 60 s". That 19 and 20 Nov are typical (two sessions, 53 blind lot-cycles, 4 rung sales with ticks, no missed crossing). That anything
+  here has run against the vendor or the live bot.
+
+  **Known limits from the review of 22 Nov 2026 (fix round 1; kept as built, said here).** (N5) A reset after ONE answer keeps the ladder at 60 s against a flapping vendor, one that answers most requests and
+  refuses some: 429, wait, answers, 429, wait ... and each 429 extends the scan's 900 s. This is the brief's rule ("any answer resets the count"); a reset only after a clean run
+  would change a ladder that the operator never saw, so it needs his word. (N6) A held 429 at +60 s after a scan 429 keeps the shared pause open to +960 s, 60 s longer than the scan's 429 alone (decision 1: the scan
+  still waits 900 s after ANY 429); after a held 401 or 403 the shared pause is closed only by a scan answer, up to 900 s after the key is fixed (as in row 19). (N3) The idle loop now keeps sending into a failing
+  host every 5 s, and a request has no wall (F-N4): a DNS stall holds the one loop thread. Row 19 and the old watch stopped after the first failure of a gap.
+
+  **Risks.** (1) More requests during trouble: a steady read keeps asking a host that is timing out, one in flight, each bounded 5 s, at most 12 a minute from the watch plus one or two before each exit
+  decision (and, with the fast lane, up to four more for a Sell). That is the point, and it is the cost: about 340 an hour through an outage, where row 19 sent 6 to 14. (2) A 429 caused by the held reads
+  themselves: steady polling can reach a limit a burst did not. Worst case in any 60 s, scan 33 + watch 12 + in-cycle 2 + lane 4 = about 51, which is 85% of the oldest vendor figure in the notes (60) and 21% of the
+  cap (240). The two real 429s were scan bursts. The board rule that a 429 on a held request is an R4 rollback trigger stands, and a held-originated 429 is more likely at a steady 5 s. (3) The ladder is a guess at "proper
+  retry logic"; Webull's IP-block warning has no threshold or length. (4) About 33 s of every 60 s (the cycle and the last 5.5 s of a gap) stay blind: the page can still show an old mark in that window. (5) The retry
+  can add about 3 s (up to 5 s) inside the exit stage on a bad cycle, 6.2 s for the whole read in the realistic bad case and 9 s in the bounded worst case (see "The engine's read"); the tail budget of N3a is unchanged and a late cycle is named by the `cycle_late:` line. (6) A held request still has no wall (F-N4): a hang of 100 s
+  stops everything, this feature included. (7) The 5 s ticks reach the page, not the engine: the page can show a price fresher than the one the engine sells on, up to 60 s apart. (8) A restart inside a 429 wait.
+
+  **Rollback.** One row to SET, not clear: `held_read_keep_trying` false (or `TBOT_HELD_READ_KEEP_TRYING=false`), then a restart (`HELD_READ_KEEP_TRYING_ROLLBACK`; `standing_rollback_rows` keeps it through a bare
+  `config_sync --apply`). That returns the held gate, the held path's own ladder, the 900 s and the single in-cycle request exactly as at `973d15e3`: every changed function takes its old branch while the reader's
+  flag is off (the old branches are `test_the_flag_off_gate_is_row_19s_gate` and the row-19 tests, unedited). By commit, newest first: `git revert --no-commit 41d98043 49f456fd 15a8575a 16ca0699 1906f3d7 428d006a 0abfd9b0 17c455b5 5e64efee`, in that order. Tried on a scratch clone of this branch at `41d98043`: clean, and the tree equals `973d15e3` afterwards except the entry and its test. **If the join applied `hunks/app-py.patch` and `hunks/app-py-2.patch` as commits of their own, revert those commits FIRST** (tried with both: the tree is the same; without them `app.py` keeps importing `tbot.ops.held_keep_trying` and `held_read_request_words`, which the revert deletes, and the bot fails at boot). The entry and its test are in `01bc43e4`, `8dac6f27`, `3908af58` and the documentation commit that follows `41d98043` (it gives this list): revert them last if the entry should go too. Left in place, the entry stays as the record and `tests/test_held_keep_trying_claude_md_entry.py` fails against the old code, so it goes with the code.
+  **Deployment.** The key is new, so no stale row can outrank it and nothing is cleared by name. The branch does NOT edit `src/tbot/app.py`: **the integrator applies `hunks/app-py.patch` and `hunks/app-py-2.patch`** (`patch -p1`, each on `973d15e3`'s file, in either order; the first: the import, `_watch_gate` asking `builder.watch_gate_reason()`, and `build` calling
+  `apply_held_keep_trying` and `report_held_keep_trying` before the held reader is built; the second: the held-read boot line reads the rule in force), then removes the five
+  `# pending G-HELDKEEP` lines of `scripts/dead_symbols_baseline.txt`, and the plain `set_held_keep_trying` line beside them (`test_a_pending_wiring_entry_outlived_its_owner` fails until the five are removed). `test_JOIN_HUNK_app_py_*` in
+  `tests/test_held_keep_trying_hunks.py` fail until both hunks are applied: a green suite without them is not a finished join. Merge after the close, then restart while flat.
+
+  Files: `src/tbot/data/webull_quotes.py`, `src/tbot/data/webull_held_read.py`, `src/tbot/data/webull_chain.py`, `src/tbot/data/held_read.py`, `src/tbot/ops/held_keep_trying.py` (new),
+  `src/tbot/config.py`, `src/tbot/web/api.py` (the held-watch health row and the Switches text), `docs/held-watch.md`, `scripts/dead_symbols_baseline.txt`, `src/tbot/web/static/index.html` (the DEAD FEED clause), `hunks/app-py.patch` and `hunks/app-py-2.patch` (for `src/tbot/app.py`).
+  Tests: `tests/test_held_keep_trying_quotes.py`, `tests/test_held_keep_trying_reader.py`, `tests/test_held_keep_trying_config.py`, `tests/test_held_keep_trying_page.py`,
+  `tests/test_held_keep_trying_hunks.py`, `tests/test_held_keep_trying_model.py`, `tests/test_held_keep_trying_claude_md_entry.py`. Tests named after the mistake:
+  `test_a_held_lot_went_unpriced_during_a_timeout_pause`, `test_the_held_read_stopped_trying_after_a_timeout`, `test_a_rate_limit_answer_was_ignored_by_the_held_read`,
+  `test_the_held_read_waited_out_the_15_minute_block`, `test_a_repeated_rate_limit_did_not_back_off`, `test_a_held_answer_moved_the_shared_breaker`, `test_the_scan_sent_through_a_rate_limit_wait`,
+  `test_two_sell_orders_went_out_for_one_lot`, `test_the_prod_profile_kept_trying_through_a_pause`, `test_an_authorisation_error_was_retried_every_5_seconds`,
+  `test_the_in_cycle_retry_ran_when_the_venue_answered_with_no_row`, `test_the_held_episode_wrote_a_warning_per_request`, `test_an_unknown_scan_count_silenced_the_held_read`,
+  `test_a_second_rate_limit_inside_a_wait_climbed_the_ladder`, `test_a_flat_book_made_a_false_error`, `test_a_scan_answer_did_not_reset_the_rate_limit_streak`,
+  `test_the_retry_sum_did_not_fit_its_room`, `test_the_reader_boot_line_said_row_19s_rule_while_the_key_was_on`, `test_the_dead_feed_text_said_row_19s_rule_while_the_key_was_on`,
+  `test_the_held_read_boot_line_said_one_request_in_both_states`, `test_the_reader_docstring_said_it_sends_at_most_one_request`.
 
 - **A fresh price before a `long_term` buy, and one re-send after a cancel (LONG-TERM-ENTRY-READ; plan row 16, L-C1 and L-C2; 22 Nov 2026, wave 3),
   paper account only, and enforced.** Group W3-MONEY-B of wave 3, joined after `1f6f7de2` (merge `628190d2`). One key, `long_term_entry_read_mode`: `off`, `shadow`, `read` or `read_resend`; the paper

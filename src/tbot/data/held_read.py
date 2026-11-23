@@ -29,6 +29,10 @@ from dataclasses import dataclass, field
 from tbot.data.chain import OptionQuote
 
 __all__ = [
+    "HELD_AUTH_RETRY_S",
+    "HELD_RATE_LIMIT_LADDER_S",
+    "HELD_RATE_LIMIT_WAIT_WORDS",
+    "HELD_REFUSED_WORDS",
     "MAX_STAMP_AHEAD_S",
     "EntryReadVerdict",
     "HeldRead",
@@ -36,6 +40,38 @@ __all__ = [
     "fresh_entry_quote",
     "held_read_age_s",
 ]
+
+HELD_RATE_LIMIT_WAIT_WORDS = "waiting for Webull's rate limit"
+"""The words the held read's hold reason starts its sentence with while it waits after a rate limit
+(HELD-READ-EVERY-5S, 22 Nov 2026). The producer (``WebullQuotes.held_hold_reason``) writes them and they reach the page as the
+idle-gap watch's ``skipped`` text. **The page does NOT match on them** (fix round 1, N7): a tick that sent nothing draws the
+health row ``degraded`` whatever its words are, and only :data:`HELD_REFUSED_WORDS` is matched (red). A test
+(``tests/test_held_keep_trying_quotes.py``) holds the producer to these words. No word that a log parser reads: no
+"breaker", no "consecutive", no "not asking again"."""
+
+HELD_REFUSED_WORDS = "Webull refused access"
+"""The words the held read's hold reason starts its sentence with while it waits after HTTP 401 or 403
+(HELD-READ-EVERY-5S). The page draws the idle-gap watch RED for them (a refusal of access means no price check can work);
+``web.api._watch_health_row`` matches on exactly this text, so the producer and the page share one spelling. It says "access" and
+not "credentials" (fix round 1, N7): a 403 can be a key, a permission or a block of the source address, and the words must not
+claim a cause the code cannot know. The sentence after them says which of the two statuses it was."""
+
+HELD_RATE_LIMIT_LADDER_S: tuple[float, ...] = (60.0, 120.0, 300.0, 900.0)
+"""How long the held read waits after a rate limit (HTTP 429), by how many came in a row with no answer
+between (HELD-READ-EVERY-5S, 22 Nov 2026, ``held_read_keep_trying`` ON): the 1st waits 60 s, the 2nd 120 s, the
+3rd 300 s, the 4th and every later one 900 s (today's figure, and an ERROR line).
+
+**Why 60 s and no less.** Every limit Webull publishes is "N per 60 s" (``docs/audit/webull-rate-limits-2026-09-27.md``):
+if the window rolls, every request that caused the 429 has left it 60 s later; if it is fixed, it has reset by then.
+Nothing shorter clears both readings, and a second 429 inside the window counts toward Webull's own warning that
+repeated rejections "may result in temporary IP-level blocking" (``docs/audit/webull-api-terms.md``). The wait is counted
+from the instant the 429 was RECORDED, never from the send (the vendor counts a request when it arrives, up to 5 s
+after our stamp). Webull documents no ``Retry-After`` header, so no better number exists. **A module constant, not a dial**:
+a dial for a vendor limit invites a number below the window. A floor of 60 is pinned by test."""
+
+HELD_AUTH_RETRY_S = 60.0
+"""How long the held read waits after HTTP 401 or 403 (a refusal of access). Asking every 5 s cannot fix a refused
+key and looks like a login attack; one try a minute still finds the fix within a minute. ERROR, and red on the page."""
 
 MAX_STAMP_AHEAD_S = 2.0
 """How far the venue's stamp may sit ahead of the instant the answer was received before the read
@@ -80,7 +116,9 @@ class HeldReadResult:
     reads: Mapping[str, HeldRead] = field(default_factory=dict)
     """One entry per contract that was ASKED (an unanswered one carries its gap)."""
     requests: int = 0
-    """Option-snapshot requests actually sent: 0 when the read was skipped, 1 otherwise."""
+    """Option-snapshot requests actually sent: 0 when the read was skipped, 1 otherwise, and 2 when the
+    first request failed (a timeout, a connection error, a server error) and the read asked once more
+    (HELD-READ-EVERY-5S, ``held_read_keep_trying``; only in that mode)."""
     skipped: str | None = None
     """Why nothing was asked, in words (a breaker, a full window, no reader path), or ``None``."""
     latency_ms: float | None = None
