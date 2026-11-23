@@ -6937,6 +6937,85 @@ W3-MONEY-B (row 16) joined after `1f6f7de2`: take it out first (its entry gives 
   `test_the_boot_value_said_default_before_the_live_tier_was_read`, `test_the_readiness_verdict_moved_with_the_base`,
   `test_an_unknown_capital_record_was_called_the_float_in_force`, `test_a_proposal_row_drew_a_null_value_as_nothing`.
 
+- **The Shadow-tab Lab says which trades its TRADES and NET leave out, and calls its cycle counts cycles (SHADOWTAB-LAB, group
+  G1 of the shadow-tab fixes: S8 (the data side), S9 and N4; 22-23 Nov 2026), display only; not locked to paper in code.** Two
+  additive keys of `/api/lab` and new words in two served strings. No new button, form, input, route, fetch or POST (the page is
+  byte for byte as at `973d15e3`).
+
+  **Wave 4 (22-23 Nov 2026).** This is item 5 of the six items of wave 4. Each item is built on 22 and 23 Nov 2026 on its own branch
+  from `973d15e3` (the live `base_tsla`), through every gate of Working practice, and is joined on `ll/p23-w4-join` one at a time
+  (`git merge --no-ff`), only once the coordinator names its head as verified, for the go-live before the 09:30 ET open of Mon 23 Nov
+  2026. This item is `ll/p22-shadowtab-lab` at `af4d551f` (its fix round 1), merged at `e192225f`. The branch adds no CLAUDE.md text:
+  the join writes this entry.
+
+  **The operator's words (Eastern time, copied from the session transcript at the join, 23 Nov 2026; the item's hand-off quotes none).**
+  21 Nov 2026, 21:09:18 ET: "i have asked for ui changes right did you work on it?" 21:13:01 ET: "in the shadow i see lots of
+  inconsistent data right i am talking baout it" 21:14:17 ET: "once done i have a plan how it need to be enhanced or optimized the ui
+  we can work on it". **Readings, said plainly.** (1) "the shadow" is read as the Shadow tab of the dashboard, and "inconsistent data"
+  as numbers on it that disagree with each other. The audit of 21 Nov (`docs/research/shadow-tab-consistency-2026-11-21.md`, plan row
+  73) found 24; waves 2 and 3 fixed 6 and 18 stayed (plan row 77: "Display only: research, then build as dashboard part 2"). (2) This
+  item is group G1 of the research brief of 22 Nov (`docs/audit/research/shadow-tab-fixes-2026-11-22.md`, local only), the Lab's
+  rows: S8 (the data side), S9 and N4. He named none of them. The brief and the item's design note end `confident: yes`. (3) His
+  21:14:17 ET words are read as: his own plan for the page comes later; this item builds none of it.
+
+  **What changes (`src/tbot/shadow_learning/research/lab.py`, `src/tbot/shadow_learning/research/lab_heartbeat.py`, and the join's
+  hunk in `src/tbot/web/api.py`).** (1) S8: a Lab row's TRADES and NET count only the trades taken while the desk could act (L3 or
+  L4), while its EQUITY is the whole book, so the three did not add up. `LabBook.outside_the_judged_set()` is the exact complement of
+  `taken_while_healthy`; `BookStanding.unjudged_trades` and `unjudged_net` are filled in `leaderboard()`, also in the ranked branch;
+  the row's summary gains `[1 trade outside the judged set, net +$174.91]` only when a trade is left out (`_signed_money` writes the
+  sign before the dollar sign). `/api/lab` serves `unjudged_trades` and `unjudged_net` in `books[]`, after `net` (the join's hunk).
+  For a book with no open position `equity - capital - net == unjudged_net`. (2) S9: the row's text wrote `36 traded, 26 exited`
+  beside TRADES 37: those are heartbeat cycle counts, one outcome per book per cycle. `lab_heartbeat.sentence` now writes
+  `N cycles opened a position` and `N cycles closed a position and opened none` for one book (`CYCLE_WORDS`, `CYCLE_UNIT`), and
+  `book-cycles` in the header, whose counts are summed over many books (`BOOK_CYCLE_UNIT`; fix round 1, F1). (3) N4: the exploring
+  note divides by the judged count (`0 of 21 of its judged trades also cleared the live bar`; it said `0 of 22 of its trades`), and the
+  excluded note says `The 21 that remain are the ones the leaderboard counts and grades`.
+
+  **What the real journal says, and what the words do not say (the verifier's check 2 on a read-only copy of the live lab journal,
+  64,739 rows; said plainly at the coordinator's request).** 21 of the 27 books have trades; 12 have exactly one trade outside the
+  judged set; on every book `equity - capital - net - unjudged_net` is under 1e-11 unrounded (no book holds an open position). Example:
+  `K0946_call_hold30m`, TRADES 21, NET -$63.64, EQUITY $5,111.27, one trade outside, +$174.91. **A row's "N cycles opened a position"
+  is a lower bound, written as a count:** it is the heartbeat's count, and the heartbeat loses its open bucket when a process stops; 13
+  of the 581 book-cycles that opened a position have no heartbeat row, so 11 of the 21 trading books show one cycle fewer than the
+  journal (`A_short` reads 36 beside TRADES 37), and the header's 568 is 581 in the journal. The cause is that lost row, not a cycle that
+  opened two positions: no book of the journal ever did (join fix B corrects the two docstrings that gave that reason). The counts of
+  "closed a position and opened none" are exact (the coordinator's reading of the same counts). The header's book count is the roster
+  (27), while its sums include two books that are no longer on it (`E_meanrev` and `E_meanrev_inv`: 131 of the 568); that mismatch is
+  older than this item. The served figures are rounded to the cent, so `equity - capital - net` can miss `unjudged_net` by $0.01 (two
+  books): a page must not draw an equality check of the served figures. The page has no reader of the two keys yet (group G3 of the
+  brief, not built).
+
+  **What the verifier found, and the join.** The independent verifier's report `VERIFY-1` (23 Nov 2026, 05:24 to about 05:40 ET, at
+  `af4d551f` with the hunk) reads VERIFIED WITH NOTES, no blocking item: 84 test files, 1,592 passed, 78 skipped, 1 xfailed, 0 failed;
+  15 of 15 planted defects caught, each by its named test; every figure the change touched equals the verifier's own count from the
+  journal rows; no new control, route, fetch or POST, and the changed strings are drawn as text (a hostile prefix stays escaped). The
+  coordinator named `af4d551f` verified on 23 Nov 2026. At the join: `e192225f`, the merge, with no conflict; `926d275d`,
+  `hunks/G1-lab-api-unjudged.patch` applied after the merge (`git apply --check` first), because on the base code the hunk makes `GET
+  /api/lab` answer 500 (`s.unjudged_trades` does not exist there); `3e7ced0a`, join fix B, text only (the docstrings of
+  `CYCLE_WORDS` and of `tests/test_cycle_counts_were_shown_as_trades.py` give the lost heartbeat row as the cause of 36 against 37).
+
+  **Not claimed.** That the Lab's numbers are right as a measure of anything: the Lab is a simulation of books, record only. Any edge.
+  That the other 15 inconsistencies of the audit are fixed (groups G2 and G3 of the brief, and the rest of plan row 77, are not built).
+  That a row's cycle count is exact. **Not locked to paper in code, said plainly:** the Lab and the page have no profile logic; it is
+  the same page on every profile, and it places no order and writes no setting.
+
+  **Rollback.** No settings row. By commit, newest first, applied to a clean copy of the join head `3e7ced0a`: `git revert --no-commit
+  3e7ced0a 926d275d af4d551f f08628ef 95d89d9a`; the tree is then that of the join before this item, `bc64ec6f`. **The hunk's commit
+  `926d275d` goes before the item's commits:** without it the revert is clean for git and leaves `api.py` reading `unjudged_trades`,
+  which the item's revert takes out, so `GET /api/lab` answers 500 and the Lab panel is down. The item's own hand-off said "`git revert
+  f08628ef 95d89d9a`, both revert alone and clean": that was true before its fix round and is NOT true on this head (both conflict;
+  `af4d551f` goes first). On a later head the join's CLAUDE.md commit for this item goes first (its subject starts `CLAUDE.md
+  (wave-4 join, item 5)`). **Deployment:** `lab.py`, `lab_heartbeat.py` and `api.py` load in the bot process: the new words and the
+  two keys appear after the bot's restart. Nothing to clear.
+
+  Files: `src/tbot/shadow_learning/research/lab.py`, `src/tbot/shadow_learning/research/lab_heartbeat.py`, `src/tbot/web/api.py` (the
+  hunk). Tests: `tests/test_a_lab_row_showed_net_and_equity_over_different_trades.py`, `tests/test_cycle_counts_were_shown_as_trades.py`,
+  `tests/test_the_lab_route_hid_the_trades_outside_the_judged_set.py` (the hunk's route test). Tests named after the mistake:
+  `test_a_lab_book_net_and_trades_disagreed_with_its_equity`, `test_the_text_report_hid_the_trade_outside_the_judged_set`,
+  `test_the_lab_note_counted_a_trade_the_table_did_not`, `test_cycle_counts_were_shown_as_trades`,
+  `test_book_cycles_were_called_cycles_in_the_header`, `test_a_summary_of_two_books_was_called_cycles_for_a_roster_of_one`,
+  `test_a_zero_unjudged_net_was_written_with_a_minus_sign`.
+
 ## 8. Honesty
 
 - **Profit is never promised.** The objective is maximum expectancy under strict
