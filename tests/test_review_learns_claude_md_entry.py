@@ -31,7 +31,7 @@ README = (ROOT / "docs" / "rules-daily" / "README.md").read_text()
 LEAD = "- **The daily review learns from trades: every trade is looked at"
 POINTER_REVIEW = '*Amended 22 Nov 2026 (DR-LEARN; the entry "The daily review learns from trades" below in this section).* A no-trade day'
 POINTER_MONEY = '*Amended 22 Nov 2026 (DR-LEARN; the entry "The daily review learns from trades" below in this section).* A tightening step'
-MONEY_HEAD = "50e21006"
+MONEY_HEAD = "56a5c850"
 TEST_FILES = ("tests/test_review_practice_splits.py", "tests/test_review_trade_book.py", "tests/test_review_decide_order.py",
               "tests/test_review_why_no_trade.py", "tests/test_review_promotion_freeze.py", "tests/test_review_paper_proposals.py",
               "tests/test_review_learns_mutants.py", "tests/test_review_learns_claude_md_entry.py")
@@ -186,7 +186,7 @@ def _git(cwd, *args, timeout=300):
 
 def test_the_stated_revert_order_did_not_apply(tmp_path):
     """The order is applied in a throwaway clone at HEAD: it applies with no conflict, the files it names are the text of the money head
-    (`50e21006`) afterwards, and the new files are gone (the entry test itself is in the entry's own commit, which is not in the order)."""
+    (`56a5c850`, the head of the money branch after its fix round 2) afterwards, and the new files are gone (the entry test itself is in the entry's own commit, which is not in the order)."""
     entry = _entry()
     found = re.search(r"`git revert --no-commit ((?:[0-9a-f]{8} ?)+)`", entry)
     assert found, "the entry states no `git revert --no-commit ...` order"
