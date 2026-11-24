@@ -45,6 +45,7 @@ OLD_PINS = {"opening_drive@base": "0926186872188994dad212a31e277332eeda14d130a26
 OLD_FIXTURE_SHA = "decd5c85a82acfb7d30679bea3d208b809d979bcb4b440742856fac2742943c9"
 """The pins of the opening-drive family as the 23 Nov addendum left them, and the sha256 of its fixture. The scratch repository
 starts from THIS state whatever the real files say now, so these tests read the same before and after the real pin step."""
+PREPARED_LINE = "**State of this note: PREPARED, NOT PINNED.** (the state before a pin step, for the scratch copy)"
 LONG_IDS = ("long_term@base", "long_term@stop20", "long_term@one_lot", "long_term@floor_ride", "long_term@dte21")
 
 
@@ -61,6 +62,9 @@ def _reset_pins(repo: Path) -> None:
     script._edit_block(repo / LONG_NOTE, [("rule_hash", rid, "PLACEHOLDER") for rid in LONG_IDS]
                        + [("sealed", FIXTURE, "PLACEHOLDER"), ("sealed", PIN_FILE, "PLACEHOLDER"),
                           ("pin_status", "pin_status", "PLACEHOLDER")])
+    text = (repo / LONG_NOTE).read_text(encoding="utf-8")
+    assert len(script.STATE_LINE.findall(text)) == 1
+    (repo / LONG_NOTE).write_text(script.STATE_LINE.sub(lambda _m: PREPARED_LINE, text), encoding="utf-8")
 
 
 def _record_with(**over) -> dict:
