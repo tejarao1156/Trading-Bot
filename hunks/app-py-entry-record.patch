@@ -1,5 +1,5 @@
 diff --git a/src/tbot/app.py b/src/tbot/app.py
-index 7e1c33d4..6b416bef 100644
+index 7e1c33d4..69497a1c 100644
 --- a/src/tbot/app.py
 +++ b/src/tbot/app.py
 @@ -185,6 +185,7 @@ from tbot.learning.long_term_entry_boot import (
@@ -57,12 +57,14 @@ index 7e1c33d4..6b416bef 100644
      """The long-term strategy's proposal for this cycle (LONG-TERM, 27 Oct 2026): one intent
      at most, or none.
  
-@@ -9003,6 +9010,12 @@ def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config:
+@@ -9003,6 +9010,14 @@ def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config:
      cost = long_term_contract_cost(quote)
      target = profile.take_profit_fraction * quote.ask * 100.0
      quote_age = snapshot.quote_age_for(quote)
 +    # LONG-TERM-ENTRY-RECORD (24 Nov 2026), record only: what the market looked like at this buy, built from values
-+    # the cycle already holds; `None` (no key) with the switch off; never raises (`entry_record_for`).
++    # the cycle already holds, plus ONE read of earlier sessions' ATM IV from the ledger per Eastern date (the shared
++    # connection, the write lock with a 0.2 s wait: `EntryIvHistory`); `None` (no key) with the switch off, and then
++    # nothing is read; never raises (`entry_record_for`).
 +    entry_record = entry_record_for(
 +        enabled=config.get("long_term_entry_record_enabled") is True, at=result.at,
 +        series=getattr(direction_reading, "tape", None), snapshot=snapshot, quote=quote, profile=profile, asof=asof,
@@ -70,7 +72,7 @@ index 7e1c33d4..6b416bef 100644
      intent = OrderIntent(
          legs=[Leg(quote=quote, side=Side.BUY)],
          quantity=1,
-@@ -9052,7 +9065,8 @@ def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config:
+@@ -9052,7 +9067,8 @@ def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config:
                              "quote_stamp": (quote.fetched_at.isoformat()
                                              if quote.fetched_at is not None else None),
                              "carried": quote.carried,
@@ -80,7 +82,7 @@ index 7e1c33d4..6b416bef 100644
                "factors": {LONG_TERM: 1.0}},
      )
      say(f"proposed {quote.occ_symbol} at ${quote.ask:.2f} (direction {direction}, cost "
-@@ -10106,7 +10120,8 @@ def _make_proposer(config: dict, state: DashboardState,
+@@ -10106,7 +10122,8 @@ def _make_proposer(config: dict, state: DashboardState,
                     desk_fires: dict | None = None,
                     bar_stage: _BarStage | None = None,
                     macd_rsi: MacdRsiRuntime | None = None,
@@ -90,7 +92,7 @@ index 7e1c33d4..6b416bef 100644
      """Turn the whole signal set into order intents.
  
      The score is::
-@@ -10296,7 +10311,8 @@ def _make_proposer(config: dict, state: DashboardState,
+@@ -10296,7 +10313,8 @@ def _make_proposer(config: dict, state: DashboardState,
              try:
                  drive_intents = drive_intents + _long_term_intents(
                      snapshot, result, config=config, state=state, log=long_term_log, asof=asof,
@@ -100,7 +102,7 @@ index 7e1c33d4..6b416bef 100644
              except Exception as exc:
                  log.exception("long_term: the proposer raised; no long-term order this cycle")
                  result.errors.append(f"long_term: {type(exc).__name__}: {exc}")
-@@ -13576,7 +13592,8 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
+@@ -13576,7 +13594,8 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
          fetch_chain=get_chain,
          propose=_make_proposer(config, dashboard, drive_log,
                                 desk_fires=desk_fires, bar_stage=bar_stage,

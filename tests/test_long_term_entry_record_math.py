@@ -66,6 +66,17 @@ def test_the_gap_used_the_wrong_close():
     assert out["gap"] == pytest.approx(374.84 / 345.82 - 1.0, abs=1e-6)
 
 
+def test_the_official_open_was_the_first_bar_there_is():
+    """The open is the bar stamped exactly at the exchange's open. A tape that begins at 09:32 has no open: the open, the gap
+    and the move from the open are unknown (never the first bar there is, which is 09:32's), the rest is still read."""
+    friday = _day_bars(FRI, [345.0] * 389 + [345.82])
+    late = _day_bars(MON, [376.0, 377.0, 378.0, 379.0, 380.0], start=dt.time(9, 32), open_px=375.5)
+    out = session_context(_series(friday, late), at=dt.datetime(2026, 11, 23, 9, 38, tzinfo=ET))
+    assert out["open_px"] is None and out["gap"] is None and out["from_open"] is None
+    assert out["prev_close"] == pytest.approx(345.82) and out["last_close"] == pytest.approx(380.0)
+    assert out["high_so_far"] is not None and out["off_high"] == pytest.approx(0.0)
+
+
 def test_a_one_session_series_gave_a_gap_of_zero():
     """No earlier session in the series: the previous close and the gap are unknown, never 0."""
     out = session_context(_series(_day_bars(MON, [374.84] * 30)), at=dt.datetime(2026, 11, 23, 10, 0, tzinfo=ET))

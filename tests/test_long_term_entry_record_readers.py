@@ -77,7 +77,7 @@ def test_an_unknown_field_was_printed_as_zero():
             "iv": {"atm_iv": 0.5, "atm_iv_rank": None, "atm_iv_prior_n": 0, "why": "no earlier session had a row"}}
     text = er.entry_record_text(thin)
     assert "gap +5.00%" in text and "(open" not in text and "0.00 against" not in text
-    assert "the target needs +4.00 dollars, the stop unknown (IV flat, delta_only only)" in text
+    assert "the target needs +4.00 dollars, the stop unknown (IV flat, target by delta alone)" in text
     assert "ATM IV 0.500, rank unknown (no earlier session had a row)" in text
 
 
@@ -191,3 +191,17 @@ def test_the_review_record_never_reached_the_card(tmp_path):
     assert "Entry context of the day's long_term buys" in er.render_markdown(review)
     assert er.DayReview.__dataclass_fields__["entry_records"].default is None
     assert er.DayReview.__dataclass_fields__["entry_context"].default == ()
+
+
+def test_the_review_text_said_a_stop_that_was_already_past_needed_a_move():
+    """``already_past`` (the stop price is at or above the bid) is a known zero, but "the stop needs +0.00 dollars" reads as a
+    measured move: the text says what it is. And a stop made by delta alone says so, as the target's method is said."""
+    past = {**RECORD, "needed": {**RECORD["needed"], "needed_stop_usd": 0.0, "needed_stop_pct": 0.0, "stop_method": "already_past"}}
+    text = er.entry_record_text(past)
+    assert "the stop is already past at the bid" in text and "the stop needs +0.00" not in text
+    assert "the target needs +5.55 dollars (+1.43%)" in text
+    alone = {**RECORD, "needed": {**RECORD["needed"], "stop_method": "delta_only"}}
+    assert "(IV flat, stop by delta alone)" in er.entry_record_text(alone)
+    both = {**RECORD, "needed": {**RECORD["needed"], "method": "delta_only", "stop_method": "delta_only"}}
+    assert "(IV flat, target by delta alone, stop by delta alone)" in er.entry_record_text(both)
+    assert "(IV flat)" in er.entry_record_text(RECORD)

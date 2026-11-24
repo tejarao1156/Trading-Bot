@@ -9011,7 +9011,9 @@ def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: 
     target = profile.take_profit_fraction * quote.ask * 100.0
     quote_age = snapshot.quote_age_for(quote)
     # LONG-TERM-ENTRY-RECORD (24 Nov 2026), record only: what the market looked like at this buy, built from values
-    # the cycle already holds; `None` (no key) with the switch off; never raises (`entry_record_for`).
+    # the cycle already holds, plus ONE read of earlier sessions' ATM IV from the ledger per Eastern date (the shared
+    # connection, the write lock with a 0.2 s wait: `EntryIvHistory`); `None` (no key) with the switch off, and then
+    # nothing is read; never raises (`entry_record_for`).
     entry_record = entry_record_for(
         enabled=config.get("long_term_entry_record_enabled") is True, at=result.at,
         series=getattr(direction_reading, "tape", None), snapshot=snapshot, quote=quote, profile=profile, asof=asof,

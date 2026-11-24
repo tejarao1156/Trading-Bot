@@ -2369,10 +2369,15 @@ def entry_record_text(record: object, *, hindsight: str | None = None) -> str:
                 share = _entry_num(pct)
                 return f"the {name} needs {usd:+.2f} dollars" + ("" if share is None else f" ({share:+.2%})")
 
-            method = needed.get("method")
-            parts.append(f"{one(target, needed.get('needed_target_pct'), 'target')}, "
-                         f"{one(stop, needed.get('needed_stop_pct'), 'stop')} (IV flat"
-                         + ("" if method in (None, "delta_gamma") else f", {method} only") + ")")
+            method, stop_method = needed.get("method"), needed.get("stop_method")
+            # a stop price at or above the bid is a KNOWN zero ("already past"), and must not read as a measured move
+            stop_text = ("the stop is already past at the bid" if stop_method == "already_past" and stop == 0.0
+                         else one(stop, needed.get("needed_stop_pct"), "stop"))
+            notes = [f"{name} by {'delta alone' if used == 'delta_only' else used}"
+                     for name, used in (("target", method), ("stop", stop_method))
+                     if used not in (None, "delta_gamma", "already_past")]
+            parts.append(f"{one(target, needed.get('needed_target_pct'), 'target')}, {stop_text} (IV flat"
+                         + "".join(f", {n}" for n in notes) + ")")
     iv = record.get("iv")
     if isinstance(iv, Mapping) and "fault" in iv:
         parts.append(f"IV: the record faulted ({str(iv['fault'])[:80]})")

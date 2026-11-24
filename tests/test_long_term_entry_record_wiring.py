@@ -297,3 +297,22 @@ def test_a_fresh_read_repriced_order_lost_its_entry_record():
     sent = venue.submitted[0][0].meta["long_term"]
     assert sent["entry_record"] == marker
     assert sent["entry_read"]["used"] is True and sent["entry_read"]["fresh_ask"] == 5.20
+
+
+def test_the_switch_off_still_read_the_ledger():
+    """The rollback must leave nothing running: with the switch off the IV history is not asked, so the ledger is not read
+    (and no lock is taken) once an Eastern date. With it on, it is asked exactly once for the pick."""
+    for value in (False, 1, "true", None):
+        history = _History()
+        intents, _, _ = _run(overrides={KEY: value}, history=history)
+        assert len(intents) == 1 and history.calls == [], value
+    history = _History()
+    _run(history=history)
+    assert len(history.calls) == 1 and history.calls[0][0] == "webull_chain"
+
+
+def test_the_iv_rank_was_taken_at_a_clock_the_book_does_not_carry():
+    """The rank is asked at the cycle's clock (the history is read by Eastern date and clock)."""
+    history = _History()
+    _run(history=history)
+    assert history.calls[0][1] == AT
