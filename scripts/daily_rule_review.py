@@ -448,7 +448,8 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
     try:
         book = tb.build_cards(day, trips=learn.trips, postmortems=learn.postmortems, lot_paths=learn.lot_paths, rows=review.day_rows,
                               features=learn.decision_features, macd_bars=today_readings, desk_readings=learn.desk_readings,
-                              long_term_features=learn.lt_features, settings=settings, windows=windows)
+                              long_term_features=learn.lt_features, settings=settings, windows=windows,
+                              entry_records=review.entry_records)
     except Exception as exc:
         book = None
         notes.append(f"the trade book could not be built ({type(exc).__name__}: {str(exc)[:160]}): no card is listed (unknown, not 'no "

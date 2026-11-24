@@ -62,6 +62,7 @@ __all__ = [
     "LONG_TERM_ENTRY_READ_MODES",
     "LONG_TERM_ENTRY_READ_PINNED",
     "LONG_TERM_ENTRY_READ_ROLLBACK",
+    "LONG_TERM_ENTRY_RECORD_ROLLBACK",
     "LONG_TERM_GATE_FIRST_PINNED",
     "LONG_TERM_GATE_FIRST_ROLLBACK",
     "LONG_TERM_ONE_SIDE_PINNED",
@@ -1899,6 +1900,16 @@ DEFAULTS: dict[str, Any] = {
     # at False. Rollback is one row to SET, not clear: `long_term_gate_first_shadow_enabled` false
     # (`LONG_TERM_GATE_FIRST_ROLLBACK`; `standing_rollback_rows` keeps it), then a restart. The key is NEW.
     "long_term_gate_first_shadow_enabled": True,
+    # --- LONG-TERM-ENTRY-RECORD (24 Nov 2026) --- one dict, `meta["long_term"]["entry_record"]`, on the order of a
+    # `long_term` buy: the gap, the climb and the distance from the day's high and low, the move the target and the
+    # stop need, the ATM IV and its rank among earlier sessions, the call and put IV of a fixed window, and a COPY of
+    # what the drive's chart, MACD/RSI and the chart regime said. RECORD ONLY: no order, limit, size, rule or setting
+    # reads it (`tests/test_the_entry_record_reached_a_decision.py`). Ships ON. Not locked to paper in code: it has no
+    # pin of its own, and `long_term` is held off on a prod profile by `LONG_TERM_PINNED`. Rollback is one row to SET,
+    # not clear: `long_term_entry_record_enabled` false (`LONG_TERM_ENTRY_RECORD_ROLLBACK`; `standing_rollback_rows`
+    # keeps it), then a restart. The key is NEW: no stale settings row can outrank it. Orders already written keep
+    # their record.
+    "long_term_entry_record_enabled": True,
     # --- LONG-TERM-ENTRY-READ (wave 3, plan row 16; L-C1 and L-C2) --- the price a `long_term` entry
     # is struck at. `off`: the chain row's ask, as before this feature. `shadow`: the contract is read
     # once before an entry and the fresh price is RECORDED (`meta.long_term.entry_read`), nothing is
@@ -3395,6 +3406,17 @@ A row to **keep**, not to clear: the built-in default (``True``) is the paper de
 re-seeds ``True``. The key is NEW. :func:`standing_rollback_rows` names it. Then a restart.
 """
 
+LONG_TERM_ENTRY_RECORD_ROLLBACK: dict[str, Any] = {"long_term_entry_record_enabled": False}
+"""The one row that stops the entry record of a ``long_term`` buy (LONG-TERM-ENTRY-RECORD, 24 Nov 2026). Orders already
+written keep their record, and every reader reads named keys only.
+
+A row to **keep**, not to clear: the built-in default (``True``) is the decision, so deleting the ``False`` row
+re-seeds ``True`` and silently undoes the rollback. The key is NEW, so no old default can have seeded a stale ``False``.
+:func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync` leaves it. There is no pin: the record only
+describes, and ``long_term`` is off on a prod profile (``LONG_TERM_PINNED``). Then a restart: the configuration is read
+once at boot.
+"""
+
 LONG_TERM_ENTRY_READ_MODES: tuple[str, ...] = ("off", "shadow", "read", "read_resend")
 """The values ``long_term_entry_read_mode`` may hold, from ANY source (LONG-TERM-ENTRY-READ, wave 3, plan row 16).
 
@@ -4492,7 +4514,7 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # LONG-TERM-ONE-SIDE and LONG-TERM-GATE-FIRST-SHADOW (wave 3): the way back is one row each (each set to
     # False), both NEW keys with no stale seeded copy; a bare `--apply` would delete either and re-seed True
     # under the rollback. A bool only, judged with `is`.
-    for rollback in (LONG_TERM_ONE_SIDE_ROLLBACK, LONG_TERM_GATE_FIRST_ROLLBACK):
+    for rollback in (LONG_TERM_ONE_SIDE_ROLLBACK, LONG_TERM_GATE_FIRST_ROLLBACK, LONG_TERM_ENTRY_RECORD_ROLLBACK):
         kept |= frozenset(k for k, v in rollback.items() if k in rows and rows[k] is v)
     # PAPER-LOSS-HALTS-OFF (18 Nov 2026): the way back is one row per switch (each set to True), both
     # NEW keys with no stale seeded copy; a bare `--apply` would delete either and re-seed the paper

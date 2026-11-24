@@ -113,6 +113,11 @@ class TradeCard:
     went_text: str = ""
     missing: tuple[str, ...] = ()
     evidence_label: str = "I"
+    entry_context: str = ""
+    """A paper ``long_term`` lot's entry context in words, from the entry record of its entry order (LONG-TERM-ENTRY-RECORD, 24 Nov
+    2026); "unknown (...)" when the order carries none. Empty for every other card."""
+    entry_record: Mapping[str, Any] | None = None
+    """The entry record as written on the order (JSON only; ``None`` when there is none)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,7 +252,7 @@ def _fresh_at_target(entry: float, target: float | None, samples: Sequence[tuple
 
 
 def _paper_card(trip: Any, *, posts: Sequence[Mapping[str, Any]], paths: Mapping[Any, Any] | None, features: Sequence[Mapping[str, Any]],
-                settings: Mapping[str, Any]) -> TradeCard:
+                settings: Mapping[str, Any], entry_records: Mapping[str, Any] | None = None) -> TradeCard:
     why_bought = dict(getattr(trip, "why_bought", None) or {})
     why_sold = dict(getattr(trip, "why_sold", None) or {})
     strategy = str(why_bought.get("strategy") or "unattributed")
@@ -306,6 +311,13 @@ def _paper_card(trip: Any, *, posts: Sequence[Mapping[str, Any]], paths: Mapping
             readings = {k: f.get(k) for k in ("why", "direction", "dte", "target_dte", "delta", "cost", "spread_fraction", "fires_today")}
             quote_age = _num(f.get("quote_age_s"))
     meta = dict(why_bought.get("long_term") or {}) if isinstance(why_bought.get("long_term"), Mapping) else {}
+    # The entry record of the entry order (LONG-TERM-ENTRY-RECORD): by order id from the review's read of `order_events`
+    # (a trip's `why_bought` does not carry `meta.long_term`), else from `why_bought` when a caller put it there.
+    record = None
+    if is_lt:
+        record = (entry_records or {}).get(getattr(trip, "entry_order_id", None))
+        if record is None:
+            record = meta.get("entry_record")
     clauses, missing = _paper_clauses(entry=entry, exit_price=exit_price, reason=reason, path=path, split=split, stop=stop, target=target,
                                       split_why=split_why, is_long_term=is_lt)
     went = _cap(clauses)
@@ -318,7 +330,9 @@ def _paper_card(trip: Any, *, posts: Sequence[Mapping[str, Any]], paths: Mapping
         book_tier=meta.get("book_tier"), exited_at=trip.closed_at, exit_price=exit_price, exit_reason=reason, held_minutes=held,
         gross=_num(trip.gross), fees=_num(trip.fees), net=_num(trip.net), fee_basis="after fees",
         pnl_pct=(exit_price - entry) / entry if entry else None, signal=strategy, readings=readings, path=path, cost_split=split,
-        went=went, went_text="; ".join(c.text for c in went), missing=tuple(missing))
+        went=went, went_text="; ".join(c.text for c in went), missing=tuple(missing),
+        entry_context=er.entry_record_text(record) if is_lt else "",
+        entry_record=record if isinstance(record, Mapping) else None)
 
 
 # --------------------------------------------------------------------------------------------------------- practice cards
@@ -437,7 +451,8 @@ def _signal_card(bar: Mapping[str, Any], *, windows: Sequence[Any] = ()) -> Trad
 def build_cards(day: dt.date, *, trips: Sequence[Any] | None, postmortems: Sequence[Mapping[str, Any]] | None,
                 lot_paths: Mapping[Any, Any] | None, rows: Sequence[PredictionRow], features: Mapping[Any, Any] | None,
                 macd_bars: Sequence[Mapping[str, Any]], desk_readings: Mapping[Any, Any] | None,
-                long_term_features: Sequence[Mapping[str, Any]] | None, settings: Mapping[str, Any], windows: Sequence[Any] = ()) -> TradeBook:
+                long_term_features: Sequence[Mapping[str, Any]] | None, settings: Mapping[str, Any], windows: Sequence[Any] = (),
+                entry_records: Mapping[str, Any] | None = None) -> TradeBook:
     """Every card of ``day``: the paper lots closed that Eastern day, then each stream's independent practice windows, then the raw
     `macd_rsi` signal bars. ``trips`` ``None`` means the round trips were not read (said in ``notes``, never an empty list)."""
     cards: list[TradeCard] = []
@@ -449,7 +464,8 @@ def build_cards(day: dt.date, *, trips: Sequence[Any] | None, postmortems: Seque
     else:
         lots = sorted((t for t in trips if getattr(t, "venue", None) == "webull" and t.closed_on == day), key=lambda t: t.closed_at)
         for trip in lots:
-            cards.append(_paper_card(trip, posts=postmortems or (), paths=lot_paths, features=long_term_features or (), settings=settings))
+            cards.append(_paper_card(trip, posts=postmortems or (), paths=lot_paths, features=long_term_features or (), settings=settings,
+                                     entry_records=entry_records))
         counts["paper_lots"] = len(lots)
         if postmortems is None:
             notes.append("the post-mortem rows were not read: no paper lot has a cost split")
@@ -549,4 +565,8 @@ def render_cards(book: TradeBook) -> list[str]:
         out.extend(["", f"**Trades of `{strategy}`**", "", "| Entered | Kind | Contract | In | Out | Money | Why in | What went right or wrong |",
                     "|---|---|---|---|---|---|---|---|"])
         out.extend(_line(c) for c in mine)
+        context = [c for c in mine if c.kind == "paper" and c.entry_context]
+        if context:                 # LONG-TERM-ENTRY-RECORD: what the market looked like at each paper buy (a record, never a score)
+            out.append("")
+            out.extend(f"- Entry context of {c.contract or 'the lot'} ({_clock(c.entered_at)}): {c.entry_context}." for c in context)
     return out

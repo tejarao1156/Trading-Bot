@@ -9347,6 +9347,11 @@ _SWITCH_WHAT: dict[str, str] = {
         "order that passes every risk rule. It places no order and changes no pick. The rows are never "
         "counted as trades. A prod profile always sets this switch to OFF. To stop the record, set the "
         "settings row long_term_gate_first_shadow_enabled to false, and then restart."),
+    "long_term_entry_record_enabled": (
+        "Entry record for long_term, record only. On writes one record on the order of each long_term buy. It holds the "
+        "gap and the climb of the day, the move the target and the stop need, and the ATM IV with its rank. It also "
+        "copies what the drive's chart, MACD/RSI and the chart regime said. Nothing reads it to decide. To stop the "
+        "record, set the settings row long_term_entry_record_enabled to false, and then restart."),
     "capability_events_enabled": (
         "Capability record. It writes each change of the capability level, and the reason, to "
         "the ledger. Only the --status command and the end-of-day review read it. It only "

@@ -185,6 +185,7 @@ from tbot.learning.long_term_entry_boot import (
     report_long_term_gate_first,
     report_long_term_one_side,
 )
+from tbot.learning.long_term_entry_readings import entry_record_for
 from tbot.learning.long_term_same_day_boot import report_long_term_same_day
 from tbot.learning.loop import LearningLoop
 from tbot.learning.paper_loss_halts_boot import report_paper_loss_switches
@@ -328,6 +329,7 @@ from tbot.storage.capital import (
     judge,
     load_capital_events,
 )
+from tbot.storage.chain_iv_history import EntryIvHistory
 from tbot.storage.config_sync import (
     apply_overlay,
     apply_tuned_row,
@@ -351,6 +353,7 @@ from tbot.storage.health_log import (
     record_source_health,
 )
 from tbot.storage.held_watch import HeldWatchRecorder
+from tbot.storage.history import atm_iv as recorder_atm_iv
 from tbot.storage.history import record_snapshot
 from tbot.storage.host_gap import (
     host_gaps,
@@ -8844,8 +8847,10 @@ def _long_term_direction(*, config: dict, bar_stage, venue_status,
                  f"has no one-minute tape it may read, and reads no other provider"))
     series = bar_stage.trading_series("1m", at)
     venue_is_remote = None if venue_status is None else bool(venue_status.remote)
-    return long_term_read_direction(series, now=at, config=config,
-                                    venue_is_remote=venue_is_remote)
+    # LONG-TERM-ENTRY-RECORD (24 Nov 2026): the tape this reading was made from is handed on (record only), so the
+    # entry record is built from it and the bar book is never asked a second time.
+    return replace(long_term_read_direction(series, now=at, config=config, venue_is_remote=venue_is_remote),
+                   tape=series)
 
 
 CHAIN_HOT_MAX_DTE_PAPER = 21
@@ -8917,6 +8922,7 @@ def _long_term_gate_first_carrier(intent: OrderIntent, snapshot: ChainSnapshot, 
                               "vega": quote.vega if quote.vega_known else None,
                               "iv": quote.iv if quote.iv_known else None}
             detail = dict(meta.get("long_term") or {})
+            detail.pop("entry_record", None)          # the live pick's record is not this contract's
             detail.update(dte=quote.dte(asof), delta=quote.delta, cost=long_term_contract_cost(quote),
                           spread_fraction=quote.spread_fraction, quote_age_s=age,
                           quote_stamp=quote.fetched_at.isoformat() if quote.fetched_at is not None else None,
@@ -8941,7 +8947,8 @@ def _long_term_gate_first_carrier(intent: OrderIntent, snapshot: ChainSnapshot, 
 
 def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: dict,
                        state: DashboardState, log: LongTermLog, asof: dt.date,
-                       bar_stage=None) -> list[OrderIntent]:
+                       bar_stage=None, view=None, macd_cycle=None,
+                       iv_history=None) -> list[OrderIntent]:
     """The long-term strategy's proposal for this cycle (LONG-TERM, 27 Oct 2026): one intent
     at most, or none.
 
@@ -9003,6 +9010,12 @@ def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: 
     cost = long_term_contract_cost(quote)
     target = profile.take_profit_fraction * quote.ask * 100.0
     quote_age = snapshot.quote_age_for(quote)
+    # LONG-TERM-ENTRY-RECORD (24 Nov 2026), record only: what the market looked like at this buy, built from values
+    # the cycle already holds; `None` (no key) with the switch off; never raises (`entry_record_for`).
+    entry_record = entry_record_for(
+        enabled=config.get("long_term_entry_record_enabled") is True, at=result.at,
+        series=getattr(direction_reading, "tape", None), snapshot=snapshot, quote=quote, profile=profile, asof=asof,
+        state=state, view=view, macd_cycle=macd_cycle, iv_history=iv_history, atm_iv_of=recorder_atm_iv)
     intent = OrderIntent(
         legs=[Leg(quote=quote, side=Side.BUY)],
         quantity=1,
@@ -9052,7 +9065,8 @@ def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: 
                             "quote_stamp": (quote.fetched_at.isoformat()
                                             if quote.fetched_at is not None else None),
                             "carried": quote.carried,
-                            "book_tier": _chain_book_tier(snapshot.source, quote.dte(asof), config)},
+                            "book_tier": _chain_book_tier(snapshot.source, quote.dte(asof), config),
+                            **({} if entry_record is None else {"entry_record": entry_record})},
               "factors": {LONG_TERM: 1.0}},
     )
     say(f"proposed {quote.occ_symbol} at ${quote.ask:.2f} (direction {direction}, cost "
@@ -10106,7 +10120,8 @@ def _make_proposer(config: dict, state: DashboardState,
                    desk_fires: dict | None = None,
                    bar_stage: _BarStage | None = None,
                    macd_rsi: MacdRsiRuntime | None = None,
-                   long_term_log: LongTermLog | None = None):
+                   long_term_log: LongTermLog | None = None,
+                   entry_iv: EntryIvHistory | None = None):
     """Turn the whole signal set into order intents.
 
     The score is::
@@ -10296,7 +10311,8 @@ def _make_proposer(config: dict, state: DashboardState,
             try:
                 drive_intents = drive_intents + _long_term_intents(
                     snapshot, result, config=config, state=state, log=long_term_log, asof=asof,
-                    bar_stage=bar_stage)
+                    bar_stage=bar_stage, view=view, iv_history=entry_iv,
+                    macd_cycle=getattr(macd_rsi, "cycle", None))
             except Exception as exc:
                 log.exception("long_term: the proposer raised; no long-term order this cycle")
                 result.errors.append(f"long_term: {type(exc).__name__}: {exc}")
@@ -13576,7 +13592,8 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         fetch_chain=get_chain,
         propose=_make_proposer(config, dashboard, drive_log,
                                desk_fires=desk_fires, bar_stage=bar_stage,
-                               macd_rsi=macd_runtime, long_term_log=long_term_log_obj),
+                               macd_rsi=macd_runtime, long_term_log=long_term_log_obj,
+                               entry_iv=EntryIvHistory(conn, write_lock())),
         on_order=_on_order,
         known_order_key=_known_order_key,
         marks=get_marks,
