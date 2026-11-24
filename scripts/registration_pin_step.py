@@ -25,12 +25,19 @@ registers anything. ``register`` is the operator's command.
         Write the pin file: one line ``rule_id hash file`` per member of the family, in registration order.
         It refuses unless the freeze equals the fixture and every file would register.
     registration_pin_step.py --data-dir DIR edits
-        Print, for each place that holds a pin, the old text and the new text, and the two addendum texts.
+        Print, for each place that holds a pin, the old text and the new text (what ``apply`` would change).
+    registration_pin_step.py --data-dir DIR apply
+        Write the pins: the three hashes of ``od_arms.PREREGISTERED``; in the json block of the opening-drive note the three hashes and
+        the fixture's sha256; in the json block of the long-term note the five hashes, the sha256 of the fixture and of the pin file,
+        and ``pin_status`` PINNED. It changes nothing else: the dated prose of each note (the addendum) and the two seal constants
+        are written by hand. It refuses unless the freeze equals the fixture and the pin file holds every computed hash.
 
 ``--data-dir`` names a folder that holds ``config_cache.json``, ``trials.json`` and ``rules/``: the live
 ``~/.trading-bot`` read only, or a copy. There is no default: a script that reads the live folder by itself
 is a script that reads it by accident. ``--repo-root`` (default: this checkout) says where the rule files,
 the fixture and the notes are, so a test can run it on a scratch copy.
+
+Run ``check`` BEFORE the sitting. After it every file is registered, so ``check`` then fails by design ("would not register: a duplicate").
 
 Exit codes: 0 all OK; 1 a check failed (the lines name it); 2 the input could not be read.
 """
@@ -202,9 +209,10 @@ def freeze_differences(frozen: FrozenConfig, fixture: Mapping[str, Any]) -> list
     absent = "<absent>"
     live = dict(frozen.hashed_part()["values"])
     pinned = dict(fixture.get("values", {}))
+    # compared as JSON text, as the hash reads them: 5 and 5.0 are two values, and so are 1 and true
     out = [KeyDifference(key, pinned.get(key, absent), live.get(key, absent))
-           for key in sorted(set(live) | set(pinned)) if live.get(key, absent) != pinned.get(key, absent)
-           or (key in live) != (key in pinned)]
+           for key in sorted(set(live) | set(pinned))
+           if (key in live) != (key in pinned) or json.dumps(live.get(key)) != json.dumps(pinned.get(key))]
     if dict(frozen.hashed_part()["declared"]) != dict(fixture.get("declared", {})):
         out.append(KeyDifference("<declared constants>", fixture.get("declared"), frozen.hashed_part()["declared"]))
     if fixture.get("schema") != frozen.hashed_part()["schema"]:
@@ -523,8 +531,99 @@ def _mode_edits(repo: Path, report: Report, out: TextIO) -> int:
         print(f"  {line}", file=out)
     fixture_sha = hashlib.sha256((repo / FIXTURE).read_bytes()).hexdigest() if (repo / FIXTURE).exists() else None
     print(f"  fixture sha256 in `sealed` of both notes: {fixture_sha}", file=out)
-    print(f"  pin file: python scripts/registration_pin_step.py --data-dir DIR pins --out {PIN_FILE}", file=out)
+    if (repo / PIN_FILE).exists():
+        print(f"  pin file sha256 in `sealed` of the long-term note: {hashlib.sha256((repo / PIN_FILE).read_bytes()).hexdigest()}",
+              file=out)
+    else:
+        print(f"  pin file: python scripts/registration_pin_step.py --data-dir DIR pins --out {PIN_FILE}", file=out)
     return 0
+
+
+class PinEditError(RuntimeError):
+    """A pin could not be found exactly once where it was expected: nothing was written for that file."""
+
+
+_HASH = r'"(?:[0-9a-f]{64}|PLACEHOLDER)"'
+
+
+def _edit_block(path: Path, edits: Sequence[tuple[str, str, str]]) -> list[str]:
+    """Edit values inside the ONE json block of a note, by text, so the note keeps its layout and its history. Each edit is
+    ``(kind, key, new)``: ``rule_hash`` of a rule id, a ``sealed`` path, or ``pin_status``. Each must match exactly once."""
+    text = path.read_text(encoding="utf-8")
+    match = _JSON_BLOCK.search(text)
+    if match is None:
+        raise PinEditError(f"{path} has no json block")
+    region, done = match.group(1), []
+    for kind, key, new in edits:
+        if kind == "rule_hash":
+            pattern = re.compile(r'("' + re.escape(key) + r'": \{[^{}]*?"rule_hash": )' + _HASH)
+        elif kind == "sealed":
+            pattern = re.compile(r'("' + re.escape(key) + r'": )' + _HASH)
+        else:
+            pattern = re.compile(r'("' + re.escape(key) + r'": )"(?:PLACEHOLDER|PINNED)"')
+        found = pattern.findall(region)
+        if len(found) != 1:
+            raise PinEditError(f"{path}: {kind} {key}: found {len(found)} places, expected one")
+        region = pattern.sub(lambda m, new=new: f'{m.group(1)}"{new}"', region)
+        done.append(f"{path.name}: {kind} {key} = {new}")
+    json.loads(region)                                             # the block still parses
+    path.write_text(text[:match.start(1)] + region + text[match.end(1):], encoding="utf-8")
+    return done
+
+
+def apply_pins(repo: Path, report: Report) -> list[str]:
+    """Write every pin into the three files that hold one. Returns what was changed. A file whose pins cannot all be placed is
+    left as it was."""
+    hashes = {m.member.rule_id: m.rule_hash for m in report.members}
+    fixture_sha = hashlib.sha256((repo / FIXTURE).read_bytes()).hexdigest()
+    pin_sha = hashlib.sha256((repo / PIN_FILE).read_bytes()).hexdigest()
+    done: list[str] = []
+    od = repo / OD_ARMS_SOURCE
+    text = od.read_text(encoding="utf-8")
+    for rule_id, old in _od_arms_hashes(repo).items():
+        new = hashes[rule_id]
+        if old == new:
+            continue
+        if text.count(old) != 1:
+            raise PinEditError(f"{od}: the hash of {rule_id} is not in the file exactly once")
+        text = text.replace(old, new)
+        done.append(f"{od.name}: {rule_id} = {new}")
+    od.write_text(text, encoding="utf-8")
+    drive_ids = [rid for rid in _od_arms_hashes(repo) if rid in hashes]
+    done += _edit_block(repo / DRIVE_NOTE, [("rule_hash", rid, hashes[rid]) for rid in drive_ids]
+                        + [("sealed", FIXTURE, fixture_sha)])
+    long_ids = list((_note_block(_read(repo, LONG_NOTE)) or {}).get("registered", {}))
+    done += _edit_block(repo / LONG_NOTE, [("rule_hash", rid, hashes[rid]) for rid in long_ids]
+                        + [("sealed", FIXTURE, fixture_sha), ("sealed", PIN_FILE, pin_sha), ("pin_status", "pin_status", "PINNED")])
+    return done
+
+
+def _mode_apply(repo: Path, report: Report, out: TextIO) -> int:
+    if not _gate_for_writing(report, out, need_fixture_equal=True):
+        return 1
+    held = _pin_file_hashes(repo)
+    wrong = [m.member.rule_id for m in report.members if held.get(m.member.rule_id) != m.rule_hash]
+    if wrong:
+        print("REFUSED: the pin file is missing or differs from the computed hashes for: " + ", ".join(wrong)
+              + f" (run: pins --out {PIN_FILE})", file=out)
+        return 1
+    try:
+        for line in apply_pins(repo, report):
+            print(f"  {line}", file=out)
+    except PinEditError as exc:
+        print(f"REFUSED: {exc}", file=out)
+        return 1
+    print("pins written. Not written by this step: the dated prose of each note and the two SEAL_COMMIT constants.", file=out)
+    return 0
+
+
+def _unsafe_target(target: Path, data_dir: Path) -> str | None:
+    """Why ``--out`` may not be written: this step never writes inside the data folder it reads, nor inside the bot's own folder."""
+    resolved = target.resolve()
+    for folder in (data_dir.resolve(), (Path.home() / ".trading-bot").resolve()):
+        if resolved == folder or folder in resolved.parents:
+            return f"{target} is inside {folder}: this step never writes there (give a path in the repository)"
+    return None
 
 
 def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = None, out: TextIO | None = None,
@@ -542,6 +641,7 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = N
     commands.add_parser("fixture", help="write the freeze as the fixture").add_argument("--out", required=True)
     commands.add_parser("pins", help="write the pin file").add_argument("--out", required=True)
     commands.add_parser("edits", help="print the old and the new text of every pin")
+    commands.add_parser("apply", help="write the pins into the notes and the reader")
     args = parser.parse_args(argv)
     out = sys.stdout if out is None else out
     env = os.environ if env is None else env
@@ -554,12 +654,19 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = N
     except (OSError, ValueError, FrozenConfigError) as exc:
         print(f"error: {exc}", file=out)
         return 2
+    if command in ("fixture", "pins"):
+        problem = _unsafe_target(Path(args.out), Path(args.data_dir))
+        if problem:
+            print(f"REFUSED: {problem}", file=out)
+            return 1
     if command == "fixture":
         return _mode_fixture(report, Path(args.out), out)
     if command == "pins":
         return _mode_pins(report, Path(args.out), out)
     if command == "edits":
         return _mode_edits(repo, report, out)
+    if command == "apply":
+        return _mode_apply(repo, report, out)
     allow = bool(getattr(args, "allow_unpinned", False))
     found = render(report, allow_unpinned=allow, out=out)
     if getattr(args, "report_only", False):

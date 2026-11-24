@@ -39,6 +39,30 @@ sys.modules[spec.name] = script
 spec.loader.exec_module(script)
 
 
+OLD_PINS = {"opening_drive@base": "0926186872188994dad212a31e277332eeda14d130a26dfbb2e3f0f1997eab34",
+            "opening_drive@adx20": "b7fef9e69079cfa1b23c09eb5d273ed1ac02a2c05d6e6214418f9c4c3bb92bfb",
+            "opening_drive@inverse": "a00f299d37eed955c539f7406079bf1ea9cad10205104a54aded51aa396ad988"}
+OLD_FIXTURE_SHA = "decd5c85a82acfb7d30679bea3d208b809d979bcb4b440742856fac2742943c9"
+"""The pins of the opening-drive family as the 23 Nov addendum left them, and the sha256 of its fixture. The scratch repository
+starts from THIS state whatever the real files say now, so these tests read the same before and after the real pin step."""
+LONG_IDS = ("long_term@base", "long_term@stop20", "long_term@one_lot", "long_term@floor_ride", "long_term@dte21")
+
+
+def _reset_pins(repo: Path) -> None:
+    """Put the scratch copies of the three files that hold pins back to the state before a pin step: the drive pins of 23 Nov, the
+    long-term note's placeholders."""
+    od = repo / OD
+    text = od.read_text(encoding="utf-8")
+    for rule_id, current in script._od_arms_hashes(repo).items():
+        text = text.replace(current, OLD_PINS[rule_id])
+    od.write_text(text, encoding="utf-8")
+    script._edit_block(repo / DRIVE_NOTE, [("rule_hash", rid, pin) for rid, pin in OLD_PINS.items()]
+                       + [("sealed", FIXTURE, OLD_FIXTURE_SHA)])
+    script._edit_block(repo / LONG_NOTE, [("rule_hash", rid, "PLACEHOLDER") for rid in LONG_IDS]
+                       + [("sealed", FIXTURE, "PLACEHOLDER"), ("sealed", PIN_FILE, "PLACEHOLDER"),
+                          ("pin_status", "pin_status", "PLACEHOLDER")])
+
+
 def _record_with(**over) -> dict:
     record = json.loads((ROOT / FIXTURE).read_text(encoding="utf-8"))
     record["values"].update(over)
@@ -64,6 +88,7 @@ def _make_world(tmp_path: Path, *, fixture_stop: float = 0.2, live_stop: float =
     pins = repo / PIN_FILE
     if pins.exists():
         pins.unlink()
+    _reset_pins(repo)
     data.mkdir()
     fixture_values = _record_with(long_term_stop_fraction=live_stop)["values"]
     rows = {k: v for k, v in fixture_values.items() if k in DEFAULTS and v != DEFAULTS[k]}
@@ -165,12 +190,24 @@ def test_a_moved_freeze_was_not_refused_with_the_key_name(tmp_path):
     assert code == 0 and "long_term_stop_fraction" in again
 
 
+def test_a_value_of_another_type_was_not_named(tmp_path):
+    """The hash reads a value as JSON text: 5 and 5.0 are two values. A fixture that holds the integer where the freeze holds the
+    float is a moved freeze, though ``5 == 5.0``."""
+    repo, data = _make_world(tmp_path, fixture_stop=0.15)
+    record = json.loads((repo / FIXTURE).read_text())
+    assert record["values"]["macd_rsi_adx_flat"] == 5.0
+    record["values"]["macd_rsi_adx_flat"] = 5
+    (repo / FIXTURE).write_text(json.dumps(record, indent=1, sort_keys=True) + "\n")
+    code, text = run(repo, data, "check", "--allow-unpinned")
+    assert code == 1 and "freeze moved: macd_rsi_adx_flat: fixture 5, now 5.0" in text
+
+
 def test_a_new_defaults_key_was_not_named_by_the_check(tmp_path, monkeypatch):
     """A build that adds a ``DEFAULTS`` key moves every hash. The check names the key as absent from the fixture."""
     repo, data = _make_world(tmp_path, fixture_stop=0.15)
-    monkeypatch.setitem(DEFAULTS, "long_term_profit_floor_enabled", True)
+    monkeypatch.setitem(DEFAULTS, "a_key_a_build_added_after_the_fixture", True)
     code, text = run(repo, data, "check", "--allow-unpinned")
-    assert code == 1 and "long_term_profit_floor_enabled: fixture '<absent>' -> now True" in text
+    assert code == 1 and "a_key_a_build_added_after_the_fixture: fixture '<absent>' -> now True" in text
 
 
 def test_a_tbot_variable_was_frozen_into_the_check(tmp_path):
@@ -191,6 +228,22 @@ def test_the_check_wrote_to_the_data_folder(tmp_path):
         run(repo, data, *mode)
     assert _tree(data) == before, "the pin step wrote under the data folder"
     assert not (repo / PIN_FILE).exists()
+
+
+def test_the_fixture_was_written_inside_the_data_folder(tmp_path, monkeypatch):
+    """``--out`` inside the data folder it reads, or inside the bot's own folder (a scratch home here: the real one is never
+    named in a test), is refused, for both writing modes."""
+    repo, data = _make_world(tmp_path, fixture_stop=0.15)
+    home = tmp_path / "fakehome"
+    (home / ".trading-bot").mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+    before = _tree(data)
+    for mode in ("fixture", "pins"):
+        code, text = run(repo, data, mode, "--out", str(data / "rules" / "x.json"))
+        assert code == 1 and "this step never writes there" in text, mode
+        code, text = run(repo, data, mode, "--out", str(home / ".trading-bot" / "by-mistake.json"))
+        assert code == 1 and "this step never writes there" in text, mode
+    assert _tree(data) == before and not (home / ".trading-bot" / "by-mistake.json").exists()
 
 
 def test_the_fixture_writer_changed_the_format():
@@ -230,13 +283,64 @@ def test_the_pin_step_flow_end_to_end(tmp_path):
     assert code == 1 and "UNPINNED" not in text.split("CHECK FAILED")[1]
     code, edits = run(repo, data, "edits")
     assert code == 0 and f"{OD}: opening_drive@base:" in edits and f"{LONG_NOTE}: long_term@stop20: PLACEHOLDER ->" in edits
-    # 6. the by-hand edits, then every pin equals the hash: the strict check passes
-    fixture_sha = hashlib.sha256((repo / FIXTURE).read_bytes()).hexdigest()
-    pin_sha = hashlib.sha256((repo / PIN_FILE).read_bytes()).hexdigest()
-    _apply_pins(repo, hashes, fixture_sha, pin_sha)
+    # 6. `apply` writes the pins; then every pin equals the hash and the strict check passes
+    before = {name: (repo / name).read_text() for name in (OD, DRIVE_NOTE, LONG_NOTE)}
+    code, text = run(repo, data, "apply")
+    assert code == 0 and "pins written." in text, text
     code, text = run(repo, data, "check")
     assert code == 0 and "CHECK OK: every pin equals the hash register would give" in text, text
     assert text.count("pin OK") == 15
+    # 7. nothing but the pins moved: the changed lines of each file are the hashes, the sha256 and the status
+    for name, old in before.items():
+        changed = [(a, b) for a, b in zip(old.splitlines(), (repo / name).read_text().splitlines(), strict=True) if a != b]
+        assert changed, name
+        for _was, now in changed:
+            assert re.search(r'[0-9a-f]{64}|PLACEHOLDER|PINNED', now), (name, now)
+    drive = script._note_block((repo / DRIVE_NOTE).read_text())
+    assert drive["sealed"][FIXTURE] == hashlib.sha256((repo / FIXTURE).read_bytes()).hexdigest()
+    long = script._note_block((repo / LONG_NOTE).read_text())
+    assert long["pin_status"] == "PINNED" and long["sealed"][PIN_FILE] == hashlib.sha256((repo / PIN_FILE).read_bytes()).hexdigest()
+    assert run(repo, data, "apply")[0] == 0, "a second apply changed its mind"
+    assert run(repo, data, "check")[0] == 0
+
+
+def test_apply_wrote_a_pin_the_pin_file_did_not_hold(tmp_path):
+    """``apply`` refuses before the pin file exists, and when a line of it is not the computed hash; it writes nothing then."""
+    repo, data = _make_world(tmp_path, fixture_stop=0.15)
+    before = {name: (repo / name).read_bytes() for name in (OD, DRIVE_NOTE, LONG_NOTE)}
+    code, text = run(repo, data, "apply")
+    assert code == 1 and "pin file is missing or differs" in text
+    assert run(repo, data, "pins", "--out", str(repo / PIN_FILE))[0] == 0
+    lines = (repo / PIN_FILE).read_text().splitlines()
+    lines[2] = lines[2].replace(lines[2].split()[1], "f" * 64)          # macd_rsi@base
+    (repo / PIN_FILE).write_text("\n".join(lines) + "\n")
+    code, text = run(repo, data, "apply")
+    assert code == 1 and "macd_rsi@base" in text
+    assert {name: (repo / name).read_bytes() for name in before} == before
+
+
+def test_apply_pinned_a_stale_fixture(tmp_path):
+    """The pin file holds the right hashes but the fixture is behind the freeze (written by hand): ``apply`` would seal a fixture
+    that is not the freeze. It refuses and names the key."""
+    repo, data = _make_world(tmp_path)                                   # the fixture says 0.2, the cache 0.15
+    hashes = _computed(repo, data)
+    (repo / PIN_FILE).write_text("".join(f"{m.rule_id} {hashes[m.rule_id]} {m.path}\n" for m in script.FAMILY))
+    before = {name: (repo / name).read_bytes() for name in (OD, DRIVE_NOTE, LONG_NOTE)}
+    code, text = run(repo, data, "apply")
+    assert code == 1 and "not equal to the fixture" in text and "long_term_stop_fraction" in text
+    assert {name: (repo / name).read_bytes() for name in before} == before
+
+
+def test_apply_moved_a_pin_of_the_history_of_a_note(tmp_path):
+    """Section 11 of the opening-drive note keeps the pins of 22 and 23 Nov as history: ``apply`` edits the json block only."""
+    repo, data = _make_world(tmp_path, fixture_stop=0.15)
+    old_pin = script._note_hashes(script._note_block((repo / DRIVE_NOTE).read_text()))["opening_drive@base"]
+    history = (repo / DRIVE_NOTE).read_text().count(old_pin)
+    assert history >= 2, "the note holds the old pin in its block and in the table of section 11"
+    assert run(repo, data, "fixture", "--out", str(repo / FIXTURE))[0] == 0
+    assert run(repo, data, "pins", "--out", str(repo / PIN_FILE))[0] == 0
+    assert run(repo, data, "apply")[0] == 0
+    assert (repo / DRIVE_NOTE).read_text().count(old_pin) == history - 1
 
 
 def test_a_placeholder_left_in_the_note_passed_the_check(tmp_path):
