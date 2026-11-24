@@ -129,6 +129,7 @@ from tbot.data.events import (
 )
 from tbot.data.fetch import Fetcher
 from tbot.data.held_read import MAX_STAMP_AHEAD_S
+from tbot.data.market_lane import MarketLane, MarketLaneGate, market_lane_allowed
 from tbot.data.news import SOCIAL_SOURCES, NewsCluster, NewsItem
 from tbot.data.quote import StockAnalysisQuoteClient
 from tbot.data.quote_overlay import apply_overlay as apply_quote_overlay
@@ -1746,6 +1747,13 @@ class Application:
     ``GET /api/watch_macd_rsi`` and the MACD/RSI tab. **Across a restart:** nothing in it is relied
     on; the day's file under ``macd_rsi_watch/`` is the state. Places no order; see
     ``docs/macd-rsi-pages.md``."""
+    market_lane: MarketLane | None = None
+    """The RECORD-ONLY market lane (F16, 24 Nov 2026): SPY and QQQ one-minute bars, ONE batched request a
+    cycle, in session, after the tick. ``None``: switched off, a prod profile, real-money credentials, a
+    reporting process, no Webull data reader or the host's bar switch off. **Writer:** :func:`build`, once
+    (:func:`_build_market_lane`). **Reader:** :meth:`_run_market_lane`, once a cycle after the tick, inside
+    its own ``try`` (nothing that trades reads what it writes). **Across a restart:** the bar files under
+    ``bars/`` are the state. Places no order; see ``tbot.data.market_lane``."""
     """The per-contract Parquet record, written in ``_record_history``.
 
     Independent of :attr:`conn` on purpose. The two stores answer different
@@ -2477,6 +2485,19 @@ class Application:
         except Exception:
             log.exception("MACD/RSI watcher failed; cycle unaffected")
 
+        # The record-only market lane (F16, SPY and QQQ bars): AFTER the tick, so it can never delay an exit
+        # or an entry, and after the watcher. Class B (resumable, network): skipped with less than
+        # TAIL_NETWORK_MIN_ROOM_S left, forced after TAIL_MAX_CONSECUTIVE_SKIPS skips; its request has a wall
+        # of its own and the next request asks for the minutes it missed. Nothing reads what it writes.
+        try:
+            with self._step("market_lane"):
+                if self._tail_may_run("market_lane", tail_started, need=TAIL_NETWORK_MIN_ROOM_S,
+                                      resumable=True,
+                                      present=getattr(self, "market_lane", None) is not None):
+                    self._run_market_lane(at, room_s=self._tail_room_s(tail_started))
+        except Exception:
+            log.exception("market lane failed; cycle unaffected")
+
         # Why each closed trade won or lost. After the history write, because
         # the option book for this cycle is on disk by then, and before the
         # observability writes. Display only: nothing that trades reads what it
@@ -2810,6 +2831,18 @@ class Application:
                 watcher.run_cycle(at)
             else:
                 watcher.run_cycle(at, room_s=room_s)
+
+    def _run_market_lane(self, at: dt.datetime, *, room_s: float | None = None) -> None:
+        """One market-lane cycle at the cycle clock, or nothing when there is no lane. The lane never
+        raises; the caller's ``try`` is the second line. ``room_s`` is the room the tail budget left: the
+        lane's request waits at most that less a second and is not sent under two seconds. ``None`` or an
+        infinite room (the budget is off) is no limit."""
+        lane = self.market_lane
+        if lane is not None:
+            if room_s is None or not math.isfinite(room_s):
+                lane.run_cycle(at)
+            else:
+                lane.run_cycle(at, room_s=room_s)
 
     def _record_macd_rsi(self, result) -> None:
         """The MACD/RSI strategy's record for this cycle: the bar's row, the signal's outcome, the
@@ -11314,6 +11347,38 @@ def _build_macd_rsi_watcher(config: dict, quotes, chain_builder, bar_stage, *, r
         return None
 
 
+def _build_market_lane(config: dict, quotes, chain_builder, bar_stage, *, read_only: bool,
+                       env) -> MarketLane | None:
+    """The record-only market lane (F16, 24 Nov 2026: SPY and QQQ bars), or ``None`` -- the loop exactly as
+    it was.
+
+    ``None`` when the switch is off, on a prod profile or with real-money credentials, in a reporting
+    process, with no data folder, with the host's bar switch off (``TBOT_WEBULL_BARS``) and with no Webull
+    reader or one without the lane's method (:func:`tbot.data.market_lane.market_lane_allowed`). The reason
+    is logged at every boot, because a lane that is silently absent is the defect. It yields to the TSLA
+    chain and the TSLA bars reader and has its own breaker. Never raises.
+    """
+    try:
+        allowed, why = market_lane_allowed(
+            config, env, read_only=read_only, reader=quotes,
+            bars_mode=getattr(bar_stage, "mode", "off"))
+        if not allowed:
+            log.info("market lane: OFF (%s)", why)
+            return None
+        gate = MarketLaneGate(
+            chain_hold=getattr(chain_builder, "hold_reason", None),
+            tsla_bars_hold=getattr(quotes, "bar_breaker_reason", None),
+            own_hold=getattr(quotes, "market_bars_breaker_reason", None),
+            # the lane runs after the tick: judge its window at the wall clock, not the cycle's start
+            clock=lambda: dt.datetime.now(dt.UTC))
+        lane = MarketLane(quotes=quotes, recorder=BarBook(config["data_dir"]), gate=gate)
+        log.info("%s", lane.describe_boot())
+        return lane
+    except Exception:
+        log.exception("could not build the market lane; the loop runs without it")
+        return None
+
+
 def _build_held_watch(config: dict, builder: WebullChainBuilder | None, *,
                       read_only: bool) -> HeldWatch | None:
     """The watch, or ``None`` -- which is the loop exactly as it was (HELD-WATCH-A).
@@ -13744,9 +13809,16 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         config, measured_quotes, webull_chain_builder, bar_stage, read_only=read_only,
         env=_merged_env)
 
+    # The record-only market lane (F16): `None` when off, pinned off, in a reporting build, with the host's
+    # bar switch off or with no Webull data reader; the reason is logged either way.
+    market_lane = _build_market_lane(
+        config, measured_quotes, webull_chain_builder, bar_stage, read_only=read_only,
+        env=_merged_env)
+
     app = Application(
         held_watch=held_watch,
         macd_rsi_watcher=macd_rsi_watcher,
+        market_lane=market_lane,
         watchdog=Watchdog(timeout_s=watchdog_timeout_s(config)),
         read_only=read_only,
         discovered_entries=discovered_entries,
