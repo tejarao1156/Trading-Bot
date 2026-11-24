@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import datetime as dt
 
-from tbot.data.held_read import HELD_RATE_LIMIT_WAIT_WORDS, HELD_REFUSED_WORDS
+from tbot.data.held_read import HELD_RATE_LIMIT_WAIT_WORDS, HELD_REFUSED_WORDS, held_refusal_words
 from tbot.web.api import DashboardState, WatchReading, _watch_health_row
 
 NOW = dt.datetime(2026, 11, 23, 15, 0, 0, tzinfo=dt.UTC)
@@ -23,9 +23,11 @@ def _row(**over):
     return _watch_health_row(state, NOW)
 
 
-def test_a_refused_credential_was_drawn_as_a_slow_tick():
-    row = _row(skipped=f"api.webull.com: {HELD_REFUSED_WORDS} (HTTP 401: the credentials): no price check can work "
-                       f"until the API key is fixed; trying again in 40s (at 10:02:10 ET)")
+def test_a_refused_access_was_drawn_as_a_slow_tick():
+    """F11: the fixture is the producer's own sentence (``held_refusal_words``), not a hand-typed one, so the test
+    reads what the reader writes. The old name said "credential": the claim the words no longer make."""
+    row = _row(skipped=f"api.webull.com: {held_refusal_words(401, 'UNAUTHORIZED', 2, None, NOW)}; "
+                       f"trying again in 40s (at 10:02:10 ET)")
     assert row["status"] == "dead", row
     assert HELD_REFUSED_WORDS in row["detail"]
     stopped = _row(state="stopped", reason=f"{HELD_REFUSED_WORDS} (HTTP 403)")

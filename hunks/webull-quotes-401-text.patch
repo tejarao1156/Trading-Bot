@@ -1,0 +1,69 @@
+diff --git a/src/tbot/data/webull_quotes.py b/src/tbot/data/webull_quotes.py
+index 1ff2afcd..8b02ea3f 100644
+--- a/src/tbot/data/webull_quotes.py
++++ b/src/tbot/data/webull_quotes.py
+@@ -178,7 +178,7 @@ from tbot.data.held_read import (
+     HELD_AUTH_RETRY_S,
+     HELD_RATE_LIMIT_LADDER_S,
+     HELD_RATE_LIMIT_WAIT_WORDS,
+-    HELD_REFUSED_WORDS,
++    held_refusal_words,
+ )
+ from tbot.data.quote_overlay import Overlay
+ from tbot.market_calendar import ET, session_for
+@@ -3412,6 +3412,11 @@ class WebullQuotes:
+     _held_ep_summary_at: float | None = None
+     _held_ep_error_at: float | None = None
+     _held_ep_last_at: float | None = None
++    # F11 (24 Nov 2026): the wall-clock instant (aware UTC) of the last ANSWER to a held request in this process, or None.
++    # The held path only: a scan answer says nothing about a held request. Memory only; a restart forgets it, and so does
++    # switching the mode off. It exists for one reason: the words of a refusal of access say when the held path last got an
++    # answer, so the reader sees at once that the key was working (:func:`tbot.data.held_read.held_refusal_words`).
++    _held_last_answer_at: dt.datetime | None = None
+ 
+     @property
+     def held_keep_trying(self) -> bool:
+@@ -3431,6 +3436,7 @@ class WebullQuotes:
+                 self._held_ep_start = None
+                 self._held_ep_attempts = 0
+                 self._held_ep_last_at = None
++                self._held_last_answer_at = None
+ 
+     @staticmethod
+     def _fmt_span(seconds: float) -> str:
+@@ -3511,13 +3517,17 @@ class WebullQuotes:
+         elif auth:
+             self._record_failure(exc, n, "snapshot", sent=sent)
+             self._held_refused_until = now + HELD_AUTH_RETRY_S
+-            # The words name the status and what it can mean, and claim no cause: a 401 is the credentials, a 403 can be
+-            # a key, a permission or a block of the source address (fix round 1, N7).
+-            meaning = ("the credentials: no price check can work until the API key is fixed" if status == 401 else
+-                       "a key, a permission or a block: no price check can work until access is restored")
+-            self._held_refused_words = f"{HELD_REFUSED_WORDS} (HTTP {status}, {meaning})"
+-            log.error("webull quotes: held keep-trying: %s (HTTP %d, %s) on the held read. It tries again in %.0fs and "
+-                      "every %.0fs after.", HELD_REFUSED_WORDS, status, meaning, HELD_AUTH_RETRY_S, HELD_AUTH_RETRY_S)
++            # F11 (24 Nov 2026): the words state facts and claim no cause. A 401 used to say "the credentials ... until the
++            # API key is fixed", which the code cannot know and which was false on 23 Nov (the key had answered 43 s
++            # before and answered again six minutes after). One function builds them (tbot.data.held_read).
++            try:
++                wall_now = self._wall_clock()
++            except Exception:
++                wall_now = None
++            self._held_refused_words = held_refusal_words(status, getattr(exc, "error_code", None), n,
++                                                          self._held_last_answer_at, wall_now)
++            log.error("webull quotes: held keep-trying: %s. It tries again in %.0fs and every %.0fs after.",
++                      self._held_refused_words, HELD_AUTH_RETRY_S, HELD_AUTH_RETRY_S)
+         elif kind == FAILURE_UNCLASSIFIED:
+             self._record_failure(exc, n, "snapshot", sent=sent)
+             self._held_refused_until = now + WATCH_BACKOFF_S
+@@ -3536,6 +3546,10 @@ class WebullQuotes:
+         the shared reader and extends nothing there: a held answer is no evidence the scan's pause is over."""
+         self._held_429_streak = 0
+         self._held_refused_until = None
++        try:
++            self._held_last_answer_at = self._wall_clock()
++        except Exception:                       # a clock that fails must not fail the held read
++            self._held_last_answer_at = None
+         if self._held_ep_start is not None:
+             log.info("webull quotes: held keep-trying: answered again after %s and %d failed attempt(s)",
+                      self._fmt_span(self._clock() - self._held_ep_start), self._held_ep_attempts)

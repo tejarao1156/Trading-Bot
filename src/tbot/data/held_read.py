@@ -23,10 +23,12 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from tbot.data.chain import OptionQuote
+from tbot.market_calendar import ET
 
 __all__ = [
     "HELD_AUTH_RETRY_S",
@@ -39,6 +41,7 @@ __all__ = [
     "HeldReadResult",
     "fresh_entry_quote",
     "held_read_age_s",
+    "held_refusal_words",
 ]
 
 HELD_RATE_LIMIT_WAIT_WORDS = "waiting for Webull's rate limit"
@@ -55,6 +58,54 @@ HELD_REFUSED_WORDS = "Webull refused access"
 ``web.api._watch_health_row`` matches on exactly this text, so the producer and the page share one spelling. It says "access" and
 not "credentials" (fix round 1, N7): a 403 can be a key, a permission or a block of the source address, and the words must not
 claim a cause the code cannot know. The sentence after them says which of the two statuses it was."""
+
+_VENDOR_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,23}")
+
+
+def held_refusal_words(status: int, code: object, symbols: int, last_answer_at: object,
+                       now: object = None) -> str:
+    """The words of a refused held read (HTTP 401 or 403), built from facts and from nothing else (F11, 24 Nov 2026).
+
+    **The mistake it replaces.** The text used to say "the credentials: no price check can work until the API key is
+    fixed". That is a claim about a cause the code cannot know, and on 23 Nov 2026 it was false: the key had answered a
+    held read 43 s before the first 401 and answered again six minutes after it. The operator read a dead key off a red
+    row.
+
+    **What it states.** The head, :data:`HELD_REFUSED_WORDS` (unchanged, so the page's RED rule needs no edit); the HTTP
+    status; the vendor's own error code (``UNAUTHORIZED``, as it came), only when it is a short word of at most 24 ASCII
+    letters, digits and underscores, and left out otherwise (unknown is not a guess, and nothing the vendor wrote can
+    reach a log line as anything but one word); the kind of request ("a held read of N symbol(s)"); the instant of the
+    last held ANSWER, in Eastern time, with its day and date when it is not today in Eastern time, or "none in this run"
+    (the stamp is memory only: a restart forgets it, and unknown is not a time). **What it does not state:** any cause,
+    and any claim that something must be fixed. The vendor's long ``Msg`` is not copied: it is on the WARNING line
+    ``snapshot failed ...`` with the request id.
+
+    Pure: no clock inside. ``last_answer_at`` and ``now`` are aware datetimes (a naive stamp is an error, not a default
+    to UTC: the words say the time is unknown). The words contain none of the phrases a log parser reads (no
+    ``HTTP Status:``, no "breaker", no "consecutive", no "not asking again") and do not start with ``held read:``."""
+    parts = [f"HTTP {status}"]
+    if isinstance(code, str) and _VENDOR_CODE.fullmatch(code):
+        parts.append(code)
+    asked = int(symbols) if isinstance(symbols, int) and not isinstance(symbols, bool) and symbols >= 0 else None
+    kind = "a held read" if asked is None else f"a held read of {asked} symbol(s)"
+    return (f"{HELD_REFUSED_WORDS} ({' '.join(parts)} on {kind}; the answer does not say why; "
+            f"last held answer {_last_answer_words(last_answer_at, now)})")
+
+
+def _last_answer_words(last_answer_at: object, now: object) -> str:
+    """``10:32:16 ET`` (today, Eastern), ``Fri 20 Nov 15:58:41 ET`` (any other Eastern day), ``none in this run``
+    (no held answer since the process started) or ``time unknown`` (a stamp that is not an aware datetime)."""
+    if last_answer_at is None:
+        return "none in this run"
+    if not isinstance(last_answer_at, dt.datetime) or last_answer_at.tzinfo is None:
+        return "time unknown"
+    at = last_answer_at.astimezone(ET)
+    today = (now.astimezone(ET).date()
+             if isinstance(now, dt.datetime) and now.tzinfo is not None else None)
+    if at.date() == today:
+        return f"{at.strftime('%H:%M:%S')} ET"
+    return f"{at.strftime('%a %d %b %H:%M:%S')} ET"
+
 
 HELD_RATE_LIMIT_LADDER_S: tuple[float, ...] = (60.0, 120.0, 300.0, 900.0)
 """How long the held read waits after a rate limit (HTTP 429), by how many came in a row with no answer
