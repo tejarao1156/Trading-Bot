@@ -32,6 +32,10 @@ LEAD = "- **The daily review learns from trades: every trade is looked at"
 POINTER_REVIEW = '*Amended 22 Nov 2026 (DR-LEARN; the entry "The daily review learns from trades" below in this section).* A no-trade day'
 POINTER_MONEY = '*Amended 22 Nov 2026 (DR-LEARN; the entry "The daily review learns from trades" below in this section).* A tightening step'
 MONEY_HEAD = "56a5c850"
+WAVE4_HEAD = "c349e90f"
+"""The head that went live with wave 4 (23 Nov 2026, 06:37 ET). The revert order is applied here, not at HEAD: wave 5 (24 Nov
+2026) edits `src/tbot/research/eod_review.py` (F8, the drive's arm rows), so at a later head the order leaves those lines and the
+file differs from the money head. With wave 5 joined, take wave 5 out first (the wave-5 rollback paragraph of CLAUDE.md)."""
 TEST_FILES = ("tests/test_review_practice_splits.py", "tests/test_review_trade_book.py", "tests/test_review_decide_order.py",
               "tests/test_review_why_no_trade.py", "tests/test_review_promotion_freeze.py", "tests/test_review_paper_proposals.py",
               "tests/test_review_learns_mutants.py", "tests/test_review_learns_fix_round1.py", "tests/test_review_learns_claude_md_entry.py")
@@ -187,7 +191,8 @@ def _git(cwd, *args, timeout=300):
 
 
 def test_the_stated_revert_order_did_not_apply(tmp_path):
-    """The order is applied in a throwaway clone at HEAD: it applies with no conflict, the files it names are the text of the money head
+    """The order is applied in a throwaway clone at the wave-4 head (`WAVE4_HEAD`, not HEAD: wave 5 edits
+    `src/tbot/research/eod_review.py`, so on a later head the order leaves wave 5's lines in that file): it applies with no conflict, the files it names are the text of the money head
     (`56a5c850`, the head of the money branch after its fix round 2) afterwards, and the new files are gone (the entry test itself is in the entry's own commit, which is not in the order)."""
     entry = _entry()
     found = re.search(r"`git revert --no-commit ((?:[0-9a-f]{8} ?)+)`", entry)
@@ -196,9 +201,9 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
     assert len(shas) >= 7, shas
     if not (ROOT / ".git").exists():
         pytest.skip("not a git checkout (no .git)")
-    head = _git(ROOT, "rev-parse", "HEAD")
+    head = _git(ROOT, "rev-parse", f"{WAVE4_HEAD}^{{commit}}")
     if head.returncode != 0:
-        pytest.skip("git cannot read HEAD here")
+        pytest.skip(f"the wave-4 head {WAVE4_HEAD} is not a commit here (a rebased history): the order is not applied")
     for sha in (MONEY_HEAD, *shas):
         if _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}").returncode != 0:
             pytest.skip(f"{sha} is not a commit in this repository")
