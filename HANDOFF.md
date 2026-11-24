@@ -5,6 +5,8 @@ Brief: `docs/audit/research/spy-qqq-market-reading-2026-11-24.md` (ends `confide
 Operator approval (as the coordinator gave it, NOT checked against the transcript by this builder): 24 Nov 2026, 03:04:26 ET,
 "I'm good with what all you suggested", after he was told it partly reverses his 19 Nov 2026 removal of SPY and QQQ requests (N13).
 
+**Fix round of 24 Nov 2026 (after `REVIEW.md`, MERGE AFTER FIXES, 0 blocking): section 10.** Code head after the fix round: `5786b8fb`. F1 (the approval is a reading) is left to the integrator, as ordered.
+
 ## 0. Read this first: three places where the code disagrees with the brief
 
 1. **No `market_bars` health row is registered. The brief's remedy does not do what the brief wants.** The brief (5.4 and Q6) says: register a
@@ -42,14 +44,17 @@ The MACD/RSI watcher, `watch_bars.py`, `engine.py`, `risk/`, `paper_trading/` an
 
 ## 2. Request cost
 
-ONE batched request per cycle in session = 390 a session (about 1 a minute). The first request after a boot asks 1,200 bars (about 3 sessions of
-backfill, written as late-final copies, file dates 23 and 24 Nov expected). Later requests ask `max(10, minutes since the last answer + 3)`.
+ONE batched request per cycle in session = 390 a session (about 1 a minute). **Since the fix round (F4) the reader sizes the request:** 1,200 bars only while a symbol has
+NO bar at all (none delivered in this process and none stored on disk), else the larger of the two symbols' `max(10, minutes since the newest bar + 3)`. At the first live
+restart the stored bars (20 Nov and earlier) are older than 1,200 minutes, so that request is still 1,200 bars (about 3 sessions of backfill, written as late-final copies,
+file dates 23 and 24 Nov expected); a later restart asks only for the minutes it missed. A symbol that the venue answers without, for 3 asked cycles in a row, stops
+setting the size (10 bars) and is asked for its long history once every 30 minutes.
 With the TSLA bar book the bars endpoint sees about 2 a minute: 3.3% of 60 per 60 s (0.7% of 300). The old lane sent 2 a cycle. No ledger counts the
 TSLA book's bars requests (the brief's Q3; not changed): the lane's own window `market_bars.json` (beside the chain's ledgers) counts only the lane.
 
 ## 3. Tests (named after the mistake) and results
 
-Three new files, 87 functions, 126 cases with the parametrized ones (39 + 57 + 30), all passing on the final code head `cd08e885`:
+Four new files (the fourth is the fix round's, section 10), 102 functions, 145 cases with the parametrized ones (39 + 57 + 30 + 19), all passing on the fix-round code head `5786b8fb`; the three files below were run on `cd08e885` first:
 
 * `tests/test_market_bars_fetch.py` (26 functions): the request path. `test_the_market_lane_sent_two_requests_for_two_symbols`,
   `test_the_market_lane_asked_for_a_symbol_other_than_spy_or_qqq` (13 lists), `test_the_market_lane_asked_in_the_wrong_category`,
@@ -93,13 +98,9 @@ Three new files, 87 functions, 126 cases with the parametrized ones (39 + 57 + 3
 
 ## 4. Mutation check (each defect put back in a scratch clone, the named test must FAIL)
 
-Method: a scratch clone of the branch (no stash, the file restored with `git checkout --` after each run), the defect edited in, the named test(s) run with `-x`. **50 defects, all
-killed.** Two first showed up as survivors and were repaired, not ignored: (1) "a failed batch is asked again by the second book" survived because my mutant left the
-`_note` guard in place (two guards stood on the one defect); the mutant now removes both and is killed by
-`test_the_market_lane_sent_a_second_request_after_a_failed_batch`. (2) "the lane is never given to the application" survived (no test built the lane through `build` with a reader):
-`test_the_market_lane_was_built_and_never_called` and `test_the_market_lane_was_built_where_it_must_not_be` were added and kill it.
-Not killed by a behavioural test, said plainly: the "registers no row" half of `test_a_dead_market_lane_changed_the_capability_level` is an AST check (the behavioural half holds
-because the lane has no registry at all); the "lane imports the engine (reach)" mutant (it adds a broker import to the lane) is killed by the import-name check of \`test_the_market_lane_placed_an_order_or_named_one\`, not by a behaviour.
+Method: a scratch clone of the branch (no stash, the file restored with `git checkout --` after each run), the defect edited in, the named test(s) run with `-x`.
+**68 defects (the first build's 50, less one that the fix round made obsolete, plus 19 of the fix round), all killed on the fix-round head `5786b8fb`.** History: of the first 50, two showed up as survivors and were repaired, not ignored: (1) "a failed batch is asked again by the second book" survived because my mutant left the `_note` guard in place (two guards stood on the one defect); the mutant now removes both. (2) "the lane is never given to the application" survived (no test built the lane through `build` with a reader): two tests were added. **The reviewer's three survivors (M05, M06, M18) are rows 49, 50 and 51 below (F3) and are killed.** The mutant "the batch asks only the first book's count" went with the old code (the reader no longer uses the book's count); its fix-round form is row 54.
+Not killed by a behavioural test, said plainly: the "registers no row" half of `test_a_dead_market_lane_changed_the_capability_level` is an AST check (the behavioural half holds because the lane has no registry at all); the "lane imports the engine (reach)" mutant (it adds a broker import to the lane) is killed by the import-name check of `test_the_market_lane_placed_an_order_or_named_one`, not by a behaviour. The reviewer's equivalent mutant (N12, `flight.abandoned = False`) is not in this list.
 
 | # | Defect put back | File | Test that fails |
 |---|---|---|---|
@@ -128,34 +129,51 @@ because the lane has no registry at all); the "lane imports the engine (reach)" 
 | 23 | the lane writes the TSLA bar file | `market_lane.py` | `test_the_lane_lists_and_the_readers_lists_disagreed, test_the_market_lane_wrote_to_the_tsla_bar_file` |
 | 24 | the lane asks outside the session | `market_lane.py` | `test_the_market_lane_asked_outside_the_session` |
 | 25 | the lane counts in the chain's ledger | `market_lane.py` | `test_the_market_lane_wrote_the_chains_request_ledger` |
-| 26 | the batch asks only the first book's count | `market_lane.py` | `test_a_symbol_that_was_missing_from_the_answer_starved_its_own_catch_up` |
-| 27 | the lane's cycle raises into the loop | `market_lane.py` | `test_the_market_lane_raised_into_the_cycle` |
-| 28 | a naive clock is accepted | `market_lane.py` | `test_a_naive_cycle_clock_was_guessed` |
-| 29 | the prod profile is not checked by the lane | `market_lane.py` | `test_the_prod_profile_ran_the_market_lane` |
-| 30 | real-money credentials are not checked by the lane | `market_lane.py` | `test_the_market_lane_ran_with_real_money_credentials` |
-| 31 | a missing switch reads as on | `market_lane.py` | `test_the_market_lane_ran_off_the_switch` |
-| 32 | a reporting process asks the venue | `market_lane.py` | `test_a_reporting_process_asked_the_venue_for_market_bars` |
-| 33 | no data folder falls back | `market_lane.py` | `test_the_market_lane_fell_back_to_the_real_home` |
-| 34 | the bars switch is ignored | `market_lane.py` | `test_the_market_lane_ignored_the_bars_switch` |
-| 35 | a reader without the lane is accepted | `market_lane.py` | `test_the_market_lane_was_built_with_no_reader_or_a_reader_without_the_lane` |
-| 36 | the lane imports the engine (reach) | `market_lane.py` | `test_the_market_lane_placed_an_order_or_named_one` |
-| 37 | the prod pin is not enforced | `config.py` | `test_the_prod_profile_ran_the_market_lane` |
-| 38 | the rollback row is not kept | `config.py` | `test_the_market_reading_rollback_row_was_deleted_by_the_remedy_the_sync_tool_prints` |
-| 39 | the default is off | `config.py` | `test_the_paper_account_kept_the_market_lane_it_was_given` |
-| 40 | the switch has no description | `api.py` | `test_the_switches_page_said_nothing_about_the_market_lane` |
-| 41 | the lane step is not behind a room check | `app.py` | `test_the_market_lane_ran_with_under_ten_seconds_left` |
-| 42 | the lane step is never forced | `app.py` | `test_a_skipped_market_lane_was_never_forced` |
-| 43 | the lane step shares the watcher's skip count | `app.py` | `test_a_market_lane_streak_leaked_into_the_watchers` |
-| 44 | a raising lane stops the cycle | `app.py` | `test_a_market_lane_that_raised_stopped_the_cycle` |
-| 45 | the boot says nothing | `app.py` | `test_the_boot_never_reported_the_market_lane` |
-| 46 | the OFF reason is not logged | `app.py` | `test_the_boot_never_reported_the_market_lane` |
-| 47 | the gate is built without the chain hold | `app.py` | `test_the_market_lane_built_with_the_chain_and_bars_holds_wired` |
-| 48 | the lane is never given to the application | `app.py` | `test_the_market_lane_was_built_and_never_called` |
-| 49 | the engine imports the lane | `engine.py` | `test_the_market_reading_reached_the_live_desk` |
-| 50 | the lane runs before the tick | `app.py` | `test_the_market_lane_ran_before_the_tick, test_the_market_lane_step_followed_the_watcher_in_the_source, test_the_market_lane_was_built_and_never_called` |
+| 26 | the lane's cycle raises into the loop | `market_lane.py` | `test_the_market_lane_raised_into_the_cycle` |
+| 27 | a naive clock is accepted | `market_lane.py` | `test_a_naive_cycle_clock_was_guessed` |
+| 28 | the prod profile is not checked by the lane | `market_lane.py` | `test_the_prod_profile_ran_the_market_lane` |
+| 29 | real-money credentials are not checked by the lane | `market_lane.py` | `test_the_market_lane_ran_with_real_money_credentials` |
+| 30 | a missing switch reads as on | `market_lane.py` | `test_the_market_lane_ran_off_the_switch` |
+| 31 | a reporting process asks the venue | `market_lane.py` | `test_a_reporting_process_asked_the_venue_for_market_bars` |
+| 32 | no data folder falls back | `market_lane.py` | `test_the_market_lane_fell_back_to_the_real_home` |
+| 33 | the bars switch is ignored | `market_lane.py` | `test_the_market_lane_ignored_the_bars_switch` |
+| 34 | a reader without the lane is accepted | `market_lane.py` | `test_the_market_lane_was_built_with_no_reader_or_a_reader_without_the_lane` |
+| 35 | the lane imports the engine (reach) | `market_lane.py` | `test_the_market_lane_placed_an_order_or_named_one` |
+| 36 | the prod pin is not enforced | `config.py` | `test_the_prod_profile_ran_the_market_lane` |
+| 37 | the rollback row is not kept | `config.py` | `test_the_market_reading_rollback_row_was_deleted_by_the_remedy_the_sync_tool_prints` |
+| 38 | the default is off | `config.py` | `test_the_paper_account_kept_the_market_lane_it_was_given` |
+| 39 | the switch has no description | `api.py` | `test_the_switches_page_said_nothing_about_the_market_lane` |
+| 40 | the lane step is not behind a room check | `app.py` | `test_the_market_lane_ran_with_under_ten_seconds_left` |
+| 41 | the lane step is never forced | `app.py` | `test_a_skipped_market_lane_was_never_forced` |
+| 42 | the lane step shares the watcher's skip count | `app.py` | `test_a_market_lane_streak_leaked_into_the_watchers` |
+| 43 | a raising lane stops the cycle | `app.py` | `test_a_market_lane_that_raised_stopped_the_cycle` |
+| 44 | the boot says nothing | `app.py` | `test_the_boot_never_reported_the_market_lane` |
+| 45 | the OFF reason is not logged | `app.py` | `test_the_boot_never_reported_the_market_lane` |
+| 46 | the gate is built without the chain hold | `app.py` | `test_the_market_lane_built_with_the_chain_and_bars_holds_wired` |
+| 47 | the lane is never given to the application | `app.py` | `test_the_market_lane_was_built_and_never_called` |
+| 48 | the engine imports the lane | `engine.py` | `test_the_market_reading_reached_the_live_desk` |
+| 49 | F3 the boot request gets the short deadline (factor 1.0) | `market_lane.py` | `test_a_slow_boot_request_was_abandoned_at_the_short_deadline, test_the_boot_request_got_the_short_deadline` |
+| 50 | F3 the own cap is 600 | `market_lane.py` | `test_the_own_cap_of_the_lane_was_not_six` |
+| 51 | F3 the gate judges its window at the cycle start | `market_lane.py` | `test_a_gate_clock_that_failed_was_used, test_a_send_was_counted_at_the_cycle_start_not_at_the_send_time` |
+| 52 | F3 a naive gate clock is used | `market_lane.py` | `test_a_gate_clock_that_failed_was_used` |
+| 53 | F3 a gate clock that runs behind is used | `market_lane.py` | `test_a_gate_clock_that_failed_was_used` |
+| 54 | F4 the reader uses the book's own count | `market_lane.py` | `test_a_symbol_that_never_answered_kept_every_request_at_1200_bars, test_the_first_book_was_the_one_that_chose_the_count` |
+| 55 | F4 a symbol is never called silent | `market_lane.py` | `test_a_symbol_that_never_answered_kept_every_request_at_1200_bars` |
+| 56 | F4 a silent symbol is probed every cycle | `market_lane.py` | `test_a_silent_symbol_was_never_asked_for_again, test_a_symbol_that_never_answered_kept_every_request_at_1200_bars` |
+| 57 | F4 a silent symbol is never probed | `market_lane.py` | `test_a_silent_symbol_was_never_asked_for_again` |
+| 58 | F4 stored bars are not read | `market_lane.py` | `test_a_restart_asked_the_long_history_for_a_symbol_that_had_stored_bars` |
+| 59 | F4 the stored bars are read before the book is seeded | `market_lane.py` | `test_a_restart_asked_the_long_history_for_a_symbol_that_had_stored_bars` |
+| 60 | F4 the lane warns every time the symbol misses | `market_lane.py` | `test_a_symbol_that_never_answered_kept_every_request_at_1200_bars` |
+| 61 | F4 a symbol that came back stays silent | `market_lane.py` | `test_a_symbol_that_came_back_kept_its_back_off` |
+| 62 | F4 the missing-group warning is said every cycle | `webull_quotes.py` | `test_a_missing_group_was_warned_every_cycle` |
+| 63 | F4 one silent symbol makes the lane warn as a failed cycle | `market_lane.py` | `test_a_symbol_that_never_answered_kept_every_request_at_1200_bars` |
+| 64 | F5 the room skip said every cycle | `market_lane.py` | `test_a_lane_that_only_yielded_said_nothing, test_a_lane_that_yielded_for_lack_of_room_said_nothing` |
+| 65 | F5 the room skip said nothing | `market_lane.py` | `test_a_lane_that_yielded_for_lack_of_room_said_nothing` |
+| 66 | F5 a gate yield said nothing | `market_lane.py` | `test_a_lane_that_only_yielded_said_nothing` |
+| 67 | F5 the end of the session did not end the episode | `market_lane.py` | `test_an_episode_that_spanned_the_close_was_said_again_the_next_morning` |
+| 68 | the lane runs before the tick | `app.py` | `test_the_market_lane_ran_before_the_tick, test_the_market_lane_step_followed_the_watcher_in_the_source, test_the_market_lane_was_built_and_never_called` |
 
 (The script is `p24_mutants.py` in the builder's scratchpad; it is not in the branch. The edits are the text in the table's first column; ask for the script if you want it.)
-
 
 ## 5. Bot-loaded: yes
 
@@ -170,16 +188,15 @@ overlap with the held-read, archive or drive-lock edits (the build call sits rig
 
 ## 7. Revert order (tried on a scratch clone)
 
-Tried on a scratch clone of the final code head (`git revert --no-commit`, newest first, then compared the staged tree with `c349e90f`: **empty difference**):
+Tried on a scratch clone of the fix-round code head (`git revert --no-commit`, newest first, then compared the staged tree with `c349e90f`: **empty difference**):
 
 ```
-git revert --no-commit cd08e885 cbc06267 e6c9d768 4c6b8ec7 25ef8380 b51c5d0f 9d6e0c13 ad92eeea d347ccc5
+git revert --no-commit <the newest docs commit: git log -1 --format=%h -- HANDOFF.md> 5786b8fb f514dbd6 cd08e885 cbc06267 e6c9d768 4c6b8ec7 25ef8380 b51c5d0f 9d6e0c13 ad92eeea d347ccc5
 ```
 
-(the nine code commits; the docs commit that adds this file and `hunks/app-py-market-bars.patch` goes first or stays: it touches nothing in `src` or `tests`.)
-Partial orders tried, all newest first: **the loop only** (`cd08e885 cbc06267 e6c9d768 4c6b8ec7 25ef8380 b51c5d0f`: clean; it leaves the module and the reader's method, with the lane
-never built) and **the loop and the module** (`... b51c5d0f 9d6e0c13`: clean). A single commit from the middle conflicts (`4c6b8ec7` alone does). **At the join** the CLAUDE.md commit of this
-item (and any join fix) goes before all of these. The switch is the way back that needs no deploy: `market_reading_enabled` false, then a restart.
+(`5786b8fb` is the fix round; `f514dbd6` is the first docs commit, which adds this file and `hunks/app-py-market-bars.patch`; the other eight are the code commits of the first build. The docs commits touch nothing in `src` or `tests`; the one that holds section 10 is the newest commit of the branch and goes first.)
+Partial orders tried on the same clone, all newest first, all clean: **the fix round alone** (`5786b8fb`: it gives back the reviewed head's reader, which sizes the batch by the book's count); **the loop only** (`cd08e885 cbc06267 e6c9d768 4c6b8ec7 25ef8380 b51c5d0f`, with or without `5786b8fb` first: it leaves the module and the reader's method, with the lane never built); **the loop and the module** (`5786b8fb cd08e885 cbc06267 e6c9d768 4c6b8ec7 25ef8380 b51c5d0f 9d6e0c13`). A single commit from the middle conflicts (`4c6b8ec7` alone does).
+**At the join** the CLAUDE.md commit of this item (and any join fix) goes before all of these. The switch is the way back that needs no deploy: `market_reading_enabled` false, then a restart.
 
 ## 8. What a later reader must know (not built here)
 
@@ -238,8 +255,9 @@ item (and any join fix) goes before all of these. The switch is the way back tha
 
   **Request cost.** One batched request a cycle in session: 390 a session, about 1 a minute (the old lane: 2 a cycle, 6,151 per symbol in 21 sessions).
   With the TSLA bars book the bars endpoint sees about 2 a minute: 3.3% of the 60 per 60 s the vendor documents for the Display tier and 0.7% of 300 (the
-  tier of his key is not known). The first request after a boot asks 1,200 bars and writes the missing sessions (about three) as late-final copies; the
-  record is about 0.95 MB a day for the two symbols.
+  tier of his key is not known). The first request after a boot asks 1,200 bars when a symbol has no stored bar or its newest one is older than 1,200 minutes (the first live restart: the old files stop on
+  20 Nov) and writes the missing sessions (about three) as late-final copies; a later restart asks for the minutes it missed (the reader sizes the request, the book's own count is not used). The record is
+  about 0.95 MB a day for the two symbols.
 
   **What it does not do, said plainly.** Nothing on the trading path reads it (`test_the_market_reading_reached_the_live_desk`: only `app.py` imports the
   lane, and a fresh interpreter that imports the engine, the risk rules and the proposers does not load it). **It registers no health row.** A source in
@@ -248,7 +266,8 @@ item (and any join fix) goes before all of these. The switch is the way back tha
   three asked cycles in a row with no usable answer and one INFO line an hour (`test_a_dead_market_lane_changed_the_capability_level`). A reader of the files
   must know: (a) `final_at` is the CYCLE clock and the lane's request leaves 15 to 21 s after it, so the instant the bot held a bar is `confirmed_by`,
   not `final_at`; (b) the 09:30 bar is first readable at about 09:32, so the first two minutes of the session are unknown, and no pre-market look is built;
-  (c) a yielded or failed cycle writes no bar (a `serve` line says why), so a hole is unknown, never flat; (d) a `-delayed` file is never real time.
+  (c) a yielded or failed cycle writes no bar (a `serve` line says why), so a hole is unknown, never flat; **the `serve` line of a yielded cycle carries `asked: true` although nothing was sent**
+  (the shared bar book writes it for every refresh; the reason is in `problem`), so a count of requests over `serve` lines overcounts by the yielded cycles: count `answered`, or the lane's own `market_bars.json`; (d) a `-delayed` file is never real time. **A symbol that the venue leaves out of its answer is called silent after 3 asked cycles** (the request falls back to the short window, one WARNING `market lane: QQQ has delivered no bar ...`, one INFO when it returns), and **the lane says once, at INFO, when it stops asking** (under 2 s of room, or the gate says no, with the reason) and once when it asks again. **CPU:** about 0.1 s of CPU a cycle for the two books on the loop thread, and about 1.1 s once, at the first request after a boot that writes the backfill (the reviewer's simulation, under load); the wall bounds the request, not this work.
 
   **Not claimed.** That any market reading predicts TSLA: the repository's own measure (28 sessions, hit rates 0.47 to 0.53, every interval holds 0.50) found
   none, and my credence that a pre-registered market-agreement arm passes is about 3 to 5 percent (an opinion). The lane records; a later reading would be a
@@ -268,12 +287,12 @@ item (and any join fix) goes before all of these. The switch is the way back tha
 
   **Rollback.** One row to SET, not clear: `market_reading_enabled` false (or `TBOT_MARKET_READING_ENABLED=false`), then a restart; `standing_rollback_rows` keeps it through a
   bare `config_sync --apply`. The key is new: nothing to clear. The files already written (`bars/webull-SPY-*`, `bars/webull-QQQ-*`, `market_bars.json`) stay on disk and nothing
-  reads them; do not delete them without his word. By commit: `git revert --no-commit cd08e885 cbc06267 e6c9d768 4c6b8ec7 25ef8380 b51c5d0f 9d6e0c13 ad92eeea d347ccc5` (tried on a scratch clone of the branch head on 24 Nov 2026: clean, the tree equals `c349e90f`; the join adds its own commits first).
+  reads them; do not delete them without his word. By commit: `git revert --no-commit 5786b8fb cd08e885 cbc06267 e6c9d768 4c6b8ec7 25ef8380 b51c5d0f 9d6e0c13 ad92eeea d347ccc5` (the code commits of the branch; tried on a scratch clone of the branch head on 24 Nov 2026 with the two docs commits of HANDOFF.md reverted first: clean, the tree equals `c349e90f`; the join adds its own commits first).
 
   Files: `src/tbot/data/webull_quotes.py`, `src/tbot/data/market_lane.py`, `src/tbot/app.py`, `src/tbot/config.py`, `src/tbot/web/api.py`. Tests: `tests/test_market_bars_fetch.py`,
-  `tests/test_market_lane.py`, `tests/test_market_lane_wiring.py`; changed with the reason: `tests/test_held_keep_trying_reader.py` and `tests/test_held_read_through_timeout_pause.py`
+  `tests/test_market_lane.py`, `tests/test_market_lane_wiring.py`, `tests/test_market_lane_fix_round.py`; changed with the reason: `tests/test_held_keep_trying_reader.py` and `tests/test_held_read_through_timeout_pause.py`
   (the SDK call count, 8 to 9) and a dated sentence in `tests/test_the_watcher_lane_asked_for_a_symbol_other_than_tsla.py`, `tests/test_macd_rsi_watch_bars.py` and
-  `tests/test_macd_rsi_watch_spy_qqq_removed.py` (no assertion changed). Tests named after the mistake: `test_a_market_lane_429_opened_the_shared_breaker`, `test_a_market_lane_429_opened_the_tsla_bars_breaker`, `test_a_watcher_429_opened_the_market_lane`, `test_the_market_lane_asked_for_a_symbol_other_than_spy_or_qqq`, `test_an_unnamed_group_was_read_as_both_symbols`, `test_a_hung_market_request_held_the_loop`, `test_a_second_market_request_was_sent_while_the_first_still_hung`, `test_a_late_market_answer_was_written`, `test_a_yielded_market_cycle_wrote_a_bar`, `test_a_failed_market_request_was_recorded_as_flat`, `test_a_delayed_market_bar_was_recorded_under_the_real_time_label`, `test_the_market_lane_wrote_to_the_tsla_bar_file`, `test_the_market_lane_ran_before_the_tick`, `test_a_skipped_market_lane_was_never_forced`, `test_a_dead_market_lane_changed_the_capability_level`, `test_the_prod_profile_ran_the_market_lane`, `test_the_market_reading_rollback_row_was_deleted_by_the_remedy_the_sync_tool_prints`, `test_the_market_reading_reached_the_live_desk`, `test_the_boot_never_reported_the_market_lane`.
+  `tests/test_macd_rsi_watch_spy_qqq_removed.py` (no assertion changed). Tests named after the mistake: `test_a_market_lane_429_opened_the_shared_breaker`, `test_a_market_lane_429_opened_the_tsla_bars_breaker`, `test_a_watcher_429_opened_the_market_lane`, `test_the_market_lane_asked_for_a_symbol_other_than_spy_or_qqq`, `test_an_unnamed_group_was_read_as_both_symbols`, `test_a_hung_market_request_held_the_loop`, `test_a_second_market_request_was_sent_while_the_first_still_hung`, `test_a_late_market_answer_was_written`, `test_a_yielded_market_cycle_wrote_a_bar`, `test_a_failed_market_request_was_recorded_as_flat`, `test_a_delayed_market_bar_was_recorded_under_the_real_time_label`, `test_the_market_lane_wrote_to_the_tsla_bar_file`, `test_the_market_lane_ran_before_the_tick`, `test_a_skipped_market_lane_was_never_forced`, `test_a_dead_market_lane_changed_the_capability_level`, `test_the_prod_profile_ran_the_market_lane`, `test_the_market_reading_rollback_row_was_deleted_by_the_remedy_the_sync_tool_prints`, `test_the_market_reading_reached_the_live_desk`, `test_the_boot_never_reported_the_market_lane`, and of the fix round `test_the_boot_request_got_the_short_deadline`, `test_the_own_cap_of_the_lane_was_not_six`, `test_a_send_was_counted_at_the_cycle_start_not_at_the_send_time`, `test_a_symbol_that_never_answered_kept_every_request_at_1200_bars`, `test_a_missing_group_was_warned_every_cycle`, `test_a_restart_asked_the_long_history_for_a_symbol_that_had_stored_bars`, `test_a_lane_that_yielded_for_lack_of_room_said_nothing`.
 
   *Amended 24 Nov 2026 (F16; to be added at the end of the N13 entry, "MACD/RSI watcher, 20 Nov 2026: SPY and QQQ removed").* "SPY and QQQ removed" no longer means that no SPY or QQQ
   request is sent. A separate, record-only market lane (the entry above) sends one batched `US_ETF` bars request for SPY and QQQ a cycle in session, on his approval of 24 Nov 2026,
@@ -281,3 +300,33 @@ item (and any join fix) goes before all of these. The switch is the way back tha
   `US_ETF`. The sentences of N13 about the watcher, the 12 inert dials, the removed machinery and "the bars lane has no symbol allow-list" (amended 21 Nov) stand; "a category that
   is not listed is not asked" is true of `shadow_bars_fetch` only. The text above stays as the record of 20 Nov.
 
+  *Amended 24 Nov 2026 (F16; to be added at the end of the HELD-READ-EVERY-5S entry, "The held read keeps trying", in section 4).* **The sentence "eight SDK request sites in `webull_quotes.py`" (CLAUDE.md, that entry's "The exit decision is untouched" line, about line 3897) is false since this build: it is NINE.** The ninth is the market lane's one batched bars request (`market_bars_fetch`), which has nothing to do with the held read; `tests/test_market_bars_fetch.py::test_the_market_lane_added_an_order_site` pins it, and the two pins of the count in `tests/test_held_keep_trying_reader.py` and `tests/test_held_read_through_timeout_pause.py` moved from 8 to 9 with the reason. The other counts of that sentence (`broker.submit(` 3 and `OrderIntent(` 2 in `engine.py`, 0 and 4 in `app.py`) are unchanged. The text above stays as the record of 22 Nov.
+
+
+## 10. Fix round of 24 Nov 2026 (after `REVIEW.md`: MERGE AFTER FIXES, 0 blocking)
+
+The coordinator's order: F3, F4, F5 in code and tests (tests first, named after the mistake), F2 as text in the draft entry, F1 left to the integrator.
+Tests first, in `tests/test_market_lane_fix_round.py` (19 cases); the code then made them pass; each fix is held by mutants (section 4, rows 49 to 67).
+
+| Finding | What was wrong | What changed | Tests (named after the mistake) |
+|---|---|---|---|
+| **F3** the three test gaps | The boot request's 15 s deadline (`HISTORY_DEADLINE_FACTOR`), the cap of six (`OWN_CAP_PER_60S`) and the gate's window at the SEND time (`clock=` of `MarketLaneGate`, wired at `app.py:_build_market_lane`) were pinned by nothing (the reviewer's survivors M05, M06, M18). | Tests only. | `test_the_boot_request_got_the_short_deadline` (15 s above 200 bars, 8 s below, cut to the room less 1 s), `test_a_slow_boot_request_was_abandoned_at_the_short_deadline` (real threads), `test_the_own_cap_of_the_lane_was_not_six`, `test_a_send_was_counted_at_the_cycle_start_not_at_the_send_time`, `test_a_gate_clock_that_failed_was_used` (raises, naive, a string, None, behind) |
+| **F4** a symbol that never answers set every request to 1,200 bars | One request has one `count`; the first book's count and `_need` of a symbol that never delivered were both 1,200 for ever, so a venue that leaves QQQ out of a batch made about 390 full-size requests with a 15 s deadline and a WARNING each, a session. | `MarketBarReader` sizes the batch itself and ignores the book's count: per symbol, 1,200 only when it has no bar at all (none delivered in this process, none stored: a book is seeded from disk first), else the minutes since its newest bar + 3 (10 to 1,200). A symbol the venue answered without for `SILENT_AFTER_CYCLES` (3) asked cycles in a row is **silent**: the short window (10 bars) sets the size, ONE WARNING, its long history once every `SILENT_RETRY_S` (30 min), one INFO when it delivers again. The missing-group WARNING of `market_bars_fetch` is once per episode too (an INFO when the group returns). A failed cycle for the lane's warning is one in which NO symbol was answered (a symbol left out of an answer is the silent-symbol episode, not a failed cycle). A restart now asks for the minutes it missed, not 1,200, when both symbols have stored bars. | `test_a_symbol_that_never_answered_kept_every_request_at_1200_bars`, `test_a_silent_symbol_was_never_asked_for_again`, `test_a_symbol_that_came_back_kept_its_back_off`, `test_a_missing_group_was_warned_every_cycle`, `test_a_restart_asked_the_long_history_for_a_symbol_that_had_stored_bars`, `test_a_restart_after_days_asked_less_than_the_history_it_needed`, `test_the_first_book_was_the_one_that_chose_the_count` |
+| **F5** a lane that only yields is silent | `MarketLane._account` warned only for cycles that were asked. | `MarketLane._episode`: ONE INFO when the lane stops asking (under 2 s of room, or the gate says no, with the reason), one when it asks again ("after N cycle(s) with no request"); the end of the session ends an episode silently. | `test_a_lane_that_yielded_for_lack_of_room_said_nothing`, `test_a_lane_that_only_yielded_said_nothing`, `test_an_episode_that_spanned_the_close_was_said_again_the_next_morning` |
+| **F2** CLAUDE.md sentences | See the draft entry below. | Text only. | |
+
+Behaviour change to know: **the first request after a restart is no longer always 1,200 bars.** It is 1,200 only when a symbol has no stored bar or its newest stored bar is older than
+1,200 minutes (the first live restart: the old files stop on 20 Nov, so go-live check 2 still sees 1,200). A restart inside a session after a short stop asks for the minutes since the
+newest stored final bar, plus 3. The cost is one more read of the tape at the first cycle after a boot (`book.series("1m", ...)`, a few ms).
+
+Not changed, on purpose: F1 (the integrator writes it into the entry and the go-live list), F6 (documented in the entry, the shared book is not changed), F7 to F13 (notes). F5's
+wider suggestion (a WARNING when no cycle was asked and answered for 15 minutes) and a display-only page line are not built.
+
+**Runs after the fix round (on `5786b8fb`, `PYTHONPATH=src`, `tbot.__file__` inside the worktree, no `-q`):** 
+
+* The same 337 test files as runs 1 and 2 above (every file that names webull_quotes, shadow_bars, watch_bars, macd_rsi_watch, `WebullQuotes`, `DEFAULTS`, `standing_rollback_rows`, `enforce_profile`, `_SWITCH_WHAT`, `/api/switches`, `Application(` or `run_once`; the tail budget; `test_config*.py`; every `*cannot_reach*`, `*boundary*` and `*import*` guard; the N13, r17 and data-dir guards) plus the four lane files: **8,355 passed, 4 skipped, 2 xfailed, 0 failed** (29 min 54 s, one process, load average 15 to 60 from other builders).
+* The four lane files alone (`test_market_bars_fetch.py`, `test_market_lane.py`, `test_market_lane_wiring.py`, `test_market_lane_fix_round.py`): 145 passed.
+* `ruff check .`: passes. `scripts/validate_requirements.py --dead`: exit 0, the same 201 baseline symbols as at `c349e90f` (none of the lane's).
+* The mutants (section 4): 68 of 68 killed on `5786b8fb`, among them the reviewer's three survivors (rows 49 to 51) and the 19 of the fix round (rows 49 to 67).
+* `hunks/app-py-market-bars.patch`: regenerated with `git diff c349e90f -- src/tbot/app.py`; **identical to the first one** (`app.py` was not edited in the fix round).
+* Revert orders: section 7 (re-tried on a scratch clone with the fix round).
