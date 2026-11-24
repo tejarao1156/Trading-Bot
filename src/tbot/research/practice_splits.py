@@ -829,7 +829,9 @@ def replay_exit(lot: LotInput, stop: float, target: float | None) -> tuple[float
     """``(exit price, reason, time)`` the `long_term` rules would have given on the lot's recorded FRESH bids with this ``stop`` and
     ``target``: the first fresh printed bid at or past +target sells (``target``), at or past -stop sells (``stop``); a lot that never
     reached either keeps the exit it really had (``actual``). **Hindsight on a sample of bids, one a cycle: not a fill model.** A bid
-    between two cycles is invisible; a stale, unstamped or missing bid is never used."""
+    between two cycles is invisible; a stale, unstamped or missing bid is never used. **It models the target and the stop only, not the
+    profit floor** (LONG-TERM-PROFIT-FLOOR, 24 Nov 2026: an armed lot sold back at its price paid), so a proposal read from it is
+    "without the profit floor"; nothing applies it."""
     for at, bid, age in sorted(lot.bids, key=lambda b: b[0]):
         if bid is None or age is None or not 0.0 <= age <= er.FRESH_QUOTE_AGE_S or lot.entry <= 0:
             continue

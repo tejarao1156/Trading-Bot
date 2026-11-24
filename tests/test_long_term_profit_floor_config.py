@@ -125,15 +125,13 @@ def test_the_settings_table_accepted_a_floor_row_the_reader_could_not_use():
     for bad in ("false", 0, 1, None, 0.5):
         accepted, _ = validate_overlay({ON: bad}, dict(config))
         assert ON not in accepted, bad
-    for key, (low, high) in ((ARM, (0.03, 0.30)), (LEVEL, (0.0, 0.10))):
-        accepted, _ = validate_overlay({key: low}, dict(config))
-        assert key in accepted
-        accepted, _ = validate_overlay({key: high}, dict(config))
-        assert key in accepted
+    # the two ends of each range, offered with the other half standing safely away (the level must stay below the arm)
+    for key, other, (low, high) in ((ARM, {LEVEL: 0.0}, (0.03, 0.30)), (LEVEL, {ARM: 0.30}, (0.0, 0.10))):
+        for edge in (low, high):
+            accepted, complaints = validate_overlay({key: edge, **other}, dict(config))
+            assert key in accepted, (key, edge, complaints)
         for bad in (low - 0.001, high + 0.001, float("nan"), True, "0.1"):
-            if bad == low - 0.001 and low == 0.0:
-                bad = -0.001
-            accepted, _ = validate_overlay({key: bad}, dict(config))
+            accepted, _ = validate_overlay({key: bad, **other}, dict(config))
             assert key not in accepted, (key, bad)
 
 
@@ -214,7 +212,7 @@ def test_the_boot_said_the_floor_without_its_numbers_or_the_restart_forgetting(c
     assert on.startswith("long_term profit floor: ON"), on
     assert "+10% of the price paid" in on and "+0% of the price paid" in on, on
     assert "target, stop and same-day sale are unchanged" in on, on
-    assert "a restart forgets which lots were armed" in on, on
+    assert "A restart forgets which lots were armed" in on, on
     assert f"set {ON} to false and restart" in on, on
     caplog.clear()
     prod = enforce_profile(dict(config), dict(PROD))
@@ -280,3 +278,6 @@ def test_the_floor_switch_text_was_not_simple_technical_english_or_not_true():
     assert ARM in text and LEVEL in text
     for word in re.findall(r"\b[a-z]+(?:_[a-z0-9]+){2,}\b", text):
         assert word in DEFAULTS, f"the text names {word}, which is not a setting"
+    # the numbers the text names are the defaults the code holds, and the default claim is true
+    assert f"{ARM} ({DEFAULTS[ARM]:.0%})" in text and f"{LEVEL} ({DEFAULTS[LEVEL]:.0%})" in text
+    assert "On is the paper default" in text and DEFAULTS[ON] is True

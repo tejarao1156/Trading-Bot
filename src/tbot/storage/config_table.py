@@ -547,6 +547,10 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "long_term_max_hold_days": LONG_TERM_RANGES["long_term_max_hold_days"],
     "long_term_event_flatten_lead_days": LONG_TERM_RANGES["long_term_event_flatten_lead_days"],
     "long_term_max_fires_per_day": (1, 10),
+    # LONG-TERM-PROFIT-FLOOR (24 Nov 2026): the arm and the level, declared once in `config.LONG_TERM_RANGES`; the
+    # level must stay below the arm (`RELATIONS`). `long_term_profit_floor_enabled` is the switch (no bound).
+    "long_term_profit_floor_arm": LONG_TERM_RANGES["long_term_profit_floor_arm"],
+    "long_term_profit_floor_level": LONG_TERM_RANGES["long_term_profit_floor_level"],
     # MACD/RSI pages (19 Oct 2026): the record-only watcher's numbers, declared once in
     # `config.MACD_RSI_WATCH_RANGES` and read by both doors. A per-symbol dial of 0 means "use
     # TSLA's"; see that dict's docstring.
@@ -816,6 +820,10 @@ RELATIONS: tuple[tuple[str, str, bool, str], ...] = (
     ("option_book_min_abs_delta", "option_book_max_abs_delta", False,
      "`option_book._in_band` tests `lo <= |delta| <= hi`, so a maximum below "
      "the minimum records nothing while reporting that recording is on"),
+    ("long_term_profit_floor_level", "long_term_profit_floor_arm", True,
+     "the profit floor sells an armed lot at a bid at or below the level, and a lot is armed at a bid at or above the "
+     "arm: a level at or above the arm would sell a lot in the cycle that armed it, which is not the rule (the reader "
+     "switches the floor off rather than guess)"),
 )
 """Pairs of keys whose ORDER is part of the rule, which a range cannot say.
 

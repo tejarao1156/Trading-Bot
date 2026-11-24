@@ -100,6 +100,7 @@ from tbot.ops.health import SourceRegistry
 from tbot.paper_trading.compute.long_term import (
     profile_from_config as long_term_profile_from_config,
 )
+from tbot.paper_trading.risk.long_term_exits import profit_floor_prices
 from tbot.risk.cost_gate import cost_gate
 from tbot.risk.drawdown import CLEAR_COMMAND, float_state
 from tbot.risk.exits import (
@@ -9347,6 +9348,13 @@ _SWITCH_WHAT: dict[str, str] = {
         "order that passes every risk rule. It places no order and changes no pick. The rows are never "
         "counted as trades. A prod profile always sets this switch to OFF. To stop the record, set the "
         "settings row long_term_gate_first_shadow_enabled to false, and then restart."),
+    "long_term_profit_floor_enabled": (
+        "Profit floor for long_term, paper only. On is the paper default. A lot is armed when a fresh printed bid "
+        "reaches long_term_profit_floor_arm (10%) above its price paid. An armed lot is sold at the first fresh "
+        "printed bid at or below long_term_profit_floor_level (0%) above its price paid. The target, the stop and "
+        "the same-day sale keep their own labels. A restart forgets which lots were armed. A prod profile always "
+        "sets this switch to OFF. To stop it, set the settings row long_term_profit_floor_enabled to false, and "
+        "then restart."),
     "capability_events_enabled": (
         "Capability record. It writes each change of the capability level, and the reason, to "
         "the ledger. Only the --status command and the end-of-day review read it. It only "
@@ -11590,8 +11598,17 @@ def create_app(state: DashboardState) -> FastAPI:
             event_flatten_lead_days = None
             hold_note = None
             same_day_only = None
+            # LONG-TERM-PROFIT-FLOOR (24 Nov 2026): the bids at which the floor arms a lot and sells it, from the rung's own
+            # comparisons. `None` for every lot that is not long_term's, and for a long_term lot while the floor is off.
+            profit_floor_enabled = None
+            profit_floor_arm_price = None
+            profit_floor_price = None
             if long_term_side is not None:
                 prof = long_term_profile_from_config(state.config)
+                profit_floor_enabled = bool(prof.profit_floor_enabled)
+                if profit_floor_enabled:
+                    profit_floor_arm_price, profit_floor_price = profit_floor_prices(
+                        entry, prof.profit_floor_arm, prof.profit_floor_level)
                 target_price = _trigger_cent(entry, prof.take_profit_fraction, up=True)
                 stop_price = _trigger_cent(entry, prof.stop_fraction, up=False)
                 target_gain = ((target_price - entry) * 100.0 * size
@@ -11713,6 +11730,11 @@ def create_app(state: DashboardState) -> FastAPI:
                 # for the page's hold column. `None` for every lot that is not long_term's.
                 "same_day_only": same_day_only,
                 "hold_note": hold_note,
+                # LONG-TERM-PROFIT-FLOOR: display only. Armed or not is in `exit_detail` (the engine's memory is not the
+                # page's to read): the page draws the two prices and says what they are.
+                "profit_floor_enabled": profit_floor_enabled,
+                "profit_floor_arm_price": profit_floor_arm_price,
+                "profit_floor_price": profit_floor_price,
                 # Which strategy opened this lot, when known -- `None` for every lot no
                 # strategy-specific log claims (the ordinary drive/MACD-RSI/desk path).
                 "strategy": strategy_label,

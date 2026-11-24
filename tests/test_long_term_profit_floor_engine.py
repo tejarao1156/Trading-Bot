@@ -10,6 +10,7 @@ memories.
 """
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import logging
 import pathlib
@@ -23,13 +24,10 @@ from tbot.paper_trading.storage.long_term_log import LongTermLog
 from tbot.risk.exits import ExitReason, ExitRules
 from tbot.risk.portfolio import Portfolio
 from tests.test_held_read_engine import (
-    CFG as HELD_CFG,
+    OCC as HELD_OCC,
 )
 from tests.test_held_read_engine import (
     OPEN as HELD_OPEN,
-)
-from tests.test_held_read_engine import (
-    OCC as HELD_OCC,
 )
 from tests.test_held_read_engine import (
     PAID as HELD_PAID,
@@ -77,7 +75,10 @@ class Rig:
     def _snapshot(self):
         q = quote(occ_symbol=OCC, expiry=EXPIRY, strike=400.0, bid=self.bid, ask=round(self.bid + 0.10, 2),
                   last=self.bid + 0.05, delta=0.35, open_interest=500)
-        return snapshot_of(q, at=self.now - dt.timedelta(seconds=self.stale_by_s))
+        if self.stale_by_s:
+            # the venue's own stamp of the quote is old: the age the exit stage reads is the worse of it and the book's
+            q = dataclasses.replace(q, quoted_at=self.now - dt.timedelta(seconds=self.stale_by_s))
+        return snapshot_of(q, at=self.now)
 
     def _engine(self) -> Engine:
         return engine_for(self.pf, self._snapshot(), now=self.now, config=self.config,
@@ -266,7 +267,7 @@ def test_a_lot_with_no_fill_time_or_no_price_or_no_quantity_was_given_a_peak():
                 SimpleNamespace(occ_symbol=OCC, venue="v", opened_at=at(10, 0), avg_cost=0.0, quantity=1),
                 SimpleNamespace(occ_symbol=OCC, venue="v", opened_at=at(10, 0), avg_cost=8.0, quantity=-1),
                 SimpleNamespace(occ_symbol=OCC, venue="v", opened_at=at(10, 0), avg_cost=8.0, quantity=0)):
-        assert rig.eng._profit_floor_peak(pos, sellable=8.90, quote=q, quote_age_s=2.0) is None
+        assert rig.eng._profit_floor_reading(pos, sellable=8.90, quote=q, quote_age_s=2.0) == (None, None)
     assert rig.eng._profit_floor_peaks == {}
 
 
@@ -290,14 +291,31 @@ def test_the_floor_reason_was_filed_as_a_profit_sale():
 
 
 def test_a_floor_sale_was_bought_back_in_the_same_tick():
-    """A floor sale is struck 3 ticks under the printed bid, so it realises a loss; the loss cool-off (``closed_at_a_loss_since``)
-    holds the contract, and it is not in the PROFIT cool-off (no 15-minute window of the profit kind is invented)."""
+    """A floor sale that realises a LOSS (the bid fell through the price paid before the cycle read it: lot 17 of 23 Nov
+    sold at 7.10 on 7.25) is held by the loss cool-off (``closed_at_a_loss_since``), and the floor is not in the PROFIT
+    cool-off (no 15-minute window of the profit kind is invented)."""
+    rig = Rig()
+    rig.tick(11, 0, 8.90)
+    rig.tick(11, 1, 7.60)                                    # -5%: under the price paid, above the 20% stop
+    assert not rig.held and rig.look[0] == "long_term_profit_floor"
+    assert OCC in rig.pf.closed_at_a_loss_since(at(9, 0)), "the sale is not a loss, so the loss cool-off would not hold it"
+    assert OCC not in rig.eng._profit_taken_at
+
+
+def test_a_floor_sale_at_exactly_the_price_paid_was_held_by_the_loss_cooloff_a_known_limit():
+    """FINDING AGAINST THE BRIEF (said in the hand-off): section 4.1 says the loss cool-off holds a floor sale's contract
+    because "a floor sale realises at most the price paid and pays fees". The loss cool-off reads the round trip's GROSS
+    result (``Position.last_round_trip``, fill prices, fees left out), and a sale filled exactly at the price paid is gross 0.0,
+    which is not below zero. So a floor sale AT break-even (lot 18 of 23 Nov, sold at 8.60 on 8.60) is NOT held by the loss
+    cool-off, and the picker may buy the contract back at its ask in the next cycle. Pinned as it is so that a change of that
+    behaviour (a re-buy hold for the floor, which needs the operator's word and a change to shared risk code) is a decision
+    and not an accident."""
     rig = Rig()
     rig.tick(11, 0, 8.90)
     rig.tick(11, 1, 8.00)
     assert not rig.held and rig.look[0] == "long_term_profit_floor"
-    assert OCC in rig.pf.closed_at_a_loss_since(at(11, 0)), "the sale is not a loss, so the loss cool-off would not hold it"
-    assert OCC not in rig.eng._profit_taken_at
+    assert rig.pf.positions[OCC].last_round_trip == 0.0
+    assert OCC not in rig.pf.closed_at_a_loss_since(at(9, 0))
 
 
 def test_a_floor_sale_went_out_as_a_must_fill_offer():
@@ -309,7 +327,7 @@ def test_a_floor_sale_went_out_as_a_must_fill_offer():
     [(intent, _key)] = rig.eng.broker.submitted
     assert intent.meta["reason"] == "long_term_profit_floor", intent.meta
     assert intent.meta["concession_ticks"] == 3, intent.meta
-    assert intent.limit_price == pytest.approx(7.97), intent.limit_price     # 8.00 printed bid less three one-cent ticks
+    assert intent.limit_price == pytest.approx(7.85), intent.limit_price     # 8.00 printed bid less three nickel ticks
 
 
 # ========================================================================================= the readers of the memory
@@ -327,14 +345,14 @@ def test_the_hold_text_changed_for_a_lot_the_floor_did_not_touch():
     byte for byte what it was; the floor's own sentence follows it after ` | `."""
     rig = Rig()
     rig.tick(11, 0, 8.70)
-    reason, detail = rig.look
+    _reason, detail = rig.look
     head, _, tail = detail.partition(" | ")
-    assert head == "fresh printed bid $8.70 is +8.8% of the $8.00 paid; inside the target/stop band", head
-    assert tail.startswith("profit floor: not armed (peak $8.70, +8.8%; arms at a fresh printed bid of $8.80)"), tail
+    assert head == "fresh printed bid $8.70 is +8.7% of the $8.00 paid; inside the target/stop band", head
+    assert tail.startswith("profit floor: not armed (peak $8.70, +8.7%; arms at a fresh printed bid of $8.80)"), tail
     rig.tick(11, 1, 8.90)
     head, _, tail = rig.look[1].partition(" | ")
-    assert head == "fresh printed bid $8.90 is +11.2% of the $8.00 paid; inside the target/stop band", head
-    assert tail.startswith("profit floor: armed (peak $8.90, +11.2%); sells at a fresh printed bid of $8.00 or less"), tail
+    assert head == "fresh printed bid $8.90 is +11.3% of the $8.00 paid; inside the target/stop band", head
+    assert tail.startswith("profit floor: armed (peak $8.90, +11.3%); sells at a fresh printed bid of $8.00 or less"), tail
 
 
 def test_a_manual_sell_read_the_floor_as_its_decision(caplog):
@@ -351,6 +369,20 @@ def test_a_manual_sell_read_the_floor_as_its_decision(caplog):
     assert rig.eng._profit_floor_peaks == stored, "a manual cycle wrote the floor memory"
     verdict = [r.getMessage() for r in caplog.records if "manual close rule verdict" in r.getMessage()]
     assert verdict and "long_term_profit_floor" in verdict[0], verdict
+
+
+def test_a_manual_sell_cycle_wrote_the_floor_memory():
+    """The manual rung bypasses ``decide``: it neither asks the floor nor feeds its memory. A higher bid in the manual cycle
+    (9.10, above the stored peak 8.90, below the 15% target) must NOT raise the stored peak: the line beside the sale reads
+    the memory and observes nothing."""
+    rig = Rig()
+    rig.tick(11, 0, 8.90)
+    stored = dict(rig.eng._profit_floor_peaks)
+    assert list(stored.values()) == [pytest.approx(8.90)]
+    rig.eng.manual_close_requested = frozenset({OCC})
+    rig.tick(11, 1, 9.10)
+    assert rig.look[0] == str(ExitReason.OPERATOR_MANUAL), rig.look
+    assert rig.eng._profit_floor_peaks == stored, "a manual cycle raised the floor memory"
 
 
 def test_a_floor_memory_fault_stopped_the_exit_of_a_lot(monkeypatch):

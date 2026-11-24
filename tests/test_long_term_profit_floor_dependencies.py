@@ -99,7 +99,13 @@ def test_a_replay_decision_sold_on_the_floor():
     d = fn(now=NOW, entry_price=9.00, mark=9.00, sellable=9.00, opened_at=OPENED, expiry=EXPIRY, printed_bid=9.00,
            quote_age_s=5.0)
     assert d.reason is ExitReason.HOLD, d
-    assert "floor_peak" not in inspect.getsource(long_term_decide_fn)
+    import ast
+    import textwrap
+
+    calls = [n for n in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(long_term_decide_fn))))
+             if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "decide"]
+    assert calls and all(k.arg != "floor_peak" for c in calls for k in c.keywords), \
+        "the replay handed decide a floor memory it does not have"
 
 
 def test_a_rule_profile_ran_the_floor_in_the_replay():
@@ -201,3 +207,29 @@ def test_the_floor_reason_had_no_label_on_the_page():
     assert "long_term_profit_floor:" in block, "the page would show the raw code of the floor's exit reason"
     label = re.search(r"long_term_profit_floor:\s*\"([^\"]+)\"", block).group(1)
     assert "price paid" in label and "%" not in label, "the label must not name a percentage the dial can change"
+
+
+def test_the_positions_payload_named_no_floor_trigger():
+    """``/api/positions`` serves a long_term lot's floor prices beside its target and stop (display only, no new route): the
+    first whole-cent bid that arms the lot and the dearest that sells it, by the rung's own comparisons. Another strategy's
+    lot, and a long_term lot while the floor is off, serve ``None``."""
+    from tests.test_positions_panel_long_term_lot import HELD, ORDINARY, _client, _row
+
+    row = _row(_client(held=(HELD,), long_term_occs=(HELD,), entry=5.00,
+                       config_extra={"long_term_profit_floor_enabled": True}))
+    assert row["profit_floor_enabled"] is True
+    assert row["profit_floor_arm_price"] == pytest.approx(5.50) and row["profit_floor_price"] == pytest.approx(5.00)
+    off = _row(_client(held=(HELD,), long_term_occs=(HELD,), entry=5.00,
+                       config_extra={"long_term_profit_floor_enabled": False}))
+    assert off["profit_floor_enabled"] is False
+    assert off["profit_floor_arm_price"] is None and off["profit_floor_price"] is None
+    other = _row(_client(held=(ORDINARY,), long_term_occs=(HELD,), entry=5.00,
+                         config_extra={"long_term_profit_floor_enabled": True}))
+    assert other["profit_floor_enabled"] is None and other["profit_floor_arm_price"] is None
+
+
+def test_the_page_drew_no_floor_prices():
+    import pathlib
+
+    html = (pathlib.Path(__file__).resolve().parents[1] / "src" / "tbot" / "web" / "static" / "index.html").read_text()
+    assert "p.profit_floor_arm_price" in html and "p.profit_floor_price" in html and "${floorLine}" in html

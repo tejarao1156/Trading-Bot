@@ -67,6 +67,8 @@ __all__ = [
     "LONG_TERM_ONE_SIDE_PINNED",
     "LONG_TERM_ONE_SIDE_ROLLBACK",
     "LONG_TERM_PINNED",
+    "LONG_TERM_PROFIT_FLOOR_PINNED",
+    "LONG_TERM_PROFIT_FLOOR_ROLLBACK",
     "LONG_TERM_RANGES",
     "LONG_TERM_ROLLBACK",
     "LONG_TERM_SAME_DAY_PINNED",
@@ -1899,6 +1901,23 @@ DEFAULTS: dict[str, Any] = {
     # at False. Rollback is one row to SET, not clear: `long_term_gate_first_shadow_enabled` false
     # (`LONG_TERM_GATE_FIRST_ROLLBACK`; `standing_rollback_rows` keeps it), then a restart. The key is NEW.
     "long_term_gate_first_shadow_enabled": True,
+    # --- LONG-TERM-PROFIT-FLOOR (24 Nov 2026, paper account only; brief docs/audit/research/long-term-profit-floor-
+    # 2026-11-24.md) --- a lot is ARMED once a fresh printed bid has been at or above +`long_term_profit_floor_arm` of the
+    # price paid (default +10%); an armed lot is sold at the first later fresh printed bid at or below +`long_term_profit_
+    # floor_level` of the price paid (default 0.0, break-even). It is NOT a give-back from the peak. One rung in
+    # `long_term_exits.decide` (7a: after the same-day sale, before the final hold), so it only turns a HOLD into a sale; the
+    # target, the stop, the event flatten, the max hold and the same-day sale keep their labels, prices and timing. Its reason
+    # is `long_term_profit_floor`, not a must-fill reason and not a profit sale. The engine remembers each lot's highest fresh
+    # printed bid; a restart forgets it and does NOT re-derive it (a lot is armed again by the next fresh printed bid at the
+    # arm level). **Not a measured edge**: hindsight on 19 lots, 2 of them changed, one window. **Paper only, and enforced**:
+    # `LONG_TERM_PROFIT_FLOOR_PINNED` holds a prod profile (or any real-money venue's credentials) at False. Rollback is one
+    # row to SET, not clear: `long_term_profit_floor_enabled` false (`LONG_TERM_PROFIT_FLOOR_ROLLBACK`;
+    # `standing_rollback_rows` keeps it), then a restart. All three keys are NEW: no stale settings row can outrank them.
+    # The numbers are read once at boot like the stop: a row needs a restart. Bounds: `LONG_TERM_RANGES`, and the level must
+    # stay below the arm (`config_table.RELATIONS`).
+    "long_term_profit_floor_enabled": True,
+    "long_term_profit_floor_arm": 0.10,
+    "long_term_profit_floor_level": 0.0,
     # --- LONG-TERM-ENTRY-READ (wave 3, plan row 16; L-C1 and L-C2) --- the price a `long_term` entry
     # is struck at. `off`: the chain row's ask, as before this feature. `shadow`: the contract is read
     # once before an entry and the fresh price is RECORDED (`meta.long_term.entry_read`), nothing is
@@ -3283,6 +3302,8 @@ LONG_TERM_RANGES: dict[str, tuple[float, float]] = {
     "long_term_stop_fraction": (0.10, 0.50),
     "long_term_max_hold_days": (14.0, 90.0),
     "long_term_event_flatten_lead_days": (1.0, 10.0),
+    "long_term_profit_floor_arm": (0.03, 0.30),
+    "long_term_profit_floor_level": (0.0, 0.10),
 }
 """The closed range each long-term dial may take, from ANY source (LONG-TERM, 27 Oct 2026).
 
@@ -3393,6 +3414,24 @@ LONG_TERM_GATE_FIRST_ROLLBACK: dict[str, Any] = {"long_term_gate_first_shadow_en
 
 A row to **keep**, not to clear: the built-in default (``True``) is the paper decision, so deleting the ``False`` row
 re-seeds ``True``. The key is NEW. :func:`standing_rollback_rows` names it. Then a restart.
+"""
+
+LONG_TERM_PROFIT_FLOOR_PINNED: dict[str, Any] = {"long_term_profit_floor_enabled": False}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (LONG-TERM-PROFIT-FLOOR, 24 Nov 2026).
+
+The profit floor sells a ``long_term`` lot that was up and came back to its price paid. It is the paper account's own
+decision and rests on no measured edge (the replay is hindsight on 19 lots, one window), and ``long_term`` is off on prod
+anyway, so a prod profile (or any real-money venue's credentials) holds it OFF at every door: the environment, the
+settings table and ``enforce_profile`` called again after it. Judged with ``is not`` so a ``1``, a string or ``None`` is
+replaced by the real boolean. A separate dict from :data:`PROD_PINNED` (held to an exact equality by its own test).
+"""
+
+LONG_TERM_PROFIT_FLOOR_ROLLBACK: dict[str, Any] = {"long_term_profit_floor_enabled": False}
+"""The one row that stops the profit floor (LONG-TERM-PROFIT-FLOOR). Then a restart: the configuration is read once at boot.
+
+A row to **keep**, not to clear: the built-in default (``True``) is the paper decision, so deleting the ``False`` row would
+re-seed ``True`` under the rollback. The key is NEW, so no old default can have seeded a stale ``False``.
+:func:`standing_rollback_rows` names it. The code stays inert (the rung reads the switch). Only a paper profile can hold it.
 """
 
 LONG_TERM_ENTRY_READ_MODES: tuple[str, ...] = ("off", "shadow", "read", "read_resend")
@@ -4494,6 +4533,9 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # under the rollback. A bool only, judged with `is`.
     for rollback in (LONG_TERM_ONE_SIDE_ROLLBACK, LONG_TERM_GATE_FIRST_ROLLBACK):
         kept |= frozenset(k for k, v in rollback.items() if k in rows and rows[k] is v)
+    # LONG-TERM-PROFIT-FLOOR (24 Nov 2026): the way back is one row (`long_term_profit_floor_enabled` false), a NEW key with no
+    # stale seeded copy; a bare `--apply` would delete it and re-seed True under the rollback. A bool only, judged with `is`.
+    kept |= frozenset(k for k, v in LONG_TERM_PROFIT_FLOOR_ROLLBACK.items() if k in rows and rows[k] is v)
     # PAPER-LOSS-HALTS-OFF (18 Nov 2026): the way back is one row per switch (each set to True), both
     # NEW keys with no stale seeded copy; a bare `--apply` would delete either and re-seed the paper
     # default (False) under the rollback. A bool only, judged with `is`, so a `1` is not the
@@ -4956,6 +4998,14 @@ def enforce_profile(cfg: dict[str, Any],
                 log.warning(
                     "prod: %s=%r is the paper account's gate-first record; using %r. The record runs "
                     "on paper only", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # LONG-TERM-PROFIT-FLOOR (24 Nov 2026): the floor is the paper account's own decision. A prod profile (or any
+        # real-money venue's credentials) holds it OFF at every door, judged with `is not`.
+        for key, pinned in LONG_TERM_PROFIT_FLOOR_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r is the paper account's long-term profit floor; using %r. The floor runs on paper "
+                    "only", key, cfg[key], pinned)
                 cfg[key] = pinned
         # PAPER-LOSS-HALTS-OFF (18 Nov 2026): the three loss halts and R7 are off on the PAPER
         # account only. A prod profile (or any real-money venue's credentials) holds both

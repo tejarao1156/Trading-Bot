@@ -185,6 +185,7 @@ from tbot.learning.long_term_entry_boot import (
     report_long_term_gate_first,
     report_long_term_one_side,
 )
+from tbot.learning.long_term_profit_floor_boot import report_long_term_profit_floor
 from tbot.learning.long_term_same_day_boot import report_long_term_same_day
 from tbot.learning.loop import LearningLoop
 from tbot.learning.paper_loss_halts_boot import report_paper_loss_switches
@@ -4050,7 +4051,10 @@ class Application:
                 # against it too), so a hypothetical lot is sold the day it is bought, as the live
                 # one is.
                 close_before_end_min=self.engine.flatten_window_min(now),
-                real_exit_reason=exit_snapshot.get("real_exit_reason"))
+                real_exit_reason=exit_snapshot.get("real_exit_reason"),
+                # LONG-TERM-PROFIT-FLOOR: the lot's own memory of its highest fresh printed bid, so the hypothetical
+                # decision runs the floor the live lot ran and the pair differs in the proposed key only.
+                floor_peak=exit_snapshot.get("floor_peak"))
 
         if not lot_snapshots:
             return _context_for({})
@@ -13490,6 +13494,9 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # as the statement right after `report_long_term_same_day`, so a new line goes below it, not between them.
     report_long_term_one_side(config, _built_in, _settings_rows, _merged_env)
     report_long_term_gate_first(config, _built_in, _settings_rows, _merged_env)
+    # LONG-TERM-PROFIT-FLOOR (24 Nov 2026): the floor's switch, its numbers and sources, and that a restart forgets which lots
+    # were armed. Never raises (it logs its own failure), like the reports around it.
+    report_long_term_profit_floor(config, _built_in, _settings_rows, _merged_env)
     _report_shadow_auto_promotion(config, _built_in, _settings_rows, _merged_env)
     # LEARNING-LOOP (17 Nov 2026): the nightly loop's and the Apply gate's switches, each with its
     # value and its source. Never raises (it logs its own failure), like the reports around it.

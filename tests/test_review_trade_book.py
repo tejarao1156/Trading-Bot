@@ -4,7 +4,7 @@ His words (Eastern time, Sun 22 Nov 2026, from the session transcript): 14:07:37
 14:07:58 "this rule applies to all stargtegies"; 14:02:51 "... yyou look at previous trades and chanegs adn do based on it. main goal it
 to make it better".
 
-Every card is built from RECORDED prices out of a fixed vocabulary (V1 to V12). A clause never names a cause the prices do not show.
+Every card is built from RECORDED prices out of a fixed vocabulary (V1 to V13). A clause never names a cause the prices do not show.
 """
 from __future__ import annotations
 
@@ -160,7 +160,9 @@ def test_a_net_was_shown_without_saying_before_or_after_fees():
 
 # ------------------------------------------------------------------------------------------------------ the vocabulary
 def test_the_vocabulary_is_twelve_fixed_clauses():
-    assert tuple(f"V{i}" for i in range(1, 13)) == tb.CLAUSE_IDS
+    # V13 (a sale by the profit floor, LONG-TERM-PROFIT-FLOOR, 24 Nov 2026) joined the twelve; it ranks beside V1 to V3
+    assert tuple(f"V{i}" for i in range(1, 14)) == tb.CLAUSE_IDS
+    assert set(tb.CLAUSE_PRIORITY) == set(tb.CLAUSE_IDS) and tb.CLAUSE_PRIORITY[-1] == "V12"
     assert tb.MAX_CLAUSES == 3
 
 

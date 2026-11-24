@@ -206,7 +206,9 @@ def test_the_control_a_long_term_lot_really_is_routed_to_long_term_exits_without
     finally:
         long_term_exits.decide = original
     reason, detail = eng.last_exit_look[OCC]
-    assert reason == str(ExitReason.HOLD) and detail == sentinel.detail, (
+    # LONG-TERM-PROFIT-FLOOR (24 Nov 2026): the exit look now carries the floor's own sentence after ` | `; the decision's
+    # text, which is what this test routes on, is the head before it.
+    assert reason == str(ExitReason.HOLD) and detail.split(" | ")[0] == sentinel.detail, (
         "the long_term_lot hook did not route this lot to long_term_exits.decide")
 
 
