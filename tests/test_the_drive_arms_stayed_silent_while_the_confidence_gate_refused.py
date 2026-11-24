@@ -72,7 +72,7 @@ def app(tmp_path):
     a.close()
 
 
-def _cycle(app, snapshot, *, at=AT, up=True):
+def _cycle(app, snapshot, *, at=AT, up=True, cooled_off=None):
     """The real proposer on a +/-0.50% open (the drive fires) at clock ``at``."""
     session = session_for(at.date())
     app.dashboard.intraday = BarSeries("TSLA", "5m", [
@@ -83,6 +83,8 @@ def _cycle(app, snapshot, *, at=AT, up=True):
     snap = dataclasses.replace(snapshot, ingest_ts=FRESH.astimezone(dt.UTC))
     propose = _make_proposer(app.config, app.dashboard, app.dashboard.opening_drive_log)
     result = CycleResult(at=at, level=Level.L4_FULL, market_open=True)
+    if cooled_off:
+        result.cooled_off = dict(cooled_off)
     intents = propose(snap, [], result)
     return intents, result, snap
 
@@ -368,6 +370,52 @@ def test_the_arms_of_a_refused_cycle_lost_the_contract_the_drive_would_have_take
     finally:
         on.close()
         off.close()
+
+
+def test_the_refusal_arms_named_a_contract_the_book_holds_or_the_engine_refuses(
+        tmp_path, snapshot, monkeypatch):
+    """The arms take the main path's exclusions: a contract the book already holds, and one the
+    engine will refuse this tick for a re-buy cool-off, are handed to them and neither is named.
+    The budget is the drive's own (``drive_budget`` on the cap R2 sizes off and the float in force)."""
+    from tbot.broker.base import Fill
+    from tbot.engine import CoolOff
+
+    clean = _build(tmp_path / "clean")
+    try:
+        _cycle(clean, snapshot)
+        picked = {r.quote.occ_symbol for r in clean.dashboard.arms.rows}
+    finally:
+        clean.close()
+    assert picked, "the premise: the clean refused cycle staged an arm"
+    target = sorted(picked)[0]
+
+    seen = []
+    real = app_module._stage_arms
+    monkeypatch.setattr(app_module, "_stage_arms", lambda *a, **k: seen.append(k) or real(*a, **k))
+    for label in ("held", "cooled"):
+        a = _build(tmp_path / label)
+        try:
+            cooled = None
+            if label == "held":
+                a.dashboard.portfolio.apply_fill(
+                    Fill(occ_symbol=target, quantity=1, price=1.0, fees=0.0, filled_at=AT,
+                         venue="simulator"), fill_key="held")
+            else:
+                cooled = {target: CoolOff(kind="profit", free_at=None)}
+            seen.clear()
+            _cycle(a, snapshot, cooled_off=cooled)
+            (kwargs,) = seen
+            assert kwargs["held"] == (frozenset({target}) if label == "held" else frozenset()), label
+            assert set(kwargs["cooled"]) == (set() if label == "held" else {target}), label
+            want = app_module.drive_budget(
+                a.config, app_module.affordable_cap(a.config, a.dashboard.portfolio, a.dashboard.marks),
+                app_module._float_in_force(a.dashboard))
+            assert kwargs["budget"] == want > 0, label
+            named = ([r.quote.occ_symbol for r in a.dashboard.arms.rows]
+                     if a.dashboard.arms is not None else [])
+            assert target not in named, label
+        finally:
+            a.close()
 
 
 def test_the_arms_waited_for_a_switch_that_is_not_theirs(tmp_path, snapshot):
