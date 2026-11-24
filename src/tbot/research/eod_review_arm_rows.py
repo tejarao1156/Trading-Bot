@@ -27,11 +27,14 @@ from pathlib import Path
 __all__ = ["ARM_PAIRS", "FLOOR_SESSIONS", "FLOOR_TRIPS", "MIN_DIFFERING_SESSIONS", "arm_versus_control_lines"]
 
 ARM_PAIRS: tuple[tuple[str, str], ...] = (
-    ("long_term@stop25", "long_term@base"),
-    ("long_term@dte21", "long_term@base"),
+    ("long_term@stop20", "long_term@base"),
+    ("long_term@one_lot", "long_term@base"),
     ("long_term@floor_ride", "long_term@base"),
+    ("long_term@dte21", "long_term@base"),
 )
-"""The arms of the 21 Nov addendum and the control each is compared with."""
+"""The four ``long_term`` arms registered on 24 Nov 2026 (``docs/research/long-term-arms-preregistration-2026-11-24.md``, K = 4) and
+the control each is compared with. ``@stop25``, the arm of the 21 Nov addendum, is not registered and left this list: a line for an
+arm that was never registered only says "not registered"."""
 
 FLOOR_SESSIONS = 15
 """Judged sessions with a lot before the lines say UNDECIDED instead of INSUFFICIENT (the 18 Nov note's floor:
