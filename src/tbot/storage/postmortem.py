@@ -20,13 +20,14 @@ later, degraded one (a restart on a day whose book file went missing).
 It reads the ledger and a Parquet book, writes one display table, and touches no
 order path.
 
-**Two clocks (HOST-CLOCK, 24 Nov 2026).** A fill's stamp is the vendor's clock; a book row's
-``snapshot_ts`` and ``ingest_ts`` are the host's, and on 23 Nov 2026 the host ran about 7.9 s fast, so the
-row an order was priced from looked "later than the fill" and was refused. The writer reads each order's
-host SEND time from the ledger (``order_events`` payload ``timing.sent_at``, kept since the wave-2
-go-live) and hands it to :func:`tbot.learning.postmortem.pick_snapshot` and ``explain``, which then compare
-every stamp with a stamp of its own clock. An order with no readable, believable send time is judged by the
-old rule, and the row says which clock priced each fill (``conditions_json`` -> ``clock``). The three
+**Two clocks (HOST-CLOCK, 24 Nov 2026).** A fill's stamp is the vendor's clock. A book row's ``ingest_ts``
+is the host's, while ``quoted_at`` and (for a ``webull_chain`` row) ``snapshot_ts``, the median of the hot rows'
+quote times, are the vendor's. On 23 Nov 2026 the host ran about 7.9 s fast, so the row an order was priced from
+looked "later than the fill" by its ``ingest_ts`` and was refused. The writer reads each order's host SEND time
+from the ledger (``order_events`` payload ``timing.sent_at``, kept since the wave-2 go-live) and hands it to
+:func:`tbot.learning.postmortem.pick_snapshot` and ``explain``, which then compare ``ingest_ts`` with the send
+time and the vendor stamps with the vendor's fill stamp. An order with no readable, believable send time is judged
+by the old rule, and the row says which clock priced each fill (``conditions_json`` -> ``clock``). The three
 "unavailable" rows already stored for 23 Nov are not rewritten.
 
 **Who is asked, and from which book.** Only a ``recorded`` trip (both halves at

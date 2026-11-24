@@ -1,17 +1,23 @@
 """The post-mortem judged a book row against a fill stamp from ANOTHER clock (HOST-CLOCK, 24 Nov 2026).
 
 On 23 Nov 2026 the host clock ran about 7.9 s FAST (sntp, 17:05 ET). The fill stamp is the vendor's
-clock (``broker/webull.py`` ``_filled_at``, field ``filled_time_at``); two of a book row's three stamps
-(``snapshot_ts`` and ``ingest_ts``) are the HOST's clock. ``usable_at`` compared all three with the
-fill stamp, so the row the bot priced the order from (ingested 2 to 7 s BEFORE the send, on the host's
-scale) looked "later than the fill" and was refused. Three of the four closed lots of that day came out
-``unavailable`` for a reason that was the clock and not the market (day review 23 Nov, G7 and R2;
-research brief ``docs/audit/research/postmortem-fast-host-clock-2026-11-24.md``).
+clock (``broker/webull.py`` ``_filled_at``, field ``filled_time_at``). A book row has three stamps and they
+are NOT all one clock: ``quoted_at`` is the vendor's quote time, ``ingest_ts`` is the HOST's (when the chain
+arrived), and ``snapshot_ts`` of a ``webull_chain`` row is the MEDIAN of the hot rows' vendor quote times
+(``data/webull_chain.py`` ``snapshot_ts = _median_ts(stamps)``), so it is the vendor's too and sits about 18 s
+behind ``ingest_ts``; only the no-vendor-stamp fallback sets it to ``ingest_ts``. ``usable_at`` compared the
+host's ``ingest_ts`` with the vendor fill stamp, so the row the bot priced the order from (ingested 2 to 7 s
+BEFORE the send, on the host's scale) looked "later than the fill" and was refused. Three of the four closed
+lots of that day came out ``unavailable`` for a reason that was the clock and not the market (day review
+23 Nov, G7 and R2; research brief ``docs/audit/research/postmortem-fast-host-clock-2026-11-24.md``).
 
-The rule now: each stamp is compared with a stamp of its OWN clock. The host stamps of the row against
-the order's host SEND time (``order_events`` payload ``timing.sent_at``); the vendor quote stamp against
-the vendor fill stamp; a host stamp against a vendor stamp NEVER. Every test below is named after a way
-this goes wrong, and each fails when the defect it names is put back.
+The rule now: each stamp is compared with a stamp of its OWN clock. ``ingest_ts`` (host) against the order's
+host SEND time (``order_events`` payload ``timing.sent_at``); ``quoted_at`` (vendor) against the vendor fill
+stamp; ``snapshot_ts`` (the vendor's, except in the fallback) against the later of the two, so it never
+refuses on either clock's account (fix round of 24 Nov, review finding 1: the first build compared it with
+the host send time and refused the cycle's own row on a host clock more than about 20 s SLOW). A host stamp
+against a vendor stamp NEVER decides a refusal. Every test below is named after a way this goes wrong, and
+each fails when the defect it names is put back.
 
 The numbers are the shape of 23 Nov, not an invention: the cycle's own row was ingested 1.5 s (entry) and
 4.6 s (exit) after the vendor fill stamp and 4.6 s and 1.1 s before the send; the send was 5.4 to 7.1 s
@@ -20,6 +26,7 @@ after the fill stamp on the host's scale.
 from __future__ import annotations
 
 import datetime as dt
+import pathlib
 
 import pytest
 
@@ -27,15 +34,19 @@ from tbot.learning import postmortem as pm
 from tests.postmortem_support import baseline, book_row, when
 
 SEC = dt.timedelta(seconds=1)
+SRC = pathlib.Path(__file__).resolve().parent.parent / "src" / "tbot"
 
 
 def _at(fill_at: dt.datetime, seconds: float) -> dt.datetime:
     return fill_at + dt.timedelta(seconds=seconds)
 
 
-def _stamps(fill_at, *, ingest_after: float, quote_before: float = 7.4, snapshot_before: float = 1.5):
-    """A book row's stamps around one fill. ``ingest_after`` is the HOST ingest stamp minus the VENDOR
-    fill stamp: positive on a host clock that runs fast, which is the 23 Nov shape."""
+def _stamps(fill_at, *, ingest_after: float, quote_before: float = 7.4, snapshot_before: float = 23.4):
+    """A webull_chain book row's stamps around one fill. ``ingest_after`` is the HOST ingest stamp minus the
+    VENDOR fill stamp: positive on a host clock that runs fast, which is the 23 Nov shape. ``snapshot_before``
+    is the VENDOR median quote time before the fill: 23.4 s is the real shape (``ingest_ts - snapshot_ts`` had a
+    median of 18 s on 23 Nov, 10 s on 18 Nov, and the host was 7.9 s fast, so the ingest of 6.4 s before the
+    fill, on the vendor's scale, leaves the snapshot about 17 s before that)."""
     return {"snapshot_ts": _at(fill_at, -snapshot_before).isoformat(),
             "quoted_at": _at(fill_at, -quote_before).isoformat(),
             "ingest_ts": _at(fill_at, ingest_after).isoformat()}
@@ -114,6 +125,9 @@ def test_a_row_ingested_after_the_order_was_sent_priced_the_fill():
     out = explain_case({**case, "entry_row": {**case["entry_row"], "ingest_ts": (sent + SEC / 10).isoformat()}},
                        entry_sent_after=sent_after, exit_sent_after=5.7)
     assert out.status == pm.UNAVAILABLE and "after the entry order was sent" in out.why[0], out.why
+    snap = explain_case({**case, "entry_row": {**case["entry_row"], "snapshot_ts": (sent + SEC / 10).isoformat()}},
+                        entry_sent_after=sent_after, exit_sent_after=5.7)
+    assert snap.status == pm.UNAVAILABLE and "snapshot stamp is after both" in snap.why[0], snap.why
 
 
 def test_a_quote_the_vendor_stamped_after_the_fill_priced_it_because_the_host_clock_said_early():
@@ -162,8 +176,8 @@ def test_a_slow_host_clock_let_a_later_row_price_the_fill():
     slow = -8.0                       # host stamp minus vendor stamp for the SAME instant
     sent = _at(entry_at, 1.0 + slow)  # sent 1 s before the fill (vendor), stamped 8 s lower
     row = book_row({**case["entry_row"],
-                    "snapshot_ts": _at(entry_at, 1.0 + slow).isoformat(),   # taken at the send, host stamp
-                    "ingest_ts": _at(entry_at, 3.0 + slow).isoformat()})    # ingested 3 s AFTER the fill
+                    "snapshot_ts": _at(entry_at, 3.0 - 17.0).isoformat(),   # the VENDOR median quote time
+                    "ingest_ts": _at(entry_at, 3.0 + slow).isoformat()})    # ingested 3 s AFTER the fill, host stamp
 
     assert row.ingest_ts < entry_at, "the premise: the host stamp reads earlier than the fill"
     assert pm.usable_at(row, entry_at) is True, "the old rule admitted a row ingested after the fill"
@@ -262,3 +276,64 @@ def test_a_row_ingested_after_the_send_was_picked_over_the_one_before_it():
     assert pm.pick_snapshot([previous, own, next_minute], occ, entry_at, sent) is own
     assert pm.pick_snapshot([previous, next_minute], occ, entry_at, sent) is previous
     assert pm.pick_snapshot([next_minute], occ, entry_at, sent) is None
+
+
+# ------------------------------------------------------------ the snapshot stamp is the VENDOR's (fix round, 24 Nov)
+def _cycle_on_a_clock(offset: float):
+    """The cycle's own row of an order, and the order's send time, on a host clock ``offset`` seconds AHEAD of
+    the vendor's (negative: SLOW). Returns (row, vendor fill stamp, host send time).
+
+    Real shape (23 Nov): the order is sent 1.5 s before the vendor's fill stamp and 4.6 s after the cycle's
+    ingest; ``snapshot_ts`` is the vendor's median quote time, 17.1 s behind the ingest; ``quoted_at`` 1.3 s
+    behind it. ``ingest_ts`` and ``sent_at`` are host stamps, so they carry ``offset``; the other two do not."""
+    case = baseline()
+    fill_at = when(case["entry_fill"]["at"])
+    sent_vendor = _at(fill_at, -1.5)
+    ingest_vendor = _at(sent_vendor, -4.6)
+    row = book_row({**case["entry_row"],
+                    "snapshot_ts": _at(ingest_vendor, -17.1).isoformat(),
+                    "quoted_at": _at(ingest_vendor, -1.3).isoformat(),
+                    "ingest_ts": _at(ingest_vendor, offset).isoformat()})
+    return row, fill_at, _at(sent_vendor, offset)
+
+
+@pytest.mark.parametrize("offset", [60.0, 30.0, 7.9, 0.0, -5.0, -20.0, -25.0, -30.0, -60.0])
+def test_a_slow_host_clock_refused_the_row_by_its_vendor_snapshot_stamp(offset):
+    """``snapshot_ts`` of a ``webull_chain`` row is the VENDOR's median quote time, 17 to 18 s behind the host's
+    ``ingest_ts``. The first build compared it with the host SEND time, so on a host clock more than about 20 s
+    SLOW (send time 22 s after the snapshot stamp) it refused the cycle's own row, which the old rule accepted:
+    the mirror image of the 23 Nov defect. The row the order was priced from is usable at every host offset
+    from +60 s to -60 s."""
+    row, fill_at, sent = _cycle_on_a_clock(offset)
+
+    assert pm.usable_at(row, fill_at, sent) is True, f"host offset {offset:+} s refused the cycle's own row"
+    assert pm.pick_snapshot([row], row.occ_symbol, fill_at, sent) is row
+    if offset <= 0:
+        assert pm.usable_at(row, fill_at) is True, "the premise: on a slow host the old rule accepted it"
+
+
+def test_a_row_with_no_vendor_stamps_kept_its_host_snapshot_stamp():
+    """A book with no quotable vendor ``quote_time`` falls back to ``snapshot_ts = ingest_ts`` (the HOST's
+    stamp: ``data/webull_chain.py``). On a fast host that stamp is after the vendor fill stamp, so the rule
+    must let ``snapshot_ts`` pass against the SEND time too (fenced all the same by ``ingest_ts <= sent_at``),
+    and must refuse it once it is after both."""
+    case, entry_at, _ = fast_host_case()
+    sent = _at(entry_at, 6.1)
+    own = book_row({**case["entry_row"], "snapshot_ts": _at(entry_at, 1.5).isoformat(),
+                    "ingest_ts": _at(entry_at, 1.5).isoformat()})
+    late = book_row({**case["entry_row"], "snapshot_ts": _at(entry_at, 6.2).isoformat(),
+                     "ingest_ts": _at(entry_at, 6.2).isoformat()})
+
+    assert pm.usable_at(own, entry_at, sent) is True, "a host-stamped snapshot before the send was refused"
+    assert pm.usable_at(late, entry_at, sent) is False, "a row ingested after the send priced the fill"
+
+
+def test_the_snapshot_stamp_of_a_webull_chain_row_was_read_as_a_host_stamp():
+    """The premise of the two tests above, pinned at its source: the chain builder stamps ``snapshot_ts`` with
+    the median of the hot rows' VENDOR quote times and ``ingest_ts`` with the host's wall clock. If either
+    line changes, the rule (``snapshot_ts <= max(host_sent_at, fill_at)``) must be read again."""
+    text = (SRC / "data" / "webull_chain.py").read_text()
+
+    assert "snapshot_ts = _median_ts(stamps)" in text
+    assert "ingest_ts = self._wall_clock()" in text
+    assert "stamps = [s for a in quotable_hot" in text and "_usable_stamp(a.quote_time, ingest_ts)" in text

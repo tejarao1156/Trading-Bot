@@ -53,7 +53,10 @@ def _forget_warned_send_times():
     store._WARNED_SEND_TIMES.clear()
 
 
-def _stamps(fill_at, *, ingest_after, quote_before=7.4, snapshot_before=1.5):
+def _stamps(fill_at, *, ingest_after, quote_before=7.4, snapshot_before=23.4):
+    """A webull_chain row's stamps around one fill: ``ingest_ts`` is the HOST's (``ingest_after`` seconds after
+    the VENDOR fill stamp: +1.5 on 23 Nov), ``quoted_at`` and ``snapshot_ts`` are the VENDOR's (``snapshot_ts``
+    is the median of the hot rows' quote times, about 17 s behind the ingest)."""
     plus = lambda s: (fill_at + dt.timedelta(seconds=s)).isoformat()      # noqa: E731
     return {"snapshot_ts": plus(-snapshot_before), "quoted_at": plus(-quote_before),
             "ingest_ts": plus(ingest_after)}
@@ -67,12 +70,15 @@ def _timing(fill_at, sent_after):
 
 
 def trade(conn, root, *, entry_sent_after=6.1, exit_sent_after=5.7, entry_ingest_after=1.5,
-          exit_ingest_after=4.6, entry_timing=..., exit_timing=..., entry_quote_before=7.4):
+          exit_ingest_after=4.6, entry_timing=..., exit_timing=..., entry_quote_before=7.4,
+          snapshot_before=23.4):
     """Trade #1 in the ledger and its book on disk, in the 23 Nov shape.
 
     ``*_sent_after``: the host send time minus the vendor fill stamp (about +6 s on 23 Nov).
     ``*_ingest_after``: the book row's host ingest stamp minus the vendor fill stamp.
     ``entry_quote_before``: how many seconds before its fill the entry row's quote was true (vendor clock).
+    ``snapshot_before``: how many seconds before each fill the row's snapshot stamp (the VENDOR's median quote
+    time) lies.
     ``*_timing``: the ``timing`` object the order is recorded with (``...`` = built from ``*_sent_after``;
     ``None`` = no timing at all, the way a discovered order and every pre-wave-2 order are recorded).
     """
@@ -85,8 +91,10 @@ def trade(conn, root, *, entry_sent_after=6.1, exit_sent_after=5.7, entry_ingest
                              at=EXIT_AT, occ=OCC, fees=TRADE["exit_fill"]["fees"],
                              meta=TRADE["exit_meta"]), timing=exit_timing)
     entry_row = {**TRADE["entry_row"], **_stamps(ENTRY_AT, ingest_after=entry_ingest_after,
-                                                 quote_before=entry_quote_before)}
-    exit_row = {**TRADE["exit_row"], **_stamps(EXIT_AT, ingest_after=exit_ingest_after)}
+                                                 quote_before=entry_quote_before,
+                                                 snapshot_before=snapshot_before)}
+    exit_row = {**TRADE["exit_row"], **_stamps(EXIT_AT, ingest_after=exit_ingest_after,
+                                               snapshot_before=snapshot_before)}
     write_book(root, [entry_row, exit_row, later_row(exit_row)])
 
 
@@ -168,6 +176,23 @@ def test_the_settlement_read_every_order_event_for_two_send_times(ledger, tmp_pa
     assert len(mine) == 1, mine
     assert "'webull-e1'" in mine[0] and "'webull-x1'" in mine[0], mine[0]
     assert again.inserted == 0 and none == [], "a settled trip read the ledger's send times again"
+
+
+def test_a_slow_host_clock_refused_the_cycles_own_row_by_its_vendor_snapshot_stamp(ledger, tmp_path):
+    """The writer, end to end, on a host clock 25 s SLOW: the order is sent 1.5 s before the vendor's fill stamp
+    (host stamp 26.5 s before it), the cycle's row was ingested 4.6 s before that (host stamp), and its
+    ``snapshot_ts`` is the vendor's median quote time, 17.1 s behind the ingest. The old rule priced this trip;
+    a rule that compares the snapshot stamp with the host send time refuses the row (review finding 1)."""
+    trade(ledger, tmp_path / "pq", entry_sent_after=-26.5, exit_sent_after=-26.5,
+          entry_ingest_after=-31.1, exit_ingest_after=-31.1, snapshot_before=23.2)
+
+    out = settle(ledger, tmp_path / "pq")
+
+    (row,) = rows(ledger)
+    assert out.complete == 1 and row["status"] == "complete", out.describe()
+    clock = json.loads(row["conditions_json"])["clock"]
+    assert clock["fill_instant"] == "host_send_time"
+    assert clock["entry_host_lead_s"] == pytest.approx(-26.5, abs=1e-3)      # the host LAGS: a negative lead
 
 
 # ------------------------------------------------------------ which clock priced it
@@ -384,20 +409,83 @@ def test_a_ledger_that_could_not_be_read_for_send_times_stopped_the_settlement()
 
 
 # ------------------------------------------------------------ what the stored row means
+REPO = SRC.parent.parent
+UNFILTERED_READS = {
+    "src/tbot/research/eod_review.py": 2,                      # load_paper_cards, load_paper_closed
+    "src/tbot/shadow_learning/rules/research/parity.py": 1,    # ledger_long_term_lots
+    "src/tbot/llm/daily_review_inputs.py": 1,                  # ReviewInputsDoor._closed_trade_rows
+    "src/tbot/storage/db.py": 2,                               # the long_term_trades view, an EXISTS in long_term_fills
+}
+"""Every SQL read of ``trade_postmortem`` outside its own module that does NOT name ``method_version``: five of
+them return rows (the last two of ``db.py`` are a view and an existence test), so a second method version would
+make each of them count every trip twice. The first text said "three readers" (review finding 2, 24 Nov 2026)."""
+VERSION_AWARE_READS = {"scripts/param_evidence_report.py": 1}
+"""Reads that select ``method_version`` and skip the versions they do not want, in Python."""
+
+
+def _sql_reads_of_the_table(path: pathlib.Path) -> list[str]:
+    """Every string (a plain literal, an implicit concatenation or an f-string) of ``path`` that holds
+    ``FROM trade_postmortem`` or ``FROM {POSTMORTEM_TABLE}``. An f-string is rebuilt with its names in braces."""
+    text = path.read_text()
+    if "trade_postmortem" not in text and "POSTMORTEM_TABLE" not in text:
+        return []
+    tree = ast.parse(text)
+    inside_fstring = {id(c) for n in ast.walk(tree) if isinstance(n, ast.JoinedStr)
+                      for c in ast.walk(n) if c is not n}
+    found = []
+    for node in ast.walk(tree):
+        if id(node) in inside_fstring:
+            continue
+        if isinstance(node, ast.JoinedStr):
+            seg = "".join(v.value if isinstance(v, ast.Constant) else "{" + ast.unparse(v.value) + "}"
+                          for v in node.values)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            seg = node.value
+        else:
+            continue
+        if re.search(r"FROM\s+(?:trade_postmortem\b|\{POSTMORTEM_TABLE\})", seg):
+            found.append(seg)
+    return found
+
+
 def test_the_method_version_moved_and_three_readers_counted_every_trip_twice():
-    """``METHOD_VERSION`` stays ``pm1``. Three readers read ``trade_postmortem`` with NO method-version
-    filter; a bump to ``pm2`` would write a second row for every trip and each of them would count every
-    trip twice. If one of them gains the filter, take it off this list on purpose."""
+    """``METHOD_VERSION`` stays ``pm1``. At least five reads of ``trade_postmortem`` carry NO method-version
+    filter; a bump to ``pm2`` would write a second row for every trip and each of them would count every trip
+    twice. The scan covers ``src`` and ``scripts``: a new reader that is on neither list fails here, and so does
+    a listed one that gains the filter (take it off the list on purpose, then revisit the reason for ``pm1``)."""
     assert pm.METHOD_VERSION == "pm1"
-    unfiltered = {"research/eod_review.py": 2, "shadow_learning/rules/research/parity.py": 1}
-    for rel, expected in unfiltered.items():
-        text = (SRC / rel).read_text()
-        reads = [m for m in re.finditer(r"FROM\s+trade_postmortem[^\"']*", text)]
-        assert len(reads) >= expected, f"{rel}: a reader of trade_postmortem disappeared; update the list"
-        for m in reads:
-            assert "method_version" not in m.group(0), (
-                f"{rel} now filters on method_version; the brief's reason for keeping pm1 is gone: "
-                "revisit it, then take this reader off the list")
+    seen: dict[str, list[str]] = {}
+    files = [*SRC.rglob("*.py"), *(REPO / "scripts").glob("*.py")]
+    for path in sorted(files):
+        rel = path.relative_to(REPO).as_posix()
+        if rel == "src/tbot/storage/postmortem.py":          # the writer and its own reader: they filter
+            continue
+        reads = _sql_reads_of_the_table(path)
+        if reads:
+            seen[rel] = reads
+
+    unlisted = sorted(set(seen) - set(UNFILTERED_READS) - set(VERSION_AWARE_READS))
+    assert unlisted == [], f"a reader of trade_postmortem nobody listed: {unlisted}"
+    for rel, expected in UNFILTERED_READS.items():
+        assert len(seen.get(rel, [])) == expected, f"{rel}: {len(seen.get(rel, []))} reads, listed {expected}"
+        assert not [r for r in seen[rel] if "method_version" in r], (
+            f"{rel} now filters on method_version: the reason for keeping pm1 has changed; revisit it, "
+            "then take this reader off the list")
+    for rel, expected in VERSION_AWARE_READS.items():
+        assert len(seen.get(rel, [])) == expected, rel
+        assert all("method_version" in r for r in seen[rel]), f"{rel} no longer reads method_version"
+
+
+def test_the_unfiltered_readers_were_counted_as_three():
+    """The text said three readers; the scan above finds five reads in four files (eod_review twice, parity,
+    daily_review_inputs, the view ``long_term_trades``) plus an existence test. The reason is written beside
+    ``METHOD_VERSION`` and in the draft entry: it must not say three again."""
+    text = (SRC / "learning" / "postmortem.py").read_text()
+    reason = " ".join(text[text.index('METHOD_VERSION = "pm1"'):text.index("USE_HOST_SEND_TIME = True")].split())
+
+    assert "at least five reads" in reason, reason
+    assert "three readers" not in reason and "three reads" not in reason, reason
+    assert sum(1 for reads in UNFILTERED_READS.values() for _ in range(reads)) == 6   # 5 row-returning + 1 existence
 
 
 # ------------------------------------------------------------ display only
