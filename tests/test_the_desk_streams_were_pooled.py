@@ -96,7 +96,7 @@ def test_the_desks_plain_and_mirror_rows_were_added_into_one_figure():
     rows = _twentieth()
     p = _practice(rows)
     cell = rec.practice_cell(p)
-    assert cell == ("what-if n=4 w0 -$166.00 | mirror (the opposite bet; not the desk's trade) n=4 w4 +$526.00"), cell
+    assert cell == ("what-if n=4 w0 -$166.00; mirror (the opposite bet; not the desk's trade) n=4 w4 +$526.00"), cell
     for pooled in ("+$360.00", "-$166.00 +$526.00", "+$130.00", "-$40.00"):
         assert pooled not in cell.replace("-$166.00", "").replace("+$526.00", ""), pooled
     assert p.net == p.what_if_net == pytest.approx(-166.0), "the desk's figure is its plain stream"
@@ -228,7 +228,7 @@ def test_a_mirror_only_day_changed_the_first_verdict():
     assert p.traded and p.label == "what-if" and p.n == 2 and p.pooled_n == 2
     assert (p.what_if_n, p.mirror_n, p.mirror_wins) == (0, 2, 1)
     # the review of 24 Nov (F13 finding 1): an empty plain stream is "none", never "n=0 w0 +$0.00" (a net nobody measured)
-    assert rec.practice_cell(p) == ("what-if: none (no plain window) | mirror (the opposite bet; not the desk's trade) n=2 w1 +$22.00")
+    assert rec.practice_cell(p) == ("what-if: none (no plain window); mirror (the opposite bet; not the desk's trade) n=2 w1 +$22.00")
 
 
 def test_a_mirror_only_day_printed_a_zero_for_the_plain_stream():
@@ -236,7 +236,7 @@ def test_a_mirror_only_day_printed_a_zero_for_the_plain_stream():
     ``what-if n=0, net +$0.00``. The ``+$0.00`` is not a measured net, it is the absence of a window. Both now say "none"."""
     rows = [_desk(DAY, 10, pnl=30.0, rid=1, mirror=True), _desk(DAY, 12, pnl=-8.0, rid=2, mirror=True)]
     cell = rec.practice_cell(_practice(rows))
-    assert "+$0.00" not in cell and "n=0" not in cell and cell.startswith("what-if: none (no plain window) | mirror"), cell
+    assert "+$0.00" not in cell and "n=0" not in cell and cell.startswith("what-if: none (no plain window); mirror"), cell
     md = rec.render_markdown(_day_record(rows))
     today = md[md.index("### `signal_desk`"):]
     assert "what-if: no plain window" in today and "what-if n=0" not in today, today[:600]
@@ -436,3 +436,16 @@ def test_the_sweep_kept_a_row_graded_by_the_old_window():
     late = _desk(DAY, 12, pnl=-20.0, rid=2)
     p = _practice([early, late])
     assert (p.money.what_if_n, p.money.what_if_net) == (1, -20.0) and p.money.old_window_rows == 1
+
+
+def test_the_desk_cell_split_its_row_of_the_section_one_table():
+    """A desk cell with a mirror stream holds no pipe: inside the markdown table of section 1 a pipe ends the cell, so the row had 12
+    to 14 cells against a header of 11 and a rendered table showed 19 Nov's mirror under 20 Nov (the verifier of 24 Nov, F13-S1)."""
+    rows = [_desk(DAY, 10, pnl=-40.0, rid=1), _desk(DAY, 12, pnl=-30.0, rid=2),
+            _desk(DAY, 10, pnl=40.0, rid=3, mirror=True), _desk(DAY, 12, pnl=30.0, rid=4, mirror=True)]
+    p = _practice(rows)
+    cell = rec.practice_cell(p)
+    assert "mirror" in cell and "|" not in cell, cell
+    header = "| Strategy | 19 Nov | 20 Nov |"
+    row = "| `signal_desk` | " + " | ".join([cell, cell]) + " |"
+    assert row.count("|") == header.count("|"), (row, header)

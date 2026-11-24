@@ -116,7 +116,7 @@ MIRROR_WORDS = "mirror (the opposite bet; not the desk's trade)"
 
 def practice_cell(p: rr.DayPractice) -> str:
     """One cell of the section 1 table. The desk's plain and mirror rows are printed apart (F13, 24 Nov 2026), each with its windows,
-    wins and dollars, and NO pooled desk figure exists: ``what-if n=6 w0 -$162.00 | mirror (the opposite bet; not the desk's trade)
+    wins and dollars, and NO pooled desk figure exists: ``what-if n=6 w0 -$162.00; mirror (the opposite bet; not the desk's trade)
     n=4 w4 +$547.00``. Every other strategy keeps its cell. ``n`` of a desk's what-if cell is its PLAIN stream's windows (the union's
     count, which answers "did it trade", is in the JSON as ``pooled_n``)."""
     if p.label == "none":
@@ -131,7 +131,9 @@ def practice_cell(p: rr.DayPractice) -> str:
     else:
         head = f"what-if n={p.what_if_n} w{p.what_if_wins} {_money(p.what_if_net)}"
     if p.mirror_n:
-        head += f" | {MIRROR_WORDS} n={p.mirror_n} w{p.mirror_wins} {_money(p.mirror_net)}"
+        # "; " and never " | ": the cell sits inside the markdown table of section 1, where a pipe ends the cell and shifts every
+        # later column (the verifier of 24 Nov, F13-S1: 12 to 14 cells against a header of 11)
+        head += f"; {MIRROR_WORDS} n={p.mirror_n} w{p.mirror_wins} {_money(p.mirror_net)}"
     return head
 
 
