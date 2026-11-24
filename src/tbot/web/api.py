@@ -9366,6 +9366,12 @@ _SWITCH_WHAT: dict[str, str] = {
         "step. A rate limit (HTTP 429) holds it for 60 seconds, then 120, 300 and 900 seconds when it repeats. A "
         "refused access (HTTP 401 or 403) holds it for 60 seconds. The chain scan keeps its own pause. It "
         "places no order. Off holds the read as before. A prod profile always sets this switch to OFF."),
+    "market_reading_enabled": (
+        "Market lane, paper only. On, the bot records SPY and QQQ one-minute bars in session, after the tick. "
+        "It sends one batched request each cycle, with its own breaker and its own time limit. A refusal there "
+        "cannot stop the chain, the held read or the TSLA bars. It places no order, and nothing that trades reads "
+        "the bars. It is not a measured edge. Off sends no request and writes no bar. A prod profile always sets "
+        "this switch to OFF."),
     "premarket_recorder_enabled": (
         "Pre-market recorder. It records a gap reading before the open. It ships OFF because "
         "its price source is not a live Webull feed. It only records."),
