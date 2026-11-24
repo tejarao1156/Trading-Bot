@@ -14,6 +14,7 @@ an ETF file that the TSLA panel's glob matches; a bar written to the TSLA file.
 from __future__ import annotations
 
 import datetime as dt
+import itertools
 import json
 import logging
 import math
@@ -235,7 +236,7 @@ def test_a_session_of_cycles_sent_one_request_each_and_healed_after_a_429(tmp_pa
         stamps = sorted({r["bar_ts"] for r in versions})
         assert len(stamps) == len(versions), "a bar was recorded twice"
         minutes = [dt.datetime.fromisoformat(t) for t in stamps]
-        gaps = [b - a for a, b in zip(minutes, minutes[1:], strict=False) if b - a != dt.timedelta(minutes=1)]
+        gaps = [b - a for a, b in itertools.pairwise(minutes) if b - a != dt.timedelta(minutes=1)]
         assert gaps == [], f"{sym}: a hole stayed in the tape after the lane healed: {gaps}"
     assert open_cycles[0] == 0
 
