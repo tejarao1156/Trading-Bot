@@ -67,7 +67,16 @@ was invented here.
    +15% or exactly -20% used to miss on floating-point arithmetic).
 6. same-day sale (only while ``long_term_same_day_only`` is on): the lot opened on an earlier
    Eastern day, or ``now`` is inside the flatten window -> sell at the fresh printed bid.
-7. hold.
+7. profit floor (LONG-TERM-PROFIT-FLOOR, 24 Nov 2026; "7a" in the brief): an ARMED lot (a fresh printed
+   bid has been at or above ``profit_floor_arm`` of the price paid, remembered by the engine and handed in
+   as ``floor_peak``) is sold at the first fresh printed bid at or below ``profit_floor_level`` of the price
+   paid (0.0: break-even). It sits after every other rung, so it can only turn a HOLD into a sale: a lot
+   at its target, its stop, the event flatten, the max hold or the same-day sale keeps that label, price
+   and timing, and a lot inside the flatten window is sold as ``long_term_session_end`` (a must-fill
+   offer) and never as a floor sale. Not a must-fill reason, not a profit sale. Inert without a
+   ``floor_peak``, so every caller that keeps no memory (the replays, the nightly loop, the hypothetical
+   lot of the parameter-candidate test) is unchanged.
+8. hold.
 
 The entry side of the same rule (no new ``long_term`` entry in the last
 :data:`LONG_TERM_LAST_ENTRY_BUFFER_MIN` minutes before the flatten) is
@@ -98,8 +107,21 @@ from tbot.risk.exits import (
 
 log = logging.getLogger(__name__)
 
-__all__ = ["COOLOFF_AFTER_PROFIT", "COOLOFF_NEEDS_A_GAIN", "LONG_TERM_LAST_ENTRY_BUFFER_MIN",
-           "LongTermExitReason", "decide", "too_late_for_a_long_term_entry"]
+__all__ = [
+    "COOLOFF_AFTER_PROFIT",
+    "COOLOFF_NEEDS_A_GAIN",
+    "LONG_TERM_LAST_ENTRY_BUFFER_MIN",
+    "PROFIT_FLOOR_PAUSE_DEFAULT_MIN",
+    "REBUY_HOLD_ANY_RESULT",
+    "LongTermExitReason",
+    "decide",
+    "next_floor_peak",
+    "profit_floor_look_text",
+    "profit_floor_pause_min",
+    "profit_floor_prices",
+    "profit_floor_profile",
+    "too_late_for_a_long_term_entry",
+]
 
 LONG_TERM_LAST_ENTRY_BUFFER_MIN = 10
 """Minutes added to the flatten window for a NEW ``long_term`` entry (LONG-TERM-SAME-DAY).
@@ -111,11 +133,11 @@ rule is on. A module constant, not a settings key: it is a margin, not a tuning 
 
 
 class LongTermExitReason(StrEnum):
-    """This strategy's OWN five reasons, deliberately NOT members of the shared
+    """This strategy's OWN six reasons, deliberately NOT members of the shared
     ``tbot.risk.exits.ExitReason`` -- adding them there broke
     ``tests/test_exits.py::test_every_exit_reason_can_actually_fire``, which asserts that every
     member of ``ExitReason`` has a worked example reachable through ``should_exit`` (``set(cases)
-    == set(ExitReason)``): these five can NEVER fire through ``should_exit``, by design, so they
+    == set(ExitReason)``): these six can NEVER fire through ``should_exit``, by design, so they
     must never be members of its enum. ``ExitDecision.reason`` is typed ``ExitReason`` but is not
     runtime-checked, so an :class:`ExitDecision` carrying one of these prints, compares (``is``,
     safely ``False`` against every ``ExitReason`` member) and serialises exactly like one that
@@ -134,6 +156,12 @@ class LongTermExitReason(StrEnum):
     SESSION_END = LONG_TERM_SESSION_END
     """The same-day sale (LONG-TERM-SAME-DAY). Its value is declared in ``tbot.risk.exits`` so that
     ``MUST_FILL_REASONS`` can name it without importing this module."""
+    PROFIT_FLOOR = "long_term_profit_floor"
+    """The profit floor (LONG-TERM-PROFIT-FLOOR, 24 Nov 2026): an armed lot sold back at its price paid. The name starts
+    with ``long_term_`` (the ledger views find an exit order by that prefix), is NOT ``long_term_floor`` (the nightly
+    loop's ``floor_ride`` rung already uses that word for a PROFIT sale, and two meanings would file a break-even sale as
+    a profit sale there) and does not end in ``stop``, ``target`` or ``session_end`` (the trade book reads those endings).
+    Not in :data:`COOLOFF_AFTER_PROFIT`, :data:`COOLOFF_NEEDS_A_GAIN` or ``MUST_FILL_REASONS``."""
 
 
 COOLOFF_AFTER_PROFIT: frozenset[LongTermExitReason] = frozenset({LongTermExitReason.TARGET})
@@ -158,6 +186,48 @@ COOLOFF_NEEDS_A_GAIN: frozenset[LongTermExitReason] = frozenset({LongTermExitRea
 the fraction check above reads the fresh PRINTED bid, but the actual fill is struck at that bid
 and can land a cent under the price paid. A round trip that realised a loss is held by the loss
 cooling-off instead (its own, longer window), never filed here as a profit sale."""
+
+
+REBUY_HOLD_ANY_RESULT: frozenset[LongTermExitReason] = frozenset({LongTermExitReason.PROFIT_FLOOR})
+"""The sales after which the contract is not bought straight back WHATEVER the round trip came to (LONG-TERM-PROFIT-FLOOR, fix round,
+24 Nov 2026). A floor sale is struck at or under the price paid, so it is a profit sale in neither re-buy set above, and a sale filled
+exactly at the price paid is a round trip of 0.0 (gross), which the loss cool-off (``Portfolio.closed_at_a_loss_since``: ``< 0.0``)
+does not hold: the contract was bought back at its ask in the same tick, paying the entry spread twice for one idea (review finding 1).
+``Engine`` writes its re-buy memory (``_profit_taken_at``, the same ``reentry_after_profit_cooloff_minutes`` window) for these without the
+needs-a-gain test. **Deliberately NOT in** :data:`COOLOFF_AFTER_PROFIT` or :data:`COOLOFF_NEEDS_A_GAIN`: ``Engine``'s ``_ALL_GAIN_REASONS``
+is the first, and a gain reason's in-cycle retry is not sent under the price paid, which is exactly where a floor sale is struck."""
+
+PROFIT_FLOOR_PAUSE_DEFAULT_MIN = 15.0
+"""The shipped ``long_term_profit_floor_pause_min`` (trading minutes of no new ``long_term`` entry after a floor sale): the PROFIT-TURN
+re-buy hold's length (``reentry_after_profit_cooloff_minutes``). Held equal to ``DEFAULTS`` by a test; a copy here because this module
+imports no configuration."""
+
+_PAUSE_KEY = "long_term_profit_floor_pause_min"
+
+
+def profit_floor_pause_min(config: object) -> float:
+    """Trading minutes of no new ``long_term`` entry after a floor sale, read from ``config``; 0.0 is off.
+
+    A configuration without the key (a rule frozen before it existed, a hand-built mapping) has no pause: a replay places no live entry.
+    A value that is not a number from 0 to 60 (a bool, a string, NaN, a sign typo) is the SHIPPED default, said once at ERROR: unknown
+    RESTRAINS, because the pause only ever refuses an entry. ``in`` is asked first, because a frozen configuration raises on a missing
+    key. Never raises."""
+    try:
+        if _PAUSE_KEY not in config:                                                      # type: ignore[operator]
+            return 0.0
+        raw = config[_PAUSE_KEY]                                                          # type: ignore[index]
+    except Exception:
+        return 0.0
+    if (isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or not 0.0 <= raw <= 60.0):
+        if repr(raw) not in _PAUSE_REPORTED:
+            _PAUSE_REPORTED.add(repr(raw))
+            log.error("%s=%r is not a number from 0 to 60; the long-term profit floor's pause uses the shipped %s instead",
+                      _PAUSE_KEY, raw, PROFIT_FLOOR_PAUSE_DEFAULT_MIN)
+        return PROFIT_FLOOR_PAUSE_DEFAULT_MIN
+    return float(raw)
+
+
+_PAUSE_REPORTED: set[str] = set()
 
 
 _STALE_QUOTE = ExitRules()
@@ -196,6 +266,94 @@ def _reached_stop(gain_fraction: float, stop_fraction: float) -> bool:
     """Is the gain at or below the stop (``-stop_fraction``), to within :data:`EDGE_TOLERANCE`?
     (M-1)"""
     return gain_fraction <= -stop_fraction + EDGE_TOLERANCE
+
+
+def _reached_arm(peak_gain_fraction: float, arm_fraction: float) -> bool:
+    """Is the highest fresh printed bid since the fill at or above the arm, to within :data:`EDGE_TOLERANCE`?
+    (LONG-TERM-PROFIT-FLOOR: paid 6.00 and a bid of 6.60 is exactly +10%, and ``(6.60 - 6.00) / 6.00`` is
+    0.09999999999999994 in binary floating point.)"""
+    return peak_gain_fraction >= arm_fraction - EDGE_TOLERANCE
+
+
+def _at_floor(gain_fraction: float, level_fraction: float) -> bool:
+    """Is the gain at or below the floor level, to within :data:`EDGE_TOLERANCE`? (paid 8.00 and a bid of 8.40 is
+    exactly +5%, and the float says 0.05000000000000004.)"""
+    return gain_fraction <= level_fraction + EDGE_TOLERANCE
+
+
+def _real_price(value: object) -> bool:
+    """A finite positive number that is not a bool: the only thing a peak or a price paid may be."""
+    return (isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+            and value > 0.0)
+
+
+def next_floor_peak(peak: float | None, sellable: float | None, printed_bid: float | None,
+                    quote_age_s: float | None) -> float | None:
+    """The profit floor's memory after this cycle's reading: the highest FRESH PRINTED bid seen since the fill.
+
+    Reads the very bid :func:`decide` reads (``fresh_printed_bid`` with the same 30-second bound: the lower of the sellable
+    and the printed bid, a fresh quote, a readable price), so the arm and the sale can never use two freshness bounds. A
+    stale, modelled or unreadable bid leaves the peak as it was; no peak and no usable bid is ``None`` (unknown, not
+    armed). A peak that is not a real number is treated as unknown, never as a ceiling. Pure; the engine keeps the value."""
+    prior = float(peak) if _real_price(peak) else None
+    bid = fresh_printed_bid(sellable, printed_bid, quote_age_s, _STALE_QUOTE)
+    if bid is None:
+        return prior
+    return float(bid) if prior is None else max(prior, float(bid))
+
+
+def profit_floor_profile(config: object):
+    """The ``LongTermProfile`` ``decide`` builds from ``config``, for a caller that may not import the proposer's module (the
+    engine takes its long_term pieces from the leaf modules: ``tests/test_long_term_entry_read.py``, the G2 M4 lesson). Imported
+    when called, as :func:`decide` imports it. May raise only what ``profile_from_config`` raises (nothing: it never raises)."""
+    from tbot.paper_trading.compute.long_term import profile_from_config
+
+    return profile_from_config(config)
+
+
+def profit_floor_prices(entry_price: float, arm: float, level: float) -> tuple[float | None, float | None]:
+    """``(arm_price, floor_price)`` for a lot: the first whole-cent bid that arms it and the dearest whole-cent bid that sells
+    it, by the rung's own comparisons (so the text the page shows is a price the rule acts on, never a cent short, the
+    discipline of ``web.api._trigger_cent``). ``(None, None)`` for a price paid that is not a positive number."""
+    if not _real_price(entry_price):
+        return None, None
+    cents = math.ceil(round(entry_price * (1.0 + arm) * 100.0, 6))
+    arm_price = None
+    for _ in range(4):
+        if _reached_arm((cents / 100.0 - entry_price) / entry_price, arm):
+            arm_price = cents / 100.0
+            break
+        cents += 1
+    cents = math.floor(round(entry_price * (1.0 + level) * 100.0, 6))
+    floor_price = None
+    for _ in range(4):
+        if _at_floor((cents / 100.0 - entry_price) / entry_price, level):
+            floor_price = cents / 100.0
+            break
+        cents -= 1
+    return arm_price, floor_price
+
+
+def profit_floor_look_text(peak: float | None, entry_price: float, prof: object) -> str | None:
+    """The sentence the exit look (``/api/positions`` ``exit_detail``) carries for a held lot's profit floor, or ``None`` when
+    the floor is off in ``prof``. Armed, or not armed and why; the prices are the rung's own edges. A pure function of its
+    arguments; the HOLD head of :func:`decide` is not touched (the page's alert for a lot that cannot be sold reads that head
+    before the first `` | ``)."""
+    if not getattr(prof, "profit_floor_enabled", False):
+        return None
+    arm, level = float(prof.profit_floor_arm), float(prof.profit_floor_level)
+    arm_price, floor_price = profit_floor_prices(entry_price, arm, level)
+    if arm_price is None or floor_price is None:
+        return "profit floor: the price paid is unknown, so no price can be said"
+    if not _real_price(peak):
+        return (f"profit floor: not armed (no fresh printed bid seen by this process yet; arms at a fresh printed bid "
+                f"of ${arm_price:.2f})")
+    gain = (float(peak) - entry_price) / entry_price
+    if _reached_arm(gain, arm):
+        return (f"profit floor: armed (peak ${float(peak):.2f}, {gain:+.1%}); sells at a fresh printed bid of "
+                f"${floor_price:.2f} or less")
+    return (f"profit floor: not armed (peak ${float(peak):.2f}, {gain:+.1%}; arms at a fresh printed bid of "
+            f"${arm_price:.2f})")
 
 
 def _same_day_due(prof: object, now: dt.datetime, opened_at: dt.datetime | None,
@@ -294,7 +452,8 @@ def decide(*, now: dt.datetime, entry_price: float, mark: float | None, sellable
           opened_at: dt.datetime | None, expiry: dt.date | None, config: object,
           next_event_date: dt.date | None, printed_bid: float | None = None,
           quote_age_s: float | None = None, profile: object = None,
-          close_before_end_min: float | None = None) -> ExitDecision:
+          close_before_end_min: float | None = None,
+          floor_peak: float | None = None) -> ExitDecision:
     """The long-term strategy's exit verdict for one held lot, this cycle.
 
     ``config`` is the live configuration (a :class:`tbot.paper_trading.compute.long_term.LongTermProfile` is
@@ -305,7 +464,9 @@ def decide(*, now: dt.datetime, entry_price: float, mark: float | None, sellable
     modelled or stale price. ``close_before_end_min`` is the flatten window in minutes before the
     close (the engine passes its release-aware ``_rules_at(now).close_before_end_min``); ``None``,
     the default, means "no window", so a caller that does not know it gets the earlier-day half of
-    the same-day rule only. Never raises outward for a bad ``config`` value (the profile reader
+    the same-day rule only. ``floor_peak`` is the engine's memory of the highest fresh printed bid since this lot's fill
+    (LONG-TERM-PROFIT-FLOOR, :func:`next_floor_peak`); ``None`` (the default: every caller that keeps no memory) makes the
+    profit-floor rung inert. Never raises outward for a bad ``config`` value (the profile reader
     falls back to the shipped default and logs once); DOES raise ``ValueError`` on a naive
     timestamp, exactly as ``should_exit`` does -- a naive clock is an error, not a default to
     UTC (CLAUDE.md section 1).
@@ -411,6 +572,19 @@ def decide(*, now: dt.datetime, entry_price: float, mark: float | None, sellable
         return ExitDecision(ExitReason.HOLD,
                             "no fresh printed bid to sell against this cycle" + unreadable)
     gain_fraction = (bid - entry_price) / entry_price
+    # 7a. Profit floor (LONG-TERM-PROFIT-FLOOR): after EVERY other rung, so it can only turn a HOLD into a sale. An armed lot
+    # (a fresh printed bid has been at or above the arm since the fill) is sold at the first fresh printed bid at or below
+    # the level. `floor_peak` None, not a real number or a lot never armed is inert: unknown is not armed. The same fresh
+    # printed bid that arms a lot in one cycle cannot sell it in that cycle, because the level is below the arm.
+    if (prof.profit_floor_enabled and _real_price(floor_peak)
+            and _reached_arm((float(floor_peak) - entry_price) / entry_price, prof.profit_floor_arm)
+            and _at_floor(gain_fraction, prof.profit_floor_level)):
+        return ExitDecision(
+            LongTermExitReason.PROFIT_FLOOR,
+            f"profit floor: the highest fresh printed bid since the fill was ${float(floor_peak):.2f}, "
+            f"{(float(floor_peak) - entry_price) / entry_price:+.1%} of the ${entry_price:.2f} paid, at or above the "
+            f"{prof.profit_floor_arm:.0%} arm; the fresh printed bid ${bid:.2f} is {gain_fraction:+.1%}, at or below "
+            f"the {prof.profit_floor_level:+.0%} floor" + unreadable, urgency="immediate")
     return ExitDecision(
         ExitReason.HOLD,
         f"fresh printed bid ${bid:.2f} is {gain_fraction:+.1%} of the ${entry_price:.2f} paid; "

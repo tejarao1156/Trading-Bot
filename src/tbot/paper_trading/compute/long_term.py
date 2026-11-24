@@ -84,6 +84,7 @@ __all__ = [
     "passes_long_term_liquidity",
     "pick_contract",
     "profile_from_config",
+    "profit_floor_from_config",
     "rank_contracts",
     "read_direction",
     "same_day_only_from_config",
@@ -203,6 +204,15 @@ class LongTermProfile:
     rollback row of R17) restores the old flatten with it. **Defaults to False when a profile is
     built directly** (a test, a replay's hand-made value): the old rule, unchanged. A lot from an
     earlier day, or with no known fill time, is always flattened as before."""
+    profit_floor_enabled: bool = False
+    """LONG-TERM-PROFIT-FLOOR (24 Nov 2026): ``long_term_exits.decide``'s rung 7a is in play. **Defaults to False when a
+    profile is built directly** (a test, a replay's hand-made value: no floor memory exists there, so the rung is inert
+    anyway); :func:`profile_from_config` reads the configuration (:func:`profit_floor_from_config`)."""
+    profit_floor_arm: float = 0.10
+    """A lot is armed once a fresh printed bid has been at or above this fraction above the price paid."""
+    profit_floor_level: float = 0.0
+    """An armed lot is sold at the first later fresh printed bid at or below this fraction above the price paid (0.0 is
+    break-even). Below :attr:`profit_floor_arm` by construction in :func:`profit_floor_from_config`."""
 
 
 _RANGES: dict[str, tuple[float, float]] = {
@@ -215,6 +225,9 @@ _RANGES: dict[str, tuple[float, float]] = {
     "long_term_stop_fraction": (0.10, 0.50),
     "long_term_max_hold_days": (14.0, 90.0),
     "long_term_event_flatten_lead_days": (1.0, 10.0),
+    "long_term_profit_floor_arm": (0.03, 0.30),
+    "long_term_profit_floor_level": (0.0, 0.10),
+    "long_term_profit_floor_pause_min": (0.0, 60.0),
 }
 """The reader's own lock, equal to the settings-row bounds (``config_table.BOUNDS``) and the
 environment's (``config.LONG_TERM_RANGES``): a test holds the three together. A hand-built
@@ -224,6 +237,9 @@ never to whatever the bad value would have meant."""
 _FIRES_KEY = "long_term_max_fires_per_day"
 _FIRES_BOUND = 10
 _SAME_DAY_KEY = "long_term_same_day_only"
+_FLOOR_KEY = "long_term_profit_floor_enabled"
+_FLOOR_ARM_KEY = "long_term_profit_floor_arm"
+_FLOOR_LEVEL_KEY = "long_term_profit_floor_level"
 
 _REPORTED: set[tuple[str, str]] = set()
 
@@ -318,9 +334,67 @@ def event_flatten_skips_same_day_lots_from_config(config: Mapping) -> bool:
         return False
 
 
+def _floor_number(key: str, raw: object) -> float | None:
+    """A floor dial as a number, or ``None`` when it is not one in its own range. Silent: the caller says why."""
+    low, high = _RANGES[key]
+    if (isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw)
+            or not low <= raw <= high):
+        return None
+    return float(raw)
+
+
+def _floor_said(key: str, raw: object, why: str) -> None:
+    if (key, repr(raw)) not in _REPORTED:
+        _REPORTED.add((key, repr(raw)))
+        log.error("%s=%r %s", key, raw, why)
+
+
+def profit_floor_from_config(config: Mapping) -> tuple[bool, float, float]:
+    """``(enabled, arm, level)`` of the profit floor under ``config`` (LONG-TERM-PROFIT-FLOOR, 24 Nov 2026).
+
+    **Unknown is not permission.** A configuration without the switch (a rule frozen before this key existed, a hand-built
+    mapping) reads OFF, because the floor needs a memory only the live engine keeps and a replay must replay as frozen.
+    ``in`` is asked first, because a frozen configuration RAISES on a missing key. A switch that is not a bool is the SHIPPED
+    default (True) with one ERROR, as :func:`same_day_only_from_config` reads its own: the engine's second lock needs the
+    exact ``True``, and a prod profile cannot hold it. An arm or a level that is not a number in its own range, or a level
+    that is not below the arm, switches the floor OFF with one ERROR: a floor that sells in the cycle that armed it is not
+    the rule. ``arm`` at or above ``long_term_take_profit_fraction`` is allowed and inert (the target sells first).
+    Never raises."""
+    default_arm = float(DEFAULTS[_FLOOR_ARM_KEY])
+    default_level = float(DEFAULTS[_FLOOR_LEVEL_KEY])
+    try:
+        if _FLOOR_KEY not in config:
+            return False, default_arm, default_level
+        raw = config[_FLOOR_KEY]
+        raw_arm = config[_FLOOR_ARM_KEY] if _FLOOR_ARM_KEY in config else default_arm  # noqa: SIM401 -- a frozen configuration's .get raises on a missing key
+        raw_level = config[_FLOOR_LEVEL_KEY] if _FLOOR_LEVEL_KEY in config else default_level  # noqa: SIM401
+    except Exception:
+        return False, default_arm, default_level
+    arm, level = _floor_number(_FLOOR_ARM_KEY, raw_arm), _floor_number(_FLOOR_LEVEL_KEY, raw_level)
+    if type(raw) is not bool:
+        _floor_said(_FLOOR_KEY, raw, "is not true or false; the long-term profit floor reads the shipped True, and "
+                    "the engine runs it only on the exact boolean on the paper profile")
+        raw = bool(DEFAULTS[_FLOOR_KEY])
+    if raw is not True:
+        return False, default_arm if arm is None else arm, default_level if level is None else level
+    if arm is None:
+        _floor_said(_FLOOR_ARM_KEY, raw_arm, f"is not a number from {_RANGES[_FLOOR_ARM_KEY][0]} to "
+                    f"{_RANGES[_FLOOR_ARM_KEY][1]}; the long-term profit floor is OFF")
+        return False, default_arm, default_level if level is None else level
+    if level is None:
+        _floor_said(_FLOOR_LEVEL_KEY, raw_level, f"is not a number from {_RANGES[_FLOOR_LEVEL_KEY][0]} to "
+                    f"{_RANGES[_FLOOR_LEVEL_KEY][1]}; the long-term profit floor is OFF")
+        return False, arm, default_level
+    if not level < arm:
+        _floor_said(_FLOOR_LEVEL_KEY, raw_level, f"is not below the arm {arm}; the long-term profit floor is OFF")
+        return False, arm, level
+    return True, arm, level
+
+
 def profile_from_config(config: Mapping) -> LongTermProfile:
     """The profile from ``config``. Never raises; a bad dial is the shipped default, a bad fires
     cap is zero entries."""
+    floor_enabled, floor_arm, floor_level = profit_floor_from_config(config)
     return LongTermProfile(
         capital_dollars=_number(config, "long_term_capital_dollars"),
         max_cost_per_contract=_number(config, "long_term_max_cost_per_contract"),
@@ -334,6 +408,7 @@ def profile_from_config(config: Mapping) -> LongTermProfile:
         event_flatten_lead_days=int(_number(config, "long_term_event_flatten_lead_days")),
         same_day_only=same_day_only_from_config(config),
         event_flatten_skips_same_day_lots=event_flatten_skips_same_day_lots_from_config(config),
+        profit_floor_enabled=floor_enabled, profit_floor_arm=floor_arm, profit_floor_level=floor_level,
     )
 
 

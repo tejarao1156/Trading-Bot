@@ -736,7 +736,12 @@ def long_term_profile_for(plan: Plan) -> LongTermProfile:
         # sold the day it is bought, NOT the frozen config's `long_term_same_day_only`: a rule with
         # `overnight: true` (long_term@overnight, long_term@trendhold) must still replay overnight
         # whatever paper runs, and a rule with `overnight: false` is the same-day rule.
-        same_day_only=not plan.exit.overnight)
+        same_day_only=not plan.exit.overnight,
+        # LONG-TERM-PROFIT-FLOOR (24 Nov 2026): a rule's exit block is its whole exit, and a replay keeps no floor memory (no
+        # `floor_peak` is ever handed to `decide` there), so the profile says so: the frozen paper configuration has the
+        # floor ON and a rule that is judged against the live strategy must not read as if it carried one. A rule cannot say
+        # a floor (a new vocabulary version would be needed; not built).
+        profit_floor_enabled=False)
 
 
 def _long_term_pick(plan: Plan, quotes: Sequence[OptionQuote], bet: str, asof: dt.date,

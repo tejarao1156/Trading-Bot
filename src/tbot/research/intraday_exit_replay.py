@@ -841,6 +841,10 @@ def long_term_decide_fn(*, config: Mapping[str, object],
     configuration's dials without a word, so anything else is a ``TypeError``
     here, at construction.
 
+    **No profit floor here.** The live engine keeps each lot's highest fresh printed bid and hands it to ``decide`` as
+    ``floor_peak`` (LONG-TERM-PROFIT-FLOOR, 24 Nov 2026). A replay keeps no such memory, so the call below passes none and the
+    floor rung is inert: a replay of ``long_term`` is the strategy WITHOUT its floor, and never says otherwise.
+
     ``decide`` is imported when this is called, not when the module loads, so
     the replay module keeps loading without the paper-trading package.
     """

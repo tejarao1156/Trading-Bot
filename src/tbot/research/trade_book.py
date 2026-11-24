@@ -8,7 +8,7 @@ optimized to decrease wrong trades yyou look at previous trades and chanegs adn 
 window of the shadow strategies and of `long_term`'s refused picks (a modelled one-hour grade, net BEFORE fees), and one for each raw
 `macd_rsi` signal bar (graded on the underlying, in basis points, before any option cost). Each card says who, what, in, out, money (and
 whether it is before or after fees), why it went in (the readings), the path and the cost split where they were recorded, and one
-sentence of **what went right or wrong**, built by code from RECORDED prices out of a fixed vocabulary of twelve clauses.
+sentence of **what went right or wrong**, built by code from RECORDED prices out of a fixed vocabulary of thirteen clauses (V13, a sale by the profit floor, was added on 24 Nov 2026).
 
 **What it never does.** It never writes a word of a clause from a model (CLAUDE.md section 3). A clause states what the prices show and
 never a cause they do not show: a clause whose input is not recorded is V12 ("not recorded"), never a guess. It reads rows it is given: it
@@ -49,7 +49,11 @@ NEAR_TARGET_SHARE = 0.80
 """V6: a lot whose highest bid reached this share of the target distance but was sold under the target."""
 
 MAX_CLAUSES = 3
-CLAUSE_IDS = tuple(f"V{i}" for i in range(1, 13))
+CLAUSE_IDS = tuple(f"V{i}" for i in range(1, 14))
+CLAUSE_PRIORITY = ("V1", "V2", "V3", "V13", "V4", "V5", "V6", "V7", "V8", "V9", "V10", "V11", "V12")
+"""The order the three-clause cap keeps clauses in. V13 (LONG-TERM-PROFIT-FLOOR, 24 Nov 2026: a sale by the profit floor) is
+a sale-reason clause and ranks beside V1 to V3, so a cost clause never drops it; V12 ("not recorded") stays the lowest. The ids
+stay V1 to V13 in :data:`CLAUSE_IDS`."""
 UNDERLYING_COST_BP = 18.0
 """V10: about what a one-hour ticket costs, in basis points of the underlying (the same hurdle as `practice_splits.UNDERLYING_COST_BP`)."""
 
@@ -161,8 +165,8 @@ def _json_value(value: Any) -> Any:
 
 # --------------------------------------------------------------------------------------------------------- the clauses
 def _cap(clauses: list[Clause]) -> tuple[Clause, ...]:
-    """At most :data:`MAX_CLAUSES`, in the order the vocabulary lists them (V1 first); V12 is the lowest priority."""
-    order = {cid: i for i, cid in enumerate(CLAUSE_IDS)}
+    """At most :data:`MAX_CLAUSES`, in the order of :data:`CLAUSE_PRIORITY` (V1 first); V12 is the lowest priority."""
+    order = {cid: i for i, cid in enumerate(CLAUSE_PRIORITY)}
     return tuple(sorted(clauses, key=lambda c: order[c.cid])[:MAX_CLAUSES])
 
 
@@ -183,6 +187,15 @@ def _paper_clauses(*, entry: float, exit_price: float, reason: str, path: Mappin
             clauses.append(Clause("V2", f"sold at the target at ${exit_price:.2f}; no fresh printed bid at the target was recorded"))
     if reason.endswith("session_end") and move is not None:
         clauses.append(Clause("V3", f"sold by the same-day rule at {_pct(move)}"))
+    if reason == "long_term_profit_floor" and move is not None:
+        # LONG-TERM-PROFIT-FLOOR: the peak is the lot's own highest recorded bid while held (a recorded price, or "not
+        # recorded"); the clause names no cause the prices do not show.
+        peak = path.get("high_bid")
+        if peak is not None and entry:
+            clauses.append(Clause("V13", f"sold by the profit floor at {_pct(move)}; the lot had been up {_pct((peak - entry) / entry)} "
+                                         f"(high bid ${peak:.2f}) and came back to its price paid"))
+        else:
+            clauses.append(Clause("V13", f"sold by the profit floor at {_pct(move)}; the peak bid was not recorded"))
     if reason == er.OPERATOR_SELL_REASON and move is not None:
         after = path.get("after_reached_target")
         hits, total = path.get("after_at_target", 0), path.get("after_samples", 0)

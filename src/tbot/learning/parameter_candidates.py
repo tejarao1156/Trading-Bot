@@ -747,6 +747,12 @@ class LongTermCandidateContext:
     """``str(decision.reason)`` from the REAL cycle's own ``long_term_exits.decide`` call for
     this lot this cycle, or ``None`` when the book holds no long_term lot. A read-only
     comparison value."""
+    floor_peak: float | None = None
+    """LONG-TERM-PROFIT-FLOOR (24 Nov 2026): the engine's memory of this lot's highest fresh printed bid since its fill, as
+    the real cycle handed it to ``long_term_exits.decide`` (``None``: unknown, a restart, no fresh bid yet, or the floor off).
+    The exit candidate hands it to its hypothetical ``decide`` so the live lot and the hypothetical one run the same floor
+    and differ in the proposed key only. Never handed to an entry candidate's hypothetical lot (another contract, another
+    price paid, no recorded bid path)."""
 
     lots: tuple[LongTermCandidateContext, ...] = ()
     """EVERY open long_term lot's own context this cycle (PAPER-5, 21 Nov 2026): this context's
@@ -948,7 +954,7 @@ def _long_term_exit_candidate(conn: sqlite3.Connection, key: str, proposed_value
         sellable=context.sellable, opened_at=context.opened_at, expiry=context.expiry,
         config=hypothetical_config, next_event_date=context.next_event_date,
         printed_bid=context.printed_bid, quote_age_s=context.quote_age_s,
-        close_before_end_min=context.close_before_end_min)
+        close_before_end_min=context.close_before_end_min, floor_peak=context.floor_peak)
     if not hyp_decision.should_close:
         return
     hyp_reason = str(hyp_decision.reason)
