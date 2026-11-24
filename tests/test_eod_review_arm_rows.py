@@ -313,9 +313,23 @@ def test_a_corrupt_loop_database_raised_in_the_review(tmp_path):
 
 
 def test_an_arm_pair_the_note_names_was_dropped():
-    assert arm_mod.ARM_PAIRS == (("long_term@stop25", "long_term@base"),
-                                 ("long_term@dte21", "long_term@base"),
-                                 ("long_term@floor_ride", "long_term@base"))
+    assert arm_mod.ARM_PAIRS == (("long_term@stop20", "long_term@base"),
+                                 ("long_term@one_lot", "long_term@base"),
+                                 ("long_term@floor_ride", "long_term@base"),
+                                 ("long_term@dte21", "long_term@base"))
+
+
+def test_the_review_listed_an_arm_the_note_did_not_register():
+    """The review's pairs are the four arms of the 24 Nov pre-registration, in its order (``@stop25`` was never registered)."""
+    import json
+    import re
+    from pathlib import Path
+
+    note = (Path(__file__).resolve().parent.parent / "docs" / "research" /
+            "long-term-arms-preregistration-2026-11-24.md").read_text(encoding="utf-8")
+    block = json.loads(re.search(r"```json\n(.*?)\n```", note, re.S).group(1))
+    assert [arm for arm, _control in arm_mod.ARM_PAIRS] == block["arms"]
+    assert {control for _arm, control in arm_mod.ARM_PAIRS} == {block["control"]}
 
 
 def test_a_database_with_no_session_table_said_zero(tmp_path):

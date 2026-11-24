@@ -33,22 +33,6 @@ settings of the day."""
 # {seed: (sha256 of the normalised rule without its freeze, rule hash under FIXED_FREEZE, vocabulary)}, computed on
 # 973d15e3 (the base of this change) BEFORE any edit, from the 21 seeds then in the folder.
 BASELINE = {
-    "long_term@base": ("269defe90df69443b799e24c642cccd7ea9275c7be7b22e95d5c0221a9b790d9",
-                      "45a749266d7ba1a8c1d99e4bc1ee8cdecf273a052a0ce7747770048f7cdfb9c7", 1),
-    "long_term@dte21": ("0e0f2d404a7276e10224d705c6f8a9c6bb07cf798b3587a2347bd101c956bcaa",
-                       "6f68455943841c8429a27985345ea0adc0b9449040771e1054e91e3a905255c2", 1),
-    "long_term@floor_ride": ("124ac9271dbb4d49b0aced2d3cc3c8bf52fffb5d68963f6ae2f35bae8075e100",
-                            "4f43bf5dbc4cb6ecf482d214ceb55a4083248b78eb0b2716d260b14643c2c753", 2),
-    "long_term@one_a_day": ("0ace0c9b1e4f63a092108e211f1de24c29cac7ac2b056f7794f8b9f61f5688fc",
-                           "2967a477fc0050327d73a07940bda8c81093f2e1197f6b08a849204a6736b69b", 1),
-    "long_term@overnight": ("defbbb83a7e07f8f85aada91bf4e86d186581329aa899f63995a23c93b1a0bc3",
-                           "a9fcb7263671363503f63f6354d1a5ab7cf3027393b93506acbbe4d63380bae7", 1),
-    "long_term@stop25": ("b8cda010bc65ae1b22e3586675a1eea3879c1d1528054fb0a78def29257c4ee7",
-                        "f18e67d63163f9964ebbbfdab172bbd8a93a021556f22f8adfe04a5192fb910c", 1),
-    "long_term@target20": ("4e69b5cce9673869f34fe8175b49786f6d1c6835b66f450ad06de07b7580f64a",
-                          "8e3b0a7923105a8895e7019f4d611f486bc9cf64e8eeec289eb9216e0c37514d", 1),
-    "long_term@trendhold": ("7ff58e9a043db546d057df505300ed34f364b312b04f0ac10271f1f328f910e4",
-                           "4dcfcb500908c1d4905e324a6c17697b797faca2c7d6086712a60426200a6f45", 1),
     "macd_rsi@base": ("aac672eae19e3ed51523cc6ffe92a3ad376b12290d6be226e4f6a94c6b58cba1",
                      "65d330c5db478031d7c83643e682acfa832af3662a3be67cdf3a5ce667429e6f", 1),
     "macd_rsi@trendhold": ("b9c2ea5120af19fe89cdd714ade165a79960ba0a0ef28980a1f08c6727881471",
@@ -75,6 +59,32 @@ BASELINE = {
                                       "5545416a8a0098c4e606d759557623f5b8de328df52c4c6220ec1d8bace8c977", 1),
     "signal_desk_momentum_inverted@base": ("97b1b2a31bc9a082e8bb88b34eab217dae10a7fc0f7b9f3d6cabbc863c98c9a6",
                                           "d43cc7c485cfdf90dfa265fc392f1eb33f90df4a8c13af0a89cf3342a7223258", 1),
+}
+
+# 24 Nov 2026 (brief B-REG): the eight long_term seeds above that copied the old control now say the stop of 15% (the settings
+# row of 03:05:51 ET), two of them also say it in their text, and two new seeds (@stop20, @one_lot) joined. Their values are
+# computed AFTER that edit, in the same way. The other 13 seeds are unchanged and keep the values of 973d15e3.
+EDITED_24_NOV = {
+    "long_term@base": ("813df702554478802b65cb1c8110e27d22aef87fd61d4058f849dee921df6e00",
+                      "7c8e660afbdcd3f7d1d7e071950c9249ce0bd52da27cf6ef63a109110e5cf7f6", 1),
+    "long_term@dte21": ("9b809ee5db586d181116f1362bc7f95eb90ffe85012b07d0138a0d23611ddf13",
+                       "245a8bb5a0c218634ce08e410cedda04979d8d6b40dc27a4b92e9df5dbf0cf76", 1),
+    "long_term@floor_ride": ("db8b5226cdb6e7e020aaba2525ebc5e4e6739cfddba0c1725a687b8fffc380a8",
+                            "ceafe1aeb3b69037b39384f3a861a528bf6ef46416d8fb8165f0883acb28b14a", 2),
+    "long_term@one_a_day": ("dda423ce0051ca5c8b528028ef77bcb70c7404cb99d05c06fcaab5db11a6b97d",
+                           "dabc7c671c53c98b03a1f97c25559e65dc94205c60802a9e5d74477118b16994", 1),
+    "long_term@one_lot": ("a30df9f0ef3bd88dadf85896770cd8cdc2871d5f5a12732f5acc0adce54ec7d5",
+                         "ce85e602f814df50dac4885264b689a3eafd4c73adb7f5e15a1149c9178c8283", 1),
+    "long_term@overnight": ("6bfcea9a5e18b81f822b3b7fa9df4afee3b6796493694d140f8abb0737462925",
+                           "428b9af4673a8edc467cf3e3aa9bb935442449a56553ccb1c5e17afaa4cb052e", 1),
+    "long_term@stop20": ("ff20c5229ac9a1ce73471109bdfb8d8606e2e617870feaf1c35d54cc790b663b",
+                        "45a749266d7ba1a8c1d99e4bc1ee8cdecf273a052a0ce7747770048f7cdfb9c7", 1),
+    "long_term@stop25": ("88558bf90288cf3520959b2d216e67f9a7edcfbca3408289fec24865cc9e2ca1",
+                        "f18e67d63163f9964ebbbfdab172bbd8a93a021556f22f8adfe04a5192fb910c", 1),
+    "long_term@target20": ("b95d5dd0b750f8c60226832426daa369fa9e8203b5c378a136c9173097939628",
+                          "10e0e92001b0b45a0464c1ff0c619c22943e21444006678f29dcb78c4537e03e", 1),
+    "long_term@trendhold": ("dd13cdd30cc4a487aee7f5a9b9304378ec16b8913795581fd67d0a0d69f48552",
+                           "82b76e75075c60369584ae3e6ec1aff807a982002b03db874fc7a91c3f5cfdb3", 1),
 }
 
 ADX_ARM = "opening_drive@adx20"
@@ -119,8 +129,9 @@ def test_the_vocabulary_knows_three_versions_and_the_newest_is_three():
 
 
 def test_a_registered_rule_hash_changed_after_vocabulary_3(tmp_path):
-    """The 21 seeds that existed before this change keep their version and their hash: the normalised rule is byte for
-    byte what it was on the base commit, and so is the rule hash under one fixed freeze."""
+    """The seeds that existed before vocabulary 3 keep their version and their hash: the normalised rule is byte for
+    byte what it was on the base commit, and so is the rule hash under one fixed freeze. The 13 unchanged seeds are pinned
+    to the base commit; the ten long_term seeds of 24 Nov 2026 (the stop of 15%, two new arms) are pinned to their edit."""
     seen = {}
     freeze = frozen_for_tests(tmp_path, live_seed_rows())
     for path in sorted(SEED_DIR.glob("*.json")):
@@ -131,7 +142,8 @@ def test_a_registered_rule_hash_changed_after_vocabulary_3(tmp_path):
         body = {k: v for k, v in out.data.items() if k != "frozen_config"}
         seen[path.stem] = (hashlib.sha256(sc.canonical_json(body).encode()).hexdigest(),
                            sc.rule_hash({**out.data, "frozen_config": FIXED_FREEZE}), body["vocabulary"])
-    assert seen == BASELINE
+    assert not set(EDITED_24_NOV) & set(BASELINE), "a seed is pinned in one table only"
+    assert seen == {**BASELINE, **EDITED_24_NOV}
 
 
 def test_a_v1_rule_was_written_as_the_newest_version(tmp_path):
