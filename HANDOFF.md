@@ -1,7 +1,7 @@
 # HANDOFF: LONG-TERM-PROFIT-FLOOR (builder, 24 Nov 2026)
 
 Branch `ll/p24-profit-floor` from `c349e90f`. Commits (oldest first): `0035e617` tests first (red), `95077fca` the build, `5cbd23c8`
-the two hunk patches, `c275d241` this file, then the FIX ROUND of 24 Nov 2026 (section 10): its tests-first commit and its build commit. Worktree `~/tbot-wt/p24-profit-floor`. No merge, no push, no restart, no
+the two hunk patches, `c275d241` this file, then the FIX ROUND of 24 Nov 2026 (section 10): `784997e7` its tests first and `8d9405ea` its build (the head, with the commit that carries the last edit of this file). Worktree `~/tbot-wt/p24-profit-floor`. No merge, no push, no restart, no
 setting, no CLAUDE.md edit, no request to Webull, no read of a credential file or of the live ledger.
 
 ## 1. What changed
@@ -209,9 +209,8 @@ row / bad value / boot line; the floor worded as a profit sale; the sale clock w
 **Hunks regenerated** (`git diff c349e90f`, `git apply --check` clean on a plain export of `c349e90f`): `hunks/engine-py-profit-floor.patch`,
 `hunks/app-py-profit-floor.patch`. The branch ALREADY contains those changes: use the branch OR the patches, never both.
 
-**Revert order, newest first, tried on a scratch clone of the branch (clean; `git diff c349e90f` empty afterwards):** the commit of this
-fix round's HANDOFF/hunks/docs, the fix-round build commit, `784997e7` (the fix round's tests first), `c275d241`, `5cbd23c8`, `95077fca`,
-`0035e617` (`git revert --no-commit $(git rev-list --no-merges c349e90f..HEAD)` gives exactly this order). The fix round alone reverts clean
+**Revert order, newest first, tried on a scratch clone of the branch (clean; `git diff c349e90f` empty afterwards):** `8d9405ea` (the fix-round build, with its hunks, docs and this file),
+`784997e7` (the fix round's tests first), `c275d241`, `5cbd23c8`, `95077fca`, `0035e617` (`git revert --no-commit $(git rev-list --no-merges c349e90f..HEAD)` gives exactly this order). The fix round alone reverts clean
 on top (it returns the tree to `c275d241`).
 
 **Findings still open.** The brief's section 4.1 claim ("the loss cool-off holds the contract") is replaced by the floor's own hold. The
