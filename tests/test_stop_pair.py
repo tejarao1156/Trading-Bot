@@ -48,7 +48,7 @@ def pts(*items, age=3.0, carried=None):
     return tuple(sp.PathPoint(at(t), bid, age, carried) for t, bid in items)
 
 
-def lot(*, held=(), after=(), paid=8.00, opened="10:00", closed="10:30", net=-120.0, reason="long_term_stop", detail=None, qty=1, why=None):
+def lot(*, held=(), after=(), paid=8.00, opened="10:04", closed="10:30", net=-120.0, reason="long_term_stop", detail=None, qty=1, why=None):
     return sp.StopPairLot(OCC, qty, at(opened), at(closed), paid, 6.80, net, reason, detail, held, after, why)
 
 
@@ -69,6 +69,44 @@ def test_a_replay_arm_kept_the_actual_exit_when_the_path_ended():
     assert a15.complete and a20.complete
     recovery = lot(held=held, after=pts(("10:45", 6.7), ("11:30", 7.0), ("15:40", 7.5)))
     assert one(recovery, stop=0.20).reason == "session_end" and one(recovery, stop=0.20).price == 7.5, "no -20% bid: the same-day sale"
+
+
+def test_a_lot_with_no_held_path_was_replayed_from_the_sale_on():
+    """The review of 24 Nov, F14 finding 1 (the mirror image of the end-of-path trap). A lot paid 8.00 really stopped at -15% at 10:12. With
+    its held path present the arms differ; with the held path MISSING (a lot_paths key that did not match, a restart in the hold, a pruned row)
+    the replay started after the real sale and gave ``session_end 15:40 @ 7.00`` for BOTH arms, complete, a difference of +$0.00, printed beside
+    "the stop it really ran under: -15%". A path that does not reach back to the fill is not a replay of the hold."""
+    after = pts(("10:45", 6.9), ("15:40", 7.0))
+    full = lt = lot(held=pts(("10:02", 7.9), ("10:12", 6.80)), after=after, opened="10:00", closed="10:12")
+    assert one(full, stop=0.15).reason == "stop" and one(full, stop=0.15).complete and one(lt, stop=0.20).reason == "session_end"
+    missing = lot(held=(), after=after, opened="10:00", closed="10:12", detail="at or below the -15% stop")
+    for stop in (0.15, 0.20):
+        arm = one(missing, stop=stop)
+        assert not arm.complete and arm.price is None and arm.reason == "path_started_late" and arm.starts_at == at("10:45"), arm
+    day = sp.build_day(DAY, [missing, full], target=0.15, flatten_at=FLATTEN)
+    assert day.counted == (day.pairs[1],) and len(day.left_out) == 1
+    why = day.left_out[0].left_out_why
+    assert "starts 45 min after the fill" in why and "10:45:00 ET" in why, why
+    text = "\n".join(sp.render_lines(day))
+    assert "1 lot(s) are left out of both sums" in text and "left out: the 15% path starts 45 min after the fill" in text
+    assert "+$0.00" not in sp._row(day.pairs[0]), "no zero difference is printed for a lot with no replay"
+
+
+def test_a_held_path_that_started_late_was_called_complete():
+    """180 seconds after the fill (three cycles) is the bound: exactly 180 s is complete, one second more is not, and a path that starts
+    inside the bound but holds only the first sample is still judged on what follows."""
+    after = pts(("15:40", 7.6))
+    on_time = lot(held=(sp.PathPoint(at("10:03:00"), 7.9, 3.0),), after=after, opened="10:00")
+    late = lot(held=(sp.PathPoint(at("10:03:01"), 7.9, 3.0),), after=after, opened="10:00")
+    assert one(on_time, stop=0.20).complete and not one(late, stop=0.20).complete
+    assert sp.START_GAP_S == 180.0
+    stale_head = lot(held=(sp.PathPoint(at("10:01"), 7.9, 45.0), sp.PathPoint(at("10:09"), 7.9, 3.0)), after=after, opened="10:00")
+    arm = one(stale_head, stop=0.20)
+    assert not arm.complete and arm.reason == "path_started_late", "the stale first sample is no bid: the path starts at 10:09"
+    assert "starts 9 min after the fill" in sp.build_day(DAY, [stale_head], target=0.15, flatten_at=FLATTEN).left_out[0].left_out_why
+    none_at_all = lot(held=(), after=())
+    assert not one(none_at_all, stop=0.20).complete
+    assert "no fresh bid at all" in sp.build_day(DAY, [none_at_all], target=0.15, flatten_at=FLATTEN).left_out[0].left_out_why
 
 
 def test_a_replay_arm_called_an_unfinished_path_a_result():
@@ -96,7 +134,7 @@ def test_a_replay_arm_kept_trading_after_the_same_day_sale():
 def test_a_stale_bid_triggered_a_replay_stop():
     """A bid whose quote was 31 s old is not a bid a rule may act on (the exits' 30 s bound); 30 s is."""
     lt = lot(held=(sp.PathPoint(at("10:05"), 6.0, 31.0), sp.PathPoint(at("10:06"), 6.0, None), sp.PathPoint(at("10:07"), 6.0, -1.0),
-                  sp.PathPoint(at("10:08"), 7.9, 3.0)), after=pts(("15:40", 7.7)))
+                  sp.PathPoint(at("10:04:30"), 7.9, 3.0)), after=pts(("15:40", 7.7)))
     assert one(lt, stop=0.15).reason == "session_end"
     edge = lot(held=(sp.PathPoint(at("10:05"), 6.0, 30.0),), after=pts(("15:40", 7.7)))
     assert one(edge, stop=0.15).reason == "stop"
@@ -132,11 +170,11 @@ def test_the_book_row_beside_a_held_sample_outweighed_it():
     """Where a book row and a held sample are within 20 s, the held sample is kept: a book row at 10:30:10 (bid 6.0) next to the held
     sample at 10:30:00 (bid 7.9) is dropped; one at 10:30:21 is kept."""
     held = (sp.PathPoint(at("10:30:00"), 7.9, 3.0),)
-    near = lot(held=held, after=(sp.PathPoint(at("10:30:10"), 6.0, 3.0), *pts(("15:40", 7.7))))
-    far = lot(held=held, after=(sp.PathPoint(at("10:31:21"), 6.0, 3.0), *pts(("15:40", 7.7))))
+    near = lot(held=held, after=(sp.PathPoint(at("10:30:10"), 6.0, 3.0), *pts(("15:40", 7.7))), opened="10:29")
+    far = lot(held=held, after=(sp.PathPoint(at("10:31:21"), 6.0, 3.0), *pts(("15:40", 7.7))), opened="10:29")
     assert one(near, stop=0.15).reason == "session_end"
     assert one(far, stop=0.15).reason == "stop"
-    boundary = lot(held=held, after=(sp.PathPoint(at("10:30:20"), 6.0, 3.0), *pts(("15:40", 7.7))))
+    boundary = lot(held=held, after=(sp.PathPoint(at("10:30:20"), 6.0, 3.0), *pts(("15:40", 7.7))), opened="10:29")
     assert one(boundary, stop=0.15).reason == "session_end", "exactly 20 s apart: the held sample wins"
 
 
@@ -216,7 +254,7 @@ def test_the_replay_flattened_at_1540_on_a_half_day(tmp_path):
     assert flatten == dt.datetime(2026, 11, 27, 12, 40, tzinfo=ET) and note is None
     assert script._flatten(session_for(DAY))[0] == FLATTEN
     lt = sp.StopPairLot(OCC, 1, at("10:00", half), at("10:30", half), 8.0, 7.6, -40.0, "long_term_session_end", None,
-                       (sp.PathPoint(at("10:05", half), 7.9, 3.0),), (sp.PathPoint(at("12:40", half), 7.7, 3.0), sp.PathPoint(at("12:41", half), 9.5, 3.0)))
+                       (sp.PathPoint(at("10:01", half), 7.9, 3.0),), (sp.PathPoint(at("12:40", half), 7.7, 3.0), sp.PathPoint(at("12:41", half), 9.5, 3.0)))
     arm = sp.arm_result(lt, stop=0.15, target=0.15, flatten_at=flatten)
     assert (arm.reason, arm.price) == ("session_end", 7.7)
 
@@ -364,11 +402,27 @@ def test_the_book_was_read_twice_for_one_report(tmp_path, monkeypatch):
     script = _script()
     monkeypatch.setattr(script, "_read_lot_book", lambda *a, **k: pytest.fail("a second read of the option book"))
     trip = _trip()
-    paths = {(OCC, trip.closed_at): er.LotPath(samples=((at("10:05"), 7.9, 3.0),))}
+    paths = {(OCC, trip.closed_at): er.LotPath(samples=((at("10:02"), 7.9, 3.0),))}
     book = {OCC: [{"snapshot_ts": at("15:40"), "bid": 7.7, "quote_age_s": 3.0, "carried": False, "source": "webull_chain"}]}
     out = script._stop_pair(DAY, [trip], paths, SETTINGS, session_for(DAY), book, None, tmp_path)
     assert out is not None and len(out.counted) == 1 and out.stop_now == 0.20 and out.target == 0.15
     assert out.pairs[0].arms[0].reason == "session_end" and out.pairs[0].real_stop == 0.20
+
+
+def test_a_lot_with_no_recorded_path_was_replayed(tmp_path):
+    """The review of 24 Nov, F14 finding 1, second half: ``_stop_pair`` said nothing when ``lot_paths`` had no entry for a lot (a mismatch
+    of the key, a restart) or could not be read at all; the lot was replayed from the book alone. Now it is left out, with the reason."""
+    script = _script()
+    trip = _trip()
+    book = {OCC: [{"snapshot_ts": at("10:45"), "bid": 6.9, "quote_age_s": 3.0, "carried": False, "source": "webull_chain"},
+                  {"snapshot_ts": at("15:40"), "bid": 7.0, "quote_age_s": 3.0, "carried": False, "source": "webull_chain"}]}
+    none_entry = script._stop_pair(DAY, [trip], {}, SETTINGS, session_for(DAY), book, None, tmp_path)
+    assert not none_entry.pairs[0].complete and "no held path was recorded for this lot" in none_entry.pairs[0].left_out_why
+    unreadable = script._stop_pair(DAY, [trip], None, SETTINGS, session_for(DAY), book, None, tmp_path)
+    assert not unreadable.pairs[0].complete and "the held paths could not be read" in unreadable.pairs[0].left_out_why
+    empty = {(OCC, trip.closed_at): er.LotPath(samples=())}
+    short = script._stop_pair(DAY, [trip], empty, SETTINGS, session_for(DAY), book, None, tmp_path)
+    assert not short.pairs[0].complete and "starts" in short.pairs[0].left_out_why, "a recorded path with no sample is a late start"
 
 
 def test_a_lot_with_no_readable_book_was_filled_from_the_trace(tmp_path):
@@ -376,7 +430,7 @@ def test_a_lot_with_no_readable_book_was_filled_from_the_trace(tmp_path):
     ends two hours after the sale)."""
     script = _script()
     trip = _trip()
-    paths = {(OCC, trip.closed_at): er.LotPath(samples=((at("10:05"), 7.9, 3.0),), after=((5.0, 7.0), (60.0, 6.0)))}
+    paths = {(OCC, trip.closed_at): er.LotPath(samples=((at("10:02"), 7.9, 3.0),), after=((5.0, 7.0), (60.0, 6.0)))}
     out = script._stop_pair(DAY, [trip], paths, SETTINGS, session_for(DAY), None, "the book is gone", tmp_path)
     assert not out.pairs[0].complete and "could not be read" in out.pairs[0].left_out_why and "the book is gone" in "\n".join(out.notes)
     no_rows = script._stop_pair(DAY, [trip], paths, SETTINGS, session_for(DAY), {}, None, tmp_path)

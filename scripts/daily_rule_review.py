@@ -336,13 +336,17 @@ def _stop_pair(day: dt.date, trips: Sequence | None, lot_paths: dict | None, set
         path = (lot_paths or {}).get((t.occ_symbol, t.closed_at))
         held = tuple(sp.PathPoint(at, _number(bid), _number(age)) for at, bid, age in (path.samples if path is not None else ()))
         rows = None if book is None else book.get(t.occ_symbol, [])
+        # No held path is not "a held path with no bid": a replay from the book alone would start after the real sale (review of 24 Nov, F14 1).
+        no_path = ("the held paths could not be read, so there is no path of the hold" if lot_paths is None else
+                   "no held path was recorded for this lot (the position-price record has no entry for it)" if path is None else None)
         after = () if rows is None else tuple(
             sp.PathPoint(r["snapshot_ts"], _number(r.get("bid")), _number(r.get("quote_age_s")), _flag(r.get("carried"))) for r in rows
             if str(r.get("source") or "webull").startswith("webull"))
         lots.append(sp.StopPairLot(t.occ_symbol, int(t.quantity), t.opened_at, t.closed_at, float(t.entry_price), float(t.exit_price),
                                    float(t.net), str((t.why_sold or {}).get("reason") or "") or None,
                                    str((t.why_sold or {}).get("detail") or "") or None, held, after,
-                                   "the option book could not be read, so there is no path after the sale" if rows is None else None))
+                                   no_path or ("the option book could not be read, so there is no path after the sale" if rows is None
+                                               else None)))
     notes = [book_note] if book_note else []
     records: dict[dt.date, dict | None] = {}
     cursor = sp.WEEK_START

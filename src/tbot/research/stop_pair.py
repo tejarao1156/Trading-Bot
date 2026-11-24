@@ -57,6 +57,10 @@ FRESH_AGE_S = 30.0
 """The exits' own bound on a bid they sell off (``ExitRules.trail_max_quote_age_s``; ``eod_review.FRESH_QUOTE_AGE_S``; a test compares them)."""
 HELD_WINS_WITHIN_S = 20.0
 """Where a held-path point and a book point are this close, the held path's is kept (the book and the held path agree in 959 of 959 such pairs)."""
+START_GAP_S = 180.0
+"""How long after the fill the first fresh bid of the path may come (three cycles). On the 19 real lots the first fresh point is 39 to 105 s
+after the fill, so nothing real is left out. A path that starts later, or has no point at all before the real sale, is not a replay of the
+hold: a stop or a target may have been crossed in the gap (the review of 24 Nov, F14 finding 1)."""
 EDGE_TOLERANCE = 1e-9
 """The exits' tolerance on the fraction (``long_term_exits.EDGE_TOLERANCE``; a test compares them): a bid exactly on an edge sells."""
 WEEK_START = dt.date(2026, 11, 24)
@@ -104,6 +108,8 @@ class ArmResult:
     at: dt.datetime | None
     complete: bool
     covered_to: dt.datetime | None = None
+    starts_at: dt.datetime | None = None
+    """The first fresh bid of the path, set when it came too late after the fill (``reason`` ``path_started_late``)."""
 
     def dollars(self, paid: float, quantity: int) -> float | None:
         return None if self.price is None else round((self.price - paid) * 100.0 * quantity, 2)
@@ -138,6 +144,10 @@ class LotPair:
         if self.lot.path_why:
             return self.lot.path_why
         for arm in self.arms:
+            if not arm.complete and arm.reason == "path_started_late" and arm.starts_at is not None:
+                minutes = (arm.starts_at - self.lot.opened_at).total_seconds() / 60.0
+                return (f"the {arm.stop:.0%} path starts {minutes:.0f} min after the fill (the first fresh bid is at "
+                        f"{arm.starts_at.astimezone(ET):%H:%M:%S} ET): a stop may have been crossed before it")
             if not arm.complete:
                 last = "no fresh bid at all" if arm.covered_to is None else f"the last fresh bid is at {arm.covered_to.astimezone(ET):%H:%M:%S} ET"
                 return f"the {arm.stop:.0%} path ends before the same-day sale ({last})"
@@ -195,10 +205,14 @@ def merged_path(lot: StopPairLot) -> list[PathPoint]:
 
 def arm_result(lot: StopPairLot, *, stop: float, target: float, flatten_at: dt.datetime) -> ArmResult:
     """What ONE stop would have done to the lot. Never "actual": a path that ends before the first fresh bid at or after ``flatten_at`` is
-    ``complete=False`` with the last time it covers. The first fresh bid at or after ``flatten_at`` is the same-day sale and ends the walk:
+    ``complete=False`` with the last time it covers; **so is a path that starts more than :data:`START_GAP_S` after the fill** (or has no
+    fresh bid before the real sale: a missing held path), which is ``path_started_late``. The first fresh bid at or after ``flatten_at`` is the same-day sale and ends the walk:
     a trigger after it never counts. At each bid the target is tested first, then the stop (the exit rule's order), then the same-day sale."""
+    path = merged_path(lot)
+    if path and (path[0].at - lot.opened_at).total_seconds() > START_GAP_S:
+        return ArmResult(stop, None, "path_started_late", None, False, None, path[0].at)
     last: dt.datetime | None = None
-    for point in merged_path(lot):
+    for point in path:
         last = point.at
         gain = (point.bid or 0.0) / lot.paid - 1.0                      # bid > 0 is a property of a fresh point
         if gain >= target - EDGE_TOLERANCE:
@@ -342,7 +356,8 @@ def to_json(day: StopPairDay) -> dict[str, Any]:
     """The ``stop_pair`` key of the day's JSON. Additive: no other key changes."""
     def arm(a: ArmResult, p: LotPair, i: int) -> dict[str, Any]:
         return {"stop": a.stop, "complete": a.complete, "reason": a.reason, "at": a.at.isoformat() if a.at else None,
-                "bid": a.price, "dollars": p.dollars(i), "covered_to": a.covered_to.isoformat() if a.covered_to else None}
+                "bid": a.price, "dollars": p.dollars(i), "covered_to": a.covered_to.isoformat() if a.covered_to else None,
+                "starts_at": a.starts_at.isoformat() if a.starts_at else None}
 
     return {
         "basis": "hindsight, before fees", "arms": list(STOP_ARMS), "target": day.target, "stop_now": day.stop_now,
