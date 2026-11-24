@@ -50,7 +50,7 @@ from tbot.market_calendar import ET, Session, session_for
 SYMBOL = "TSLA"
 INTERVAL = "1m"
 LOOKBACK_DAYS = 14
-"""How far back the previous session is looked for (a holiday week). The same bound ``flip_shadow._previous_close`` uses."""
+"""How far back the previous session is looked for (a holiday week). The same bound the flip study's own previous-close reader uses (a shadow tool; the bot does not name it)."""
 OPEN_MATCH_TOLERANCE = 0.01
 """The reading's open and the stored 09:30 bar's open must agree within one cent, or they are not the same series."""
 FAILURE_CACHE_S = 60.0
