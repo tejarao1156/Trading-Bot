@@ -5,7 +5,7 @@
   "version": 1,
   "parent": null,
   "origin": "claude",
-  "hypothesis": "A copy of the live long_term strategy as coded today: the control that every other long_term rule is measured against.",
+  "hypothesis": "A copy of the live long_term strategy as the nightly loop can run it: the control that every other long_term rule is measured against. Its stop is 15% (the settings row of 24 Nov 2026). It has no profit floor: the rule format cannot say one and the replay keeps no floor memory.",
   "stated_reason": null,
   "status_wanted": "control",
   "operator_words": null,
@@ -26,7 +26,7 @@
     "max_spread_share": 0.05
   },
   "exit": {
-    "stop_fraction": 0.2,
+    "stop_fraction": 0.15,
     "max_hold_minutes": 370,
     "overnight": false,
     "rungs": [
