@@ -29,6 +29,8 @@ OCC = "TSLA261016C00360000"
 OCC2 = "TSLA261016P00340000"
 
 BASE_POSITION_KEYS = {
+    # the profit floor (wave 5, 24 Nov 2026): three additive keys on every row, set for a `long_term` lot
+    "profit_floor_enabled", "profit_floor_arm_price", "profit_floor_price",
     "symbol", "dte", "quantity", "venue", "bought_at", "avg_cost", "cost_basis", "mark",
     "unrealised", "opened_at", "sold_at", "target_price", "target_gain", "target_fraction",
     "target_basis", "quick_profit_price", "quick_profit_dollars", "quick_profit_basis",

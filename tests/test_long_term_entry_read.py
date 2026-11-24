@@ -453,8 +453,10 @@ def test_the_held_read_module_stayed_a_leaf():
     tree = ast.parse((SRC / "data" / "held_read.py").read_text())
     imported = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module}
     imported |= {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
-    assert imported <= {"__future__", "dataclasses", "datetime", "math", "collections.abc",
-                        "tbot.data.chain"}, imported
+    # F11 (wave 5, 24 Nov 2026) added ``re`` and the exchange calendar (``tbot.market_calendar``, for the Eastern date of the
+    # last held answer in the refusal text): neither is a reader nor a data source.
+    assert imported <= {"__future__", "dataclasses", "datetime", "math", "collections.abc", "re",
+                        "tbot.data.chain", "tbot.market_calendar"}, imported
 
 
 def test_the_engine_priced_nothing_from_the_proposers_module():

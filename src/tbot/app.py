@@ -9041,22 +9041,22 @@ def _log_long_term_shadow_fault(kind: str, snapshot: object, exc: Exception,
         if key not in _LONG_TERM_SHADOW_FAULTS and len(_LONG_TERM_SHADOW_FAULTS) >= _SHADOW_FAULT_KEYS_MAX:
             key = f"{kind}:{type(exc).__name__}"
         now = _shadow_fault_now()
-        state = _LONG_TERM_SHADOW_FAULTS.get(key)
-        if state is None:
+        fault = _LONG_TERM_SHADOW_FAULTS.get(key)
+        if fault is None:
             _LONG_TERM_SHADOW_FAULTS[key] = {"at": now, "lots": 0, "cycles": 0, "cycle": cycle}
             log.warning("long_term %s shadow: recording the row of %s failed (%s: %s); the other lots' rows and "
                         "trading are unaffected; this cause is logged again at most once an hour, with a count",
                         kind, lot, type(exc).__name__, text, exc_info=True)
             return
-        state["lots"] += 1
-        if cycle is None or cycle != state["cycle"]:
-            state["cycles"] += 1
-            state["cycle"] = cycle
-        if now - state["at"] >= _SHADOW_FAULT_RELOG_S:
+        fault["lots"] += 1
+        if cycle is None or cycle != fault["cycle"]:
+            fault["cycles"] += 1
+            fault["cycle"] = cycle
+        if now - fault["at"] >= _SHADOW_FAULT_RELOG_S:
             log.warning("long_term %s shadow: still failing (%s: %s): %d lot record(s) over %d cycle(s) since the last "
                         "line, the latest for %s; the other lots' rows and trading are unaffected",
-                        kind, type(exc).__name__, text, state["lots"], state["cycles"], lot, exc_info=True)
-            state.update(at=now, lots=0, cycles=0)
+                        kind, type(exc).__name__, text, fault["lots"], fault["cycles"], lot, exc_info=True)
+            fault.update(at=now, lots=0, cycles=0)
         else:
             log.debug("long_term %s shadow: recording the row of %s failed again: %s", kind, lot, text)
     except Exception:
