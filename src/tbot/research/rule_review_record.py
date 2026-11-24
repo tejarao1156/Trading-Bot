@@ -19,6 +19,7 @@ from typing import Any
 from tbot.learning.change_ledger_door import LedgerRow
 from tbot.market_calendar import ET
 from tbot.research import eod_review as er
+from tbot.research import fair_price_null as fp
 from tbot.research import practice_splits as ps
 from tbot.research import rule_review as rr
 from tbot.research import trade_book as tb
@@ -88,6 +89,8 @@ class DayRecord:
     freeze_lines: tuple[str, ...] = ()
     """Lines about the freeze file (unreadable, FREEZE BROKEN, the auto-promotion row to set)."""
     splits_k: int = 0
+    fair_price: fp.FairPriceDay | None = None
+    """The day's paper lots against a modelled fair-price null (F12, :mod:`tbot.research.fair_price_null`); ``None`` = not built."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -431,6 +434,14 @@ def render_markdown(rec: DayRecord) -> str:
         for line in tb.render_cards(rec.book):
             w(line)
     w("")
+    w("## 1d. Paper lots against a fair-price null (modelled)")
+    w("")
+    if rec.fair_price is None:
+        w("The fair-price null was not built for this record (unknown, not zero).")
+    else:
+        for line in fp.render_lines(rec.fair_price):
+            w(line)
+    w("")
     w("## 2. Changes in the window, and what each did")
     w("")
     window_start = rec.sessions[0] if rec.sessions else rec.day
@@ -610,6 +621,7 @@ def record_json(rec: DayRecord) -> dict[str, Any]:
                            "n": r.n, "sessions": r.sessions, "mean": r.mean, "t": _finite_or_none(r.t), "net_now": r.net_now, "net_with": r.net_with,
                            "changed": r.changed, "worst": r.worst, "note": r.note} for r in rec.paper_results],
         "paper_held": dict(rr.PAPER_HELD_KEYS),
+        "fair_price": None if rec.fair_price is None else fp.to_json(rec.fair_price),
     }
 
 

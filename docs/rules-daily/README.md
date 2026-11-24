@@ -186,6 +186,12 @@ His decisions of 21 Nov 2026 (times ET, from the transcript; the record is in `d
    The JSON holds every card. A repeat row is counted in its window, never listed as a trade; a degraded row is listed and marked (a
    `macd_rsi` signal bar inside a degraded window too; fix round 1). The fixed split list does not read a stored MACD/RSI reading inside
    a degraded window: it is dropped before the replay, and the bar after it replays as unknown.
+   **Section 1d (F12, 24 Nov 2026) sets each paper lot against a modelled fair-price null:** the expected net of the same rule on a fairly
+   priced option (Black-Scholes at the implied volatility of the entry mid, a driftless stock, the lot's own entry spread and fees, the
+   target and the stop tested on the bid every minute, the same-day sale), with a range over four conventions, the break-even drift in
+   the lot's favour and the drift that happened. Every row starts "modelled". The null is never added to a recorded figure, is never one
+   point and never gives a verdict word: a day is one window ("insufficient" under 30). The module is `tbot/research/fair_price_null.py`
+   (a grid, no random numbers); the stop and target are the settings read at the run.
 10. **Frozen for promotion** (14:13:07 ET, 22 Nov 2026: "yes"). Promotion needs 30 trades over 5 days on ONE parameter version, and every
     step of this review bumps the version. To promote a shadow strategy, it is frozen first: `./.venv/bin/python scripts/review_freeze.py
     freeze <strategy> --words "<his words>"` (dry run first; `--apply` writes `<data_dir>/rules-daily/promotion_freeze.json`). Only that

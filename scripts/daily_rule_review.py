@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import datetime as dt
 import json
 import os
@@ -57,6 +58,7 @@ from tbot.learning import change_ledger_door as door
 from tbot.market_calendar import ET, is_trading_day, session_for
 from tbot.ops import change_ledger as ledger
 from tbot.research import eod_review as er
+from tbot.research import fair_price_null as fp
 from tbot.research import practice_splits as ps
 from tbot.research import promotion_freeze as pf
 from tbot.research import rule_review as rr
@@ -247,6 +249,109 @@ def _long_term_lots(trips: Sequence, lot_paths: dict | None, day: dt.date) -> li
         out.append(ps.LotInput(t.closed_on, t.occ_symbol, t.opened_at, t.closed_at, float(t.entry_price), float(t.exit_price),
                                int(t.quantity), float(t.net), tuple(path.samples) if path is not None else ()))
     return out
+
+
+BOOK_COLUMNS = ["bid", "ask", "spot", "quote_age_s", "carried", "source"]
+"""The option-book columns the lot readers need (F12, F14). ``snapshot_key``, ``occ_symbol``, ``recorded_at`` and ``snapshot_ts`` come with them."""
+
+
+def _day_lots(trips: Sequence | None, day: dt.date) -> list:
+    """The closed `long_term` lots of ``day`` at the Webull venue, same-day regime only (a lot held overnight is another strategy)."""
+    return [t for t in (trips or ()) if getattr(t, "venue", None) == "webull"
+            and str((t.why_bought or {}).get("strategy") or "") == "long_term" and t.closed_on == day and t.closed_on >= ps.LONG_TERM_BREAK]
+
+
+def _read_lot_book(book_root: Path, day: dt.date, occ_symbols: Sequence[str]) -> tuple[dict[str, list[dict]] | None, str | None]:
+    """The recorded book rows of the day for ``occ_symbols``, by contract, oldest first: ONE filtered read that F12 (the entry state) and F14
+    (the bids after a sale) share. ``(None, why)`` when it cannot be read (unknown is not "no rows")."""
+    wanted = sorted(set(occ_symbols))
+    if not wanted:
+        return {}, None
+    try:
+        from tbot.storage.option_book import load_option_book
+
+        frame = load_option_book(book_root, day, day, columns=BOOK_COLUMNS, occ_symbols=wanted)
+    except Exception as exc:                                  # a book that cannot be read is said, never a zero
+        return None, f"the option book of {day} could not be read ({type(exc).__name__}: {str(exc)[:120]})"
+    out: dict[str, list[dict]] = {occ: [] for occ in wanted}
+    skipped = frame.attrs.get("skipped_files") if hasattr(frame, "attrs") else None
+    for record in frame.to_dict("records"):
+        stamp = record.get("snapshot_ts")
+        if stamp is None or not hasattr(stamp, "to_pydatetime"):
+            continue
+        record = dict(record)
+        record["snapshot_ts"] = stamp.to_pydatetime()
+        out.setdefault(str(record.get("occ_symbol")), []).append(record)
+    for rows in out.values():
+        rows.sort(key=lambda r: r["snapshot_ts"])
+    return out, (f"{len(skipped)} option-book file(s) were unreadable and skipped" if skipped else None)
+
+
+def _number(value: object) -> float | None:
+    try:
+        number = float(value)                                  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return number if number == number else None
+
+
+def _flag(value: object) -> bool | None:
+    return value if isinstance(value, bool) else None
+
+
+def _fair_price(day: dt.date, trips: Sequence | None, settings: dict, data_dir: Path, session, book: dict[str, list[dict]] | None,
+                book_note: str | None, out_dir: Path) -> fp.FairPriceDay | None:
+    """F12: the day's paper lots against a fair-price null. Never raises (the caller also wraps it)."""
+    lots = _day_lots(trips, day)
+    try:
+        target = float(settings["long_term_take_profit_fraction"])
+        stop = float(settings["long_term_stop_fraction"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    flatten_at = session.close - dt.timedelta(minutes=20)
+    notes: list[str] = []
+    flatten_note = None
+    try:
+        from tbot.risk.exits import ExitRules, event_aware_rules
+
+        early = event_aware_rules(session.open, ExitRules(), None)
+        if early.close_before_end_min != ExitRules().close_before_end_min:
+            flatten_note = (f"On this day the bot flattens {early.close_before_end_min:g} minutes before the close (a release is near), "
+                            f"not {ExitRules().close_before_end_min:g}. The null flattens at {flatten_at:%H:%M} ET and does not model "
+                            "that; the lot's own sale time is in its row.")
+    except Exception:
+        flatten_note = None
+    closes: list[tuple[dt.datetime, float]] = []
+    try:
+        bars = er.load_final_bars(data_dir / "bars" / f"webull-{day.isoformat()}.jsonl", session=session)
+        closes = [(b.ts, b.c) for b in bars.bars]
+        if not closes:
+            notes.append("No final 1-minute bars are stored for this session: the realised drift is unknown, not zero.")
+    except Exception as exc:
+        notes.append(f"The stored bars could not be read ({type(exc).__name__}): the realised drift is unknown, not zero.")
+    if book_note:
+        notes.append(book_note)
+    inputs: list[fp.LotInput] = []
+    for t in lots:
+        rows = None if book is None else book.get(t.occ_symbol, [])
+        entry, why = (None, "the option book could not be read") if rows is None else fp.entry_state(
+            [fp.EntryRow(r["snapshot_ts"], _number(r.get("bid")), _number(r.get("ask")), _number(r.get("spot")),
+                         _number(r.get("quote_age_s")), _flag(r.get("carried")), r.get("source")) for r in rows], t.opened_at)
+        inputs.append(fp.LotInput(t.occ_symbol, int(t.quantity), t.opened_at, t.closed_at, float(t.entry_price), float(t.fees),
+                                  float(t.net), str((t.why_sold or {}).get("reason") or "") or None, entry, why))
+    records: dict[dt.date, dict | None] = {}
+    cursor = ps.LONG_TERM_BREAK
+    while cursor < day:
+        if is_trading_day(cursor):
+            try:
+                loaded = json.loads((out_dir / f"{cursor.isoformat()}.json").read_text(encoding="utf-8"))
+                records[cursor] = loaded if isinstance(loaded, dict) else None
+            except (OSError, ValueError):
+                records[cursor] = None
+        cursor += dt.timedelta(days=1)
+    built = fp.build_day(day, inputs, target=target, stop=stop, flatten_at=flatten_at, closes=closes, flatten_note=flatten_note,
+                         notes=notes)
+    return dataclasses.replace(built, trend=fp.trend_lines(day, records, ps.LONG_TERM_BREAK))
 
 
 def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, log_path: Path, propose: bool
@@ -453,6 +558,17 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
         book = None
         notes.append(f"the trade book could not be built ({type(exc).__name__}: {str(exc)[:160]}): no card is listed (unknown, not 'no "
                      "trade')")
+    # F12: the day's paper lots against a modelled fair-price null. Wrapped like the trade book: a failure is a note, never a failed record.
+    day_lots = _day_lots(learn.trips, day)
+    book_rows, book_note = _read_lot_book(book_root, day, [t.occ_symbol for t in day_lots]) if day_lots else ({}, None)
+    try:
+        fair = _fair_price(day, learn.trips, settings, data_dir, session, book_rows, book_note, out_dir)
+        if fair is None and learn.trips is not None:
+            notes.append("the fair-price null was not built: the stop or target setting could not be read (unknown, not zero)")
+    except Exception as exc:
+        fair = None
+        notes.append(f"the fair-price null could not be built ({type(exc).__name__}: {str(exc)[:160]}): no line is printed (unknown, not "
+                     "'no lot')")
     paper_notes: list[str] = []
     lots = []
     break_days = [d for d in sessions if d >= ps.LONG_TERM_BREAK and d <= day]
@@ -477,7 +593,7 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
         verdicts=verdicts, paper_lines=paper, notes=tuple(notes), week=tuple(_week_lines(day, practice, rows, verdicts, money)),
         events_written=tuple(events_written), code_items=tuple(dict.fromkeys(code_items)), money=money, book=book,
         paper_results=paper_results, paper_proposals=proposals, paper_notes=tuple(paper_notes), freeze_lines=freeze_lines,
-        splits_k=sum(ps.splits_tested(r) for r in split_results.values()))
+        splits_k=sum(ps.splits_tested(r) for r in split_results.values()), fair_price=fair)
     md = out_dir / f"{day.isoformat()}.md"
     js = out_dir / f"{day.isoformat()}.json"
     _write_atomic(md, rec.render_markdown(record))
