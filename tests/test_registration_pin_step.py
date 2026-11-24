@@ -108,6 +108,8 @@ def _make_world(tmp_path: Path, *, fixture_stop: float = 0.2, live_stop: float =
         raw = json.loads(v2.read_text(encoding="utf-8"))
         raw["parent"] = done.rule_hash
         v2.write_text(json.dumps(raw, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        script._edit_block(repo / DRIVE_NOTE, [("sealed", "rules/versions/opening_drive@inverse.json",
+                                                hashlib.sha256(v2.read_bytes()).hexdigest())])
     return repo, data
 
 
@@ -129,31 +131,6 @@ def _block_edit(path: Path, change) -> None:
     block = json.loads(match.group(1))
     change(block)
     path.write_text(text[:match.start(1)] + json.dumps(block, indent=2) + text[match.end(1):], encoding="utf-8")
-
-
-def _apply_pins(repo: Path, hashes: dict[str, str], fixture_sha: str, pin_sha: str) -> None:
-    """What the coordinator does by hand after ``pins``: the three hashes of ``od_arms.py``, the json block of each note."""
-    od = repo / OD
-    text = od.read_text(encoding="utf-8")
-    for rule_id, old in script._od_arms_hashes(repo).items():
-        assert text.count(old) == 1, rule_id
-        text = text.replace(old, hashes[rule_id])
-    od.write_text(text, encoding="utf-8")
-
-    def drive(block):
-        for rule_id in block["registered"]:
-            block["registered"][rule_id]["rule_hash"] = hashes[rule_id]
-        block["sealed"][FIXTURE] = fixture_sha
-
-    def long_term(block):
-        for rule_id in block["registered"]:
-            block["registered"][rule_id]["rule_hash"] = hashes[rule_id]
-        block["sealed"][FIXTURE] = fixture_sha
-        block["sealed"][PIN_FILE] = pin_sha
-        block["pin_status"] = "PINNED"
-
-    _block_edit(repo / DRIVE_NOTE, drive)
-    _block_edit(repo / LONG_NOTE, long_term)
 
 
 def _apply_pins_without_the_long_note(repo: Path, hashes: dict[str, str], fixture_sha: str) -> None:
@@ -298,6 +275,7 @@ def test_the_pin_step_flow_end_to_end(tmp_path):
             assert re.search(r'[0-9a-f]{64}|PLACEHOLDER|PINNED', now), (name, now)
     drive = script._note_block((repo / DRIVE_NOTE).read_text())
     assert drive["sealed"][FIXTURE] == hashlib.sha256((repo / FIXTURE).read_bytes()).hexdigest()
+    assert "NOT PINNED" not in (repo / LONG_NOTE).read_text() and script.note_state((repo / LONG_NOTE).read_text()) == "PINNED"
     long = script._note_block((repo / LONG_NOTE).read_text())
     assert long["pin_status"] == "PINNED" and long["sealed"][PIN_FILE] == hashlib.sha256((repo / PIN_FILE).read_bytes()).hexdigest()
     assert run(repo, data, "apply")[0] == 0, "a second apply changed its mind"
@@ -366,8 +344,7 @@ def test_a_hash_that_moved_after_the_pin_was_not_named(tmp_path):
     assert run(repo, data, "fixture", "--out", str(repo / FIXTURE))[0] == 0
     assert run(repo, data, "pins", "--out", str(repo / PIN_FILE))[0] == 0
     hashes = _computed(repo, data)
-    _apply_pins(repo, hashes, hashlib.sha256((repo / FIXTURE).read_bytes()).hexdigest(),
-                hashlib.sha256((repo / PIN_FILE).read_bytes()).hexdigest())
+    assert run(repo, data, "apply")[0] == 0
     assert run(repo, data, "check")[0] == 0
     cache = json.loads((data / "config_cache.json").read_text())
     cache["macd_rsi_adx_flat"] = 6.0
@@ -439,3 +416,107 @@ def test_the_data_dir_had_a_default():
     """No default: a script that reads the live folder by itself reads it by accident."""
     with pytest.raises(SystemExit):
         script.main(["check"], env={}, out=io.StringIO())
+
+
+# ===================================================================================== the fix round of 24 Nov (review REG)
+def test_the_header_said_not_pinned_after_the_pin_step(tmp_path):
+    """S-1 of the review: the pin step rewrote the JSON block and left the header saying NOT PINNED, and nothing looked at it. Before
+    ``apply`` the header says PREPARED, NOT PINNED and ``pin_status`` PLACEHOLDER; after it, PINNED in both; a note whose header and
+    ``pin_status`` disagree is a failure of ``check``."""
+    repo, data = _make_world(tmp_path, fixture_stop=0.15)
+    before = (repo / LONG_NOTE).read_text()
+    assert script.note_state(before) == "PREPARED" and "PREPARED, NOT PINNED" in before
+    assert run(repo, data, "pins", "--out", str(repo / PIN_FILE))[0] == 0
+    assert run(repo, data, "apply")[0] == 0
+    after = (repo / LONG_NOTE).read_text()
+    assert script.note_state(after) == "PINNED" and "NOT PINNED" not in after
+    assert script._note_block(after)["pin_status"] == "PINNED"
+    assert len(script.STATE_LINE.findall(after)) == 1
+    # a header that says one thing and a block that says another
+    (repo / LONG_NOTE).write_text(after.replace('"pin_status": "PINNED"', '"pin_status": "PLACEHOLDER"', 1))
+    code, text = run(repo, data, "check", "--allow-unpinned")
+    assert code == 1 and "the header says PINNED and pin_status says PLACEHOLDER" in text
+
+
+def test_a_note_with_two_state_lines_was_pinned(tmp_path):
+    """``apply`` flips ONE state line: a note with none or two is refused and nothing is written."""
+    repo, data = _make_world(tmp_path, fixture_stop=0.15)
+    assert run(repo, data, "pins", "--out", str(repo / PIN_FILE))[0] == 0
+    text = (repo / LONG_NOTE).read_text()
+    (repo / LONG_NOTE).write_text(text + "\n**State of this note: PREPARED, NOT PINNED.** a second one\n")
+    before = {name: (repo / name).read_bytes() for name in (OD, DRIVE_NOTE, LONG_NOTE)}
+    code, out = run(repo, data, "apply")
+    assert code == 1 and "exactly one line that starts '**State of this note:'" in out
+    assert {name: (repo / name).read_bytes() for name in before} == before
+
+
+def test_apply_wrote_two_files_and_failed_on_the_third(tmp_path):
+    """N-3 of the review: ``apply`` made three edits one after the other, so a fault in the third left the first two written. Damage
+    the long-term note (a rule missing from its block) and the reader and the opening-drive note stay exactly as they were."""
+    repo, data = _make_world(tmp_path, fixture_stop=0.15)
+    assert run(repo, data, "pins", "--out", str(repo / PIN_FILE))[0] == 0
+    _block_edit(repo / LONG_NOTE, lambda block: block["sealed"].pop(PIN_FILE))
+    before = {name: (repo / name).read_bytes() for name in (OD, DRIVE_NOTE, LONG_NOTE)}
+    code, out = run(repo, data, "apply")
+    assert code == 1 and "found 0 places" in out
+    assert {name: (repo / name).read_bytes() for name in before} == before
+
+
+def test_a_declared_constant_that_moved_was_not_named(tmp_path):
+    """N-1 of the review: removing the comparison of the declared constants survived every test. A fixture that holds another value
+    of a declared constant is a moved freeze, named as such, though the keys of ``values`` are equal."""
+    repo, data = _make_world(tmp_path, fixture_stop=0.15)
+    record = json.loads((repo / FIXTURE).read_text())
+    record["declared"]["event_iv_kink_threshold"] = 0.2
+    (repo / FIXTURE).write_text(json.dumps(record, indent=1, sort_keys=True) + "\n")
+    code, text = run(repo, data, "check", "--allow-unpinned")
+    assert code == 1 and "freeze moved: <declared constants>:" in text and "'event_iv_kink_threshold': 0.2" in text
+
+
+def test_a_schema_that_moved_was_not_named(tmp_path):
+    repo, data = _make_world(tmp_path, fixture_stop=0.15)
+    record = json.loads((repo / FIXTURE).read_text())
+    record["schema"] = 2
+    (repo / FIXTURE).write_text(json.dumps(record, indent=1, sort_keys=True) + "\n")
+    code, text = run(repo, data, "check", "--allow-unpinned")
+    assert code == 1 and "freeze moved: <schema>: fixture 2, now 1" in text
+
+
+def test_a_seed_edited_after_the_note_passed_the_check(tmp_path):
+    """N-2 of the review: the rule hash does not cover the TEXT of a rule file, so a text-only edit of a seed registered with the
+    edited text and passed ``check``. The note seals each seed by sha256; ``check`` now compares them and names the file."""
+    repo, data = _make_world(tmp_path, fixture_stop=0.15)
+    path = repo / "rules/seed/long_term@stop20.json"
+    raw = json.loads(path.read_text())
+    hash_before = _computed(repo, data)["long_term@stop20"]
+    raw["hypothesis"] = raw["hypothesis"] + " (edited)"
+    path.write_text(json.dumps(raw, indent=2, ensure_ascii=False) + "\n")
+    assert _computed(repo, data)["long_term@stop20"] == hash_before, "the rule hash does not cover the text: this is the gap"
+    code, text = run(repo, data, "check", "--allow-unpinned")
+    assert code == 1
+    assert "sealed long-term-arms-preregistration-2026-11-24.md: rules/seed/long_term@stop20.json: changed after the note was written" in text
+    # the drive note seals its own three files the same way
+    drive_seed = repo / "rules/seed/opening_drive@adx20.json"
+    drive_seed.write_text(drive_seed.read_text().replace("\"hypothesis\": \"", "\"hypothesis\": \"edited ", 1))
+    code, text = run(repo, data, "check", "--allow-unpinned")
+    assert "sealed opening-drive-arms-preregistration-2026-11-22.md: rules/seed/opening_drive@adx20.json: changed after the note" in text
+
+
+def test_a_sealed_file_that_was_missing_passed_the_check(tmp_path):
+    repo, data = _make_world(tmp_path, fixture_stop=0.15)
+    (repo / "rules/seed/macd_rsi@base.json").unlink()
+    code, text = run(repo, data, "check", "--allow-unpinned")
+    assert code == 1 and "rules/seed/macd_rsi@base.json: the sealed file is missing" in text
+
+
+def test_a_stale_fixture_sha_was_a_failure_during_the_pin_step(tmp_path):
+    """Between ``fixture`` and ``apply`` the notes still seal the old fixture: with ``--allow-unpinned`` that is "not written yet",
+    without it a failure, and after ``apply`` neither."""
+    repo, data = _make_world(tmp_path)
+    assert run(repo, data, "fixture", "--out", str(repo / FIXTURE))[0] == 0
+    code, text = run(repo, data, "check", "--allow-unpinned")
+    assert "the pin step has not written it yet" in text
+    assert run(repo, data, "pins", "--out", str(repo / PIN_FILE))[0] == 0
+    assert run(repo, data, "apply")[0] == 0
+    code, text = run(repo, data, "check")
+    assert code == 0 and "the pin step has not written it yet" not in text

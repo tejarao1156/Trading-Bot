@@ -15,7 +15,9 @@ registers anything. ``register`` is the operator's command.
         (a refusal names each key); every file of the family: whether it would register and its hash;
         each hash against every pin the repository holds (the pin file, ``od_arms.PREREGISTERED``, the
         opening-drive note, the long-term note); one field of difference between each arm and its control;
-        the registry before and the expected registry after. Exit 0 only when every line is OK.
+        every file of the ``sealed`` block of both notes against its sha256 (the rule hash does not cover the TEXT of a rule file, so
+        a text-only edit of a seed is found here and nowhere else in this step) and the state line of the long-term note against its
+        ``pin_status``; the registry before and the expected registry after. Exit 0 only when every line is OK.
         ``--allow-unpinned``: a PLACEHOLDER or missing pin is reported, not a failure (the pin step itself).
         ``--report-only``: print everything, exit 0 (to read what moved).
     registration_pin_step.py --data-dir DIR fixture --out FILE
@@ -29,8 +31,10 @@ registers anything. ``register`` is the operator's command.
     registration_pin_step.py --data-dir DIR apply
         Write the pins: the three hashes of ``od_arms.PREREGISTERED``; in the json block of the opening-drive note the three hashes and
         the fixture's sha256; in the json block of the long-term note the five hashes, the sha256 of the fixture and of the pin file,
-        and ``pin_status`` PINNED. It changes nothing else: the dated prose of each note (the addendum) and the two seal constants
-        are written by hand. It refuses unless the freeze equals the fixture and the pin file holds every computed hash.
+        and ``pin_status`` PINNED, and the state line of the long-term note ("PREPARED, NOT PINNED" becomes "PINNED"). It changes
+        nothing else: the dated prose of each note (the addendum) and the two seal constants are written by hand. All or nothing: it makes
+        the three new texts in memory and writes none of them if one cannot be made. It refuses unless the freeze equals the fixture
+        and the pin file holds every computed hash.
 
 ``--data-dir`` names a folder that holds ``config_cache.json``, ``trials.json`` and ``rules/``: the live
 ``~/.trading-bot`` read only, or a copy. There is no default: a script that reads the live folder by itself
@@ -254,6 +258,7 @@ class Report:
     pin_lines: list[tuple[str, str, str]] = field(default_factory=list)       # (status, rule id, text)
     dead_note: str | None = None
     frozen: FrozenConfig | None = None
+    sealed: list[tuple[str, str, str]] = field(default_factory=list)          # (status, note, text)
 
 
 def _load_fixture(repo: Path) -> tuple[dict[str, Any] | None, str | None]:
@@ -348,7 +353,51 @@ def build_report(repo: Path, data_dir: Path, dead_path: Path, *, env: Mapping[st
                                 f"{c.trials_json_rows} + loop {c.loop_trials} + ledger ideas {c.ledger_ideas})")
     report.expected_line = _expected_registry(status, report.members)
     report.pin_lines = _pin_lines(repo, report.members)
+    report.sealed = sealed_lines(repo)
     return report
+
+
+PIN_STEP_FILES = (FIXTURE, PIN_FILE)
+"""The two sealed files the pin step itself writes: a stale sha256 of one of them means "``apply`` has not run yet", not "the file
+changed after the note"."""
+
+
+def sealed_lines(repo: Path) -> list[tuple[str, str, str]]:
+    """One verdict per entry of the ``sealed`` block of each note, and one for the state line of the long-term note. ``OK`` (the file
+    has the sha256 the note says), ``UNPINNED`` (a placeholder, or a stale sha256 of a file the pin step writes) or ``FAIL`` (a file that
+    is missing, or changed after the note was written, or a state line that says another thing than ``pin_status``). The rule hash does
+    NOT cover the text of a rule file, so this is what notices a text-only edit of a seed."""
+    out: list[tuple[str, str, str]] = []
+    for note in (DRIVE_NOTE, LONG_NOTE):
+        block = _note_block(_read(repo, note))
+        if block is None:
+            out.append(("FAIL", note, "no readable json block"))
+            continue
+        for relative, digest in sorted((block.get("sealed") or {}).items()):
+            target = repo / relative
+            if digest == PLACEHOLDER:
+                out.append(("UNPINNED", note, f"{relative}: still PLACEHOLDER"))
+            elif not target.is_file():
+                out.append(("FAIL", note, f"{relative}: the sealed file is missing"))
+            else:
+                actual = hashlib.sha256(target.read_bytes()).hexdigest()
+                if actual == digest:
+                    out.append(("OK", note, relative))
+                elif relative in PIN_STEP_FILES:
+                    out.append(("UNPINNED", note, f"{relative}: the note seals {digest[:16]}, the file is {actual[:16]} "
+                                                  "(the pin step has not written it yet)"))
+                else:
+                    out.append(("FAIL", note, f"{relative}: changed after the note was written: the note seals {digest[:16]}, "
+                                              f"the file is {actual[:16]}"))
+    text = _read(repo, LONG_NOTE)
+    state, pin_status = note_state(text), (_note_block(text) or {}).get("pin_status")
+    if state is None:
+        out.append(("FAIL", LONG_NOTE, "no single state line ('**State of this note: ...')"))
+    elif (state == "PREPARED") != (pin_status == PLACEHOLDER):
+        out.append(("FAIL", LONG_NOTE, f"the header says {state} and pin_status says {pin_status}"))
+    else:
+        out.append(("OK", LONG_NOTE, f"the header says {state}, as pin_status does"))
+    return out
 
 
 def _pin_lines(repo: Path, members: Sequence[MemberResult]) -> list[tuple[str, str, str]]:
@@ -404,6 +453,9 @@ def problems(report: Report, *, allow_unpinned: bool) -> list[str]:
     for status, rid, text in report.pin_lines:
         if status == "FAIL" or (status == "UNPINNED" and not allow_unpinned):
             out.append(f"pin {rid}: {text}")
+    for status, note, text in report.sealed:
+        if status == "FAIL" or (status == "UNPINNED" and not allow_unpinned):
+            out.append(f"sealed {Path(note).name}: {text}")
     return out
 
 
@@ -441,6 +493,11 @@ def render(report: Report, *, allow_unpinned: bool, out: TextIO) -> list[str]:
                 say(f"      differs from {member.control} in: {', '.join(result.differs_in)}")
             status, text = pins.get(member.rule_id, ("?", ""))
             say(f"      pin {status}: {text}")
+        kept = [line for line in report.sealed if line[0] != "OK"]
+        say(f"sealed files  {len(report.sealed) - len(kept)} of {len(report.sealed)} OK (each file of the `sealed` block of both notes "
+            "against its sha256; the state line against pin_status)")
+        for status, note, text in kept:
+            say(f"      {status}: {Path(note).name}: {text}")
     found = problems(report, allow_unpinned=allow_unpinned)
     say()
     if found:
@@ -546,13 +603,31 @@ class PinEditError(RuntimeError):
 _HASH = r'"(?:[0-9a-f]{64}|PLACEHOLDER)"'
 
 
-def _edit_block(path: Path, edits: Sequence[tuple[str, str, str]]) -> list[str]:
-    """Edit values inside the ONE json block of a note, by text, so the note keeps its layout and its history. Each edit is
+STATE_LINE = re.compile(r"^\*\*State of this note: .*$", re.M)
+"""The ONE line of the long-term note that says whether it is pinned. ``apply`` rewrites it; ``check`` reads it."""
+STATE_PREPARED_WORDS = "PREPARED, NOT PINNED"
+STATE_PINNED_LINE = (
+    "**State of this note: PINNED.** The pin step ran (section 11): every hash of the block in section 6 is the one `register` gives "
+    "under the freeze of that step, and the seal is the commit named in `tests/test_long_term_arms_preregistration.py`. This note "
+    "registers nothing: the operator registers each file with `python scripts/rule_loop.py register FILE`.")
+
+
+def note_state(text: str | None) -> str | None:
+    """``PREPARED`` or ``PINNED`` as the one state line of the long-term note says, or None when it has none or says another thing."""
+    found = STATE_LINE.findall(text or "")
+    if len(found) != 1:
+        return None
+    if STATE_PREPARED_WORDS in found[0]:
+        return "PREPARED"
+    return "PINNED" if found[0].startswith("**State of this note: PINNED.**") else None
+
+
+def _edited_text(text: str, edits: Sequence[tuple[str, str, str]], name: str) -> tuple[str, list[str]]:
+    """``text`` with the values of its ONE json block edited, by text, so the note keeps its layout and its history. Each edit is
     ``(kind, key, new)``: ``rule_hash`` of a rule id, a ``sealed`` path, or ``pin_status``. Each must match exactly once."""
-    text = path.read_text(encoding="utf-8")
     match = _JSON_BLOCK.search(text)
     if match is None:
-        raise PinEditError(f"{path} has no json block")
+        raise PinEditError(f"{name} has no json block")
     region, done = match.group(1), []
     for kind, key, new in edits:
         if kind == "rule_hash":
@@ -563,38 +638,56 @@ def _edit_block(path: Path, edits: Sequence[tuple[str, str, str]]) -> list[str]:
             pattern = re.compile(r'("' + re.escape(key) + r'": )"(?:PLACEHOLDER|PINNED)"')
         found = pattern.findall(region)
         if len(found) != 1:
-            raise PinEditError(f"{path}: {kind} {key}: found {len(found)} places, expected one")
+            raise PinEditError(f"{name}: {kind} {key}: found {len(found)} places, expected one")
         region = pattern.sub(lambda m, new=new: f'{m.group(1)}"{new}"', region)
-        done.append(f"{path.name}: {kind} {key} = {new}")
+        done.append(f"{name}: {kind} {key} = {new}")
     json.loads(region)                                             # the block still parses
-    path.write_text(text[:match.start(1)] + region + text[match.end(1):], encoding="utf-8")
+    return text[:match.start(1)] + region + text[match.end(1):], done
+
+
+def _edit_block(path: Path, edits: Sequence[tuple[str, str, str]]) -> list[str]:
+    """:func:`_edited_text` on a file, written at once."""
+    text, done = _edited_text(path.read_text(encoding="utf-8"), edits, path.name)
+    path.write_text(text, encoding="utf-8")
     return done
 
 
 def apply_pins(repo: Path, report: Report) -> list[str]:
-    """Write every pin into the three files that hold one. Returns what was changed. A file whose pins cannot all be placed is
-    left as it was."""
+    """Write every pin into the three files that hold one, and flip the state line of the long-term note to PINNED. Returns what was
+    changed. **All or nothing:** the three new texts are made in memory first, and nothing is written if one of them cannot be made."""
     hashes = {m.member.rule_id: m.rule_hash for m in report.members}
     fixture_sha = hashlib.sha256((repo / FIXTURE).read_bytes()).hexdigest()
     pin_sha = hashlib.sha256((repo / PIN_FILE).read_bytes()).hexdigest()
     done: list[str] = []
     od = repo / OD_ARMS_SOURCE
-    text = od.read_text(encoding="utf-8")
+    od_text = od.read_text(encoding="utf-8")
     for rule_id, old in _od_arms_hashes(repo).items():
         new = hashes[rule_id]
         if old == new:
             continue
-        if text.count(old) != 1:
+        if od_text.count(old) != 1:
             raise PinEditError(f"{od}: the hash of {rule_id} is not in the file exactly once")
-        text = text.replace(old, new)
+        od_text = od_text.replace(old, new)
         done.append(f"{od.name}: {rule_id} = {new}")
-    od.write_text(text, encoding="utf-8")
     drive_ids = [rid for rid in _od_arms_hashes(repo) if rid in hashes]
-    done += _edit_block(repo / DRIVE_NOTE, [("rule_hash", rid, hashes[rid]) for rid in drive_ids]
-                        + [("sealed", FIXTURE, fixture_sha)])
+    drive_text, lines = _edited_text((repo / DRIVE_NOTE).read_text(encoding="utf-8"),
+                                     [("rule_hash", rid, hashes[rid]) for rid in drive_ids] + [("sealed", FIXTURE, fixture_sha)],
+                                     (repo / DRIVE_NOTE).name)
+    done += lines
     long_ids = list((_note_block(_read(repo, LONG_NOTE)) or {}).get("registered", {}))
-    done += _edit_block(repo / LONG_NOTE, [("rule_hash", rid, hashes[rid]) for rid in long_ids]
-                        + [("sealed", FIXTURE, fixture_sha), ("sealed", PIN_FILE, pin_sha), ("pin_status", "pin_status", "PINNED")])
+    long_text, lines = _edited_text(
+        (repo / LONG_NOTE).read_text(encoding="utf-8"),
+        [("rule_hash", rid, hashes[rid]) for rid in long_ids]
+        + [("sealed", FIXTURE, fixture_sha), ("sealed", PIN_FILE, pin_sha), ("pin_status", "pin_status", "PINNED")],
+        (repo / LONG_NOTE).name)
+    done += lines
+    if len(STATE_LINE.findall(long_text)) != 1:
+        raise PinEditError(f"{LONG_NOTE}: the note must hold exactly one line that starts '**State of this note:'")
+    long_text = STATE_LINE.sub(lambda _m: STATE_PINNED_LINE, long_text)
+    done.append(f"{(repo / LONG_NOTE).name}: state line = PINNED")
+    od.write_text(od_text, encoding="utf-8")
+    (repo / DRIVE_NOTE).write_text(drive_text, encoding="utf-8")
+    (repo / LONG_NOTE).write_text(long_text, encoding="utf-8")
     return done
 
 
