@@ -4100,48 +4100,54 @@ class Application:
 
     def _record_long_term_giveback_shadow(self, now: dt.datetime) -> None:
         """LONG-TERM-GIVEBACK-SHADOW (10 Nov 2026): persist the real give-back reading
-        ``Engine._run_exits`` already computed this cycle for the one ``long_term`` lot it
-        processed, if any. Reads :meth:`tbot.engine.Engine.long_term_giveback_shadow`, never
-        recomputes anything, and writes only ``long_term_giveback_shadow`` -- a reading is
-        never a trade and never reaches ``long_term``'s own real exit decision, which this
-        cycle already made before this method runs.
+        ``Engine._run_exits`` already computed this cycle for EACH ``long_term`` lot it
+        processed (one record per lot since 24 Nov 2026, feature F7). Reads
+        :meth:`tbot.engine.Engine.long_term_giveback_shadows`, never recomputes anything, and
+        writes only ``long_term_giveback_shadow`` -- a reading is never a trade and never
+        reaches ``long_term``'s own real exit decision, which this cycle already made before
+        this method runs.
 
-        A no-op when there is no connection yet, no ``long_term`` lot this cycle, or the
-        held reading's own ``fired`` is unreadable for a reason that still has a bid to
-        record (handled by the recorder itself, not here) -- the only case skipped here is
-        "nothing to record at all".
+        A no-op when there is no connection yet or no ``long_term`` lot this cycle. Each lot has
+        its own ``try``: a fault in one lot's row (logged once per cause) never skips the others.
+        A reading whose own ``fired`` is unreadable is still recorded (handled by the recorder).
         """
         if self.conn is None:
             return
-        snapshot = self.engine.long_term_giveback_shadow()
-        if snapshot is None:
-            return
-        record_giveback_shadow_reading(
-            self.conn, occ_symbol=snapshot["occ_symbol"], opened_at=snapshot["opened_at"],
-            venue=snapshot["venue"], price_paid=snapshot["price_paid"],
-            quantity=snapshot["quantity"], reading=snapshot["reading"], now=now)
+        for snapshot in self.engine.long_term_giveback_shadows():
+            try:
+                record_giveback_shadow_reading(
+                    self.conn, occ_symbol=snapshot["occ_symbol"], opened_at=snapshot["opened_at"],
+                    venue=snapshot["venue"], price_paid=snapshot["price_paid"],
+                    quantity=snapshot["quantity"], reading=snapshot["reading"], now=now)
+            except Exception as exc:
+                _log_long_term_shadow_fault("giveback", snapshot, exc)
 
     def _record_long_term_trend_shadow(self, now: dt.datetime) -> None:
         """LONG-TERM-TREND-SHADOW (11 Nov 2026): persist the real chart-reading verdict
-        ``Engine._run_exits`` already computed this cycle for the one ``long_term`` lot it
-        processed, if any. Reads :meth:`tbot.engine.Engine.long_term_trend_shadow`, never
-        recomputes anything, and writes only ``long_term_trend_shadow`` -- a reading is
-        never a trade and never reaches ``long_term``'s own real exit decision, which this
-        cycle already made before this method runs.
+        ``Engine._run_exits`` already computed this cycle for EACH ``long_term`` lot it
+        processed (one record per lot since 24 Nov 2026, feature F7). Reads
+        :meth:`tbot.engine.Engine.long_term_trend_shadows`, never recomputes anything, and
+        writes only ``long_term_trend_shadow`` -- a reading is never a trade and never
+        reaches ``long_term``'s own real exit decision, which this cycle already made before
+        this method runs.
 
         A no-op when there is no connection yet or no ``long_term`` lot this cycle. The same
-        shape as :meth:`_record_long_term_giveback_shadow`, called right alongside it.
+        shape as :meth:`_record_long_term_giveback_shadow`, called right alongside it. The
+        counterfactual sale is priced on the entry's ``fresh_bid`` (a bid the real ladder could
+        sell at, ``None`` when the quote is older than 30 s or unstamped), never on the cycle's
+        raw mark.
         """
         if self.conn is None:
             return
-        snapshot = self.engine.long_term_trend_shadow()
-        if snapshot is None:
-            return
-        record_trend_shadow_reading(
-            self.conn, occ_symbol=snapshot["occ_symbol"], opened_at=snapshot["opened_at"],
-            venue=snapshot["venue"], price_paid=snapshot["price_paid"],
-            quantity=snapshot["quantity"], verdict=snapshot["verdict"],
-            sellable=snapshot["sellable"], now=now)
+        for snapshot in self.engine.long_term_trend_shadows():
+            try:
+                record_trend_shadow_reading(
+                    self.conn, occ_symbol=snapshot["occ_symbol"], opened_at=snapshot["opened_at"],
+                    venue=snapshot["venue"], price_paid=snapshot["price_paid"],
+                    quantity=snapshot["quantity"], verdict=snapshot["verdict"],
+                    sellable=snapshot["fresh_bid"], quote_age_s=snapshot["quote_age_s"], now=now)
+            except Exception as exc:
+                _log_long_term_shadow_fault("trend", snapshot, exc)
 
     def _run_parameter_tuner_nightly(self, now: dt.datetime) -> None:
         """TRADE-LEARNING-LOOP Phase 3: once a trading day, after the close, propose a
@@ -8873,6 +8879,24 @@ def _chain_book_tier(source: str | None, dte: int | None, config: Mapping[str, A
         return "hot" if dte <= hot_max else "warm"
     except Exception:
         return None
+
+
+_LONG_TERM_SHADOW_FAULTS: set[str] = set()
+"""Causes of a fault while recording ONE lot's give-back or trend shadow row that this process has logged: one
+traceback per kind and cause, not one per lot per cycle (F7, 24 Nov 2026)."""
+
+
+def _log_long_term_shadow_fault(kind: str, snapshot: object, exc: Exception) -> None:
+    """Say, once per kind and cause, that one ``long_term`` lot's shadow row could not be written; then DEBUG."""
+    cause = f"{kind}:{type(exc).__name__}"
+    lot = snapshot.get("occ_symbol", "?") if isinstance(snapshot, dict) else "?"
+    if cause not in _LONG_TERM_SHADOW_FAULTS:
+        _LONG_TERM_SHADOW_FAULTS.add(cause)
+        log.warning("long_term %s shadow: recording the row of %s failed (%s: %s); the other lots' rows and "
+                    "trading are unaffected and this cause is not logged again at this level",
+                    kind, lot, type(exc).__name__, exc, exc_info=True)
+    else:
+        log.debug("long_term %s shadow: recording the row of %s failed again: %s", kind, lot, exc)
 
 
 _GATE_FIRST_RECORD_FAULTS: set[str] = set()

@@ -18,7 +18,7 @@ check). Its verdict was computed and then silently thrown away for a `long_term`
 reads it -- the exact "built, computed, and never called" trap this project's own working-
 practice rules name, the same trap LONG-TERM-GIVEBACK-SHADOW (10 Nov 2026) already closed for
 the give-back rung. This module is the missing call for the trend rung: capture the verdict
-`Engine` already held this cycle (`Engine.long_term_trend_shadow()`) and persist it as
+`Engine` already held this cycle (`Engine.long_term_trend_shadows()`, one per lot) and persist it as
 evidence, nothing more.
 
 **Both sides, deliberately, in one table.** The shared `should_exit` ladder fires this same
@@ -55,6 +55,16 @@ quote); recording a counterfactual sale with a guessed or absent price would inv
 module exists specifically not to invent. The latch waits for the first cycle that has BOTH a
 fired verdict and a real `sellable` price.
 
+**"A real price" means a bid the real ladder could sell at (F7 D2, 24 Nov 2026).** Until then the
+caller passed the cycle's mark whatever its age, and 6 of the 14 latches on the ledger of 23 Nov
+2026 were on a quote older than 30 s (one of 356 s: +$25 latched where the next fresh bid said
++$75). The caller now passes `Engine`'s ``fresh_bid`` -- :func:`tbot.risk.exits.fresh_printed_bid`,
+the function the give-back rung and the quick-profit tier already use: ``None`` when the quote is
+older than 30 s, unstamped or not a finite positive number. A verdict that fires with no fresh bid
+keeps ``last_fired`` 1 and says so in ``last_reason`` (`NOT_PRICED_NOTE`); it latches on the FIRST
+cycle that has a fire AND a fresh bid, not retroactively -- if the verdict has recovered by then,
+nothing latches.
+
 **What this does not measure, stated plainly rather than faked.**
 `counterfactual_pnl_dollars` is the raw mark-to-mark gain
 (`(fired_mark - price_paid) * 100 * quantity`), never net of the real round-trip friction this
@@ -74,26 +84,33 @@ before `process_started_at`), a restart does not blind this mechanism -- see
 from __future__ import annotations
 
 import datetime as dt
+import math
 import sqlite3
 
 from tbot.risk.exits import TrendVerdict
 
-__all__ = ["record_trend_shadow_reading", "trend_shadow_rows"]
+__all__ = ["NOT_PRICED_NOTE", "record_trend_shadow_reading", "trend_shadow_rows"]
+
+NOT_PRICED_NOTE = " | not priced: no fresh printed bid ({why})"
+"""Appended to ``last_reason`` on a cycle where the verdict fired and no fresh bid existed to price it
+(F7 D2). ``why`` is "the mark was N s old" or "the mark's age is unknown". No reader parses it."""
 
 
 def record_trend_shadow_reading(
     conn: sqlite3.Connection, *, occ_symbol: str, opened_at: dt.datetime, venue: str,
     price_paid: float, quantity: float, verdict: TrendVerdict, sellable: float | None,
-    now: dt.datetime,
+    now: dt.datetime, quote_age_s: float | None = None,
 ) -> None:
     """Upsert this cycle's already-computed trend verdict for one `long_term` lot.
 
     ``verdict`` is never recomputed here -- it is exactly what
-    :meth:`tbot.engine.Engine.long_term_trend_shadow` held this cycle, the same verdict
+    :meth:`tbot.engine.Engine.long_term_trend_shadows` held this cycle, the same verdict
     :meth:`tbot.engine.Engine._trend_verdict` already produced and `long_term_exits.decide`
-    never reads. ``sellable`` is this cycle's own sellable mark (the same price
-    `_giveback_reading`/`should_exit` would use), passed in rather than recomputed, so the
-    latch below only ever uses a price the real cycle actually had in hand.
+    never reads. ``sellable`` is the bid this cycle could have SOLD at -- the engine's
+    ``fresh_bid`` (:func:`tbot.risk.exits.fresh_printed_bid`: 30 s or less, stamped, printed), or
+    ``None`` when there was none -- passed in rather than recomputed, so the latch below only ever
+    uses a price the real ladder could have sold at. ``quote_age_s`` is the age of the quote the
+    cycle held; it is used for the ``last_reason`` note only, never for a decision.
     """
     if now.tzinfo is None:
         raise ValueError("record_trend_shadow_reading: now must be tz-aware")
@@ -101,6 +118,13 @@ def record_trend_shadow_reading(
         raise ValueError("record_trend_shadow_reading: opened_at must be tz-aware")
 
     fired_now = bool(verdict.fired) and sellable is not None
+    reason = verdict.reason
+    if verdict.fired and sellable is None:
+        # Fired, but there is no bid the real ladder could sell at: no latch (unknown is not a price),
+        # and the row says so, with no new column. Rewritten every cycle, so the note never piles up.
+        known = quote_age_s is not None and math.isfinite(quote_age_s) and quote_age_s >= 0.0
+        reason = f"{verdict.reason}" + NOT_PRICED_NOTE.format(
+            why=f"the mark was {quote_age_s:.0f} s old" if known else "the mark's age is unknown")
     fired_at = now.isoformat() if fired_now else None
     fired_bar_ts = verdict.bar_ts.isoformat() if (fired_now and verdict.bar_ts is not None) \
         else None
@@ -132,7 +156,7 @@ def record_trend_shadow_reading(
         """,
         (occ_symbol, opened_at.isoformat(), venue, price_paid, quantity,
          now.isoformat(), now.isoformat(), 1 if verdict.fired else 0,
-         verdict.bar_ts.isoformat() if verdict.bar_ts is not None else None, verdict.reason,
+         verdict.bar_ts.isoformat() if verdict.bar_ts is not None else None, reason,
          fired_at, fired_bar_ts, fired_mark, fired_in_profit, counterfactual_pnl))
     conn.commit()
 
