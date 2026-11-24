@@ -77,7 +77,7 @@ def test_the_engine_does_not_import_the_recorder():
 def test_the_staged_what_if_is_not_an_order_intent():
     tree = _tree("shadow_learning/compute/signal_desk.py")
     for cls in (n for n in tree.body if isinstance(n, ast.ClassDef)):
-        assert cls.name in {"DeskShadowView", "DeskShadowFault", "DeskSilence"}, cls.name
+        assert cls.name in {"DeskShadowView", "DeskShadowFault", "DeskSilence", "DeskFate"}, cls.name
         assert not [b for b in cls.bases], "the staged record subclasses something"
         fields = {s.target.id for s in cls.body if isinstance(s, ast.AnnAssign)}
         assert not (fields & {"legs", "side", "quantity", "limit_price_for_order", "meta"}), fields
