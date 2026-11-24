@@ -1,0 +1,174 @@
+diff --git a/src/tbot/data/held_read.py b/src/tbot/data/held_read.py
+index 8138d617..5e6971c1 100644
+--- a/src/tbot/data/held_read.py
++++ b/src/tbot/data/held_read.py
+@@ -23,10 +23,12 @@ from __future__ import annotations
+ import dataclasses
+ import datetime as dt
+ import math
++import re
+ from collections.abc import Mapping
+ from dataclasses import dataclass, field
+ 
+ from tbot.data.chain import OptionQuote
++from tbot.market_calendar import ET
+ 
+ __all__ = [
+     "HELD_AUTH_RETRY_S",
+@@ -39,6 +41,7 @@ __all__ = [
+     "HeldReadResult",
+     "fresh_entry_quote",
+     "held_read_age_s",
++    "held_refusal_words",
+ ]
+ 
+ HELD_RATE_LIMIT_WAIT_WORDS = "waiting for Webull's rate limit"
+@@ -56,6 +59,78 @@ HELD_REFUSED_WORDS = "Webull refused access"
+ not "credentials" (fix round 1, N7): a 403 can be a key, a permission or a block of the source address, and the words must not
+ claim a cause the code cannot know. The sentence after them says which of the two statuses it was."""
+ 
++_VENDOR_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,23}")
++VENDOR_MESSAGE_CHARS = 80
++"""How much of the vendor's own message is quoted (the rest is cut and ends in ``...``)."""
++_LOG_PARSER_PHRASES = ("http status:", "breaker", "consecutive", "not asking again", "no chain snapshot", "traceback")
++"""Phrases a consumer of the log reads (the monitor's ``HTTP Status: (401|403)``, the digest's ``breaker``, ``consecutive``, ``not asking
++again``, ``no chain snapshot`` and ``Traceback``; ``tests/test_held_read_through_timeout_pause.py`` holds the list). A vendor message or
++code that holds one is left out whole."""
++
++
++def _vendor_text(value: object, limit: int) -> str | None:
++    """The vendor's own text made safe to quote: printable ASCII only (anything else, a newline and a control character included, becomes
++    a space), double quotes turned to single ones (the words hold ONE pair of quotes and the vendor cannot end it), spaces collapsed, cut
++    to ``limit`` characters with ``...``. ``None`` (unknown is not a guess) when nothing is left, or when the text holds a phrase a log
++    parser reads. Never raises."""
++    if not isinstance(value, str):
++        return None
++    text = "".join(ch if 32 <= ord(ch) < 127 else " " for ch in value).replace('"', "'")
++    text = " ".join(text.split())
++    if not text or any(phrase in text.lower() for phrase in _LOG_PARSER_PHRASES):
++        return None
++    return text if len(text) <= limit else text[:limit - 3].rstrip() + "..."
++
++
++def held_refusal_words(status: int, code: object, symbols: int, last_answer_at: object,
++                       now: object = None, message: object = None) -> str:
++    """The words of a refused held read (HTTP 401 or 403), built from facts and from nothing else (F11, 24 Nov 2026).
++
++    **The mistake it replaces.** The text used to say "the credentials: no price check can work until the API key is
++    fixed". That is a claim about a cause the code cannot know, and on 23 Nov 2026 it was false: the key had answered a
++    held read 43 s before the first 401 and answered again six minutes after it. The operator read a dead key off a red
++    row.
++
++    **What it states.** The head, :data:`HELD_REFUSED_WORDS` (unchanged, so the page's RED rule needs no edit); the HTTP
++    status; the vendor's own error code (``UNAUTHORIZED``, as it came), only when it is a short word of at most 24 ASCII
++    letters, digits and underscores that holds no phrase a log parser reads, and left out otherwise (unknown is not a guess,
++    and nothing the vendor wrote can reach a log line as anything but one word); the kind of request ("a held read of N
++    symbol(s)"); the vendor's own MESSAGE (``Msg``), quoted and cut to :data:`VENDOR_MESSAGE_CHARS` characters (the review of
++    24 Nov, F11 finding 1: the first build said "the answer does not say why", which was false on 23 Nov, when the answer said
++    "Invalid credentials"; the message is the vendor's words, quoted, not a finding of ours), or "the answer carried no
++    message"; the instant of the last held ANSWER, in Eastern time, with its day and date when it is not today in Eastern time,
++    or "none in this run" (the stamp is memory only: a restart forgets it, and unknown is not a time). **What it does not
++    state:** any cause, and any claim that something must be fixed: it says that the bot does not know the cause.
++
++    Pure: no clock inside. ``last_answer_at`` and ``now`` are aware datetimes (a naive stamp is an error, not a default
++    to UTC: the words say the time is unknown). The words contain none of the phrases a log parser reads (no
++    ``HTTP Status:``, no "breaker", no "consecutive", no "not asking again") and do not start with ``held read:``."""
++    parts = [f"HTTP {status}"]
++    if isinstance(code, str) and _VENDOR_CODE.fullmatch(code) and not any(p in code.lower() for p in _LOG_PARSER_PHRASES):
++        parts.append(code)
++    said = _vendor_text(message, VENDOR_MESSAGE_CHARS)
++    vendor = f"the vendor's own message, quoted: \"{said}\"" if said is not None else "the answer carried no message"
++    asked = int(symbols) if isinstance(symbols, int) and not isinstance(symbols, bool) and symbols >= 0 else None
++    kind = "a held read" if asked is None else f"a held read of {asked} symbol(s)"
++    return (f"{HELD_REFUSED_WORDS} ({' '.join(parts)} on {kind}; {vendor}; the bot does not know the cause; "
++            f"last held answer {_last_answer_words(last_answer_at, now)})")
++
++
++def _last_answer_words(last_answer_at: object, now: object) -> str:
++    """``10:32:16 ET`` (today, Eastern), ``Fri 20 Nov 15:58:41 ET`` (any other Eastern day), ``none in this run``
++    (no held answer since the process started) or ``time unknown`` (a stamp that is not an aware datetime)."""
++    if last_answer_at is None:
++        return "none in this run"
++    if not isinstance(last_answer_at, dt.datetime) or last_answer_at.tzinfo is None:
++        return "time unknown"
++    at = last_answer_at.astimezone(ET)
++    today = (now.astimezone(ET).date()
++             if isinstance(now, dt.datetime) and now.tzinfo is not None else None)
++    if at.date() == today:
++        return f"{at.strftime('%H:%M:%S')} ET"
++    return f"{at.strftime('%a %d %b %H:%M:%S')} ET"
++
++
+ HELD_RATE_LIMIT_LADDER_S: tuple[float, ...] = (60.0, 120.0, 300.0, 900.0)
+ """How long the held read waits after a rate limit (HTTP 429), by how many came in a row with no answer
+ between (HELD-READ-EVERY-5S, 22 Nov 2026, ``held_read_keep_trying`` ON): the 1st waits 60 s, the 2nd 120 s, the
+diff --git a/src/tbot/data/webull_quotes.py b/src/tbot/data/webull_quotes.py
+index 1ff2afcd..e17292d4 100644
+--- a/src/tbot/data/webull_quotes.py
++++ b/src/tbot/data/webull_quotes.py
+@@ -178,7 +178,7 @@ from tbot.data.held_read import (
+     HELD_AUTH_RETRY_S,
+     HELD_RATE_LIMIT_LADDER_S,
+     HELD_RATE_LIMIT_WAIT_WORDS,
+-    HELD_REFUSED_WORDS,
++    held_refusal_words,
+ )
+ from tbot.data.quote_overlay import Overlay
+ from tbot.market_calendar import ET, session_for
+@@ -3412,6 +3412,11 @@ class WebullQuotes:
+     _held_ep_summary_at: float | None = None
+     _held_ep_error_at: float | None = None
+     _held_ep_last_at: float | None = None
++    # F11 (24 Nov 2026): the wall-clock instant (aware UTC) of the last ANSWER to a held request in this process, or None.
++    # The held path only: a scan answer says nothing about a held request. Memory only; a restart forgets it, and so does
++    # switching the mode off. It exists for one reason: the words of a refusal of access say when the held path last got an
++    # answer, so the reader sees at once that the key was working (:func:`tbot.data.held_read.held_refusal_words`).
++    _held_last_answer_at: dt.datetime | None = None
+ 
+     @property
+     def held_keep_trying(self) -> bool:
+@@ -3431,6 +3436,7 @@ class WebullQuotes:
+                 self._held_ep_start = None
+                 self._held_ep_attempts = 0
+                 self._held_ep_last_at = None
++                self._held_last_answer_at = None
+ 
+     @staticmethod
+     def _fmt_span(seconds: float) -> str:
+@@ -3511,13 +3517,18 @@ class WebullQuotes:
+         elif auth:
+             self._record_failure(exc, n, "snapshot", sent=sent)
+             self._held_refused_until = now + HELD_AUTH_RETRY_S
+-            # The words name the status and what it can mean, and claim no cause: a 401 is the credentials, a 403 can be
+-            # a key, a permission or a block of the source address (fix round 1, N7).
+-            meaning = ("the credentials: no price check can work until the API key is fixed" if status == 401 else
+-                       "a key, a permission or a block: no price check can work until access is restored")
+-            self._held_refused_words = f"{HELD_REFUSED_WORDS} (HTTP {status}, {meaning})"
+-            log.error("webull quotes: held keep-trying: %s (HTTP %d, %s) on the held read. It tries again in %.0fs and "
+-                      "every %.0fs after.", HELD_REFUSED_WORDS, status, meaning, HELD_AUTH_RETRY_S, HELD_AUTH_RETRY_S)
++            # F11 (24 Nov 2026): the words state facts and claim no cause. A 401 used to say "the credentials ... until the
++            # API key is fixed", which the code cannot know and which was false on 23 Nov (the key had answered 43 s
++            # before and answered again six minutes after). One function builds them (tbot.data.held_read).
++            try:
++                wall_now = self._wall_clock()
++            except Exception:
++                wall_now = None
++            self._held_refused_words = held_refusal_words(status, getattr(exc, "error_code", None), n,
++                                                          self._held_last_answer_at, wall_now,
++                                                          message=getattr(exc, "error_msg", None))
++            log.error("webull quotes: held keep-trying: %s. It tries again in %.0fs and every %.0fs after.",
++                      self._held_refused_words, HELD_AUTH_RETRY_S, HELD_AUTH_RETRY_S)
+         elif kind == FAILURE_UNCLASSIFIED:
+             self._record_failure(exc, n, "snapshot", sent=sent)
+             self._held_refused_until = now + WATCH_BACKOFF_S
+@@ -3536,6 +3547,10 @@ class WebullQuotes:
+         the shared reader and extends nothing there: a held answer is no evidence the scan's pause is over."""
+         self._held_429_streak = 0
+         self._held_refused_until = None
++        try:
++            self._held_last_answer_at = self._wall_clock()
++        except Exception:                       # a clock that fails must not fail the held read
++            self._held_last_answer_at = None
+         if self._held_ep_start is not None:
+             log.info("webull quotes: held keep-trying: answered again after %s and %d failed attempt(s)",
+                      self._fmt_span(self._clock() - self._held_ep_start), self._held_ep_attempts)

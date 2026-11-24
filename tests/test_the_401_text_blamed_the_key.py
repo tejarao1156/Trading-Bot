@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import re
 
 import pytest
 
@@ -46,7 +47,8 @@ class _Refused(Exception):
 
 
 def _claims(text: str) -> list[str]:
-    low = text.lower()
+    """The claim words in OUR words: what sits between the quotes is the vendor's own message, quoted, and is not ours."""
+    low = re.sub(r'"[^"]*"', '""', text).lower()
     return [w for w in CLAIM_WORDS if w in low]
 
 
@@ -166,7 +168,7 @@ def test_a_403_text_still_claimed_a_cause(caplog):
     assert why is not None and HELD_REFUSED_WORDS in why, why
     assert "HTTP 403 FORBIDDEN on a held read of 3 symbol(s)" in why, why
     assert _claims(why) == [], why
-    assert "the answer does not say why" in why
+    assert 'the vendor\'s own message, quoted: "forbidden"' in why and "does not know the cause" in why
     errors = [r.getMessage() for r in _held_lines(caplog) if r.levelno >= logging.ERROR]
     assert errors and _claims(errors[0]) == [] and "HTTP 403 FORBIDDEN" in errors[0], errors
 
@@ -188,13 +190,68 @@ def test_a_vendor_code_of_24_characters_was_left_out():
     assert "HTTP 401 on" in held_refusal_words(401, "Msg: Invalid credentials", 1, None, now)
 
 
-def test_the_vendor_message_was_copied_into_the_refusal_text():
-    """The vendor's long ``Msg`` is already on the WARNING line ``snapshot failed ...``: it is not copied here."""
-    q, _api, _clock = _on(lambda n, c: _Refused(msg="Invalid credentials. Please verify your credentials") if n == 1
-                          else None)
-    q.held_snapshot(_symbols(1))
+def test_the_401_text_said_the_answer_does_not_say_why_beside_a_message(caplog):
+    """23 Nov 2026: the vendor's answer was ``HTTP Status: 401, Code: UNAUTHORIZED, Msg: Invalid credentials. ...``. The first fix said
+    "the answer does not say why", which is false when the answer carries a message (the review of 24 Nov, F11 finding 1). The words now
+    print the vendor's own message, quoted, and say that the bot does not know the cause. The test fixture carries that message."""
+    q, _api, _clock = _on(lambda n, c: _Refused() if n == 1 else None)
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        q.held_snapshot(_symbols(2))
     why = q.held_hold_reason()
-    assert "Invalid" not in why and "verify" not in why, why
+    quoted = '"Invalid credentials. Please verify your credentials"'
+    assert quoted in why and "the vendor's own message, quoted:" in why and "the bot does not know the cause" in why, why
+    assert "does not say why" not in why and _claims(why) == [], why
+    errors = [r.getMessage() for r in _held_lines(caplog) if r.levelno >= logging.ERROR]
+    assert errors and quoted in errors[0] and "does not say why" not in errors[0], errors
+    held, _q, _venue, _limiter, _clk, _log = _held(lambda n: _Refused() if n == 1 else None)
+    held([OCC])
+    assert quoted in held([OCC]).skipped, "the engine's finding wraps the same words"
+
+
+def test_a_refusal_with_no_message_claimed_the_answer_said_something():
+    """No message on the answer (the 401 of the older tests carries none): the words say so, and still claim no cause."""
+    text = held_refusal_words(401, "UNAUTHORIZED", 1, None, dt.datetime(2026, 11, 23, 15, 0, tzinfo=dt.UTC))
+    assert "the answer carried no message" in text and "does not know the cause" in text and "quoted" not in text, text
+    for blank in ("", "   ", None, 7, "\n\t"):
+        text = held_refusal_words(401, "X", 1, None, None, message=blank)
+        assert "the answer carried no message" in text, (blank, text)
+
+
+def test_a_long_vendor_message_reached_the_log_line():
+    """The vendor's message is quoted and cut to 80 characters; control characters, newlines and non-ASCII become spaces, double
+    quotes become single quotes (one pair of quotes only), and nothing the vendor wrote can end the quote or the line."""
+    now = dt.datetime(2026, 11, 23, 15, 0, tzinfo=dt.UTC)
+    long = "Invalid credentials. " + "x" * 300
+    text = held_refusal_words(401, "UNAUTHORIZED", 1, None, now, message=long)
+    quoted = re.search(r'quoted: "([^"]*)"', text).group(1)
+    assert len(quoted) == 80 and quoted.endswith("...") and quoted.startswith("Invalid credentials."), quoted
+    nasty = 'bad "quote"\nsecond line\x00\x1b[31m caf\u00e9 \u2028 end'
+    text = held_refusal_words(401, "UNAUTHORIZED", 1, None, now, message=nasty)
+    assert "\n" not in text and "\x00" not in text and "\x1b" not in text and "\u2028" not in text and "\u00e9" not in text, repr(text)
+    assert text.count('"') == 2, text
+    assert "bad 'quote' second line" in text, text
+    exact = held_refusal_words(401, "X", 1, None, now, message="a" * 80)
+    assert 'quoted: "' + "a" * 80 + '"' in exact and "..." not in exact
+
+
+@pytest.mark.parametrize("poison", ["HTTP Status: 401, Code: X", "breaker open", "3 consecutive failures", "not asking again for 900s",
+                                    "no chain snapshot", "Traceback (most recent call last)", "BREAKER", "Not Asking Again"])
+def test_a_vendor_message_matched_a_log_parser(poison):
+    """A vendor message that holds a phrase a consumer of the log reads (the monitor's ``HTTP Status:``, the digest's ``breaker``,
+    ``consecutive``, ``not asking again``, ``no chain snapshot``, ``Traceback``) is LEFT OUT whole (unknown is not a guess), and the
+    same words as a vendor error code are left out too."""
+    now = dt.datetime(2026, 11, 23, 15, 0, tzinfo=dt.UTC)
+    text = held_refusal_words(401, "UNAUTHORIZED", 1, None, now, message=f"Invalid credentials. {poison}")
+    assert poison.lower() not in text.lower() and "the answer carried no message" in text, text
+    assert consumer_hits(text) == []
+
+
+@pytest.mark.parametrize("code", ["breaker", "BREAKER", "consecutive", "Traceback", "Breaker_open"])
+def test_a_vendor_code_matched_a_log_parser(code):
+    """The review's note 3: a vendor ERROR CODE spelled like a phrase the digest reads would reach the ERROR line as a one-word code.
+    It is left out like a message that holds one."""
+    text = held_refusal_words(401, code, 1, None, dt.datetime(2026, 11, 23, 15, 0, tzinfo=dt.UTC))
+    assert code.lower() not in text.lower() and text.startswith(f"{HELD_REFUSED_WORDS} (HTTP 401 on a held read of 1 symbol(s)"), text
 
 
 def test_the_held_success_stamp_was_kept_after_the_mode_was_switched_off():
@@ -242,6 +299,6 @@ def test_the_words_have_one_spelling():
     carries exactly what the function returns for the stored facts."""
     q, _api, _clock = _on(lambda n, c: _Refused() if n == 1 else None)
     q.held_snapshot(_symbols(2))
-    expected = held_refusal_words(401, "UNAUTHORIZED", 2, None, wq.dt.datetime(2026, 10, 1, 13, 31, 40,
-                                                                                tzinfo=wq.dt.UTC))
+    expected = held_refusal_words(401, "UNAUTHORIZED", 2, None, wq.dt.datetime(2026, 10, 1, 13, 31, 40, tzinfo=wq.dt.UTC),
+                                  message="Invalid credentials. Please verify your credentials")
     assert expected in q.held_hold_reason(), (expected, q.held_hold_reason())

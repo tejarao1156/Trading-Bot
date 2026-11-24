@@ -3525,7 +3525,8 @@ class WebullQuotes:
             except Exception:
                 wall_now = None
             self._held_refused_words = held_refusal_words(status, getattr(exc, "error_code", None), n,
-                                                          self._held_last_answer_at, wall_now)
+                                                          self._held_last_answer_at, wall_now,
+                                                          message=getattr(exc, "error_msg", None))
             log.error("webull quotes: held keep-trying: %s. It tries again in %.0fs and every %.0fs after.",
                       self._held_refused_words, HELD_AUTH_RETRY_S, HELD_AUTH_RETRY_S)
         elif kind == FAILURE_UNCLASSIFIED:

@@ -60,10 +60,30 @@ not "credentials" (fix round 1, N7): a 403 can be a key, a permission or a block
 claim a cause the code cannot know. The sentence after them says which of the two statuses it was."""
 
 _VENDOR_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,23}")
+VENDOR_MESSAGE_CHARS = 80
+"""How much of the vendor's own message is quoted (the rest is cut and ends in ``...``)."""
+_LOG_PARSER_PHRASES = ("http status:", "breaker", "consecutive", "not asking again", "no chain snapshot", "traceback")
+"""Phrases a consumer of the log reads (the monitor's ``HTTP Status: (401|403)``, the digest's ``breaker``, ``consecutive``, ``not asking
+again``, ``no chain snapshot`` and ``Traceback``; ``tests/test_held_read_through_timeout_pause.py`` holds the list). A vendor message or
+code that holds one is left out whole."""
+
+
+def _vendor_text(value: object, limit: int) -> str | None:
+    """The vendor's own text made safe to quote: printable ASCII only (anything else, a newline and a control character included, becomes
+    a space), double quotes turned to single ones (the words hold ONE pair of quotes and the vendor cannot end it), spaces collapsed, cut
+    to ``limit`` characters with ``...``. ``None`` (unknown is not a guess) when nothing is left, or when the text holds a phrase a log
+    parser reads. Never raises."""
+    if not isinstance(value, str):
+        return None
+    text = "".join(ch if 32 <= ord(ch) < 127 else " " for ch in value).replace('"', "'")
+    text = " ".join(text.split())
+    if not text or any(phrase in text.lower() for phrase in _LOG_PARSER_PHRASES):
+        return None
+    return text if len(text) <= limit else text[:limit - 3].rstrip() + "..."
 
 
 def held_refusal_words(status: int, code: object, symbols: int, last_answer_at: object,
-                       now: object = None) -> str:
+                       now: object = None, message: object = None) -> str:
     """The words of a refused held read (HTTP 401 or 403), built from facts and from nothing else (F11, 24 Nov 2026).
 
     **The mistake it replaces.** The text used to say "the credentials: no price check can work until the API key is
@@ -73,22 +93,26 @@ def held_refusal_words(status: int, code: object, symbols: int, last_answer_at: 
 
     **What it states.** The head, :data:`HELD_REFUSED_WORDS` (unchanged, so the page's RED rule needs no edit); the HTTP
     status; the vendor's own error code (``UNAUTHORIZED``, as it came), only when it is a short word of at most 24 ASCII
-    letters, digits and underscores, and left out otherwise (unknown is not a guess, and nothing the vendor wrote can
-    reach a log line as anything but one word); the kind of request ("a held read of N symbol(s)"); the instant of the
-    last held ANSWER, in Eastern time, with its day and date when it is not today in Eastern time, or "none in this run"
-    (the stamp is memory only: a restart forgets it, and unknown is not a time). **What it does not state:** any cause,
-    and any claim that something must be fixed. The vendor's long ``Msg`` is not copied: it is on the WARNING line
-    ``snapshot failed ...`` with the request id.
+    letters, digits and underscores that holds no phrase a log parser reads, and left out otherwise (unknown is not a guess,
+    and nothing the vendor wrote can reach a log line as anything but one word); the kind of request ("a held read of N
+    symbol(s)"); the vendor's own MESSAGE (``Msg``), quoted and cut to :data:`VENDOR_MESSAGE_CHARS` characters (the review of
+    24 Nov, F11 finding 1: the first build said "the answer does not say why", which was false on 23 Nov, when the answer said
+    "Invalid credentials"; the message is the vendor's words, quoted, not a finding of ours), or "the answer carried no
+    message"; the instant of the last held ANSWER, in Eastern time, with its day and date when it is not today in Eastern time,
+    or "none in this run" (the stamp is memory only: a restart forgets it, and unknown is not a time). **What it does not
+    state:** any cause, and any claim that something must be fixed: it says that the bot does not know the cause.
 
     Pure: no clock inside. ``last_answer_at`` and ``now`` are aware datetimes (a naive stamp is an error, not a default
     to UTC: the words say the time is unknown). The words contain none of the phrases a log parser reads (no
     ``HTTP Status:``, no "breaker", no "consecutive", no "not asking again") and do not start with ``held read:``."""
     parts = [f"HTTP {status}"]
-    if isinstance(code, str) and _VENDOR_CODE.fullmatch(code):
+    if isinstance(code, str) and _VENDOR_CODE.fullmatch(code) and not any(p in code.lower() for p in _LOG_PARSER_PHRASES):
         parts.append(code)
+    said = _vendor_text(message, VENDOR_MESSAGE_CHARS)
+    vendor = f"the vendor's own message, quoted: \"{said}\"" if said is not None else "the answer carried no message"
     asked = int(symbols) if isinstance(symbols, int) and not isinstance(symbols, bool) and symbols >= 0 else None
     kind = "a held read" if asked is None else f"a held read of {asked} symbol(s)"
-    return (f"{HELD_REFUSED_WORDS} ({' '.join(parts)} on {kind}; the answer does not say why; "
+    return (f"{HELD_REFUSED_WORDS} ({' '.join(parts)} on {kind}; {vendor}; the bot does not know the cause; "
             f"last held answer {_last_answer_words(last_answer_at, now)})")
 
 
