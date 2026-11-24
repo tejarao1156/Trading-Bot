@@ -7638,7 +7638,8 @@ def _stage_arms(
     restart write once too): the independent unit is the SESSION, and a 75-cycle day must not
     look like 75 observations. Called right after ``select_contract`` whether or not it found
     anything, and builds no ``OrderIntent``: the only thing it touches is the one record-only
-    attribute it sets. Never raises.
+    attribute it sets. Never raises. On a cycle the confidence gate refused, the main path below
+    the gate is not reached: :func:`_stage_arms_for_refusal` calls this from the refusal branch.
     """
     try:
         if not bool(config.get("shadow_arms_enabled", True)):
@@ -7801,6 +7802,51 @@ def _stage_confidence_refusal(
             state, at=result.at, reason=f"{shadow_loop.WHATIF_STAGE_ERROR}: {type(exc).__name__}")
         log.warning("shadow loop: could not stage the confidence-refusal candidate; the "
                     "cycle is unaffected", exc_info=True)
+
+
+def _stage_arms_for_refusal(
+    state: DashboardState, *, reading, snapshot: ChainSnapshot, result: CycleResult,
+    config: dict, confidence: float, asof: dt.date, view, surface,
+) -> None:
+    """RECORD-ONLY: stage the arms on a cycle the confidence gate refused the drive
+    (ARMS-WHILE-REFUSED, 24 Nov 2026).
+
+    Called in the gate's refusal branch right after :func:`_stage_confidence_refusal` and before
+    its ``return []``. Until now :func:`_stage_arms` was reached only below the gate, so the three
+    arms (N0, L1, L2) recorded only while the drive was allowed to act: the last
+    ``shadow_arm_session`` row is dated 29 Oct 2026, the drive has been refused on every fire since,
+    and 23 Nov had 227 refused cycles of 249 and no arm row. It rebuilds the four inputs
+    :func:`_stage_arms` needs the way the main path below the gate does (``vols``, ``budget``,
+    ``held``, ``cooled``) and prices on the main path's clock, ``snapshot.ingest_ts`` (the
+    refusal what-if uses ``result.at``). ``drive_occ`` is the contract the what-if row names, or
+    ``None`` when the what-if staged nothing (its switch is off, no contract, not priced).
+
+    The cycle still returns ``[]``: this builds no ``OrderIntent`` and sends nothing, and the
+    drive lock, ``earned_confidence``, the tier gate and the earn-back override are not read or
+    moved. Once per session and direction (``state.arm_sessions_done`` and the table's key, as in
+    :func:`_stage_arms`); when the earn-back override lets the drive act, the main path stages the
+    arms and this is not called. The whole body sits in one ``try``: a fault logs one warning
+    and costs only the arms. Never raises.
+    """
+    try:
+        if not bool(config.get("shadow_arms_enabled", True)):
+            return
+        vols = view.vols if view is not None else None
+        budget = drive_budget(config, affordable_cap(
+            config, getattr(state, "portfolio", None), getattr(state, "marks", None)),
+            _float_in_force(state))
+        held = held_contracts(getattr(state, "portfolio", None))
+        cooled = dict(getattr(result, "cooled_off", None) or {})
+        refused = getattr(state, "confidence_refused", None)
+        drive_quote = getattr(refused, "quote", None) if refused is not None else None
+        drive_occ = getattr(drive_quote, "occ_symbol", None)
+        _stage_arms(state, reading=reading, snapshot=snapshot, result=result, config=config,
+                    vols=vols, surface=surface, view=view, asof=asof, now=snapshot.ingest_ts,
+                    budget=budget, held=held, cooled=cooled, confidence=confidence,
+                    drive_occ=drive_occ if isinstance(drive_occ, str) else None)
+    except Exception:
+        log.warning("shadow loop: could not stage the arms on a refused cycle; the cycle is "
+                    "unaffected", exc_info=True)
 
 
 def _drive_lock_unreadable(state: object) -> str | None:
@@ -8034,6 +8080,13 @@ def _opening_drive_intents(
             state, reading=reading, snapshot=snapshot, result=result, config=config,
             confidence=confidence, act_threshold=act_threshold, earned_reason=earned.reason,
             asof=asof, view=view, surface=surface)
+        # ARMS-WHILE-REFUSED (24 Nov 2026): the arms' own record-only look, once per session
+        # and direction, which the main path below this gate never reaches while the drive is
+        # refused (no `shadow_arm_session` row since 29 Oct). Under its own name, so the one call
+        # to `_stage_arms` below this gate keeps its place; builds no intent; never raises.
+        _stage_arms_for_refusal(
+            state, reading=reading, snapshot=snapshot, result=result, config=config,
+            confidence=confidence, asof=asof, view=view, surface=surface)
         return []
 
     # The volatility the view already computed, which nothing on this path had
