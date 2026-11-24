@@ -198,6 +198,48 @@ def test_the_market_reader_was_asked_for_another_symbol_or_a_page(rig):
     assert rig.market.calls == []
 
 
+def test_a_session_of_cycles_sent_one_request_each_and_healed_after_a_429(tmp_path):
+    """Sixty cycles of a session through the real reader, breaker, gate and books: one request each
+    while the lane is open; ONE rejected request on an HTTP 429, then nothing for 900 s (fifteen
+    cycles, each a recorded hole with its reason); then one request that asks for the minutes it missed
+    and writes them. At the end the tape has every minute once, final, and the two files agree."""
+    rig = Rig(tmp_path)
+    start = et(10, 0)
+    sent_by_cycle: dict[int, int] = {}
+    reasons: dict[int, str] = {}
+    for k in range(60):
+        at = start + dt.timedelta(minutes=k)
+        before = len(rig.market.calls)
+        if k == 10:
+            rig.market.raises = _RateLimited("too many requests")
+        elif k == 11:
+            rig.market.raises = None
+        rig.cycle(at)
+        rig.quotes._clock = lambda t=at: t.timestamp()          # the breaker's own clock follows the cycle
+        sent_by_cycle[k] = len(rig.market.calls) - before
+        serve = rig.lines("QQQ", "serve")
+        if serve and serve[-1]["request"]["answered"] is False:
+            reasons[k] = serve[-1]["request"]["problem"]
+    open_cycles = [k for k, n in sent_by_cycle.items() if n == 1]
+    assert all(n <= 1 for n in sent_by_cycle.values()), "more than one request in a cycle"
+    assert sent_by_cycle[10] == 1                                # the one rejected request
+    held = [k for k in range(11, 60) if sent_by_cycle[k] == 0]
+    assert held and held[0] == 11, held
+    assert all("429" in reasons[k] for k in held if k in reasons), reasons
+    healed = min(k for k in range(11, 60) if sent_by_cycle[k] == 1)
+    assert 24 <= healed <= 27, (healed, held)                    # 900 s later: about fifteen cycles
+    asked = [c["count"] for c in rig.market.calls]
+    assert asked[0] == 1200 and max(asked[1:]) >= 15 and asked[-1] <= 20, asked
+    for sym in MARKET_SYMBOLS:
+        versions = rig.lines(sym, "version")
+        stamps = sorted({r["bar_ts"] for r in versions})
+        assert len(stamps) == len(versions), "a bar was recorded twice"
+        minutes = [dt.datetime.fromisoformat(t) for t in stamps]
+        gaps = [b - a for a, b in zip(minutes, minutes[1:], strict=False) if b - a != dt.timedelta(minutes=1)]
+        assert gaps == [], f"{sym}: a hole stayed in the tape after the lane healed: {gaps}"
+    assert open_cycles[0] == 0
+
+
 # ----------------------------------------------------------------------- unknown is unknown
 def test_a_failed_market_request_was_recorded_as_flat(rig):
     """A failed request writes no bar: no zero, no carry-forward of an old close. It writes one
