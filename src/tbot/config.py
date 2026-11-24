@@ -108,6 +108,7 @@ __all__ = [
     "RULE_PROMOTION_GATE_ROLLBACK",
     "RUN_NOW_TRIGGER_PINNED",
     "RUN_NOW_TRIGGER_ROLLBACK",
+    "SHADOW_ARMS_ROLLBACK",
     "SHADOW_AUTO_PROMOTION_PINNED",
     "SHADOW_AUTO_PROMOTION_ROLLBACK",
     "SIGNAL_DESK_SHADOW_BAR_PINNED",
@@ -3779,6 +3780,17 @@ silently undoes the rollback. The key is NEW, so no old default can have seeded 
 Rows already written stay on disk and are graded.
 """
 
+SHADOW_ARMS_ROLLBACK: dict[str, Any] = {"shadow_arms_enabled": False}
+"""The one row that turns the opening drive's arms (N0, L1, L2) off (LEARN-RICH-SHADOW 2, and
+ARMS-WHILE-REFUSED, 24 Nov 2026): the switch false, which stops them both while the drive
+acts and while the confidence gate refuses it.
+
+A row to **keep**, not to clear, for the reason :data:`SIGNAL_DESK_SHADOW_BAR_ROLLBACK`'s is: the
+built-in default (``True``) IS the paper decision, so deleting the ``False`` row re-seeds ``True``
+and silently undoes the rollback. :func:`standing_rollback_rows` names it so
+:mod:`tbot.storage.config_sync` leaves it. Rows already written stay on disk and are graded.
+"""
+
 SHADOW_AUTO_PROMOTION_ROLLBACK: dict[str, Any] = {"shadow_auto_promotion_enabled": False}
 """The one row that puts shadow auto-promotion back off (SHADOW-AUTO-PROMOTE): the switch
 false.
@@ -4554,6 +4566,11 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # with no stale seeded copy; a bare `--apply` would delete it and re-seed the paper default
     # (True) under the rollback. A bool only, judged with `is`.
     kept |= frozenset(k for k, v in SIGNAL_DESK_SHADOW_BAR_ROLLBACK.items()
+                      if k in rows and rows[k] is v)
+    # ARMS-WHILE-REFUSED (24 Nov 2026): the way back is one row (`shadow_arms_enabled` false); a bare
+    # `--apply` would delete it and re-seed the paper default (True) under the rollback. A bool only,
+    # judged with `is`, so a `0` is not the operator going back.
+    kept |= frozenset(k for k, v in SHADOW_ARMS_ROLLBACK.items()
                       if k in rows and rows[k] is v)
     # HELD-WATCH-ACT (17 Nov 2026): the way back is one row (`held_read_mode` off), a NEW key with
     # no stale seeded copy, deliberate in either state of every switch above; a bare `--apply`

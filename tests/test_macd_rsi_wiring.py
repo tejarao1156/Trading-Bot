@@ -521,11 +521,16 @@ BASE_DIGESTS: dict[str, str] = {
     # DRIVE-LOCK fix round (22 Nov 2026): the same call also passes `judged_unreadable=_drive_lock_unreadable(state)`, the
     # cause the learning loop gives when it could not read the stored judgement state (the lock then fails closed). One
     # more keyword; nothing else in the function changed.
+    # ARMS-WHILE-REFUSED (24 Nov 2026) edited `_opening_drive_intents` on purpose: the confidence gate's refusal
+    # branch now also calls `_stage_arms_for_refusal` (record-only: it stages the opening drive's arms N0, L1 and L2
+    # as shadow rows, once per session and direction) right after `_stage_confidence_refusal` and before the same
+    # `return []`, because the one call of `_stage_arms` sits below that gate and the drive has been refused since
+    # 29 Oct. No decision changes; the cycle still returns no intent. Every other function above still matches.
     "select_contract": "751e1a7af8a1c2fe3ae83d4fd89dc77b9438d54af9b1a862d6cdea71d7ec5f90",
     "read_drive": "300f6759cfd62c92bdea96adde1793169c440993fc47672862d3547c8e0ae6b5",
     "DriveFilter": "fdf118a46b65aec72c8caed75d68b0fdb0f18e6639f8edf46dac8c9c6f6d16b4",
     "propose_signal_desk": "04945532e6e8fd285b14526a914c43b41b048c8b37c2308a4393809cd47a2c86",
-    "_opening_drive_intents": "a14c65cd67771c3c1c46350a29cddca4eff22176dfdaf10aad9a522dd78e6b41",
+    "_opening_drive_intents": "77de7127b51ff0d78f41cb49344d5f5e54a89ee10ed906f9395c6a4362514ee6",
 }
 
 

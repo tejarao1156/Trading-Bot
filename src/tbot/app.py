@@ -7624,6 +7624,39 @@ def _float_in_force(state: object) -> float | None:
     return float(value) if math.isfinite(value) else None
 
 
+ARMS_FAULT_LOG_EVERY_S = 3600.0
+"""A fault that repeats in the record-only staging of the arms is logged once with its traceback, then once an hour with a count."""
+
+_arms_fault_log: dict[str, list] = {}
+"""``{where: [monotonic time of the last line, faults since it]}``. Process memory only: a restart logs the first fault again."""
+
+
+def _arms_fault_clock() -> float:
+    return time.monotonic()
+
+
+def _log_arms_fault(where: str, message: str) -> None:
+    """Log a fault of the arms' staging from inside its ``except``: the FIRST one per ``where`` with its traceback, later ones at most once
+    an hour as one line with the number of faults since the last line and the last error (no traceback). A look that failed is not a
+    taken look (``arm_sessions_done`` is set only on success), so a persistent fault repeats on every refused cycle: about 230 warnings
+    a day with a traceback each (review of ARMS-WHILE-REFUSED, 24 Nov 2026). It costs the arms only and never raises."""
+    try:
+        now = _arms_fault_clock()
+        entry = _arms_fault_log.get(where)
+        if entry is None:
+            _arms_fault_log[where] = [now, 0]
+            log.warning(message, exc_info=True)
+            return
+        entry[1] += 1
+        if now - entry[0] >= ARMS_FAULT_LOG_EVERY_S:
+            count, entry[0], entry[1] = entry[1], now, 0
+            err = sys.exc_info()[1]
+            log.warning("%s (%d such faults since the last line, this one included; last: %s: %s; the traceback is in the first "
+                        "line)", message, count, type(err).__name__, err)
+    except Exception:
+        return
+
+
 def _stage_arms(
     state: DashboardState, *, reading, snapshot: ChainSnapshot, result: CycleResult,
     config: dict, vols, surface, view, asof: dt.date, now: dt.datetime, budget: float,
@@ -7644,7 +7677,8 @@ def _stage_arms(
     restart write once too): the independent unit is the SESSION, and a 75-cycle day must not
     look like 75 observations. Called right after ``select_contract`` whether or not it found
     anything, and builds no ``OrderIntent``: the only thing it touches is the one record-only
-    attribute it sets. Never raises.
+    attribute it sets. Never raises. On a cycle the confidence gate refused, the main path below
+    the gate is not reached: :func:`_stage_arms_for_refusal` calls this from the refusal branch.
     """
     try:
         if not bool(config.get("shadow_arms_enabled", True)):
@@ -7685,8 +7719,7 @@ def _stage_arms(
         done.add((day, right))
         state.arms = batch
     except Exception:
-        log.warning("shadow loop: could not stage the arms; the cycle is unaffected",
-                    exc_info=True)
+        _log_arms_fault("stage_arms", "shadow loop: could not stage the arms; the cycle is unaffected")
 
 
 def _drive_meta(reading) -> dict:
@@ -7807,6 +7840,50 @@ def _stage_confidence_refusal(
             state, at=result.at, reason=f"{shadow_loop.WHATIF_STAGE_ERROR}: {type(exc).__name__}")
         log.warning("shadow loop: could not stage the confidence-refusal candidate; the "
                     "cycle is unaffected", exc_info=True)
+
+
+def _stage_arms_for_refusal(
+    state: DashboardState, *, reading, snapshot: ChainSnapshot, result: CycleResult,
+    config: dict, confidence: float, asof: dt.date, view, surface,
+) -> None:
+    """RECORD-ONLY: stage the arms on a cycle the confidence gate refused the drive
+    (ARMS-WHILE-REFUSED, 24 Nov 2026).
+
+    Called in the gate's refusal branch right after :func:`_stage_confidence_refusal` and before
+    its ``return []``. Until now :func:`_stage_arms` was reached only below the gate, so the three
+    arms (N0, L1, L2) recorded only while the drive was allowed to act: the last
+    ``shadow_arm_session`` row is dated 29 Oct 2026, the drive has been refused on every fire since,
+    and on 23 Nov the gate refused 235 cycles in session (the review's count on the ledger copy) and no arm row was written. It rebuilds the four inputs
+    :func:`_stage_arms` needs the way the main path below the gate does (``vols``, ``budget``,
+    ``held``, ``cooled``) and prices on the main path's clock, ``snapshot.ingest_ts`` (the
+    refusal what-if uses ``result.at``). ``drive_occ`` is the contract the what-if row names, or
+    ``None`` when the what-if staged nothing (its switch is off, no contract, not priced).
+
+    The cycle still returns ``[]``: this builds no ``OrderIntent`` and sends nothing, and the
+    drive lock, ``earned_confidence``, the tier gate and the earn-back override are not read or
+    moved. Once per session and direction (``state.arm_sessions_done`` and the table's key, as in
+    :func:`_stage_arms`); when the earn-back override lets the drive act, the main path stages the
+    arms and this is not called. The whole body sits in one ``try``: a fault logs one warning
+    and costs only the arms. Never raises.
+    """
+    try:
+        if not bool(config.get("shadow_arms_enabled", True)):
+            return
+        vols = view.vols if view is not None else None
+        budget = drive_budget(config, affordable_cap(
+            config, getattr(state, "portfolio", None), getattr(state, "marks", None)),
+            _float_in_force(state))
+        held = held_contracts(getattr(state, "portfolio", None))
+        cooled = dict(getattr(result, "cooled_off", None) or {})
+        refused = getattr(state, "confidence_refused", None)
+        drive_quote = getattr(refused, "quote", None) if refused is not None else None
+        drive_occ = getattr(drive_quote, "occ_symbol", None)
+        _stage_arms(state, reading=reading, snapshot=snapshot, result=result, config=config,
+                    vols=vols, surface=surface, view=view, asof=asof, now=snapshot.ingest_ts,
+                    budget=budget, held=held, cooled=cooled, confidence=confidence,
+                    drive_occ=drive_occ if isinstance(drive_occ, str) else None)
+    except Exception:
+        _log_arms_fault("stage_arms_for_refusal", "shadow loop: could not stage the arms on a refused cycle; the cycle is unaffected")
 
 
 def _drive_lock_unreadable(state: object) -> str | None:
@@ -8040,6 +8117,13 @@ def _opening_drive_intents(
             state, reading=reading, snapshot=snapshot, result=result, config=config,
             confidence=confidence, act_threshold=act_threshold, earned_reason=earned.reason,
             asof=asof, view=view, surface=surface)
+        # ARMS-WHILE-REFUSED (24 Nov 2026): the arms' own record-only look, once per session
+        # and direction, which the main path below this gate never reaches while the drive is
+        # refused (no `shadow_arm_session` row since 29 Oct). Under its own name, so the one call
+        # to `_stage_arms` below this gate keeps its place; builds no intent; never raises.
+        _stage_arms_for_refusal(
+            state, reading=reading, snapshot=snapshot, result=result, config=config,
+            confidence=confidence, asof=asof, view=view, surface=surface)
         return []
 
     # The volatility the view already computed, which nothing on this path had

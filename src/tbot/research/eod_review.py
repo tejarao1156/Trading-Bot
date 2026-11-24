@@ -54,6 +54,7 @@ from typing import Any
 from tbot.learning.shadow import independent_rows, independent_windows, parse_no_row_line
 from tbot.market_calendar import ET, Session, is_trading_day, session_for
 from tbot.storage.shadow import (
+    ARM_SIGNALS,
     CONFIDENCE_REFUSAL_SIGNAL,
     COUNTERFACTUAL_SIGNALS,
     DESK_BELOW_BAR_SIGNALS,
@@ -1675,6 +1676,8 @@ def strategy_samples(rows: Sequence[PredictionRow], day: dt.date, windows: Seque
     """One :class:`DaySample` per shadow strategy from ``rows`` (every shadow prediction through ``day``).
     Independent counts are taken per Eastern day, as a window never crosses a session. A strategy's
     trades are judged only from its current parameter-version bump (``bumps``), never before it."""
+    # ARMS-WHILE-REFUSED fix round (24 Nov 2026): an arm row (N0, L1, L2) tests the contract filters; it is not the drive's practice trade.
+    rows = [r for r in rows if r.signal not in ARM_SIGNALS]
     kept = [r for r in drop_degraded(rows, windows) if r.market_date <= day]
     out: dict[str, DaySample] = {}
     for strategy in SHADOW_STRATEGIES:
