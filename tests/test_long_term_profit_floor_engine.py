@@ -293,32 +293,32 @@ def test_the_floor_reason_was_filed_as_a_profit_sale():
 def test_a_floor_sale_was_bought_back_in_the_same_tick():
     """A floor sale that realises a LOSS (the bid fell through the price paid before the cycle read it: lot 17 of 23 Nov
     sold at 7.10 on 7.25) is held by the loss cool-off (``closed_at_a_loss_since``), and the floor is not in the PROFIT
-    cool-off (no 15-minute window of the profit kind is invented)."""
+    cool-off, and it is in the floor's own re-buy hold."""
     rig = Rig()
     rig.tick(11, 0, 8.90)
     rig.tick(11, 1, 7.60)                                    # -5%: under the price paid, above the 20% stop
     assert not rig.held and rig.look[0] == "long_term_profit_floor"
     assert OCC in rig.pf.closed_at_a_loss_since(at(9, 0)), "the sale is not a loss, so the loss cool-off would not hold it"
-    assert OCC not in rig.eng._profit_taken_at
+    # the floor's own re-buy hold (REBUY_HOLD_ANY_RESULT, fix round): the contract is in the re-buy memory whatever the result,
+    # and the floor is still in none of the profit-sale sets (`test_the_floor_reason_was_filed_as_a_profit_sale`)
+    assert OCC in rig.eng._profit_taken_at
 
 
-def test_a_floor_sale_at_exactly_the_price_paid_was_held_by_the_loss_cooloff_a_known_limit():
-    """FINDING AGAINST THE BRIEF (said in the hand-off): section 4.1 says the loss cool-off holds a floor sale's contract
-    because "a floor sale realises at most the price paid and pays fees". The loss cool-off reads the round trip's GROSS
-    result (``Position.last_round_trip``, fill prices, fees left out), and a sale filled exactly at the price paid is gross 0.0,
-    which is not below zero. So a floor sale AT break-even (lot 18 of 23 Nov, sold at 8.60 on 8.60) is NOT held by the loss
-    cool-off, and the picker may buy the contract back at its ask in the next cycle. Pinned as it is so that a change of that
-    behaviour (a re-buy hold for the floor, which needs the operator's word and a change to shared risk code) is a decision
-    and not an accident."""
+def test_a_floor_sale_at_exactly_the_price_paid_was_not_held_by_the_loss_cooloff():
+    """The loss cool-off reads the round trip's GROSS result (``Position.last_round_trip``, fill prices, fees left out), and a sale
+    filled exactly at the price paid is 0.0, which is not below zero: it does not hold that contract. The floor therefore carries its own
+    re-buy hold, whatever the result (``REBUY_HOLD_ANY_RESULT``, ``tests/test_long_term_profit_floor_rebuy.py``): this pins the premise
+    the fix rests on, so that a change in the loss cool-off's reading is a decision and not an accident."""
     rig = Rig()
     rig.tick(11, 0, 8.90)
     rig.tick(11, 1, 8.00)
     assert not rig.held and rig.look[0] == "long_term_profit_floor"
     assert rig.pf.positions[OCC].last_round_trip == 0.0
     assert OCC not in rig.pf.closed_at_a_loss_since(at(9, 0))
+    assert OCC in rig.eng.cooled_off(at(11, 1)), "the floor's own re-buy hold must hold what the loss cool-off does not"
 
 
-def test_a_floor_sale_went_out_as_a_must_fill_offer():
+def test_a_floor_sale_went_out_as_an_ordinary_offer():
     """The first concession (3 ticks under the printed bid), not the doubled concession of a must-fill reason."""
     rig = Rig()
     rig.tick(11, 0, 8.90)

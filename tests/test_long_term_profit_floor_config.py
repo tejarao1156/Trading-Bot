@@ -21,6 +21,8 @@ from tbot.config import (
     DEFAULTS,
     ENV_RANGES,
     LONG_TERM_PINNED,
+    LONG_TERM_PROFIT_FLOOR_PAUSE_PINNED,
+    LONG_TERM_PROFIT_FLOOR_PAUSE_ROLLBACK,
     LONG_TERM_PROFIT_FLOOR_PINNED,
     LONG_TERM_PROFIT_FLOOR_ROLLBACK,
     LONG_TERM_RANGES,
@@ -38,7 +40,8 @@ from tbot.storage.config_table import BOUNDS, FORMATS, NEVER_SHARED, RELATIONS, 
 ON = "long_term_profit_floor_enabled"
 ARM = "long_term_profit_floor_arm"
 LEVEL = "long_term_profit_floor_level"
-FLOOR_KEYS = (ON, ARM, LEVEL)
+PAUSE = "long_term_profit_floor_pause_min"
+FLOOR_KEYS = (ON, ARM, LEVEL, PAUSE)
 PROD = {"TBOT_PROFILE": "prod"}
 APP = pathlib.Path(__file__).resolve().parents[1] / "src" / "tbot" / "app.py"
 REAL_MONEY = ({"TBOT_PROFILE": "paper", "HOOD_USERNAME": "set"},
@@ -281,3 +284,60 @@ def test_the_floor_switch_text_was_not_simple_technical_english_or_not_true():
     # the numbers the text names are the defaults the code holds, and the default claim is true
     assert f"{ARM} ({DEFAULTS[ARM]:.0%})" in text and f"{LEVEL} ({DEFAULTS[LEVEL]:.0%})" in text
     assert "On is the paper default" in text and DEFAULTS[ON] is True
+
+
+# ----------------------------------------------------------------------------- the pause key (fix round, 24 Nov 2026)
+def test_the_pause_ships_at_the_reentry_window_and_is_a_number_in_all_three_doors():
+    assert DEFAULTS[PAUSE] == 15.0
+    assert LONG_TERM_RANGES[PAUSE] == (0.0, 60.0) == lt._RANGES[PAUSE] == BOUNDS[PAUSE] == ENV_RANGES[PAUSE]
+    assert load_config(env={})[PAUSE] == 15.0
+    assert load_config(env={"TBOT_LONG_TERM_PROFIT_FLOOR_PAUSE_MIN": "30"})[PAUSE] == 30.0
+    assert load_config(env={"TBOT_LONG_TERM_PROFIT_FLOOR_PAUSE_MIN": "0"})[PAUSE] == 0.0
+    config = load_config(env={})
+    for good in (0.0, 15.0, 60.0):
+        accepted, complaints = validate_overlay({PAUSE: good}, dict(config))
+        assert accepted == {PAUSE: good} and not complaints, (good, complaints)
+    for bad in (-1.0, 61.0, float("nan"), True, "15", None):
+        accepted, _ = validate_overlay({PAUSE: bad}, dict(config))
+        assert PAUSE not in accepted, bad
+
+
+@pytest.mark.parametrize("asked", [15.0, 30.0, 60.0, True, "15", None, 1])
+def test_a_prod_profile_paused_long_term_after_a_floor_sale(asked):
+    """Moot (``long_term`` and the floor are off on prod) but the pattern holds: a prod profile (or a real-money venue's credentials)
+    runs the pause at 0 at every door, judged by exact equality, so a ``1`` or a string is replaced by the real number."""
+    assert LONG_TERM_PROFIT_FLOOR_PAUSE_PINNED == {PAUSE: 0.0}
+    assert PAUSE not in PROD_PINNED
+    paper = load_config(env={})
+    assert enforce_profile({**paper, PAUSE: asked}, dict(PROD))[PAUSE] == 0.0, asked
+    assert type(enforce_profile({**paper, PAUSE: asked}, dict(PROD))[PAUSE]) is float, asked
+    for env in REAL_MONEY:
+        assert load_config(env=env)[PAUSE] == 0.0, env
+        assert load_config(env={**env, "TBOT_LONG_TERM_PROFIT_FLOOR_PAUSE_MIN": "30"})[PAUSE] == 0.0, env
+
+
+def test_a_paper_profile_left_the_pause_alone():
+    paper = load_config(env={})
+    assert enforce_profile({**paper, PAUSE: 30.0}, {})[PAUSE] == 30.0
+
+
+def test_the_pause_rollback_row_was_deleted_by_the_remedy_the_sync_tool_prints():
+    """A bare `config_sync --apply` deletes a row equal to nothing deliberate: the row 0 (no pause) must be kept, because the built-in
+    default (15) would be re-seeded under it. A row that is not the rollback value is not kept."""
+    assert LONG_TERM_PROFIT_FLOOR_PAUSE_ROLLBACK == {PAUSE: 0.0}
+    assert PAUSE in standing_rollback_rows(DEFAULTS, {PAUSE: 0.0})
+    assert PAUSE in standing_rollback_rows(DEFAULTS, {PAUSE: 0})
+    for row in (15.0, 30.0, True, False, "0", None):
+        assert PAUSE not in standing_rollback_rows(DEFAULTS, {PAUSE: row}), row
+
+
+def test_the_boot_line_did_not_name_the_pause(caplog):
+    config = load_config(env={})
+    on = _line(config, dict(config), {}, {}, caplog)
+    assert "no new long_term entry (any contract, any side) for 15 trading minutes" in on, on
+    assert f"{PAUSE}=15.0 [default]" in on, on
+    assert "is not bought back for 15 trading minutes (reentry_after_profit_cooloff_minutes)" in on, on
+    caplog.clear()
+    off = _line({**config, PAUSE: 0.0}, dict(config), {}, {}, caplog)
+    assert "no pause after a floor sale" in off and f"set {PAUSE} above 0" in off, off
+    assert "is not bought back for 15 trading minutes (reentry_after_profit_cooloff_minutes)" in off, "the re-buy hold has its own window and stays"
