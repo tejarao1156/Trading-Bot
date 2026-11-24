@@ -1905,6 +1905,34 @@ out first (DR-MONEY alone conflicts in `src/tbot/research/rule_review.py`; after
   `long_term_same_day_only` is on and `earnings_blackout_mode` is `same_day`: `long_term_exits.decide` skips the event flatten
   for it, and the same-day sale sells it (it exits as `long_term_session_end`, a must-fill exit). An earlier-day lot, an
   unknown fill time, a fault, a prod profile or `full` keep the flatten. The text above stays as the record of 27 Oct.
+  *Amended 24 Nov 2026 (LONG-TERM-STOP-15, paper account only): the stop is 15% for one week, a settings row.* His words
+  (Eastern time, copied from the session transcript on 24 Nov 2026): 23 Nov 13:50:17 ET, "Second thing is that so we have the
+  loss percentage of 20%, right? We have to get down to 10%. And the profit will be same 15%."; 24 Nov 02:58:33 ET, "So I want
+  to go with the 10% stop loss. And let's try it for this week of 10% stop loss"; 03:01:29 ET, "So that once I give approval,
+  then you can start implementing."; 03:04:26 ET, "Maybe let's have the stop loss of 15%, not 20%." and "I'm good with what all
+  you suggested." **Reading, said plainly:** his 03:04:26 ET words replace the 10% of 02:58:33 ET with 15% and are read as his
+  approval of the week's trial (he was shown the evidence first; the bot advised against 10%). "this week" is read as Tue 24,
+  Wed 25 and Fri 27 Nov 2026 (Thu 26 closed; Fri closes 13:00): 2.5 sessions. **What changes:** one settings row,
+  `long_term_stop_fraction` 0.2 to 0.15, written 24 Nov 2026 03:05:51 ET with `python -m tbot.storage.config_sync --set
+  long_term_stop_fraction=0.15` (dry run first; read back; `long_term` parameter version bumped to 4, so its learning window
+  starts at this change). It is read once at boot: the 06:00 ET restart of 24 Nov loads it. The +15% target, the same-day sale,
+  the picker, the caps and R1 to R22 are unchanged; R6 reads the take-profit, not the stop. **Evidence, not claimed as an edge:**
+  the 18 Nov 20-day replay (`docs/audit/research/long-term-same-day-and-rules-2026-11-18.md`, overnight era mostly) gave stop
+  -15% +$77 against -20%, better in 7 of 9 sets, halves +$610 and -$534 (the sign flips); stop -10% gave -$1,094. **The same-day
+  era says the opposite** (the independent checker's replay on recorded fresh bids, 24 Nov 2026, hindsight, before fees,
+  insufficient): on the 18 same-day lots of 19-23 Nov, stop 15% / target 15% gave +$371 against +$751 for stop 20% (-$380);
+  7 lots change, 5 better (+$255) and 2 worse (-$635); 7 were stopped at 15% and 2 of them later reached +15%; by day 19 Nov
+  -$240, 20 Nov -$275, 23 Nov +$135. A stop change sits in the dead family `exit_tuning_on_current_entries`. In stock terms
+  a lot starts about 3% under cost at the bid, so a 15% stop fires on a TSLA fall of about $3.4 to $4.0 (0.87% to 1.02%) for the
+  23 Nov calls (M, IV flat), against about $4.8 to $5.7 at 20%. Expect more stops and smaller losses per stop. 2.5 sessions are far below the 30-window floor:
+  the week's result is insufficient by construction; each evening the review shows what 20% would have done on the same lots.
+  **Side effects:** a row that differs from the built-in default and is not on an acknowledged list makes `apply_overlay` log a
+  WARNING on each settings refresh (every cycle); a bare `config_sync --apply` would delete the row (never run it this week;
+  name rows to clear). Any change of the settings cache moves the frozen-config hash, so the opening-drive arm pins of
+  `docs/research/opening-drive-arms-preregistration-2026-11-22.md` need their pin step again before registration.
+  **Paper only:** `long_term` is pinned off on a prod profile (`LONG_TERM_PINNED`). **Rollback needs no deploy:** one row to SET,
+  `long_term_stop_fraction` 0.2 (`config_sync --set long_term_stop_fraction=0.2`), then a restart (or the next 06:00 restart).
+  The decision to keep or revert is his, after the Fri 27 Nov 13:00 ET close. The text above stays as the record of 27 Oct.
   *Cap revert, 2026-10-27 (CAP-REVERT), supersedes FRIDAY-MODE's one-trade-a-day cap:* the
   operator's own words, 27 Oct 2026, superseding his 19 Oct ask: "if you make $10 trades per
   day, we'll make $120"; "try multiple different strategies at a time"; "Short term is

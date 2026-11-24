@@ -1147,3 +1147,7 @@ Where the rest is: [finished work](audit/archive/COMPLETED.md) · [everything st
   **Tonight, each on his yes:** the ADX registration (step 0 again; no shadow `config_sync --set` before the third register; from `env -i`); the review's
   list (the approve command needs his terminal). Open: archive N-1 and N-2 (not regressions); the 17 Friday gaps; the Lab "at least N cycles" wording;
   OpenRouter answered 404 to two sidecar chat requests at 04:21 ET (a model id may be gone: to check).
+- **Mon 23 Nov 2026, 06:40 ET:** after the docs commit `c349e90f` the rollback branch was rebuilt on the new tip: `ll/w4-rollback-1123` = **`289978cd`**
+  (code = `973d15e3`; fast-forward from `base_tsla`); pushed with `base_tsla` (`origin/base_tsla` = `c349e90f`) at 06:40 ET. The board loops
+  (`validate_features.py --loop 20` and `--verify-loop`) restarted 06:40 ET. The browser check (06:10, 10:00, 13:00, 15:50, 16:10) and the Webull monitor
+  (from 09:28) are running.
