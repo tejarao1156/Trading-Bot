@@ -192,6 +192,13 @@ His decisions of 21 Nov 2026 (times ET, from the transcript; the record is in `d
    the lot's favour and the drift that happened. Every row starts "modelled". The null is never added to a recorded figure, is never one
    point and never gives a verdict word: a day is one window ("insufficient" under 30). The module is `tbot/research/fair_price_null.py`
    (a grid, no random numbers); the stop and target are the settings read at the run.
+   **Section 5b (F14, 24 Nov 2026) replays the same paper lots at a 15% stop and at a 20% stop** (the two fixed values, the target at the
+   setting), on the lot's recorded fresh bids while held and the option book's fresh bids after its real exit, to the same-day sale: hindsight,
+   before fees, a comparison and not a vote ("insufficient" under 30 windows). A lot whose path ends before the same-day sale is left out of BOTH
+   arms and counted; a hand sale is replaced by the rule's exit; the post-exit trace is never a fallback. A running table of the week
+   (from 24 Nov) is built from the day files already written. The week of the 15% trial ends Fri 27 Nov: after it the section is deleted from
+   `tbot/research/stop_pair.py` and `rule_review_record.py` (or left printing the pair, harmlessly). `practice_splits.replay_exit` (S10) still
+   scans the held path only; its "looser" arm has the same fault (not fixed here, its own plan row).
 10. **Frozen for promotion** (14:13:07 ET, 22 Nov 2026: "yes"). Promotion needs 30 trades over 5 days on ONE parameter version, and every
     step of this review bumps the version. To promote a shadow strategy, it is frozen first: `./.venv/bin/python scripts/review_freeze.py
     freeze <strategy> --words "<his words>"` (dry run first; `--apply` writes `<data_dir>/rules-daily/promotion_freeze.json`). Only that

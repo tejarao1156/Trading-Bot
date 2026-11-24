@@ -63,6 +63,7 @@ from tbot.research import practice_splits as ps
 from tbot.research import promotion_freeze as pf
 from tbot.research import rule_review as rr
 from tbot.research import rule_review_record as rec
+from tbot.research import stop_pair as sp
 from tbot.research import trade_book as tb
 from tbot.storage.shadow import all_degraded_windows, load_shadow_predictions
 
@@ -299,6 +300,64 @@ def _flag(value: object) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
+def _flatten(session) -> tuple[dt.datetime, str | None]:
+    """The same-day sale time the replays use: the exchange calendar's close less 20 minutes (15:40, or 12:40 on a 13:00 close), and a
+    sentence when the bot flattens earlier that day (the two days before a release and a release day: 30 minutes). The replays do not
+    model the early flatten and say so."""
+    flatten_at = session.close - dt.timedelta(minutes=20)
+    note = None
+    try:
+        from tbot.risk.exits import ExitRules, event_aware_rules
+
+        early = event_aware_rules(session.open, ExitRules(), None)
+        if early.close_before_end_min != ExitRules().close_before_end_min:
+            note = (f"On this day the bot flattens {early.close_before_end_min:g} minutes before the close (a release is near), "
+                    f"not {ExitRules().close_before_end_min:g}. The replay flattens at {flatten_at:%H:%M} ET and does not model "
+                    "that; the lot's own sale time is in its row.")
+    except Exception:
+        note = None
+    return flatten_at, note
+
+
+def _stop_pair(day: dt.date, trips: Sequence | None, lot_paths: dict | None, settings: dict, session,
+               book: dict[str, list[dict]] | None, book_note: str | None, out_dir: Path) -> sp.StopPairDay | None:
+    """F14: the day's paper lots replayed at a 15% stop and at a 20% stop. Never raises (the caller also wraps it).
+
+    The held path is the lot's recorded bids (``position_price_snapshot``, through ``LotPath``); the continuation is the option book's rows
+    of the contract after the real exit. A lot with no readable book is left out with the reason, never filled from the post-exit trace."""
+    try:
+        target = float(settings["long_term_take_profit_fraction"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    stop_now = _number(settings.get("long_term_stop_fraction"))
+    flatten_at, flatten_note = _flatten(session)
+    lots: list[sp.StopPairLot] = []
+    for t in _day_lots(trips, day):
+        path = (lot_paths or {}).get((t.occ_symbol, t.closed_at))
+        held = tuple(sp.PathPoint(at, _number(bid), _number(age)) for at, bid, age in (path.samples if path is not None else ()))
+        rows = None if book is None else book.get(t.occ_symbol, [])
+        after = () if rows is None else tuple(
+            sp.PathPoint(r["snapshot_ts"], _number(r.get("bid")), _number(r.get("quote_age_s")), _flag(r.get("carried"))) for r in rows
+            if str(r.get("source") or "webull").startswith("webull"))
+        lots.append(sp.StopPairLot(t.occ_symbol, int(t.quantity), t.opened_at, t.closed_at, float(t.entry_price), float(t.exit_price),
+                                   float(t.net), str((t.why_sold or {}).get("reason") or "") or None,
+                                   str((t.why_sold or {}).get("detail") or "") or None, held, after,
+                                   "the option book could not be read, so there is no path after the sale" if rows is None else None))
+    notes = [book_note] if book_note else []
+    records: dict[dt.date, dict | None] = {}
+    cursor = sp.WEEK_START
+    while cursor < day:
+        if is_trading_day(cursor):
+            try:
+                loaded = json.loads((out_dir / f"{cursor.isoformat()}.json").read_text(encoding="utf-8"))
+                records[cursor] = loaded if isinstance(loaded, dict) else None
+            except (OSError, ValueError):
+                records[cursor] = None
+        cursor += dt.timedelta(days=1)
+    built = sp.build_day(day, lots, target=target, flatten_at=flatten_at, stop_now=stop_now, flatten_note=flatten_note, notes=notes)
+    return dataclasses.replace(built, week=sp.trend_lines(day, records))
+
+
 def _fair_price(day: dt.date, trips: Sequence | None, settings: dict, data_dir: Path, session, book: dict[str, list[dict]] | None,
                 book_note: str | None, out_dir: Path) -> fp.FairPriceDay | None:
     """F12: the day's paper lots against a fair-price null. Never raises (the caller also wraps it)."""
@@ -308,19 +367,8 @@ def _fair_price(day: dt.date, trips: Sequence | None, settings: dict, data_dir: 
         stop = float(settings["long_term_stop_fraction"])
     except (KeyError, TypeError, ValueError):
         return None
-    flatten_at = session.close - dt.timedelta(minutes=20)
+    flatten_at, flatten_note = _flatten(session)
     notes: list[str] = []
-    flatten_note = None
-    try:
-        from tbot.risk.exits import ExitRules, event_aware_rules
-
-        early = event_aware_rules(session.open, ExitRules(), None)
-        if early.close_before_end_min != ExitRules().close_before_end_min:
-            flatten_note = (f"On this day the bot flattens {early.close_before_end_min:g} minutes before the close (a release is near), "
-                            f"not {ExitRules().close_before_end_min:g}. The null flattens at {flatten_at:%H:%M} ET and does not model "
-                            "that; the lot's own sale time is in its row.")
-    except Exception:
-        flatten_note = None
     closes: list[tuple[dt.datetime, float]] = []
     try:
         bars = er.load_final_bars(data_dir / "bars" / f"webull-{day.isoformat()}.jsonl", session=session)
@@ -569,6 +617,15 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
         fair = None
         notes.append(f"the fair-price null could not be built ({type(exc).__name__}: {str(exc)[:160]}): no line is printed (unknown, not "
                      "'no lot')")
+    # F14: the same lots at a 15% stop and at a 20% stop, on the same book read. Wrapped like the null.
+    try:
+        pair = _stop_pair(day, learn.trips, learn.lot_paths, settings, session, book_rows, book_note, out_dir)
+        if pair is None and learn.trips is not None:
+            notes.append("the stop comparison was not built: the take-profit setting could not be read (unknown, not zero)")
+    except Exception as exc:
+        pair = None
+        notes.append(f"the stop comparison could not be built ({type(exc).__name__}: {str(exc)[:160]}): no line is printed (unknown, not "
+                     "'no lot')")
     paper_notes: list[str] = []
     lots = []
     break_days = [d for d in sessions if d >= ps.LONG_TERM_BREAK and d <= day]
@@ -593,7 +650,7 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
         verdicts=verdicts, paper_lines=paper, notes=tuple(notes), week=tuple(_week_lines(day, practice, rows, verdicts, money)),
         events_written=tuple(events_written), code_items=tuple(dict.fromkeys(code_items)), money=money, book=book,
         paper_results=paper_results, paper_proposals=proposals, paper_notes=tuple(paper_notes), freeze_lines=freeze_lines,
-        splits_k=sum(ps.splits_tested(r) for r in split_results.values()), fair_price=fair)
+        splits_k=sum(ps.splits_tested(r) for r in split_results.values()), fair_price=fair, stop_pair=pair)
     md = out_dir / f"{day.isoformat()}.md"
     js = out_dir / f"{day.isoformat()}.json"
     _write_atomic(md, rec.render_markdown(record))

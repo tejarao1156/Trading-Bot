@@ -22,6 +22,7 @@ from tbot.research import eod_review as er
 from tbot.research import fair_price_null as fp
 from tbot.research import practice_splits as ps
 from tbot.research import rule_review as rr
+from tbot.research import stop_pair as sp
 from tbot.research import trade_book as tb
 
 __all__ = ["DayRecord", "StrategyDay", "WhyFacts", "freeze_lines", "long_term_why", "progress_json", "progress_text", "record_json", "render_markdown", "why_facts", "why_lines"]
@@ -91,6 +92,8 @@ class DayRecord:
     splits_k: int = 0
     fair_price: fp.FairPriceDay | None = None
     """The day's paper lots against a modelled fair-price null (F12, :mod:`tbot.research.fair_price_null`); ``None`` = not built."""
+    stop_pair: sp.StopPairDay | None = None
+    """The day's paper lots replayed at a 15% stop and at a 20% stop (F14, :mod:`tbot.research.stop_pair`); ``None`` = not built."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -537,6 +540,14 @@ def render_markdown(rec: DayRecord) -> str:
     held = "; ".join(f"`{k}` ({why})" for k, why in rr.PAPER_HELD_KEYS.items())
     w(f"- Not proposed, held by you: {held}.")
     w("")
+    w("## 5b. This week's 15% stop against the 20% stop, on the same lots (hindsight)")
+    w("")
+    if rec.stop_pair is None:
+        w("The stop comparison was not built for this record (unknown, not zero).")
+    else:
+        for line in sp.render_lines(rec.stop_pair):
+            w(line)
+    w("")
     if rec.week:
         w("## 6. The week (Friday, or the last session of the week by the exchange calendar)")
         w("")
@@ -622,6 +633,7 @@ def record_json(rec: DayRecord) -> dict[str, Any]:
                            "changed": r.changed, "worst": r.worst, "note": r.note} for r in rec.paper_results],
         "paper_held": dict(rr.PAPER_HELD_KEYS),
         "fair_price": None if rec.fair_price is None else fp.to_json(rec.fair_price),
+        "stop_pair": None if rec.stop_pair is None else sp.to_json(rec.stop_pair),
     }
 
 
