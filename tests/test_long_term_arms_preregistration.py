@@ -426,7 +426,13 @@ def test_the_words_were_not_the_operators():
         assert words in flat, words
     for stamp in ("23 Nov 13:50:17 ET", "24 Nov 02:58:33 ET", "24 Nov 03:01:29 ET", "24 Nov 03:04:26 ET", "24 Nov 03:13:23 ET"):
         assert stamp in flat, stamp
-    assert "That is a reading, not his sentence." in flat and "NOT read as an order to register before the open" in flat
+    assert "That is a reading, not his sentence." in flat
+    # the bot's own words he answered, and its promise of 03:14:49 ET (the lesson of 19 Nov: a promise of the bot decides the reading)
+    for words in ("Ready by 09:30 today: item 1 (the 10% stop), items 3 and 4, and item 2 once you run the two commands.",
+                  "I'll register them right after the restart so today's session counts.",
+                  "a 20%-stop copy, to judge your 10% choice; the shorter-expiry rule (14 to 21 days); and the rule that rides past +15% with a floor"):
+        assert words in flat, words
+    assert "is NOT in item 3 of the 03:02:18 ET message" in flat and "this note records that doubt" in flat
 
 
 def test_the_notes_dates_were_not_the_calendars():
