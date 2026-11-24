@@ -91,9 +91,11 @@ from tbot.risk.exits import TrendVerdict
 
 __all__ = ["NOT_PRICED_NOTE", "record_trend_shadow_reading", "trend_shadow_rows"]
 
-NOT_PRICED_NOTE = " | not priced: no fresh printed bid ({why})"
+NOT_PRICED_NOTE = " | not priced this cycle: no fresh printed bid ({why})"
 """Appended to ``last_reason`` on a cycle where the verdict fired and no fresh bid existed to price it
-(F7 D2). ``why`` is "the mark was N s old" or "the mark's age is unknown". No reader parses it."""
+(F7 D2). ``why`` is "quote age N s" or "quote age unknown": the age is data, not a verdict (a quote 4 s old can
+still have no usable bid), and "this cycle" keeps the note from reading as a failed latch when one already
+stands. No reader parses it."""
 
 
 def record_trend_shadow_reading(
@@ -124,7 +126,7 @@ def record_trend_shadow_reading(
         # and the row says so, with no new column. Rewritten every cycle, so the note never piles up.
         known = quote_age_s is not None and math.isfinite(quote_age_s) and quote_age_s >= 0.0
         reason = f"{verdict.reason}" + NOT_PRICED_NOTE.format(
-            why=f"the mark was {quote_age_s:.0f} s old" if known else "the mark's age is unknown")
+            why=f"quote age {quote_age_s:.0f} s" if known else "quote age unknown")
     fired_at = now.isoformat() if fired_now else None
     fired_bar_ts = verdict.bar_ts.isoformat() if (fired_now and verdict.bar_ts is not None) \
         else None

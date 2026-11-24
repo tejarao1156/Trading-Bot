@@ -2533,8 +2533,8 @@ class Application:
             log.exception("parameter-candidate test failed; trading unaffected")
 
         # LONG-TERM-GIVEBACK-SHADOW (10 Nov 2026): the real give-back reading `_run_exits`
-        # already computed this cycle for the one `long_term` lot it processed, if any,
-        # persisted as evidence only -- never fed back into `long_term`'s own exit decision,
+        # already computed this cycle for EACH `long_term` lot it processed (one row per lot
+        # since 24 Nov 2026), persisted as evidence only -- never fed back into `long_term`'s own exit decision,
         # which was already made before this runs. Right after the candidate test for the
         # same reason: it must never be able to delay or fail a trading decision.
         try:
@@ -2544,8 +2544,8 @@ class Application:
             log.exception("long_term giveback shadow recording failed; trading unaffected")
 
         # LONG-TERM-TREND-SHADOW (11 Nov 2026): the real chart-reading verdict `_run_exits`
-        # already computed this cycle for the one `long_term` lot it processed, if any,
-        # persisted as evidence only -- never fed back into `long_term`'s own exit decision,
+        # already computed this cycle for EACH `long_term` lot it processed (one row per lot
+        # since 24 Nov 2026; priced only on a fresh printed bid), persisted as evidence only -- never fed back into `long_term`'s own exit decision,
         # which was already made before this runs. Right after the give-back shadow for the
         # same reason: it must never be able to delay or fail a trading decision.
         try:
@@ -4120,7 +4120,7 @@ class Application:
                     venue=snapshot["venue"], price_paid=snapshot["price_paid"],
                     quantity=snapshot["quantity"], reading=snapshot["reading"], now=now)
             except Exception as exc:
-                _log_long_term_shadow_fault("giveback", snapshot, exc)
+                _log_long_term_shadow_fault("giveback", snapshot, exc, now)
 
     def _record_long_term_trend_shadow(self, now: dt.datetime) -> None:
         """LONG-TERM-TREND-SHADOW (11 Nov 2026): persist the real chart-reading verdict
@@ -4147,7 +4147,7 @@ class Application:
                     quantity=snapshot["quantity"], verdict=snapshot["verdict"],
                     sellable=snapshot["fresh_bid"], quote_age_s=snapshot["quote_age_s"], now=now)
             except Exception as exc:
-                _log_long_term_shadow_fault("trend", snapshot, exc)
+                _log_long_term_shadow_fault("trend", snapshot, exc, now)
 
     def _run_parameter_tuner_nightly(self, now: dt.datetime) -> None:
         """TRADE-LEARNING-LOOP Phase 3: once a trading day, after the close, propose a
@@ -8881,22 +8881,60 @@ def _chain_book_tier(source: str | None, dte: int | None, config: Mapping[str, A
         return None
 
 
-_LONG_TERM_SHADOW_FAULTS: set[str] = set()
-"""Causes of a fault while recording ONE lot's give-back or trend shadow row that this process has logged: one
-traceback per kind and cause, not one per lot per cycle (F7, 24 Nov 2026)."""
+_LONG_TERM_SHADOW_FAULTS: dict[str, dict] = {}
+"""Faults while recording ONE lot's give-back or trend shadow row that this process has logged, by kind, exception class
+and the first ``_SHADOW_FAULT_MESSAGE_CHARS`` characters of the message (so "database is locked", a passing fault, does
+not hide "no such table", a dead one): the instant of the last WARNING (monotonic), and the lot records and cycles that
+failed since it (F7, 24 Nov 2026)."""
+
+_SHADOW_FAULT_MESSAGE_CHARS = 60
+_SHADOW_FAULT_RELOG_S = 3600.0
+"""A fault that stays is said again at WARNING once an hour, with how many lot records and cycles it has cost since the
+last line: never silent for ever."""
+_SHADOW_FAULT_KEYS_MAX = 50
+"""A message that changes every cycle must not grow the table or the log: past this many keys a new fault is keyed by
+kind and class alone."""
 
 
-def _log_long_term_shadow_fault(kind: str, snapshot: object, exc: Exception) -> None:
-    """Say, once per kind and cause, that one ``long_term`` lot's shadow row could not be written; then DEBUG."""
-    cause = f"{kind}:{type(exc).__name__}"
-    lot = snapshot.get("occ_symbol", "?") if isinstance(snapshot, dict) else "?"
-    if cause not in _LONG_TERM_SHADOW_FAULTS:
-        _LONG_TERM_SHADOW_FAULTS.add(cause)
-        log.warning("long_term %s shadow: recording the row of %s failed (%s: %s); the other lots' rows and "
-                    "trading are unaffected and this cause is not logged again at this level",
-                    kind, lot, type(exc).__name__, exc, exc_info=True)
-    else:
-        log.debug("long_term %s shadow: recording the row of %s failed again: %s", kind, lot, exc)
+def _shadow_fault_now() -> float:
+    return time.monotonic()
+
+
+def _log_long_term_shadow_fault(kind: str, snapshot: object, exc: Exception,
+                                cycle: dt.datetime | None = None) -> None:
+    """Say that one ``long_term`` lot's shadow row could not be written: a WARNING with the traceback the first time a
+    cause is seen, DEBUG for the repeats, and one more WARNING an hour after the last one, with the count of lot records
+    and cycles that failed since (a cause is the exception class plus the start of its message). Never raises."""
+    try:
+        lot = snapshot.get("occ_symbol", "?") if isinstance(snapshot, dict) else "?"
+        try:
+            text = str(exc)
+        except Exception:
+            text = "?"
+        key = f"{kind}:{type(exc).__name__}:{text[:_SHADOW_FAULT_MESSAGE_CHARS]}"
+        if key not in _LONG_TERM_SHADOW_FAULTS and len(_LONG_TERM_SHADOW_FAULTS) >= _SHADOW_FAULT_KEYS_MAX:
+            key = f"{kind}:{type(exc).__name__}"
+        now = _shadow_fault_now()
+        state = _LONG_TERM_SHADOW_FAULTS.get(key)
+        if state is None:
+            _LONG_TERM_SHADOW_FAULTS[key] = {"at": now, "lots": 0, "cycles": 0, "cycle": cycle}
+            log.warning("long_term %s shadow: recording the row of %s failed (%s: %s); the other lots' rows and "
+                        "trading are unaffected; this cause is logged again at most once an hour, with a count",
+                        kind, lot, type(exc).__name__, text, exc_info=True)
+            return
+        state["lots"] += 1
+        if cycle is None or cycle != state["cycle"]:
+            state["cycles"] += 1
+            state["cycle"] = cycle
+        if now - state["at"] >= _SHADOW_FAULT_RELOG_S:
+            log.warning("long_term %s shadow: still failing (%s: %s): %d lot record(s) over %d cycle(s) since the last "
+                        "line, the latest for %s; the other lots' rows and trading are unaffected",
+                        kind, type(exc).__name__, text, state["lots"], state["cycles"], lot, exc_info=True)
+            state.update(at=now, lots=0, cycles=0)
+        else:
+            log.debug("long_term %s shadow: recording the row of %s failed again: %s", kind, lot, text)
+    except Exception:
+        log.debug("long_term shadow: the fault logger itself failed", exc_info=True)
 
 
 _GATE_FIRST_RECORD_FAULTS: set[str] = set()

@@ -142,12 +142,15 @@ def test_the_application_latched_on_the_fresh_bid_not_on_the_cycle_mark(ledger):
     assert row["fired_at"] is None and row["fired_mark"] is None, "nothing is latched on a 356 s old mark"
     assert row["counterfactual_pnl_dollars"] is None and row["fired_in_profit"] is None
     assert row["last_fired"] == 1
+    assert row["last_reason"].endswith("(quote age 356 s)"), (
+        "the age the engine measured reaches the row: not 'age unknown', not another number: " + row["last_reason"])
 
     snapshot.update(fresh_bid=9.35, quote_age_s=3.0)
     Application._record_long_term_trend_shadow(app, OPENED + dt.timedelta(minutes=27))
     [row] = trend_shadow_rows(ledger)
     assert row["fired_mark"] == 9.35
     assert row["counterfactual_pnl_dollars"] == 75.0, "9.35 over 8.60 is +$75, not the +$25 of the old bid"
+    assert "not priced" not in row["last_reason"], "a cycle priced on a fresh bid carries no note"
 
 
 # ---------------------------------------------------------------------------------- the recorder
@@ -164,11 +167,11 @@ def test_a_stale_trend_fire_said_nothing_about_being_unpriced(ledger):
     _record(ledger, now=BAR_TS + dt.timedelta(minutes=1), sellable=None, quote_age_s=356.2)
     [row] = trend_shadow_rows(ledger)
     assert row["last_reason"].startswith("new 10-bar low against a call")
-    assert row["last_reason"].endswith(" | not priced: no fresh printed bid (the mark was 356 s old)")
+    assert row["last_reason"].endswith(" | not priced this cycle: no fresh printed bid (quote age 356 s)")
 
     _record(ledger, now=BAR_TS + dt.timedelta(minutes=2), sellable=None, quote_age_s=None)
     [row] = trend_shadow_rows(ledger)
-    assert row["last_reason"].endswith(" | not priced: no fresh printed bid (the mark's age is unknown)")
+    assert row["last_reason"].endswith(" | not priced this cycle: no fresh printed bid (quote age unknown)")
 
 
 def test_the_not_priced_note_piled_up_across_cycles(ledger):
@@ -248,3 +251,22 @@ def test_a_fault_pricing_the_trend_shadow_skipped_a_real_exit(monkeypatch):
     assert any("long_term_target" in line for line in result.exits), result.exits
     [shadow] = eng.long_term_trend_shadows()
     assert shadow["fresh_bid"] is None and shadow["sellable"] == 14.00
+
+
+def test_the_not_priced_note_after_the_latch_read_as_if_the_latch_had_failed(ledger):
+    """The latch was set on a fresh bid; later the verdict still fires on a 200 s old quote. The note must say that
+    THIS cycle was not priced (it said "not priced: ... the mark was 200 s old" with the latch standing), and the
+    latch must stand."""
+    _record(ledger, now=BAR_TS + dt.timedelta(minutes=1), sellable=9.35, quote_age_s=3.0)
+    _record(ledger, now=BAR_TS + dt.timedelta(minutes=5), sellable=None, quote_age_s=200.0)
+    [row] = trend_shadow_rows(ledger)
+    assert row["fired_mark"] == 9.35 and row["fired_at"] == (BAR_TS + dt.timedelta(minutes=1)).isoformat()
+    assert row["last_reason"].endswith("not priced this cycle: no fresh printed bid (quote age 200 s)")
+
+
+def test_a_fresh_aged_quote_with_no_usable_bid_was_called_a_stale_mark(ledger):
+    """No usable bid on a 4 s old quote: the note states the age as data and does not call the mark old."""
+    _record(ledger, now=BAR_TS + dt.timedelta(minutes=1), sellable=None, quote_age_s=4.0)
+    [row] = trend_shadow_rows(ledger)
+    assert "was 4 s old" not in row["last_reason"] and "mark was" not in row["last_reason"]
+    assert row["last_reason"].endswith("(quote age 4 s)")

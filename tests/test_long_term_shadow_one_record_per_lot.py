@@ -51,6 +51,17 @@ SHADOWS_ON = ExitRules(giveback_enabled=True, giveback_gate_dollars=5.0, givebac
 SHADOWS_OFF = ExitRules(giveback_enabled=False, trend_mode="off")
 
 
+@pytest.fixture(autouse=True)
+def _fresh_fault_table(monkeypatch):
+    """The fault table is process state: every test starts and ends with it empty, and the hour that the
+    re-log rule waits is a clock a test moves by hand."""
+    app_module._LONG_TERM_SHADOW_FAULTS.clear()
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(app_module, "_shadow_fault_now", lambda: clock["now"])
+    yield clock
+    app_module._LONG_TERM_SHADOW_FAULTS.clear()
+
+
 @pytest.fixture()
 def ledger(tmp_path):
     conn = connect(tmp_path / "tbot.sqlite3")
@@ -275,7 +286,87 @@ def test_a_persistent_per_lot_fault_was_logged_every_cycle(ledger, caplog):
                 and "long_term" in r.getMessage() and "shadow" in r.getMessage()]
     assert len(warnings) == 1, "the same cause is warned about once, then logged at DEBUG"
     assert warnings[0].exc_info is not None
-    app_module._LONG_TERM_SHADOW_FAULTS.clear()
+
+
+def _failing_recorder(monkeypatch, messages):
+    """The give-back recorder, made to raise ``sqlite3.OperationalError`` with each message in turn (the last
+    one forever)."""
+    import sqlite3
+    queue = list(messages)
+
+    def boom(*_args, **_kwargs):
+        raise sqlite3.OperationalError(queue.pop(0) if len(queue) > 1 else queue[0])
+
+    monkeypatch.setattr(app_module, "record_giveback_shadow_reading", boom)
+
+
+def _one_lot_engine():
+    _snapshots, good = _bad_then_good_snapshots(kind="naive")
+    return types.SimpleNamespace(long_term_giveback_shadows=lambda: [good])
+
+
+def test_a_dead_table_was_hidden_behind_a_transient_fault_of_the_same_class(ledger, caplog, monkeypatch):
+    """First "database is locked" (a passing fault), then "no such table" (the evidence table is gone): the same
+    exception class, two different causes. The second must warn: it is not the first one again."""
+    _failing_recorder(monkeypatch, ["database is locked", "no such table: long_term_giveback_shadow"])
+    app = _fake_app(ledger, _one_lot_engine())
+    with caplog.at_level(logging.DEBUG, logger=app_module.log.name):
+        for minute in range(3):
+            Application._record_long_term_giveback_shadow(app, OPEN + dt.timedelta(minutes=minute))
+    warned = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warned) == 2, warned
+    assert "database is locked" in warned[0] and "no such table" in warned[1]
+
+
+def test_a_repeated_fault_was_never_logged_again_after_the_first_line(ledger, caplog, monkeypatch, _fresh_fault_table):
+    """A fault that stays: one WARNING with the traceback, DEBUG for the rest of the hour, then ONE more WARNING that
+    says how many lot records and cycles failed since the last line. Never silent for ever (it was, at DEBUG)."""
+    clock = _fresh_fault_table
+    _failing_recorder(monkeypatch, ["no such table: long_term_giveback_shadow"])
+    good = _one_lot_engine().long_term_giveback_shadows()[0]
+    two_lots = [good, dict(good, occ_symbol=OCC_A)]            # cycle 0: the first line; its twin is already a repeat
+    app = _fake_app(ledger, types.SimpleNamespace(long_term_giveback_shadows=lambda: two_lots))
+    with caplog.at_level(logging.DEBUG, logger=app_module.log.name):
+        for minute in range(3):                                   # 3 cycles, 2 lots each, inside the hour
+            clock["now"] = 1000.0 + 60.0 * minute
+            Application._record_long_term_giveback_shadow(app, OPEN + dt.timedelta(minutes=minute))
+        inside = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(inside) == 1 and inside[0].exc_info is not None
+        clock["now"] = 1000.0 + 3600.0                            # an hour after the first line
+        Application._record_long_term_giveback_shadow(app, OPEN + dt.timedelta(minutes=3))
+    warned = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warned) == 2, "the hour is over: the fault is said again"
+    again = warned[1].getMessage()
+    assert "still failing" in again
+    # since the first line: 1 more lot in cycle 1, 2 in cycle 2, 2 in cycle 3, and the one that triggered this line
+    assert "6 lot record(s)" in again and "3 cycle(s)" in again, again
+    # and the count starts over: the next minute is quiet again ...
+    clock["now"] = 1000.0 + 3600.0 + 60.0
+    with caplog.at_level(logging.DEBUG, logger=app_module.log.name):
+        Application._record_long_term_giveback_shadow(app, OPEN + dt.timedelta(minutes=4))
+        assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 2
+        # ... and an hour after the second line the third one counts only what failed since the second:
+        # 1 lot of cycle 3 (the twin of the one that triggered line 2), 2 in cycle 4, 1 that triggers line 3
+        clock["now"] = 1000.0 + 7200.0
+        Application._record_long_term_giveback_shadow(app, OPEN + dt.timedelta(minutes=5))
+    third = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING][2]
+    assert "4 lot record(s) over 2 cycle(s)" in third, third
+
+
+def test_a_message_that_changed_every_cycle_grew_the_fault_table_without_bound(ledger, monkeypatch):
+    """A cause key that includes the message must still be bounded: 300 different messages leave a small table."""
+    import sqlite3
+    counter = {"n": 0}
+
+    def boom(*_args, **_kwargs):
+        counter["n"] += 1
+        raise sqlite3.OperationalError(f"row {counter['n']} refused")
+
+    monkeypatch.setattr(app_module, "record_giveback_shadow_reading", boom)
+    app = _fake_app(ledger, _one_lot_engine())
+    for minute in range(300):
+        Application._record_long_term_giveback_shadow(app, OPEN + dt.timedelta(minutes=minute))
+    assert len(app_module._LONG_TERM_SHADOW_FAULTS) <= app_module._SHADOW_FAULT_KEYS_MAX + 2
 
 
 def test_no_connection_yet_is_still_a_no_op_for_both_recorders():
