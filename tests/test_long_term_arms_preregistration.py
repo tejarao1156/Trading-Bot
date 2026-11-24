@@ -388,14 +388,18 @@ def test_the_family_error_of_four_arms_was_not_five_percent():
     crosses = [(t_at(n) >= stats.student_t_quantile(1.0 - per_look, n - 1)).any(axis=1) for n in _fixed()["looks"]]
     two_looks = float((crosses[0] | crosses[1]).mean())
     first = float(crosses[0].mean())
-    daily = np.zeros(sims, dtype=bool)
-    for n in range(30, length + 1):
-        daily |= (t_at(n) >= stats.student_t_quantile(1.0 - 0.05 / arms, n - 1)).any(axis=1)
-    nightly = float(daily.mean())
+    def every_night(alpha: float) -> float:
+        daily = np.zeros(sims, dtype=bool)
+        for n in range(30, length + 1):
+            daily |= (t_at(n) >= stats.student_t_quantile(1.0 - alpha / arms, n - 1)).any(axis=1)
+        return float(daily.mean())
+
+    same_level, at_five = every_night(_fixed()["look_alpha"]), every_night(0.05)       # S-4 (c) of the review: both numbers
     assert 0.020 <= first <= 0.030, first
     assert 0.035 <= two_looks <= 0.050, two_looks
-    assert nightly > 0.10, nightly
-    assert two_looks < nightly / 2
+    assert 0.075 <= same_level <= 0.10, same_level                                      # the note: about 0.087
+    assert at_five > 0.10, at_five                                                      # the note: about 0.15
+    assert two_looks < same_level / 1.5 and two_looks < at_five / 2
 
 
 # =============================================================================== what the note says
@@ -403,12 +407,20 @@ def test_the_note_dropped_a_sentence_the_pre_registration_stands_on():
     flat = _flat()
     for sentence in (
         "about 0.044 for the two looks together", "about 0.15", "The level is 0.025 at each look", "exactly two looks",
-        "between looks: not judged", "**K = 4**", "**The control has no profit floor, and it is not the whole live exit.**",
+        "between looks: not judged", "**K = 4**", "**about 0.087** if the rule were read every night", "**about 0.15** if it were read every night at 0.05", "**The control has no profit floor, and it is not the whole live exit.**",
         "**The loop does not test the floor.**", "**A later control version ends this family's pairing.**",
         "**No correction across families.**", "exactly **two exit arms**", "**One freeze, one sitting.**",
         "A judged session where the rule opened no lot and carried nothing counts as 0.00 for that rule",
         "first paired session is **Wed 25 Nov 2026**", "**Fri 8 Jan 2027**", "**Tue 23 Feb 2027**",
         "is **not built by this preparation**", "This note **registers nothing**", "**No edge.**",
+        # the fix round of the review REG (S-2, S-3, S-5, S-6)
+        "**Which pre-registration governs `@dte21` and `@floor_ride`.**", "**None of its files was ever registered.**",
+        "each is a NEW TRIAL", "Holm over the four arms at each of two looks at 0.025", "this note governs",
+        "**What that does to the `@stop20` question.**", "a path that the live strategy no longer has",
+        "**It must be built and tested before the first look, the 30th paired judged session: Fri 8 Jan 2027 (Thu 7 Jan 2027 if Tue 24 Nov counts)",
+        "sealed with no code that computes them", "is KEPT and K stays 4", "That the statistic is tested: no code computes it yet",
+        "That a result of an arm transfers to the live strategy: the control has no profit floor",
+        "the other shadow tests of the 03:10:02 ET table and the 03:14:49 ET recap",
     ):
         assert sentence in flat, sentence
 
@@ -432,7 +444,7 @@ def test_the_words_were_not_the_operators():
                   "I'll register them right after the restart so today's session counts.",
                   "a 20%-stop copy, to judge your 10% choice; the shorter-expiry rule (14 to 21 days); and the rule that rides past +15% with a floor"):
         assert words in flat, words
-    assert "is NOT in item 3 of the 03:02:18 ET message" in flat and "this note records that doubt" in flat
+    assert "is NOT in item 3 of the 03:02:18 ET message" in flat and "the evidence for `@one_lot` is that reading and no more" in flat
 
 
 def test_the_notes_dates_were_not_the_calendars():
@@ -453,3 +465,51 @@ def test_the_notes_dates_were_not_the_calendars():
     assert nth(dt.date(2026, 11, 24), 30) == dt.date(2027, 1, 7) and nth(dt.date(2026, 11, 24), 60) == dt.date(2027, 2, 22)
     flat = _flat()
     assert "Thu 7 Jan 2027 and Mon 22 Feb" in flat or "Thu 7 Jan and Mon 22 Feb" in flat
+
+
+# =============================================================================== the fix round (review REG, 24 Nov 2026)
+def test_the_header_of_the_note_said_not_pinned_when_it_was_pinned():
+    """S-1: the line that says whether the note is pinned must agree with ``pin_status``; ``apply`` flips both (a test of the script
+    holds that). One line starts '**State of this note:'."""
+    script = _script()
+    text = _text()
+    assert len(script.STATE_LINE.findall(text)) == 1
+    state = script.note_state(text)
+    assert state == ("PREPARED" if _fixed()["pin_status"] == PLACEHOLDER else "PINNED")
+    assert ("NOT PINNED" in text) is (state == "PREPARED")
+
+
+def test_the_two_notes_that_name_the_same_arms_did_not_say_which_governs():
+    """S-2: the 21 Nov addendum pre-registered ``@dte21`` and ``@floor_ride`` under m = 23; this note re-registers them. The words
+    this note quotes from the addendum are in it, and none of the three files of the addendum is a registered rule of the family
+    except the two this note re-versions."""
+    addendum = (ROOT / "docs" / "research" / "arms-preregistration-2026-11-21.md").read_text(encoding="utf-8")
+    flat_addendum = re.sub(r"\s+", " ", addendum)
+    assert "**m = 23**" in flat_addendum and "0.05 / 23 = **0.00217**" in flat_addendum
+    assert "The Holm family is a convention for the labels of these notes." in flat_addendum
+    assert "a convention for the labels of these notes" in _flat()
+    assert "arms-preregistration-2026-11-21.md" in _flat() and "m = 23" in _flat()
+    assert "long_term@stop25" not in _fixed()["arms"]
+
+
+def test_the_count_of_the_seeds_and_the_controls_in_the_note_was_wrong():
+    """S-4 (a) and (b): five long_term seeds are outside the family (ten long_term seeds: the control, the four arms and these five);
+    eight controls other than ``long_term@base`` (``opening_drive@base``, ``macd_rsi@base`` and six desk streams)."""
+    long_term = {p.stem for p in (ROOT / "rules" / "seed").glob("long_term@*.json")}
+    outside = long_term - {CONTROL, *ARM_FIELD}
+    assert outside == {"long_term@stop25", "long_term@target20", "long_term@overnight", "long_term@trendhold", "long_term@one_a_day"}
+    flat = _flat()
+    assert "The five unregistered `long_term` seeds (`@stop25`, `@target20`, `@overnight`, `@trendhold`, `@one_a_day`)" in flat
+    controls = [m.rule_id for m in _script().FAMILY if m.role == "control" and m.rule_id != CONTROL]
+    assert len(controls) == 8 and set(controls) == {od_arms.CONTROL_ID, *OTHER_CONTROLS}
+    assert "The hashes of the eight controls other than `long_term@base`" in flat
+    assert "six unregistered" not in flat and "other six controls" not in flat
+
+
+def test_the_sd_and_the_smallest_difference_of_the_power_paragraph_were_wrong():
+    """S-4 (minor): the sd of +155, +275, -145 is $216 and 2.486 sd / sqrt(30) is $98."""
+    import statistics
+    sd = statistics.stdev([155, 275, -145])
+    assert round(sd) == 216 and round(2.486 * sd / 30 ** 0.5) == 98
+    flat = _flat()
+    assert "(mean +$95, sd about $216)" in flat and "is about $98 a session" in flat
