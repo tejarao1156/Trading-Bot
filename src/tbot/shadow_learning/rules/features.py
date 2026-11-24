@@ -28,8 +28,16 @@ never a return; a missing reference bar is unknown, never the nearest one). **Th
 than three minutes old** (``long_term``'s own direction bound, ``DIRECTION_MAX_BAR_AGE_BARS``); ``move_from_open_pct`` has no such
 bound, and neither is to be "fixed" to match the other (``tests/test_rule_features_vocabulary_4.py`` pins both). ``gap_pct`` is
 the open of the 09:30 bar over the close of the LAST regular-session bar of the previous trading day (the exchange calendar's,
-never "yesterday"; its last bar must be the session's last minute, 15:59 or 12:59), in percent, known from 09:31. Both days are
-placed by the Eastern date.
+never "yesterday"; its last bar must be the session's last minute, 15:59 or 12:59), in percent. Both days are placed by the
+Eastern date.
+
+**When each is known (review of 24 Nov 2026).** By the bars' stamps, ``gap_pct`` is known from 09:31:00 (the 09:30 bar's minute has
+ended) and ``ret15_pct`` / ``ret30_pct`` from 09:46:00 / 10:01:00. A reader sees a bar only when the bar book has made it FINAL
+(:class:`BarTape`, ``final_at``), which took 7 to 63 s after the minute on the recorded sessions of 28 Oct to 23 Nov: ``gap_pct``
+is first known at about 09:31:07 and by 09:32:05 on all 18 of them (never at 09:31:05); of the 40 recorded sessions 8 have no served bar
+and 8 more finalised late. A rule gated on ``gap_pct`` therefore loses its 09:31 fires, which is where about 75% of the opening
+drive's first fires are. Pinned by ``tests/test_rule_features_vocabulary_4.py`` (a lagged recording read through ``BarTape.load``) and
+``tests/test_rule_features_vocabulary_4_real_bars.py``.
 
 The book features (``iv``, ``delta``) belong to the contract a picker would choose, so they are
 read from that contract's row (:func:`book_feature`), honouring the row's ``*_known`` flags.

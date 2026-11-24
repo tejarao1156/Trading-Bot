@@ -5,6 +5,12 @@ script written without the new code: the last regular-session bar's close to the
 hold the feature to those numbers, and one holds the OLD features to what they read before vocabulary 4 (a digest of their values
 at 15-minute steps over the 41 recorded sessions, computed on ``c349e90f`` before any edit).
 
+**Two of the tests below are hindsight tests (review of 24 Nov, SHOULD-FIX 3):** they read each bar's LAST ``final`` line and ignore
+when it was written, so they prove the arithmetic against an independent oracle and say nothing about what a replay reads at an
+instant. What a replay reads goes through ``BarTape.load`` and ``final_at``, as the loop does; the one test that does it is
+``test_a_gap_was_read_before_the_open_bar_was_final_on_the_recorded_sessions`` (the 09:30 bar was final 7 to 63 s after its minute on the
+sessions of 28 Oct to 23 Nov, so the gap is unknown at 09:31:05 and known by 09:32:30).
+
 Skipped when the recording is not on the machine (a fresh clone, the suite's ``git archive`` export): nothing here writes, and
 nothing here reads anything but ``bars/webull-YYYY-MM-DD.jsonl`` of the bot's data folder (market data only; the folder is taken
 from the password database as ``tests/conftest.py`` does). The recording's own recorder is not used: the reader below turns
@@ -26,6 +32,7 @@ from tbot.config import DEFAULTS
 from tbot.data.bars import Bar
 from tbot.market_calendar import ET, session_for
 from tbot.shadow_learning.rules import features
+from tbot.storage.bar_book import BarBook
 
 BARS_DIR = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".trading-bot" / "bars"
 FIRST, LAST = dt.date(2026, 9, 28), dt.date(2026, 11, 23)
@@ -113,7 +120,8 @@ def test_the_recording_holds_what_the_brief_measured(sessions):
 
 
 def test_a_gap_on_the_23_nov_session_was_not_8_39_percent(sessions):
-    """The real-data oracle: 23 Nov opened +8.39% over Friday's last bar close (and 4 Nov opened -4.69%)."""
+    """The real-data oracle: 23 Nov opened +8.39% over Friday's last bar close (and 4 Nov opened -4.69%). Hindsight: every bar
+    of the session is handed in, whenever the bar book made it final."""
     for day, want in ((dt.date(2026, 11, 23), 8.39), (dt.date(2026, 11, 4), -4.69)):
         now = session_for(day).open + dt.timedelta(minutes=1, seconds=5)
         fs = features.compute_bar_features(_tape(sessions, day), now=now, config=DEFAULTS)
@@ -121,8 +129,9 @@ def test_a_gap_on_the_23_nov_session_was_not_8_39_percent(sessions):
 
 
 def test_a_gap_was_not_the_one_the_brief_measured_on_every_recorded_session(sessions):
-    """All 40 gaps, from the feature at 09:31:05, equal an oracle written without it to the last bit of float arithmetic, and
-    sorted they are the brief's list to the two places it gave."""
+    """All 40 gaps equal an oracle written without the feature to the last bit of float arithmetic, and sorted they are the
+    brief's list to the two places it gave. Hindsight, by design: each bar is handed in as soon as its minute has ended, which
+    is NOT what a replay reads at 09:31:05 (the 09:30 bar is final later; see the point-in-time test below)."""
     oracle = _gap_oracle(sessions)
     got = {}
     for day in sorted(sessions)[1:]:
@@ -142,9 +151,61 @@ def test_the_gap_was_unknown_on_the_first_recorded_session(sessions):
     assert fs.values["gap_pct"] is None and fs.reasons["gap_pct"]
 
 
+def _open_bar_final_at(day: dt.date) -> dt.datetime:
+    """When the bar book first wrote the ``final`` line of the 09:30 bar of ``day``, from the raw file."""
+    want = session_for(day).open.astimezone(ET)
+    best = None
+    with open(BARS_DIR / f"webull-{day}.jsonl", encoding="utf-8") as handle:
+        for line in handle:
+            row = json.loads(line)
+            if row.get("kind") == "final" and row.get("interval") == "1m" \
+                    and dt.datetime.fromisoformat(row["bar_ts"]).astimezone(ET) == want:
+                at = dt.datetime.fromisoformat(row["final_at"])
+                best = at if best is None or at < best else best
+    assert best is not None, day
+    return best
+
+
+def test_a_gap_was_read_before_the_open_bar_was_final_on_the_recorded_sessions(sessions):
+    """SHOULD-FIX 3 (and 1) of the review: the semantics an arm sees. Through ``BarTape.load`` (``final_at`` counts, as in the
+    loop; the recording is read, nothing is written), the gap is unknown at 09:31:05 exactly when the 09:30 bar was not yet
+    final, and equals the oracle at 09:32:30. On every session from 28 Oct the bar was final 7 to 63 s after its minute (this
+    reading allows up to 90 s; 30 Oct is the one session of those whose open bar was never final by the loop's cutoff), so an arm gated on ``gap_pct`` cannot enter at the 09:31:05 observation."""
+    book = BarBook(BARS_DIR.parent)
+    oracle = _gap_oracle(sessions)
+    checked = unknown_at_0931 = 0
+    never_served = []
+    for day in sorted(sessions):
+        if day < dt.date(2026, 10, 28):
+            continue
+        final_at = _open_bar_final_at(day)
+        open_ts = session_for(day).open
+        cutoff = session_for(day).close + dt.timedelta(minutes=5)
+        tape = features.BarTape.load(book, "TSLA", "webull", as_of=cutoff, sessions=features.SEED_SESSIONS)
+        early = open_ts + dt.timedelta(minutes=1, seconds=5)
+        late = open_ts + dt.timedelta(minutes=2, seconds=30)
+        if final_at > cutoff:
+            # 30 Oct: the bar book finalised the open bar days later (262,761 s): nothing of that day was served by the cutoff
+            never_served.append(day)
+            fs = features.compute_bar_features(tape.one_minute_at(late), now=late, config=DEFAULTS)
+            assert fs.values["gap_pct"] is None, day
+            continue
+        lag = (final_at - (open_ts + dt.timedelta(minutes=1))).total_seconds()
+        assert 0.0 < lag <= 90.0, (day, lag)
+        fs = features.compute_bar_features(tape.one_minute_at(early), now=early, config=DEFAULTS)
+        assert (fs.values["gap_pct"] is None) == (final_at > early), (day, lag, fs.values["gap_pct"])
+        fs = features.compute_bar_features(tape.one_minute_at(late), now=late, config=DEFAULTS)
+        assert fs.values["gap_pct"] == pytest.approx(oracle[day], abs=1e-9), (day, fs.reasons.get("gap_pct"))
+        checked += 1
+        unknown_at_0931 += final_at > early
+    assert never_served == [dt.date(2026, 10, 30)], never_served
+    assert checked == 18, checked
+    assert unknown_at_0931 == checked, "every one of these sessions finalised the open bar after 09:31:05"
+
+
 # ----------------------------------------------------------------------------- the returns, real bars
 def test_a_return_on_real_bars_differed_from_an_independent_reading(sessions):
-    """At every 5th minute of three real sessions, the 15- and 30-minute returns equal a plain reading of the day's bar
+    """(Hindsight, as above.) At every 5th minute of three real sessions, the 15- and 30-minute returns equal a plain reading of the day's bar
     list (the bar 15 and 30 positions earlier: the recording has no holes inside these sessions, so position and stamp
     agree) and are unknown only where the plain reading has no earlier bar."""
     for day in (dt.date(2026, 10, 9), dt.date(2026, 11, 20), dt.date(2026, 11, 23)):

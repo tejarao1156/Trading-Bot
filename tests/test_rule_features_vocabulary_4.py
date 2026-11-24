@@ -10,7 +10,13 @@ The research brief of 24 Nov (``vocabulary-4-features``, section 3) fixes the th
 * ``gap_pct``: the 09:30 bar's open over the close of the last regular-session bar of the PREVIOUS TRADING DAY, minus one, in
   percent. The previous trading day comes from the exchange calendar (a Monday reads Friday; Fri 27 Nov 2026 reads Wed 25 Nov),
   its last bar must be the session's last minute (15:59, or 12:59 on an early close), and both days are placed by the
-  Eastern date. Known from 09:31 (the 09:30 bar must have closed).
+  Eastern date. Known from 09:31:00 by the bars' stamps (the 09:30 bar must have closed; see the next paragraph).
+
+**What "known from 09:31" means (review of 24 Nov, SHOULD-FIX 1).** The instants named above are the instants by the bars' own
+stamps: a bar has closed once its minute has ended. A reader sees a bar only when the bar book has made it FINAL, and on the
+recorded sessions of 28 Oct to 23 Nov that took 7 to 63 s after the minute ended, so ``gap_pct`` is first known at about 09:31:07
+and by 09:32:05 on every one of those sessions. The synthetic tapes below carry no such lag; the point-in-time tests at the end of
+this file (``write_bars`` with a lag, read through ``BarTape.load``) and in the real-bars file pin what a replay reads.
 
 Every test is named after a mistake the feature could make. The synthetic tapes are hand arithmetic; the real-recording
 oracles are in ``tests/test_rule_features_vocabulary_4_real_bars.py``.
@@ -24,8 +30,9 @@ import pytest
 
 from tbot.config import DEFAULTS
 from tbot.data.bars import Bar
-from tbot.market_calendar import ET, session_for
+from tbot.market_calendar import ET, is_trading_day, session_for
 from tbot.shadow_learning.rules import features, vocabulary
+from tests._rule_replay_support import SESSIONS, SOURCE, minute_bars, write_bars
 
 D1, D2, D3, D4 = dt.date(2026, 11, 17), dt.date(2026, 11, 18), dt.date(2026, 11, 19), dt.date(2026, 11, 20)
 MON = dt.date(2026, 11, 23)                         # follows Fri 20 Nov over a weekend
@@ -134,8 +141,9 @@ def test_a_return_was_measured_open_to_close_not_close_to_close():
 
 
 def test_the_first_minutes_known_were_not_09_46_and_10_01():
-    """``ret15_pct`` is known from the instant bar 15 has closed (09:46:00 ET) and not one minute before; ``ret30_pct`` from
-    10:01:00 ET. The first minute with no reference bar of today is unknown, with a reason."""
+    """By the bars' stamps (a tape with no finalisation lag), ``ret15_pct`` is known from the instant bar 15 has closed (09:46:00
+    ET) and not one minute before; ``ret30_pct`` from 10:01:00 ET. The first minute with no reference bar of today is unknown, with
+    a reason. A reader sees a bar only when it is final: see ``test_a_return_was_known_from_the_minute_the_bar_closed_not_the_minute_it_was_final``."""
     closes = ramp(390, 300.0, 0.1)
     bars = history() + make_day(MON, closes)
     known15 = [m for m in range(1, 60) if compute(bars, at(MON, m)).values["ret15_pct"] is not None]
@@ -504,3 +512,105 @@ def test_adding_vocabulary_4_changed_what_the_old_features_read():
         today = [c for c in closes[:minute]]
         assert fs.values["move_from_open_pct"] == pytest.approx((today[-1] - closes[0]) / closes[0] * 100.0, abs=1e-9)
         assert fs.values["minute_of_day"] == pytest.approx(minute + 5 / 60, abs=1e-9)
+
+
+# --------------------------------------------------------------- what the words say about WHEN it is known
+def test_the_gap_was_called_known_from_0931():
+    """SHOULD-FIX 1 of the review: "known from 09:31" is true by the bar's stamp and false for a reader, who sees the 09:30 bar
+    only once the bar book has made it final (7 to 63 s after its minute on the recorded sessions of 28 Oct to 23 Nov). The
+    vocabulary's own words say so, and say that a rule gated on the gap loses its 09:31 fires."""
+    meaning = vocabulary.FEATURES["gap_pct"].meaning
+    assert "Known from 09:31 ET" not in meaning
+    assert "final" in meaning and "09:32" in meaning and "09:31:07" in meaning, meaning
+    doc = vocabulary.__doc__
+    assert "09:31 fires" in doc or "09:31 fire" in doc, "the version 4 paragraph must name the cost to an arm"
+    assert "final" in features.__doc__ and "09:31 fires" in features.__doc__
+    for name in ("ret15_pct", "ret30_pct"):
+        assert "final" in vocabulary.FEATURES[name].meaning, name
+
+
+# ----------------------------------------------------------------- the walk back to the previous trading day
+FOUR_DAY_CLOSURES = [
+    pytest.param(dt.date(2026, 12, 24), dt.date(2026, 12, 28), id="mon-28-dec-2026-after-an-early-close-and-christmas"),
+    pytest.param(dt.date(2026, 9, 4), dt.date(2026, 9, 8), id="tue-8-sep-2026-after-labor-day"),
+    pytest.param(dt.date(2027, 1, 15), dt.date(2027, 1, 19), id="tue-19-jan-2027-after-mlk-day"),
+    pytest.param(dt.date(2026, 4, 2), dt.date(2026, 4, 6), id="mon-6-apr-2026-after-good-friday"),
+    pytest.param(dt.date(2026, 12, 31), dt.date(2027, 1, 4), id="mon-4-jan-2027-across-the-year"),
+]
+
+
+@pytest.mark.parametrize(("previous", "day"), FOUR_DAY_CLOSURES)
+def test_a_gap_was_unknown_after_a_four_day_closure(previous, day):
+    """SHOULD-FIX 2 of the review: the previous trading day is four calendar days back after a Monday holiday (the Tuesday), a
+    Friday holiday (the Monday) or a Christmas on a Friday. A walk of 3 (or 4 steps counted wrongly) turned the gap to unknown on
+    every such day, silently, and every other test passed."""
+    assert (day - previous).days == 4 and session_for(previous) is not None and session_for(day) is not None
+    for offset in (1, 2, 3):
+        assert session_for(day - dt.timedelta(days=offset)) is None, "a day between is open: not a four-day closure"
+    closes = ramp(int(session_for(previous).minutes), 300.0, 0.0)
+    bars = make_day(previous, closes) + make_day(day, ramp(20, 307.5, 0.0), first_open=307.5)
+    fs = compute(bars, at(day, 5))
+    assert fs.values["gap_pct"] == pytest.approx(2.5, abs=1e-9), fs.reasons.get("gap_pct")
+    assert (day - previous).days <= features._GAP_WALK_DAYS
+
+
+def test_the_gap_walk_was_shorter_than_the_longest_closure():
+    """Over every trading day from 2020 to 2027 the previous trading day is at most four calendar days back (and four
+    happens, 60 times); the walk is five, one more than the longest closure on the calendar."""
+    longest, day = 0, dt.date(2020, 1, 2)
+    while day < dt.date(2028, 1, 1):
+        if is_trading_day(day):
+            back = day - dt.timedelta(days=1)
+            steps = 1
+            while not is_trading_day(back):
+                back -= dt.timedelta(days=1)
+                steps += 1
+            longest = max(longest, steps)
+        day += dt.timedelta(days=1)
+    assert longest == 4
+    assert longest <= features._GAP_WALK_DAYS
+
+
+# ------------------------------------------------------- point in time: a bar is read when it is FINAL, not when it closed
+def _recorded(tmp_path, lag_s: float):
+    """Three consecutive sessions written as the bot records them, each bar final ``lag_s`` after its minute ended, and the
+    tape the loop would read at the close of the last one (``BarTape.load``: ``final_at`` counts)."""
+    days = SESSIONS[-3:]
+    by_day = {d: minute_bars(d, seed=70 + i, start=380.0 + 6 * i) for i, d in enumerate(days)}
+    book = write_bars(tmp_path, by_day, lag_s=lag_s)
+    day = days[-1]
+    tape = features.BarTape.load(book, "TSLA", SOURCE, as_of=session_for(day).close + dt.timedelta(minutes=5),
+                                 sessions=features.SEED_SESSIONS)
+    return day, by_day, tape
+
+
+def test_a_gap_was_read_off_a_bar_that_was_not_final_yet(tmp_path):
+    """SHOULD-FIX 3 of the review. The 09:30 bar becomes final 40 s after its minute ends: at 09:31:05 the reader holds only the
+    previous sessions, so ``gap_pct`` is unknown (and says there is no bar at the official open); at 09:31:45 it equals the hand
+    arithmetic. A reader that took the closed bar before its final line would have the gap 40 s early."""
+    day, by_day, tape = _recorded(tmp_path, lag_s=40.0)
+    prev = SESSIONS[-2]
+    want = (by_day[day][0].open / by_day[prev][-1].close - 1.0) * 100.0
+    early = at(day, 1) + dt.timedelta(seconds=5)
+    fs = compute(tape.one_minute_at(early), early)
+    assert fs.values["gap_pct"] is None and "official open" in fs.reasons["gap_pct"]
+    late = at(day, 1) + dt.timedelta(seconds=45)
+    fs = compute(tape.one_minute_at(late), late)
+    assert fs.values["gap_pct"] == pytest.approx(want, abs=1e-9)
+    assert abs(want) > 0.1, "the two sessions must differ, or the test cannot tell the gap from zero"
+
+
+def test_a_return_was_known_from_the_minute_the_bar_closed_not_the_minute_it_was_final(tmp_path):
+    """The same lag for the returns: with every bar final 40 s late, ``ret15_pct`` is first known at 09:46:40 (the bar of
+    09:45 is final), not at 09:46:00, and ``ret30_pct`` at 10:01:40."""
+    day, by_day, tape = _recorded(tmp_path, lag_s=40.0)
+    bars = by_day[day]
+
+    def read(minute_and_seconds):
+        now = at(day, 0) + dt.timedelta(seconds=minute_and_seconds)
+        return compute(tape.one_minute_at(now), now).values
+
+    assert read(16 * 60 + 5)["ret15_pct"] is None                      # 09:46:05: the 09:45 bar closed but is not final
+    assert read(16 * 60 + 45)["ret15_pct"] == pytest.approx((bars[15].close / bars[0].close - 1.0) * 100.0, abs=1e-9)
+    assert read(31 * 60 + 5)["ret30_pct"] is None
+    assert read(31 * 60 + 45)["ret30_pct"] == pytest.approx((bars[30].close / bars[0].close - 1.0) * 100.0, abs=1e-9)
