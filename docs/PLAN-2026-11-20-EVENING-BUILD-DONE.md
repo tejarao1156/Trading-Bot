@@ -12,11 +12,13 @@ Phase B and the research start at 16:05 on his "go". **Held at 14:30:02 ET by hi
 item's silent result. Sections 0-6 below hold the detail of every row.
 
 <!-- DONE-STATUS:START -->
-**Finished steps, newest first** (written 2026-11-24 04:51 ET by the heartbeat)
+**Finished steps, newest first** (written 2026-11-24 06:45 ET by the heartbeat)
 
 | # | Step | Status | % complete | ETA (ET) | Agent activity | Note |
 |---|---|---|---|---|---|---|
-| | **DONE (153)** | | | | | |
+| | **DONE (155)** | | | | | |
+| 232 | Build F6 post-mortem with a fast host clock (ll/p24-postmortem-clock) | done | 100% | done 05:32 | — | VERIFIED WITH NOTES (42/42 mutants; 101 real trips: only the 3 rows of 23 Nov change); MERGED into the join. The 3 stored rows of 23 Nov are not rewritten |
+| 235 | Build F7 one give-back and trend shadow record per lot (ll/p24-per-lot-shadow) | done | 100% | done 05:00 | — | VERIFIED WITH NOTES (37/41 mutants; 14-cycle 4-lot differential identical); MERGED into ll/p24-w5-join (41586b9a) |
 | 227 | Wave 5 research briefs (one per feature, each ends confident yes/no): items 5-16 | done | 100% | done 03:38 | — | all briefs done: confident yes except F9 (row 239), the macd_rsi arms and the IV percentile |
 | 218 | Direction and rules review (your words 24 Nov 02:19:52): R1 readings, R2 market, R3 option economics, R4 rules and validation, R5 outside evidence; then an independent checker; report docs/research/direction-and-rules-review-2026-11-24.md | done | 100% | done 03:20 | — | report done; checker confirmed 11 of 13, corrected 3; 15% stop replay: +$371 vs +$751 for 20% on 18 lots |
 | 222 | long_term stop 20% -> 15% on paper for this week (your words 24 Nov 03:04:26 ET): settings row written 03:05:51 ET and read back; long_term version 4; loads at the 06:00 restart; dated CLAUDE.md amendment written (LONG-TERM-STOP-15) | done | 100% | done 03:10 | — |  |
@@ -46,41 +48,41 @@ item's silent result. Sections 0-6 below hold the detail of every row.
 | 185 | Wave 3 LIVE 09:12:02 ET: base_tsla a97625df (pushed 09:14:42); rollback ll/w3-rollback-1122 d39be3d9 (code = 04a39e66); boot 0 ERROR, schema v24; long_term version 3 at 14:12:02 UTC; sidecar PID 87364 | done | 100% | Sun done 09:15 | — |  |
 | 181 | Wave-3 money round DONE: R22 + gate-first and row 16 joined; join fixes L and M; all 10 wave-3 items on the join (head 6119d041) with their CLAUDE.md entries | done | 100% | Sun done 08:54 | — |  |
 | 184 | Full suite on 14dc94e9: 22,353 passed, 1 failed (a calendar meta test counts a skipped test as red in an export; test-only join fix L being added) | done | 100% | Sun done 08:28 | — |  |
-| 182 | Row 16 VERIFIED (e8620a6e): lost orders found again, nothing placed or booked twice in 11 of 11 cases; one lot only; off/shadow identical on 618 rows. JOINING with its CLAUDE.md entry | done | 100% | Sun done 08:22 | quiet 2672 min |  |
-| 183 | Wave-3 CLAUDE.md step DONE (head 14dc94e9): 12 entries, every quote checked against the transcript, 4 readings marked for you, rollback "take wave 3 out first"; CLAUDE.md tests 426 passed, 0 failed | done | 100% | Sun done 08:12 | quiet 2637 min |  |
+| 182 | Row 16 VERIFIED (e8620a6e): lost orders found again, nothing placed or booked twice in 11 of 11 cases; one lot only; off/shadow identical on 618 rows. JOINING with its CLAUDE.md entry | done | 100% | Sun done 08:22 | quiet 2786 min |  |
+| 183 | Wave-3 CLAUDE.md step DONE (head 14dc94e9): 12 entries, every quote checked against the transcript, 4 readings marked for you, rollback "take wave 3 out first"; CLAUDE.md tests 426 passed, 0 failed | done | 100% | Sun done 08:12 | quiet 2751 min |  |
 | 180 | Row 16 verifier: NOT VERIFIED (B1: a buy whose send outcome is unknown could no longer be re-read and booked by its own key). Everything else passed: 83 scenarios, 618 recorded rows identical in off/shadow, prod off, exit read never blocked | done | 100% | Sun done 07:23 | — |  |
 | 167 | Wave-3 join round 2 DONE: rule-loop, daily review, schema v24, row 19, drive lock joined (head d5cda2cd). All 1,320 test files ran: about 22,300 passed; reds left only for money-a and the CLAUDE.md step | done | 100% | Sun done 07:09 | — |  |
-| 179 | Row 16 fix round DONE (52cd8985): a zero or crossed fresh price refuses the buy; the entry read has its own path and never blocks the exit read; composes with row 19; 191 + 3,286 + 704 passed; all mutants caught; order sites unchanged | done | 100% | Sun done 06:56 | quiet 2672 min |  |
+| 179 | Row 16 fix round DONE (52cd8985): a zero or crossed fresh price refuses the buy; the entry read has its own path and never blocks the exit read; composes with row 19; 191 + 3,286 + 704 passed; all mutants caught; order sites unchanged | done | 100% | Sun done 06:56 | quiet 2786 min |  |
 | 162 | Row 16 strict review: MERGE AFTER FIXES. Clean: no new order site, never above the $1,000 cap. To fix: a stale fresh-read could still buy at the old ask (S1); one 503 on an entry read could delay the held lot's exit read (S2) | done | 100% | Sun done 06:31 | — |  |
-| 177 | Drive lock VERIFIED WITH NOTES at e99ebbc8: nothing changes on today's files; if the hand-edit case fires only opening_drive is held (long_term cannot be stopped by it); a new strategy still learns. JOINING after row 19 | done | 100% | Sun done 06:18 | quiet 2616 min |  |
-| 178 | Row 19 VERIFIED at 7997051a: never worse than before row 19 in any outage case (0 of 20 cycles shut in all 27 cases); 0 held sends after a 429; R4 order identical. JOINING | done | 100% | Sun done 06:13 | quiet 2802 min |  |
+| 177 | Drive lock VERIFIED WITH NOTES at e99ebbc8: nothing changes on today's files; if the hand-edit case fires only opening_drive is held (long_term cannot be stopped by it); a new strategy still learns. JOINING after row 19 | done | 100% | Sun done 06:18 | quiet 2729 min |  |
+| 178 | Row 19 VERIFIED at 7997051a: never worse than before row 19 in any outage case (0 of 20 cycles shut in all 27 cases); 0 held sends after a 429; R4 order identical. JOINING | done | 100% | Sun done 06:13 | quiet 2916 min |  |
 | 176 | Row 19 re-verified WITH NOTES (d6226c9c): safe and no worse than before in every outage case but one narrow one; a one-line fix for that one is being added | done | 100% | Sun done 05:55 | — |  |
 | 174 | Drive lock VERIFIED WITH NOTES: today unchanged (n 31, 0.186); never back to 0.55 when judged; 123 probes; but two hand-edit cases still fail open -> closing them before the join | done | 100% | Sun done 05:55 | — |  |
-| 173 | Row 19 fix round 2 DONE (d6226c9c): after an outage one timeout no longer shuts the held read (0 of 20 cycles in all 9 cases, was 15); 4,579 passed; 11 of 11 mutants | done | 100% | Sun done 05:37 | quiet 2802 min |  |
+| 173 | Row 19 fix round 2 DONE (d6226c9c): after an outage one timeout no longer shuts the held read (0 of 20 cycles in all 9 cases, was 15); 4,579 passed; 11 of 11 mutants | done | 100% | Sun done 05:37 | quiet 2916 min |  |
 | 171 | Schema v24 VERIFIED WITH NOTES: 50,445 rows kept, 8 interruptions left the old table intact, a failed rebuild writes nothing wrong and retries; the shared Postgres gets nothing of v24. Rollback note: old code over v24 cannot write parameter candidates. JOINING | done | 100% | Sun done 05:27 | — |  |
 | 172 | Daily review VERIFIED WITH NOTES (e0b892ee): a change is judged from the first session after the first restart, checked against 114 real start records; desk what-ifs count; 34 of 35 mutants; 39 of 39 forged rows refused. JOINING next | done | 100% | Sun done 05:25 | — |  |
 | 170 | Rule-loop VERIFIED WITH NOTES: no path to the bot (audited), hashes stable, floors and tiers right, replay R22 matches the live engine in 10 of 10 cases; 2,323 passed. JOINING (round 2) | done | 100% | Sun done 05:25 | — |  |
-| 160 | Drive lock fix round DONE (head eebc5dd4): guard covers deletes and child Python; lock fails CLOSED with an ERROR; 2,174 + 17,545 passed (1 known red); 33 of 33 mutants | done | 100% | Sun done 05:22 | quiet 2616 min |  |
+| 160 | Drive lock fix round DONE (head eebc5dd4): guard covers deletes and child Python; lock fails CLOSED with an ERROR; 2,174 + 17,545 passed (1 known red); 33 of 33 mutants | done | 100% | Sun done 05:22 | quiet 2729 min |  |
 | 163 | Row 19 verifier: VERIFIED WITH NOTES. Safe (0 held sends after a 429 in 1,500 sequences; R4 counting identical over 116,687 requests). One residual must be fixed: after a long outage one timeout can keep the held read shut up to 900 s | done | 100% | Sun done 05:17 | — |  |
-| 168 | Daily review fix round 2 DONE (e0b892ee): a step is live from the first bot start after it (read from the ledger's process-start rows); desk what-ifs count; 588 + 878 passed; 13 of 13 mutants | done | 100% | Sun done 05:10 | quiet 2861 min |  |
-| 169 | Schema v24 fix round DONE (5374ec15): the test now catches the missing hold (M19 killed), M11 killed; docstrings | done | 100% | Sun done 05:04 | quiet 2868 min |  |
-| 166 | Rule-loop fix round DONE (head 6da13734): both floors before any verdict, tiers apart, no bid before the pick, validator gaps closed; 1,269 + 376 passed; 13 of 13 mutants | done | 100% | Sun done 05:03 | quiet 2616 min |  |
+| 168 | Daily review fix round 2 DONE (e0b892ee): a step is live from the first bot start after it (read from the ledger's process-start rows); desk what-ifs count; 588 + 878 passed; 13 of 13 mutants | done | 100% | Sun done 05:10 | quiet 2975 min |  |
+| 169 | Schema v24 fix round DONE (5374ec15): the test now catches the missing hold (M19 killed), M11 killed; docstrings | done | 100% | Sun done 05:04 | quiet 2982 min |  |
+| 166 | Rule-loop fix round DONE (head 6da13734): both floors before any verdict, tiers apart, no bid before the pick, validator gaps closed; 1,269 + 376 passed; 13 of 13 mutants | done | 100% | Sun done 05:03 | quiet 2729 min |  |
 | 156 | Schema v24 review: MERGE AFTER FIXES, no blocking in src; migration 0.72 s on a real-size copy, ids and counter kept, rollback clean on kill -9, failure never stops the boot; the shared Postgres gets nothing of v24 | done | 100% | Sun done 05:00 | — |  |
 | 165 | Daily review verifier: NOT VERIFIED (V-1: a step was counted live from the latest restart, not the first one after it was written; V-2: desk what-ifs not counted). Every other rule held over 26 simulated sessions; 39 of 39 forged rows refused | done | 100% | Sun done 04:58 | — |  |
 | 153 | Wave-3 join round 1 DONE: head 9e75e591 on ll/p21-w3-join (from the live 04a39e66): W3-CAL, dashboard part 1, R17 + its hunk, join fix F; every group set green (1,561 / 2,675 / 2,378 + 1,691 passed, 0 failed); CLAUDE.md files 417 passed | done | 100% | Sun done 04:42 | — |  |
 | 140 | Rule-loop review: MERGE AFTER FIXES (L3-5 alone MERGE); no path to the bot, v1 hashes unchanged; to fix: the 30-trip floor, tiers blended, a bid before the pick, two rule-validator gaps | done | 100% | Sun done 04:42 | — |  |
-| 157 | Daily review fix round DONE (head c9785fcb): B1-B3 and S1-S5 fixed; red 29 failed on the old code; green 564 + 878 passed (only the 2 known text reds); 18 of 18 mutants | done | 100% | Sun done 04:33 | quiet 2861 min |  |
+| 157 | Daily review fix round DONE (head c9785fcb): B1-B3 and S1-S5 fixed; red 29 failed on the old code; green 564 + 878 passed (only the 2 known text reds); 18 of 18 mutants | done | 100% | Sun done 04:33 | quiet 2975 min |  |
 | 155 | R22 + gate-first VERIFIED WITH NOTES (head 58e98316): orders identical with the record on or off; R22 refuses the opposite side in every case, 0 of 29 past entries; pins hold on prod; 25 of 25 mutants; cost about 18 ms a cycle worst case. READY TO JOIN (money groups join last) | done | 100% | Sun done 04:09 | — |  |
 | 164 | R17 READY TO JOIN (7c15441f; follow-up tests added, 19 of 19 mutants): queued for the wave-3 join after W3-CAL and dashboard part 1 | done | 100% | Sun done 03:53 | — |  |
-| 149 | Row 19 fix round DONE (head e5ccbb33): late-slice sample fixed, the held read never extends the shared pause, recovery no worse than before, texts true after rollback; 4,559 passed, 11 of 11 mutants | done | 100% | Sun done 03:38 | quiet 2802 min |  |
+| 149 | Row 19 fix round DONE (head e5ccbb33): late-slice sample fixed, the held read never extends the shared pause, recovery no worse than before, texts true after rollback; 4,559 passed, 11 of 11 mutants | done | 100% | Sun done 03:38 | quiet 2916 min |  |
 | 158 | R17 verifier: VERIFIED WITH NOTES. Prod 0 differences (629,392 verdicts per setup to 30 Jun 2027); paper same_day changes 7,924 verdicts, all inside 24-27 Jan 2027 as decided; exit fix only for a same-day lot opened today. READY TO JOIN after a small text/test follow-up | done | 100% | Sun done 03:38 | — |  |
-| 131 | Row 16 BUILT (head 4c7409d7, on R22): a fresh price before a long_term buy + one re-send; 107 tests, 26 of 26 mutants; order sites unchanged; prod pinned off | done | 100% | Sun done 03:37 | quiet 2672 min |  |
+| 131 | Row 16 BUILT (head 4c7409d7, on R22): a fresh price before a long_term buy + one re-send; 107 tests, 26 of 26 mutants; order sites unchanged; prod pinned off | done | 100% | Sun done 03:37 | quiet 2786 min |  |
 | 152 | Drive lock review: MERGE AFTER FIXES, nothing blocking; 819 passed; 22 of 23 mutants; to fix: the test guard misses deletes, the lock must fail closed if its mark is lost, one false comment | done | 100% | Sun done 03:05 | — |  |
-| 150 | R17 fix round DONE (head d5fbf1a8): prod walk 1,542 verdicts 0 differences; overnight replay rules fixed; 17 of 17 mutants; pytest R17 335, calendar 351, long_term 846, guards 380 passed | done | 100% | Sun done 02:52 | quiet 2616 min |  |
+| 150 | R17 fix round DONE (head d5fbf1a8): prod walk 1,542 verdicts 0 differences; overnight replay rules fixed; 17 of 17 mutants; pytest R17 335, calendar 351, long_term 846, guards 380 passed | done | 100% | Sun done 02:52 | quiet 2730 min |  |
 | 144 | Daily review adversarial review: DO NOT MERGE (3 blocking: a step judged from the wrong start; the streak tighten ignores failed steps; old changes re-judged). No path to switch a strategy off. 23 of 23 mutants | done | 100% | Sun done 02:45 | — |  |
-| 127 | Schema v24 BUILT (4bac94e8, 399c6d12, 9f35e8ac, 25ea9382): green, 13 of 13 mutants; v24 held from the shared Postgres until your line 69 | done | 100% | Sun done 02:44 | quiet 2868 min |  |
-| 151 | R22 + gate-first fix round DONE (32996893 R22, 5f454a19 gate-first): 3 reds green, the recorder never skips later steps, 2 more regressions found and fixed; order sites equal | done | 100% | Sun done 02:41 | quiet 2616 min |  |
-| 121 | Drive lock + data-folder fix BUILT (6 commits, head 21a6a057): 98 passed, 15 of 15 mutants; no existing test writes under the real data folder | done | 100% | Sun done 02:30 | quiet 2616 min |  |
+| 127 | Schema v24 BUILT (4bac94e8, 399c6d12, 9f35e8ac, 25ea9382): green, 13 of 13 mutants; v24 held from the shared Postgres until your line 69 | done | 100% | Sun done 02:44 | quiet 2982 min |  |
+| 151 | R22 + gate-first fix round DONE (32996893 R22, 5f454a19 gate-first): 3 reds green, the recorder never skips later steps, 2 more regressions found and fixed; order sites equal | done | 100% | Sun done 02:41 | quiet 2730 min |  |
+| 121 | Drive lock + data-folder fix BUILT (6 commits, head 21a6a057): 98 passed, 15 of 15 mutants; no existing test writes under the real data folder | done | 100% | Sun done 02:30 | quiet 2729 min |  |
 | 95 | Full suite on the wave-2 join head 2901ccf4: 21,319 passed, 0 failed | done | 100% | Sun done 02:27 | — |  |
 | 96 | WAVE 2 LIVE 02:25:25 ET: base_tsla 04a39e66, PID 13237, 0 errors, schema 23, GR-5 done, 44.3 set, sidecar restarted; rollback ll/w2-rollback-1122 | done | 100% | Sun done 02:27 | — |  |
 | 101 | PUSHED to GitHub 02:27:27 ET: base_tsla 99493c58..04a39e66 (332 commits, secret scan clean) + both rollback branches | done | 100% | Sun done 02:27 | — |  |
@@ -89,87 +91,87 @@ item's silent result. Sections 0-6 below hold the detail of every row.
 | 145 | R22 + gate-first strict review DONE: MERGE AFTER FIXES; money path sound (order sites equal, pick_contract identical, nothing fed back); 25 of 26 mutants; to fix: 3 tests the branch turned red, the recorder guard | done | 100% | Sun done 01:38 | — |  |
 | 148 | R17 strict review DONE: MERGE AFTER FIXES; prod 0 differences on 88,434 grid points; paper changes only in the allowed report window; to fix: 1 test that cannot pass (B1), the exemption must check same_day_only (S1), ruff + entry text | done | 100% | Sun done 01:34 | — |  |
 | 141 | Row 19 review DONE: MERGE AFTER FIXES, no blocking; held read never reaches a 429 pause, R4 counting unchanged; to fix: a late slice sample (S1), the held backoff in a long outage (S2/S4), two texts (S3/S5) | done | 100% | Sun done 01:28 | — |  |
-| 146 | Rule-loop L3-5 BUILT (14c45a9b): the replay now applies R22 like the live bot (it had bought a put beside an open call); 15 of 15 pass directly, 8 of 8 mutants caught; pytest runs queued after the full suite | done | 100% | Sun done 01:05 | quiet 2616 min |  |
-| 123 | R17 same-day for every report + long_term exit fix BUILT (1ce58703, 68594808): prod unchanged (full blackout); 14 of 14 mutants caught; pytest runs queued after the full suite; line 66 NOT built | done | 100% | Sun done 01:02 | quiet 2616 min |  |
+| 146 | Rule-loop L3-5 BUILT (14c45a9b): the replay now applies R22 like the live bot (it had bought a put beside an open call); 15 of 15 pass directly, 8 of 8 mutants caught; pytest runs queued after the full suite | done | 100% | Sun done 01:05 | quiet 2729 min |  |
+| 123 | R17 same-day for every report + long_term exit fix BUILT (1ce58703, 68594808): prod unchanged (full blackout); 14 of 14 mutants caught; pytest runs queued after the full suite; line 66 NOT built | done | 100% | Sun done 01:02 | quiet 2730 min |  |
 | 94 | Wave-2 CLAUDE.md step DONE (head 2901ccf4): 5 entries + dated amendments; the 20 text reds green (417 passed, 0 failed); every wave-1 revert order still applies on c621dc5e | done | 100% | Sun done 00:45 | — |  |
-| 130 | R22 (a7a17a0a) + gate-first shadow (00b15ecc) BUILT: order sites unchanged, pick_contract byte-identical; 144 passed + 84 guard/named files green; 21 of 22 mutants caught (1 queued); R22 would have refused 0 of 29 past entries | done | 100% | Sun done 00:39 | quiet 2616 min |  |
-| 125 | Daily review process BUILT (52d24ee5): all green except the 2 known text reds; 1058 passed earlier; two hunks for the join | done | 100% | Sun done 00:21 | quiet 2861 min |  |
-| 139 | Dashboard part 1 fix round DONE (49424939): F1 LLM Council tab now guarded (8 of 8 mutants caught), F2 unknown age never "current", F3 capital text, F6, F8; 2283 passed, 1 known stale pin; no new control or request | done | 100% | Sun done 00:19 | quiet 3153 min |  |
-| 142 | W3-CAL notes fixed (8f43f800): the 7 tests a January edit turns red are named, a meta test now catches a missing one; 1650 passed, 0 failed. W3-CAL is READY TO JOIN | done | 100% | Sun done 00:04 | quiet 3167 min |  |
+| 130 | R22 (a7a17a0a) + gate-first shadow (00b15ecc) BUILT: order sites unchanged, pick_contract byte-identical; 144 passed + 84 guard/named files green; 21 of 22 mutants caught (1 queued); R22 would have refused 0 of 29 past entries | done | 100% | Sun done 00:39 | quiet 2730 min |  |
+| 125 | Daily review process BUILT (52d24ee5): all green except the 2 known text reds; 1058 passed earlier; two hunks for the join | done | 100% | Sun done 00:21 | quiet 2975 min |  |
+| 139 | Dashboard part 1 fix round DONE (49424939): F1 LLM Council tab now guarded (8 of 8 mutants caught), F2 unknown age never "current", F3 capital text, F6, F8; 2283 passed, 1 known stale pin; no new control or request | done | 100% | Sun done 00:19 | quiet 3267 min |  |
+| 142 | W3-CAL notes fixed (8f43f800): the 7 tests a January edit turns red are named, a meta test now catches a missing one; 1650 passed, 0 failed. W3-CAL is READY TO JOIN | done | 100% | Sun done 00:04 | quiet 3281 min |  |
 | 129 | W3-CAL verifier DONE: VERIFIED WITH NOTES; R17 differs on 0 of 231,840 minutes; 26 mutants, 24 caught (2 known reach-guard gaps); confirming Q4 deliveries alone does not remove the 28 Jan refuse-all (the Q4 earnings date must be confirmed) | done | 100% | Sat done 23:57 | — |  |
-| 132 | Row 19 held read + chain timing record BUILT: 201 passed on the final tree, 1,459 passed with guards; 10 mutants caught, 3 called equivalent; no order or request site added | done | 100% | Sat done 23:55 | quiet 2802 min |  |
-| 126 | Rule-loop items BUILT (except L3-5, which waits for the R22 commit): 153 passed, 0 failed on the five changed test files; head 63a826e4 | done | 100% | Sat done 23:54 | quiet 2616 min |  |
+| 132 | Row 19 held read + chain timing record BUILT: 201 passed on the final tree, 1,459 passed with guards; 10 mutants caught, 3 called equivalent; no order or request site added | done | 100% | Sat done 23:55 | quiet 2916 min |  |
+| 126 | Rule-loop items BUILT (except L3-5, which waits for the R22 commit): 153 passed, 0 failed on the five changed test files; head 63a826e4 | done | 100% | Sat done 23:54 | quiet 2729 min |  |
 | 133 | Dashboard part 1 review DONE: MERGE AFTER FIXES, no blocking (F1 LLM Council tab unguarded, F2 null age, F3 capital text); all 89 page_harness importers + core set run on fcdebd0b: 1 failure only, the stale H7 pin, already fixed on the join (fix E 18cc8241) | done | 100% | Sat done 23:53 | — |  |
 | 138 | SAFE STOP done about 22:00 ET (progress saved: WIP commits, HANDOFF notes, VERIFY/REVIEW files); resumed on your "go" | done | 100% | Sat done 23:35 | — |  |
 | 134 | SAFE STOP done 21:50 ET for everything except rows 127, 129, 133 (your words 21:46 ET: "complete which are above 90%"); every builder committed WIP + HANDOFF progress; resume file ~/tbot-wt/RESUME-2026-11-21.md; bot and sidecar running; no merge, restart or push | done | 100% | Sat done 21:47 | — |  |
 | 93 | Wave-2 join DONE: head 18cc8241 on ll/p21-join; 5 merges, no conflicts; hunks H9, H-M1, H7, H-M12; fixes A-E (shared Postgres release, macd_rsi_rsi_low 44.3, J3, autouse pin, NORMAL_CYCLE_NOTES); guards and group tests green, ruff clean, dead-symbol check exit 0. Left for the CLAUDE.md step: 20 text tests in one file | done | 100% | Sat done 21:35 | — |  |
 | 136 | Shadow tab audit done: 24 inconsistencies; 5 fixed by wave 2, 1 by wave 3, 18 not fixed (plan line 77) | done | 100% | Sat done 21:30 | — |  |
-| 122 | Dashboard part 1 BUILT (ll/p21-w3-page, 3 commits): 7 unescaped places fixed (0 left in the hostile run), age unknown not negative, readiness text both numbers; read-only proof; review next | done | 100% | Sat done 20:50 | quiet 3153 min |  |
+| 122 | Dashboard part 1 BUILT (ll/p21-w3-page, 3 commits): 7 unescaped places fixed (0 left in the hostile run), age unknown not negative, readiness text both numbers; read-only proof; review next | done | 100% | Sat done 20:50 | quiet 3267 min |  |
 | 119 | All 9 feature research briefs done: every one 'confident to build: YES' (with coordination items settled) | done | 100% | Sat done 20:23 | — |  |
 | 102 | Wave-3 paper changes: researched (rows 16, 17-18, 19) and scheduled as separate builds (rows 130, 131, and row 19 pending) | done | 100% | Sat done 20:22 | — |  |
-| 120 | W3-CAL fix round done (57b4b382): safe-side changes disclosed, false sentence fixed, tests survive the January edit, probe tested; 1,650 passed | done | 100% | Sat done 20:21 | quiet 3167 min |  |
+| 120 | W3-CAL fix round done (57b4b382): safe-side changes disclosed, false sentence fixed, tests survive the January edit, probe tested; 1,650 passed | done | 100% | Sat done 20:21 | quiet 3281 min |  |
 | 118 | Wave-3 plan cross-check done: 48 gaps (7 blocking); corrected plan ~/tbot-wt/p21-w3-map-v2.md; 3 questions for you (lines 67-69) | done | 100% | Sat done 20:19 | — |  |
 | 117 | W3-CAL review: MERGE AFTER FIXES, nothing blocking; R17 identical on all 231,840 minutes to 30 Apr 2027; 3 text/test fixes | done | 100% | Sat done 20:07 | — |  |
 | 98 | Shared Postgres: you said YES (19:00 ET); released at the wave-2 join | done | 100% | Sat done 19:53 | — |  |
 | 89 | W2-SCHEMA round 2 VERIFIED WITH NOTES: 16/17 mutants; no test dials out (0 connects); one missing reconnect-hold test (added at the join) | done | 100% | Sat done 19:35 | — |  |
 | 114 | W3-CAL built (5 commits): Tesla Q1 2027 rows + a probe past 28 Jan + the January procedure; expiry labels; F-R7 guard; DATA-4 tests; 1,644 passed, 0 failed; the 28 Jan refusal stays until Q4 is confirmed in January | done | 100% | Sat done 19:32 | — |  |
-| 90 | W2-LEARN VERIFIED WITH NOTES: safe to join; 21/22 mutants; the GR-5 step exact on a ledger copy (long_term rows 29 -> 15); rollback text handled at the join | done | 100% | Sat done 19:01 | quiet 2616 min |  |
+| 90 | W2-LEARN VERIFIED WITH NOTES: safe to join; 21/22 mutants; the GR-5 step exact on a ledger copy (long_term rows 29 -> 15); rollback text handled at the join | done | 100% | Sat done 19:01 | quiet 2730 min |  |
 | 100 | W2-RECORDS round 2 VERIFIED WITH NOTES: 18/20 mutants; no test writes under ~/.trading-bot (381 files under a fake HOME: 0 files); the same fallback in 4 other modules goes to wave 3 | done | 100% | Sat done 19:00 | — |  |
-| 76 | W2-SCHEMA second fix round done (head ff971159): shared Postgres held back (one edit releases it), httpx/httpcore lines sanitised, comments; 1,767 passed, 2 expected reds | done | 100% | Sat done 18:59 | quiet 3473 min |  |
+| 76 | W2-SCHEMA second fix round done (head ff971159): shared Postgres held back (one edit releases it), httpx/httpcore lines sanitised, comments; 1,767 passed, 2 expected reds | done | 100% | Sat done 18:59 | quiet 3587 min |  |
 | 107 | Wave-3 plan done (~/tbot-wt/p21-w3-map.md): 5 groups, 25 items, about 10.5 h; order SCHEMA, CAL, LEARN, PAGE, MONEY last; your lines 57-65 | done | 100% | Sat done 18:51 | — |  |
 | 106 | Research done: F-N4 third design (one background read, a 25 s wait, R4 unchanged; your lines 52-56) and F-R6 (no model rule writer now; your lines 47-50) | done | 100% | Sat done 18:47 | — |  |
 | 105 | Calendar research done: Q4 2026 + a new unconfirmed Q1 2027 row fix the 28 Jan refusal (wave 3); merger: no date, guard test only; expiry days: record-only label. Your lines 43-45 | done | 100% | Sat done 18:44 | — |  |
 | 104 | PAPER-2 research done: Webull documents an option stop; the paper account accepted one, never seen to fire; the switched-off stop code once blocked exits 100+ cycles (not fixed); no sell-at-close order. 8 questions for you: section 12 lines 3a-3h | done | 100% | Sat done 18:42 | — |  |
 | 108 | OPS-3: free swap 1.6 GB at 18:29 ET (16 GB RAM); the 1 GB gate stays (your words: the Mac has enough memory) | done | 100% | Sat done 18:30 | — |  |
 | 109 | Row 24 macd_rsi min DTE: no change (my advice taken) | done | 100% | Sat done 18:30 | — |  |
-| 78 | W2-RECORDS second fix round done (head c7c2ca68): stray-file cause found (a fallback to ~/.trading-bot + three tests on load_config(env={})), fallback removed, conftest guard; what-if count, coverage text, lock, missed-session count | done | 100% | Sat done 18:01 | quiet 3531 min |  |
-| 91 | W2-PAGE VERIFIED WITH NOTES: safe to join; read-only unchanged (124 routes, same controls); real Chromium 0 console errors, only GETs; 21/22 mutants | done | 100% | Sat done 17:33 | quiet 3559 min |  |
-| 92 | W2-MONEY VERIFIED WITH NOTES: no money-path defect; order sites unchanged; 11,087 of ~88M exit decisions differ, all at the exact cent edge; real 4-20 Nov replay identical; per-item revert orders and one label change go into the CLAUDE.md step | done | 100% | Sat done 17:32 | quiet 3560 min |  |
-| 79 | W2-LEARN fix round done (head e891f117): L1 ruff opt-out, L2 reader guard by equality, L3 wider scan + stated limits, L4 GR-5 step text, L5, L6; 4,832 passed, 0 failed; L8 (8 rollback orders) goes to the join | done | 100% | Sat done 17:09 | quiet 3584 min |  |
-| 86 | W2-MONEY fix round done (head f0079f2a): M1 by the join, corrected H7, operator text (the edge fix covers every ladder lot), M5 anchored stem, M7, M8, M9, M11, M12 hunk; 3,787 passed, 0 failed; order sites unchanged | done | 100% | Sat done 16:48 | quiet 2616 min |  |
-| 85 | W2-PAGE fix round done (head c8cabd29): W1 live tiers, W2 chart_gate way back veto, W3 the bound's z on the label, W4 two baseline lines, W5 one poll timer, W6-W10, P-17 + H3; read-only counts unchanged | done | 100% | Sat done 16:32 | quiet 3620 min |  |
-| 74 | DATA-4 verified with notes; joined (ea63d8a6) with its CLAUDE.md entry (e941d3cd) | done | 100% | Sat done 15:00 | quiet 3713 min | ~/tbot-wt/p21-data4 |
-| 84 | W2-MONEY built (edc1eee5): exact edges for long_term and the shared ladder, R16 count, GA-B1, UIS-9, stall tracer, PAPER-1/3/5; hunks H-M1 v2, H7 | done | 100% | Sat done 14:59 | quiet 2616 min |  |
+| 78 | W2-RECORDS second fix round done (head c7c2ca68): stray-file cause found (a fallback to ~/.trading-bot + three tests on load_config(env={})), fallback removed, conftest guard; what-if count, coverage text, lock, missed-session count | done | 100% | Sat done 18:01 | quiet 3645 min |  |
+| 91 | W2-PAGE VERIFIED WITH NOTES: safe to join; read-only unchanged (124 routes, same controls); real Chromium 0 console errors, only GETs; 21/22 mutants | done | 100% | Sat done 17:33 | quiet 3672 min |  |
+| 92 | W2-MONEY VERIFIED WITH NOTES: no money-path defect; order sites unchanged; 11,087 of ~88M exit decisions differ, all at the exact cent edge; real 4-20 Nov replay identical; per-item revert orders and one label change go into the CLAUDE.md step | done | 100% | Sat done 17:32 | quiet 3673 min |  |
+| 79 | W2-LEARN fix round done (head e891f117): L1 ruff opt-out, L2 reader guard by equality, L3 wider scan + stated limits, L4 GR-5 step text, L5, L6; 4,832 passed, 0 failed; L8 (8 rollback orders) goes to the join | done | 100% | Sat done 17:09 | quiet 3697 min |  |
+| 86 | W2-MONEY fix round done (head f0079f2a): M1 by the join, corrected H7, operator text (the edge fix covers every ladder lot), M5 anchored stem, M7, M8, M9, M11, M12 hunk; 3,787 passed, 0 failed; order sites unchanged | done | 100% | Sat done 16:48 | quiet 2730 min |  |
+| 85 | W2-PAGE fix round done (head c8cabd29): W1 live tiers, W2 chart_gate way back veto, W3 the bound's z on the label, W4 two baseline lines, W5 one poll timer, W6-W10, P-17 + H3; read-only counts unchanged | done | 100% | Sat done 16:32 | quiet 3734 min |  |
+| 74 | DATA-4 verified with notes; joined (ea63d8a6) with its CLAUDE.md entry (e941d3cd) | done | 100% | Sat done 15:00 | quiet 3826 min | ~/tbot-wt/p21-data4 |
+| 84 | W2-MONEY built (edc1eee5): exact edges for long_term and the shared ladder, R16 count, GA-B1, UIS-9, stall tracer, PAPER-1/3/5; hunks H-M1 v2, H7 | done | 100% | Sat done 14:59 | quiet 2730 min |  |
 | 87 | Join fix: two guard collisions (moved-module guard) fixed on the join (4d15762f); lesson logged | done | 100% | Sat done 14:59 | — |  |
-| 80 | W2-PAGE built (02b281bc): 16 items incl. stuck exits shown, long_term gate panel, string modes table, hidden tabs polled once a minute | done | 100% | Sat done 14:49 | quiet 3620 min |  |
-| 83 | W2-LEARN built (87424e19): GR-5 reader guard, LEARN-2 text, G4/G5 test gaps, a real test-order bug fixed in conftest | done | 100% | Sat done 14:35 | quiet 3584 min |  |
-| 77 | CLAUDE.md re-check: MERGE; merged into the join (dc579241) plus the R1 wording fix | done | 100% | Sat done 14:33 | quiet 3739 min | ~/tbot-wt/p21-claude |
-| 82 | W2-RECORDS built: G3 test gaps, S-C8, F-19a, S-C7, DATA-3, PD-2 (31f2bb0d); hunk H9 for app.py | done | 100% | Sat done 14:22 | quiet 3531 min |  |
-| 75 | CLAUDE.md review: MERGE AFTER FIXES, 6 blocking (5 rollback orders that conflict; 2 quotes wrongly called absent) | done | 100% | Sat done 14:11 | quiet 3739 min | ~/tbot-wt/p21-claude |
-| 81 | W2-SCHEMA built: migration v23, DATA-2 session phase and book scope, DATA-8, D7 (229ce952) | done | 100% | Sat done 14:07 | quiet 3473 min |  |
+| 80 | W2-PAGE built (02b281bc): 16 items incl. stuck exits shown, long_term gate panel, string modes table, hidden tabs polled once a minute | done | 100% | Sat done 14:49 | quiet 3734 min |  |
+| 83 | W2-LEARN built (87424e19): GR-5 reader guard, LEARN-2 text, G4/G5 test gaps, a real test-order bug fixed in conftest | done | 100% | Sat done 14:35 | quiet 3697 min |  |
+| 77 | CLAUDE.md re-check: MERGE; merged into the join (dc579241) plus the R1 wording fix | done | 100% | Sat done 14:33 | quiet 3853 min | ~/tbot-wt/p21-claude |
+| 82 | W2-RECORDS built: G3 test gaps, S-C8, F-19a, S-C7, DATA-3, PD-2 (31f2bb0d); hunk H9 for app.py | done | 100% | Sat done 14:22 | quiet 3645 min |  |
+| 75 | CLAUDE.md review: MERGE AFTER FIXES, 6 blocking (5 rollback orders that conflict; 2 quotes wrongly called absent) | done | 100% | Sat done 14:11 | quiet 3853 min | ~/tbot-wt/p21-claude |
+| 81 | W2-SCHEMA built: migration v23, DATA-2 session phase and book scope, DATA-8, D7 (229ce952) | done | 100% | Sat done 14:07 | quiet 3587 min |  |
 | 56 | Full suite on the join head: 20,496 passed; 2 failed (1 environmental clock test; 1 guard fixed in 166e49a2) | done | 100% | Sat done 14:07 | — |  |
-| 70 | CLAUDE.md drafted: 14 commits (entries for G1-G5, the Sell amendment, RULES-4/5/6/11/12, the 126 s correction); 32 quotes checked against the transcript | done | 100% | Sat done 13:51 | quiet 3746 min | ~/tbot-wt/p21-claude |
-| 53 | G2 MONEY re-verified with notes; joined last (a447b4fc) | done | 100% | Sat done 13:32 | quiet 3800 min |  |
+| 70 | CLAUDE.md drafted: 14 commits (entries for G1-G5, the Sell amendment, RULES-4/5/6/11/12, the 126 s correction); 32 quotes checked against the transcript | done | 100% | Sat done 13:51 | quiet 3860 min | ~/tbot-wt/p21-claude |
+| 53 | G2 MONEY re-verified with notes; joined last (a447b4fc) | done | 100% | Sat done 13:32 | quiet 3914 min |  |
 | 55 | Join complete: G5, G3, G4, G1, G2; hunks H1, H2, H4, H5, H5-tests, ui7-fixture applied (6c47e222) | done | 100% | Sat done 13:32 | — |  |
-| 72 | Wave-2 planner: ~/tbot-wt/p21-w2-map.md (5 groups, 43 items) | done | 100% | Sat done 13:22 | quiet 3810 min | ~/tbot-wt/p21-w2-map.md |
+| 72 | Wave-2 planner: ~/tbot-wt/p21-w2-map.md (5 groups, 43 items) | done | 100% | Sat done 13:22 | quiet 3924 min | ~/tbot-wt/p21-w2-map.md |
 | 59 | Wave 2 planned; four groups and money part 1 started (rows 80-84) | done | 100% | Sat done 13:22 | — |  |
-| 71 | DATA-4 built: eight 2027 FOMC rows; per-family calendar alarm; 810 tests pass; R17 unchanged before 27 Jan 2027 | done | 100% | Sat done 13:20 | quiet 3747 min | ~/tbot-wt/p21-data4 |
-| 51 | G2 MONEY second fix round done: the import fix (leaf module) d960fc80; guards green | done | 100% | Sat done 13:16 | quiet 3816 min | ~/tbot-wt/p21-money |
-| 54 | G1 PAGE verified with notes and joined (59c1e93d) | done | 100% | Sat done 13:10 | quiet 3822 min |  |
+| 71 | DATA-4 built: eight 2027 FOMC rows; per-family calendar alarm; 810 tests pass; R17 unchanged before 27 Jan 2027 | done | 100% | Sat done 13:20 | quiet 3861 min | ~/tbot-wt/p21-data4 |
+| 51 | G2 MONEY second fix round done: the import fix (leaf module) d960fc80; guards green | done | 100% | Sat done 13:16 | quiet 3930 min | ~/tbot-wt/p21-money |
+| 54 | G1 PAGE verified with notes and joined (59c1e93d) | done | 100% | Sat done 13:10 | quiet 3935 min |  |
 | 73 | Tools: the board reads sessions from the exchange calendar (OPS-9: 26 Nov closed, 27 Nov 13:00); V20-sell reads the lane lines (F-L2) | done | 100% | Sat done 13:03 | — |  |
-| 52 | G4 LEARN verified with notes and joined (7e1896bc) | done | 100% | Sat done 12:53 | quiet 3839 min | ~/tbot-wt/p21-learn |
-| 50 | G1 PAGE fix round done: P1 (blocking) to P11, P14; head 351c4300 | done | 100% | Sat done 12:42 | quiet 3835 min | ~/tbot-wt/p21-page |
+| 52 | G4 LEARN verified with notes and joined (7e1896bc) | done | 100% | Sat done 12:53 | quiet 3952 min | ~/tbot-wt/p21-learn |
+| 50 | G1 PAGE fix round done: P1 (blocking) to P11, P14; head 351c4300 | done | 100% | Sat done 12:42 | quiet 3949 min | ~/tbot-wt/p21-page |
 | 62 | G3 REVIEW verified with notes and joined (6f71426d) | done | 100% | Sat done 12:39 | — |  |
 | 63 | Mac rebooted; bot restarted itself 12:36:21, boot clean, 0 open | done | 100% | Sat done 12:38 | — |  |
 | 64 | Research R-A and R-B: 17 briefs (docs/audit/research/*-2026-11-21.md) | done | 100% | Sat done 00:31 | — |  |
 | 65 | G5 DATA verified with notes and joined (fd3487ef) | done | 100% | Sat done 00:24 | — |  |
 | 66 | All five groups built and reviewed (merge after fixes; G1 one blocking) | done | 100% | Sat done 00:14 | — |  |
-| 88 | Final wave-1 head: full suite 20,572 tests, 4 failed (3 moved-module guard cases from my own join fix, fixed in 02ffbc17 + 6ef62f60 with the G3 rollback order; 1 environmental breaker clock); guards + CLAUDE.md files green at 6ef62f60 | done | 100% | done 04:51 | — |  |
-| 57 | CLAUDE.md entries: drafted in parallel (row 70); fold in after G1 and G2 join | done | 100% | done 04:51 | — |  |
-| 58 | Wave 1 LIVE 15:36:46 ET: base_tsla c621dc5e; blue-green PASSED; restart while flat (PID 63851, 0 Traceback, 0 ERROR, 192 fills, 0 open); sidecar started (PID 64573); browser 7 green 0 red; rollback ll/w1-rollback-1121 (aaddba90); GR-5 moved to wave 2 | done | 100% | done 04:51 | — |  |
-| 137 | Shadow tab G1 (Lab): VERIFIED WITH NOTES (af4d551f + API hunk; 15 of 15 mutants; real data reconciles on 27 books); to the join | done | 100% | done 04:51 | — |  |
-| 190 | Learning-state archive: b6e987a6 + fix round 2 ea32f13b both VERIFIED WITH NOTES (V-1 fixed: drive 0.1857 or held, never 0.55 on the tested cases); to the join | done | 100% | done 04:51 | — |  |
-| 192 | Item 4 (paper): never-stop held reads: VERIFIED WITH NOTES (147fc276 + 2 app.py hunks; 68 of 77 mutants caught, survivors equivalent or no decision effect); to the join | done | 100% | done 04:51 | — |  |
-| 194 | Item 6 (shadow): learn from trades: VERIFIED WITH NOTES (523f3d32; approval gate 35 of 35 probes; 1,667 passed); to the join | done | 100% | done 04:51 | — |  |
-| 198 | Wave 4 LIVE: base_tsla c349e90f (code 69bb3cd6), restart 06:37:51 ET PID 17096, boot clean, pushed 06:40; rollback ll/w4-rollback-1123 = 289978cd | done | 100% | done 04:51 | — |  |
-| 204 | Friday 20 Nov vs the Mon-Thu changes: docs/rules-daily/2026-11-20-compare.md (gap check: 69 rows, 17 open items added); no rule change meets the 100% bar | done | 100% | done 04:51 | — |  |
-| 211 | This step table stopped moving after the 06:40 go-live: rows 207-211 added; backlog section A6 written with his words | done | 100% | done 04:51 | — |  |
-| 212 | Full-day research of 23 Nov (his words 16:3x ET): data copy taken 16:39:53 ET; end-of-day review run to scratch | done | 100% | done 04:51 | — |  |
-| 213 | Research A: paper long_term, every lot of the day, against the last 10 sessions | done | 100% | done 04:51 | — |  |
-| 214 | Research B: shadow strategies and the gate-first record, full day | done | 100% | done 04:51 | — |  |
-| 215 | Research C: data and system gaps (Webull, held and entry reads, sidecar, archive, board) | done | 100% | done 04:51 | — |  |
-| 216 | Research D: earlier mistakes and the dead list; did today repeat any | done | 100% | done 04:51 | — |  |
-| 217 | Synthesis: docs/research/day-review-2026-11-23.md, then the report in chat; backlog waits until he has read it | done | 100% | done 04:51 | — |  |
+| 88 | Final wave-1 head: full suite 20,572 tests, 4 failed (3 moved-module guard cases from my own join fix, fixed in 02ffbc17 + 6ef62f60 with the G3 rollback order; 1 environmental breaker clock); guards + CLAUDE.md files green at 6ef62f60 | done | 100% | done 06:45 | — |  |
+| 57 | CLAUDE.md entries: drafted in parallel (row 70); fold in after G1 and G2 join | done | 100% | done 06:45 | — |  |
+| 58 | Wave 1 LIVE 15:36:46 ET: base_tsla c621dc5e; blue-green PASSED; restart while flat (PID 63851, 0 Traceback, 0 ERROR, 192 fills, 0 open); sidecar started (PID 64573); browser 7 green 0 red; rollback ll/w1-rollback-1121 (aaddba90); GR-5 moved to wave 2 | done | 100% | done 06:45 | — |  |
+| 137 | Shadow tab G1 (Lab): VERIFIED WITH NOTES (af4d551f + API hunk; 15 of 15 mutants; real data reconciles on 27 books); to the join | done | 100% | done 06:45 | — |  |
+| 190 | Learning-state archive: b6e987a6 + fix round 2 ea32f13b both VERIFIED WITH NOTES (V-1 fixed: drive 0.1857 or held, never 0.55 on the tested cases); to the join | done | 100% | done 06:45 | — |  |
+| 192 | Item 4 (paper): never-stop held reads: VERIFIED WITH NOTES (147fc276 + 2 app.py hunks; 68 of 77 mutants caught, survivors equivalent or no decision effect); to the join | done | 100% | done 06:45 | — |  |
+| 194 | Item 6 (shadow): learn from trades: VERIFIED WITH NOTES (523f3d32; approval gate 35 of 35 probes; 1,667 passed); to the join | done | 100% | done 06:45 | — |  |
+| 198 | Wave 4 LIVE: base_tsla c349e90f (code 69bb3cd6), restart 06:37:51 ET PID 17096, boot clean, pushed 06:40; rollback ll/w4-rollback-1123 = 289978cd | done | 100% | done 06:45 | — |  |
+| 204 | Friday 20 Nov vs the Mon-Thu changes: docs/rules-daily/2026-11-20-compare.md (gap check: 69 rows, 17 open items added); no rule change meets the 100% bar | done | 100% | done 06:45 | — |  |
+| 211 | This step table stopped moving after the 06:40 go-live: rows 207-211 added; backlog section A6 written with his words | done | 100% | done 06:45 | — |  |
+| 212 | Full-day research of 23 Nov (his words 16:3x ET): data copy taken 16:39:53 ET; end-of-day review run to scratch | done | 100% | done 06:45 | — |  |
+| 213 | Research A: paper long_term, every lot of the day, against the last 10 sessions | done | 100% | done 06:45 | — |  |
+| 214 | Research B: shadow strategies and the gate-first record, full day | done | 100% | done 06:45 | — |  |
+| 215 | Research C: data and system gaps (Webull, held and entry reads, sidecar, archive, board) | done | 100% | done 06:45 | — |  |
+| 216 | Research D: earlier mistakes and the dead list; did today repeat any | done | 100% | done 06:45 | — |  |
+| 217 | Synthesis: docs/research/day-review-2026-11-23.md, then the report in chat; backlog waits until he has read it | done | 100% | done 06:45 | — |  |
 <!-- DONE-STATUS:END -->
 
 ## Build order after the close (master table)

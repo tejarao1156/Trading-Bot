@@ -1151,3 +1151,30 @@ Where the rest is: [finished work](audit/archive/COMPLETED.md) · [everything st
   (code = `973d15e3`; fast-forward from `base_tsla`); pushed with `base_tsla` (`origin/base_tsla` = `c349e90f`) at 06:40 ET. The board loops
   (`validate_features.py --loop 20` and `--verify-loop`) restarted 06:40 ET. The browser check (06:10, 10:00, 13:00, 15:50, 16:10) and the Webull monitor
   (from 09:28) are running.
+- **Tue 24 Nov 2026, 06:06:51 ET, boot check of the 06:00 restart:** PID 26452 on `55bfcecc` (wave 4 code); since 06:00 0 Traceback, 0 ERROR; the
+  settings table's `long_term_stop_fraction` 0.15 wins (the boot's WARNING line; LONG-TERM-STOP-15); `replayed 200 fills ... 0 open`; flat.
+- **Tue 24 Nov 2026, GO-LIVE RECORD: wave 5 is LIVE (written 07:07:03 ET).** Under his words of 24 Nov 03:13:23 ET ("Once you're done with, I want these
+  rules to be added. by tomorrow morning open.") and 03:14:28 ET ("So these rules, these strategy rules and 50% rule and these are the things, and other
+  things what all we are discussing in this chat from today. I want everything to be moved. And restarted before the market opens."); readings in the
+  wave-5 paragraph at the top of CLAUDE.md. Ten items, each through research brief (confident yes), tests first, build, adversarial review, fix round and
+  an independent verifier: the shadow records per lot (`eb65b3c1`), the post-mortem clock (`277393d2`), the drive's arms while refused (`2178ef14`),
+  the desk's reading fates (`b9ffcb36`), the entry record (`1c09302a`; first verification NOT VERIFIED, B1 an unknown vega or theta written as 0.0;
+  fixed, then VERIFIED), the registration prep (`132a7177`), rule vocabulary 4 (`020b873e`), the profit floor (`75d7d21c`, paper only), the texts F11
+  to F15 (`ddc6acb4`), the SPY and QQQ lane (`edff6510`, record only; item 16 is a reading: it was listed at 03:02 ET as needing a separate yes). NOT
+  built: item 9 (brief confident no); item 17 (his word). Join `ll/p24-w5-join` = `680af31e` (join fixes W5-A to W5-F, the CLAUDE.md wave-5 commit).
+  Full suite on `680af31e` (06:45:38-06:58:32 ET, `GIT_CEILING_DIRECTORIES` set so the export does not reach the home folder's own repository):
+  **24,208 passed, 107 skipped, 6 xfailed, 0 failed**; the CLAUDE.md and git-history tests in the worktree: 1,618 passed, 0 failed. Pre-checks on
+  copies: ledger integrity ok, schema 24 (no migration), the drive 0.1857 with the join's code; secret scan clean; every item's rollback order and the
+  whole-wave order applied clean on a scratch clone. Steps: 06:58:49 `base_tsla` fast-forwarded to `680af31e` (flat `[]`, no overlap with the
+  uncommitted docs); rollback branch `ll/w5-rollback-1124` (first-parent revert, tree = `55bfcecc`); 06:59:03-07:00:46 blue-green check PASSED (boots,
+  2 cycles, Webull armed, replay ok, 16/16 endpoints 200); 07:01:01-07:04:38 restart by `bluegreen_restart.py` (its own blue-green PASSED, then
+  bootout and bootstrap while flat; live, 2 cycles, venue webull connected); **new PID 73928**. Boot: 0 Traceback, 0 ERROR; `replayed 200 fills ...
+  0 open`; Webull sandbox armed; the 0.15 stop row wins; `long_term profit floor: ON.`; `market lane: ON, record only`; `held_read_keep_trying ON`;
+  `drive lock: ... 0.19 against the 0.33 acting bar`; `learning archive: ON; 34 names, 488 versions`; GET / and six endpoints 200; the four new keys on
+  the Switches page. One WARNING at 07:02:14 ET came from the OLD process before the restart (`market_reading_enabled: no such setting`: the
+  blue-green candidate seeded the new key into the shared settings table, the old code did not know it; harmless, as in wave 4). The sidecar loads
+  `src/tbot/llm/strategy_rulebooks.py`, which changed: stopped (PID 87364, started by me on 22 Nov) and started again at 07:05 ET, **PID 75410**, 0
+  Traceback. **Rollback:** `git merge --ff-only ll/w5-rollback-1124`, then a restart while flat, then the sidecar; single items stop with one settings
+  row each (CLAUDE.md entries). **Tonight, each on his word:** the registration sitting (the pin step on the live freeze right before; `register` is
+  his terminal step per the prep's design, so the first counted session is Wed 25 Nov, not today); the nightly loop's two LaunchAgent commands; the
+  daily review's list; item 9 and item 17.
