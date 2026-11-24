@@ -357,7 +357,8 @@ def build_entry_record(*, at: dt.datetime, series: BarSeries | None, snapshot: C
     try:
         record["needed"] = needed_moves(
             spot=snapshot.spot, bid=quote.bid, ask=quote.ask, delta=quote.delta, gamma=quote.gamma,
-            theta=quote.theta, vega=quote.vega, iv=quote.iv, iv_known=quote.iv_known,
+            theta=quote.theta if quote.theta_known is not False else None,
+            vega=quote.vega if quote.vega_known else None, iv=quote.iv, iv_known=quote.iv_known,
             tp_fraction=getattr(profile, "take_profit_fraction", None),
             stop_fraction=getattr(profile, "stop_fraction", None),
             gamma_known=quote.gamma_known, delta_known=quote.delta_known)

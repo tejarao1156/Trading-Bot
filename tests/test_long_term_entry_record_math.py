@@ -383,3 +383,28 @@ def test_the_numbers_are_finite_for_a_real_looking_book():
             assert math.isfinite(value)
 
     walk(out)
+
+
+def test_an_unknown_vega_theta_or_atm_iv_was_written_as_a_confident_zero():
+    """A greek nobody computed, and an ATM IV the caller did not have, read back as ``None``.
+
+    The first build handed ``quote.vega`` and ``quote.theta`` on with no flag, so an unsolved vega (0.0 with
+    ``vega_known`` False) and an unpublished theta (``theta_known`` False) were written into the order payload as
+    0.0: a confident zero (`tests/test_an_unknown_greek_is_not_a_confident_zero.py`). ``_num(None)`` must stay
+    ``None`` too: a mutant that turns it into 0.0 passed every other test of this file (verifier, 24 Nov 2026).
+    """
+    pick = quote(occ_symbol="TSLA261218C00420000", expiry=dt.date(2026, 12, 18), strike=420.0, right="C",
+                 bid=9.5, ask=9.85, delta=0.3104, gamma=0.0068, iv=0.55, theta=0.0, vega=0.0,
+                 vega_known=False, theta_known=False)
+    out = _record(quote=pick, snapshot=_snapshot([pick]), atm_iv=None)
+    assert out["needed"]["vega"] is None and out["needed"]["theta"] is None
+    assert out["iv"]["atm_iv"] is None
+    known = quote(occ_symbol="TSLA261218C00420000", expiry=dt.date(2026, 12, 18), strike=420.0, right="C",
+                  bid=9.5, ask=9.85, delta=0.3104, gamma=0.0068, iv=0.55, theta=-0.21, vega=0.4,
+                  vega_known=True, theta_known=True)
+    solved = _record(quote=known, snapshot=_snapshot([known]), atm_iv=0.5)
+    assert solved["needed"]["vega"] == pytest.approx(0.4) and solved["needed"]["theta"] == pytest.approx(-0.21)
+    assert solved["iv"]["atm_iv"] == pytest.approx(0.5)
+    unflagged = quote(occ_symbol="TSLA261218C00420000", expiry=dt.date(2026, 12, 18), strike=420.0, right="C",
+                      bid=9.5, ask=9.85, delta=0.3104, gamma=0.0068, iv=0.55, theta=-0.21, vega=0.4)
+    assert _record(quote=unflagged, snapshot=_snapshot([unflagged]))["needed"]["theta"] == pytest.approx(-0.21)
