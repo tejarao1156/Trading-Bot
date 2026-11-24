@@ -86,6 +86,8 @@ __all__ = [
     "MANUAL_CLOSE_FAST_LANE_ROLLBACK",
     "MANUAL_CLOSE_PINNED",
     "MANUAL_CLOSE_ROLLBACK",
+    "MARKET_READING_PINNED",
+    "MARKET_READING_ROLLBACK",
     "NAN_REFUSED_DOWNSTREAM",
     "OPENING_DRIVE_EARN_BACK_PINNED",
     "PAPER",
@@ -2601,6 +2603,16 @@ DEFAULTS: dict[str, Any] = {
     # It places no order and reads no setting; it runs on every profile (no pin). Rollback needs no deploy and is one row to
     # SET, not clear: `learning_archive_enabled` false, then a restart (the archive folder and its flags stay as they are).
     "learning_archive_enabled": True,
+    # --- the market lane (F16, 24 Nov 2026) --- CLAUDE.md section 2 (the N13 entry and its dated amendment). A RECORD-ONLY
+    # reading of the market: SPY and QQQ one-minute bars, ONE batched `US_ETF` request a cycle, in session only, after the
+    # tick, as a class-B tail step with its own wall and its own breaker (`tbot.data.market_lane`). Nothing on the trading
+    # path reads it; it places no order; the MACD/RSI watcher stays TSLA-only. The operator approved it on 24 Nov 2026 at
+    # 03:04:26 ET ("I'm good with what all you suggested"), after he was told that it partly reverses his 19 Nov 2026 removal
+    # of SPY and QQQ requests. **Paper only, and enforced**: `MARKET_READING_PINNED` holds a prod profile (or any real-money
+    # venue's credentials) at OFF, whatever a row or a line says. The key is NEW, so no stale settings row can outrank it.
+    # Rollback needs no deploy and is one row to SET, not clear: `market_reading_enabled` false, then a restart (the bar
+    # files already written stay on disk).
+    "market_reading_enabled": True,
     # --- the nightly learning loop and the Apply gate (LEARNING-LOOP, 17 Nov 2026) ---
     # CLAUDE.md section 5 (LEARNING-LOOP) and section 7 (the dashboard's write controls). Two
     # switches, each with its own pin and rollback row below.
@@ -3876,6 +3888,27 @@ and silently undoes the rollback. :func:`standing_rollback_rows` names it so
 :mod:`tbot.storage.config_sync` leaves it. Rows already written stay on disk and are graded.
 """
 
+MARKET_READING_PINNED: dict[str, Any] = {"market_reading_enabled": False}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (F16, 24 Nov 2026).
+
+The market lane only records, but it sends requests on the data key of an account that may hold
+real money, so a prod profile (or any real-money venue's credentials) runs it OFF at every door.
+A separate dict from :data:`PROD_PINNED` for the reason :data:`MACD_RSI_WATCH_PINNED` is.
+:func:`enforce_profile` applies it after the environment AND the settings table, judged with
+``is not`` so a ``1`` or a string is replaced. ``tbot.data.market_lane.market_lane_allowed`` reads
+a second lock of its own: anything that is not provably the paper profile reads as off.
+"""
+
+MARKET_READING_ROLLBACK: dict[str, Any] = {"market_reading_enabled": False}
+"""The one row that turns the market lane off (F16): the switch false.
+
+A row to **keep**, not to clear, because the built-in default (``True``) IS the paper decision, so
+deleting the ``False`` row would re-seed ``True`` and silently undo the rollback
+(:func:`standing_rollback_rows`). The key is NEW, so no old default can have seeded a stale
+``False``. The bar files already written (``bars/webull-SPY-*``, ``bars/webull-QQQ-*``) and the
+lane's ledger stay on disk and nothing reads them.
+"""
+
 SHADOW_AUTO_PROMOTION_ROLLBACK: dict[str, Any] = {"shadow_auto_promotion_enabled": False}
 """The one row that puts shadow auto-promotion back off (SHADOW-AUTO-PROMOTE): the switch
 false.
@@ -4663,6 +4696,11 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # judged with `is`, so a `0` is not the operator going back.
     kept |= frozenset(k for k, v in SHADOW_ARMS_ROLLBACK.items()
                       if k in rows and rows[k] is v)
+    # MARKET-READING (F16, 24 Nov 2026): the way back is one row (the lane's switch false), a NEW key
+    # with no stale seeded copy; a bare `--apply` would delete it and re-seed the paper default (True)
+    # under the rollback. A bool only, judged with `is`.
+    kept |= frozenset(k for k, v in MARKET_READING_ROLLBACK.items()
+                      if k in rows and rows[k] is v)
     # HELD-WATCH-ACT (17 Nov 2026): the way back is one row (`held_read_mode` off), a NEW key with
     # no stale seeded copy, deliberate in either state of every switch above; a bare `--apply`
     # would delete it and re-seed `act` under the operator's rollback. `shadow` is a deliberate
@@ -5200,6 +5238,15 @@ def enforce_profile(cfg: dict[str, Any],
                 log.warning(
                     "prod: %s=%r is the paper account's desk what-if record; using %r. The "
                     "desk records what-if rows on paper only", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # MARKET-READING (F16, 24 Nov 2026): the market lane is a record-only reading of SPY and QQQ,
+        # but it sends requests on the data key of an account that may hold real money. OFF on prod at
+        # every door, judged with `is not`: a `1` or a string is replaced.
+        for key, pinned in MARKET_READING_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r is the paper account's market lane; using %r. The market "
+                    "lane records on paper only", key, cfg[key], pinned)
                 cfg[key] = pinned
         # DRIVE-TRIGGER (13 Oct 2026): the earlier trigger and the one-minute re-entry gap are the
         # paper account's own decision. A FLOOR, because for both a higher number is the safer
