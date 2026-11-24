@@ -231,9 +231,11 @@ def test_the_normal_cycle_notes_are_untouched():
     # Wave 3 (22 Nov 2026, join fix L): W3-MONEY-B's hunk (plan row 16, LONG-TERM-ENTRY-READ) added the four routine
     # notes of the entry read and its re-send after them, the same four the engine lists in ROUTINE_CYCLE_NOTES. The
     # fault text "ENTRY READ FAILED:" is not one of them: it stays red on purpose.
-    assert NORMAL_CYCLE_NOTES[10:] == ("long_term: entry read gave nothing, priced off the chain row",
-                                       "long_term: refused on the fresh quote",
-                                       "long_term: re-send after a cancel with no fill",
-                                       "long_term: re-send not sent")
-    assert len(NORMAL_CYCLE_NOTES) == 14
+    assert NORMAL_CYCLE_NOTES[10:14] == ("long_term: entry read gave nothing, priced off the chain row",
+                                         "long_term: refused on the fresh quote",
+                                         "long_term: re-send after a cancel with no fill",
+                                         "long_term: re-send not sent")
+    # 24 Nov 2026 (LONG-TERM-PROFIT-FLOOR fix round): the pause after a floor sale is a fifteenth routine note, after the fourteen.
+    assert NORMAL_CYCLE_NOTES[14:] == ("long_term: paused, a lot was sold by the profit floor",)
+    assert len(NORMAL_CYCLE_NOTES) == 15
     assert not any(note.startswith("ENTRY READ FAILED") for note in NORMAL_CYCLE_NOTES)

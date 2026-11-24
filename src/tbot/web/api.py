@@ -365,6 +365,8 @@ NORMAL_CYCLE_NOTES = (
     "long_term: refused on the fresh quote",
     "long_term: re-send after a cancel with no fill",
     "long_term: re-send not sent",
+    # LONG-TERM-PROFIT-FLOOR (fix round, 24 Nov 2026): the pause after a floor sale, in the same order as tbot.engine.ROUTINE_CYCLE_NOTES.
+    "long_term: paused, a lot was sold by the profit floor",
 )
 """Entries the engine records on ``CycleResult.errors`` that are not failures.
 
@@ -9352,7 +9354,8 @@ _SWITCH_WHAT: dict[str, str] = {
         "Profit floor for long_term, paper only. On is the paper default. A lot is armed when a fresh printed bid "
         "reaches long_term_profit_floor_arm (10%) above its price paid. An armed lot is sold at the first fresh "
         "printed bid at or below long_term_profit_floor_level (0%) above its price paid. The target, the stop and "
-        "the same-day sale keep their own labels. A restart forgets which lots were armed. A prod profile always "
+        "the same-day sale keep their own labels. After a floor sale it opens no new long_term entry for "
+        "long_term_profit_floor_pause_min (15) trading minutes. A restart forgets which lots were armed. A prod profile always "
         "sets this switch to OFF. To stop it, set the settings row long_term_profit_floor_enabled to false, and "
         "then restart."),
     "capability_events_enabled": (

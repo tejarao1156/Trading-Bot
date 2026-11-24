@@ -84,6 +84,7 @@ entries elsewhere, CLAUDE.md included, still name the paths they had before.
 | `long_term_profit_floor_enabled` (24 Nov 2026, section 4c) | `True` | `False` (`LONG_TERM_PROFIT_FLOOR_PINNED`) | bool |
 | `long_term_profit_floor_arm` (24 Nov 2026, section 4c) | `0.10` | moot (off) | 0.03-0.30 |
 | `long_term_profit_floor_level` (24 Nov 2026, section 4c) | `0.0` | moot (off) | 0.0-0.10, and below the arm |
+| `long_term_profit_floor_pause_min` (24 Nov 2026, section 4c) | `15.0` | `0.0` (`LONG_TERM_PROFIT_FLOOR_PAUSE_PINNED`) | 0-60 (0 is off) |
 
 (The stop and the daily-cap rows above are the 27 Oct build. The shipped defaults are 0.20 and 10; on 24 Nov 2026 a
 settings row holds the stop at 0.15 for one week, see CLAUDE.md section 4, LONG-TERM-STOP-15.)
@@ -107,6 +108,15 @@ give-back from the peak.
   printed bid at the arm level (today's rules, never an extra sale, until then).
 * **Without a memory the rung is inert:** the replays, the nightly loop and the hypothetical lot of an entry candidate pass
   no `floor_peak`.
+* **After a floor sale (fix round, 24 Nov 2026).** (a) The sold contract joins the re-buy hold whatever the result
+  (`long_term_exits.REBUY_HOLD_ANY_RESULT`, the `reentry_after_profit_cooloff_minutes` window): a sale filled exactly at the price
+  paid is a gross round trip of 0.0, which the loss cool-off (`< 0.0`) does not hold, and the floor is in neither profit set (a gain
+  reason's in-cycle retry is not sent under the price paid). (b) **No new `long_term` entry at all** (any contract, any side) for
+  `long_term_profit_floor_pause_min` trading minutes, refused in the engine's candidate loop beside the last-entry buffer, same session
+  only, active only while the floor is on, said as a routine note, and seeded across a restart from the ledger's floor sales of the day.
+  Why: in a 24-minute oscillation of 15% every floor sale was answered, in its own cycle, by an entry in the neighbouring strike (5
+  entries and 3 floor sales against 2 entries and none with the floor off); with the pause 4 entries and 2 sales, none in a floor
+  sale's cycle and none inside the 15 minutes. 0 turns the pause off (one row, kept by `standing_rollback_rows`).
 * **Paper only, and enforced:** `LONG_TERM_PROFIT_FLOOR_PINNED` holds a prod profile at False, and the engine checks the exact
   `True` and the exact `paper` profile again. Rollback is one row to SET: `long_term_profit_floor_enabled` false
   (`LONG_TERM_PROFIT_FLOOR_ROLLBACK`; kept by `standing_rollback_rows`), then a restart.

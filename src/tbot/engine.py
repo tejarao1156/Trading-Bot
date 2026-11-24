@@ -746,6 +746,9 @@ ROUTINE_CYCLE_NOTES = (
     "long_term: refused on the fresh quote",
     "long_term: re-send after a cancel with no fill",
     "long_term: re-send not sent",
+    # LONG-TERM-PROFIT-FLOOR (fix round, 24 Nov 2026): the pause after a floor sale. Read off its producer (the entry loop of
+    # `Engine.tick`) by `tests/test_long_term_profit_floor_rebuy.py` with `ast`.
+    "long_term: paused, a lot was sold by the profit floor",
 )
 """Entries this engine puts on ``CycleResult.errors`` that are not failures.
 
@@ -1654,6 +1657,15 @@ class Engine:
     The give-back rung has the same gap. *Which venue:* the key carries the position's own venue, its contract and its fill
     time (the key of the loser cut's and the give-back's memories), so a re-opened contract or a lot at another venue never
     inherits a peak. The value is the highest bid, or ``None`` while this process has seen no fresh printed bid for the lot.
+    """
+    _profit_floor_sales: dict[str, dt.datetime] = field(default_factory=dict, repr=False)
+    """The contracts this process sold by the profit floor, and when (LONG-TERM-PROFIT-FLOOR, fix round, 24 Nov 2026).
+
+    *Writer:* ``_run_exits`` and the in-cycle retry, the cycle a floor sale closes the lot (beside ``_profit_taken_at``, which holds the
+    SAME contract back for ``reentry_after_profit_cooloff_minutes`` whatever the result: ``long_term_exits.REBUY_HOLD_ANY_RESULT``), and
+    :meth:`seed_profit_floor_sales` at boot from the ledger's own round trips. *Reader:* :meth:`_profit_floor_pause_left` (no new
+    ``long_term`` entry, any contract, for ``long_term_profit_floor_pause_min`` trading minutes after the LATEST of these, same session
+    only) and the wording of the re-buy refusal. *Restart:* an in-memory map, re-seeded from the ledger. *Venue:* keyed by contract.
     """
     _trend_bars_cache: tuple[dt.datetime, list, str] | None = field(default=None, repr=False)
     """``(cycle clock, closed 1-minute closes, why none)`` for the chart-reading exit: the bars
@@ -2745,7 +2757,7 @@ class Engine:
             if sold_back:
                 occ = sold_back[0]
                 result.errors.append(
-                    f"no entry in {occ}: it was sold for a profit {sold[occ]:.0f} trading "
+                    f"no entry in {occ}: it was {self._rebuy_word(occ)} {sold[occ]:.0f} trading "
                     f"minutes ago, inside the "
                     f"{self._profit_cooloff_minutes():.0f}-minute window in which buying it "
                     f"back pays the spread again for the same thesis")
@@ -2766,6 +2778,19 @@ class Engine:
                     f"({long_term_exits.LONG_TERM_LAST_ENTRY_BUFFER_MIN} minutes of margin "
                     f"before it), so the lot would be sold within minutes of its purchase")
                 continue
+            # LONG-TERM-PROFIT-FLOOR (fix round, 24 Nov 2026): after a floor sale NO new long_term entry, any contract and any side, for
+            # `long_term_profit_floor_pause_min` trading minutes. Without it every floor sale was answered, in its own cycle, by an
+            # entry in the neighbouring strike (the sold contract itself is held by the re-buy hold above). Per intent, the strategy read
+            # from the intent's own tag; a refused candidate is dropped before `priced_candidates`, so it leaves no `long_term_prediction`
+            # row; said in `result.errors` as a routine note.
+            if _strategy_group_of(intent.meta.get("strategy")) == LONG_TERM:
+                paused = self._profit_floor_pause_left(now)
+                if paused is not None:
+                    result.errors.append(
+                        f"long_term: paused, a lot was sold by the profit floor {paused[0]:.0f} trading minutes ago; no new "
+                        f"long_term entry (any contract, any side) until {paused[1]:.0f} trading minutes have passed "
+                        f"(no entry in {intent.legs[0].quote.occ_symbol})")
+                    continue
             # Recomputed for every candidate, not once per tick. Cash, buying
             # power and the day's friction all move as orders fill, so a single
             # snapshot of account state would let a whole tick's worth of trades
@@ -5908,7 +5933,8 @@ class Engine:
                     self._log_exit(closed, pos, decision,
                                    self._exit_outcome(order),
                                    venue=order.venue, book=exit_book)
-                    if decision.reason in _ALL_COOLOFF_AFTER_PROFIT:
+                    if (decision.reason in _ALL_COOLOFF_AFTER_PROFIT
+                            or decision.reason in long_term_exits.REBUY_HOLD_ANY_RESULT):
                         # Remembered only once the lot is flat: an order that is still
                         # resting leaves the position open, and nothing can be bought
                         # back that is still held.
@@ -5922,6 +5948,7 @@ class Engine:
                                     and (after.last_round_trip or 0.0) < 0.0)
                             if not lost:
                                 self._profit_taken_at[pos.occ_symbol] = now
+                                self._note_floor_sale(decision.reason, pos.occ_symbol, now)
                     # EXIT-FILL: the venue declined this offer at the deadline. Offer it again,
                     # once, inside this cycle, rather than wait a minute. Never raises.
                     self._retry_exit_in_cycle(
@@ -6640,13 +6667,15 @@ class Engine:
                     f"(tick term {ticks}, the offer declined was ${previous.intent.limit_price:.2f}): "
                     f"{self._exit_outcome(sent)}", venue=sent.venue, book=exit_book)
                 if sent.fills:
-                    if decision.reason in _ALL_COOLOFF_AFTER_PROFIT:
+                    if (decision.reason in _ALL_COOLOFF_AFTER_PROFIT
+                            or decision.reason in long_term_exits.REBUY_HOLD_ANY_RESULT):
                         after = self.portfolio.positions.get(occ)
                         if after is not None and not after.is_open:
                             lost = (decision.reason in _ALL_COOLOFF_NEEDS_A_GAIN
                                     and (after.last_round_trip or 0.0) < 0.0)
                             if not lost:
                                 self._profit_taken_at[occ] = now
+                                self._note_floor_sale(decision.reason, occ, now)
                     return
                 previous = sent
         except Exception:
@@ -8973,7 +9002,7 @@ class Engine:
                     continue                    # the loss window ends later: it governs
                 out[occ] = CoolOff(
                     "profit", until,
-                    f"sold for a profit {minutes:.0f} trading minutes ago, inside the "
+                    f"{self._rebuy_word(occ)} {minutes:.0f} trading minutes ago, inside the "
                     f"{window_m:.0f}-minute re-buy window")
         except Exception:
             log.exception("could not list the contracts on a re-buy cool-off; none is "
@@ -8993,6 +9022,61 @@ class Engine:
         if session is None:
             return None
         return min(now + dt.timedelta(minutes=max(minutes, 0.0)), session.close)
+
+    def _note_floor_sale(self, reason: object, occ: str, now: dt.datetime) -> None:
+        """Remember that ``occ`` was just sold by the profit floor (for the pause and the wording), when ``reason`` is one of
+        ``REBUY_HOLD_ANY_RESULT``. Same-session only: an earlier day's entries are dropped here, so the map stays as small as the day."""
+        if reason not in long_term_exits.REBUY_HOLD_ANY_RESULT:
+            return
+        today = market_date(now)
+        for old in [o for o, at in self._profit_floor_sales.items() if at.tzinfo is None or market_date(at) != today]:
+            self._profit_floor_sales.pop(old, None)
+        self._profit_floor_sales[occ] = now
+
+    def _rebuy_word(self, occ: str) -> str:
+        """How the re-buy refusal says why ``occ`` is held: a floor sale is not "sold for a profit"."""
+        at = self._profit_floor_sales.get(occ)
+        return "sold by the profit floor" if at is not None and at == self._profit_taken_at.get(occ) else "sold for a profit"
+
+    def _profit_floor_pause_left(self, now: dt.datetime) -> tuple[float, float] | None:
+        """``(trading minutes since the latest floor sale, the pause)`` while no new ``long_term`` entry may open, else ``None``.
+
+        Active only while ``long_term_profit_floor_enabled`` is exactly ``True`` AND the profile is exactly ``paper`` (the second lock
+        behind the pin, as the memory has it) and the pause is above 0 (``long_term_profit_floor_pause_min``; 0 is off); same
+        session only (a night is not a thesis restarted, as the re-buy cool-offs have it); trading minutes from the exchange
+        calendar. Never raises: a check that could fail the cycle would be a new way to stop trading, so a failure holds nothing."""
+        try:
+            cfg = self.config
+            if not (cfg.get("long_term_profit_floor_enabled") is True and cfg.get("profile") == PAPER):
+                return None
+            if not self._profit_floor_sales:
+                return None
+            pause = long_term_exits.profit_floor_pause_min(cfg)
+            if pause <= 0.0:
+                return None
+            today = market_date(now)
+            latest = max((at for at in self._profit_floor_sales.values()
+                          if at.tzinfo is not None and market_date(at) == today), default=None)
+            if latest is None:
+                return None
+            minutes = trading_hours_between(latest, now) * 60.0
+            return (minutes, pause) if minutes < pause else None
+        except Exception:
+            log.exception("the profit-floor pause check failed; no entry is held back by it this cycle")
+            return None
+
+    def seed_profit_floor_sales(self, sold: dict[str, dt.datetime]) -> None:
+        """Tell the engine which contracts an earlier process sold by the profit floor, and when (a restart forgets
+        :attr:`_profit_floor_sales`; ``Application`` rebuilds it from the ledger's round trips, as :meth:`seed_profit_taken` is rebuilt).
+        Seeds the contract's re-buy hold too. Naive stamps are refused."""
+        for occ, at in sold.items():
+            if at.tzinfo is None:
+                log.error("floor sale of %s has a naive close time; not seeded", occ)
+                continue
+            prior = self._profit_floor_sales.get(occ)
+            if prior is None or prior < at:
+                self._profit_floor_sales[occ] = at
+        self.seed_profit_taken({o: a for o, a in sold.items() if a.tzinfo is not None})
 
     def seed_profit_taken(self, sold: dict[str, dt.datetime]) -> None:
         """Tell the engine which contracts an earlier process sold for a profit, and when.

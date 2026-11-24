@@ -222,6 +222,7 @@ _RANGES: dict[str, tuple[float, float]] = {
     "long_term_event_flatten_lead_days": (1.0, 10.0),
     "long_term_profit_floor_arm": (0.03, 0.30),
     "long_term_profit_floor_level": (0.0, 0.10),
+    "long_term_profit_floor_pause_min": (0.0, 60.0),
 }
 """The reader's own lock, equal to the settings-row bounds (``config_table.BOUNDS``) and the
 environment's (``config.LONG_TERM_RANGES``): a test holds the three together. A hand-built

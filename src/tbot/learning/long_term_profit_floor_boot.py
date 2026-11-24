@@ -3,7 +3,8 @@
 Every switch in this project says, at every boot, what it is set to and where the value came from (a default, a settings row,
 or the environment), and says so when a prod profile overruled what was asked. This module does that for
 ``long_term_profit_floor_enabled`` and its two numbers, and it says three things no other line says: the numbers in force,
-that the target, the stop and the same-day sale are unchanged, and that **a restart forgets which lots were armed** (the
+that the target, the stop and the same-day sale are unchanged, the pause after a floor sale (fix round: ``long_term_profit_floor_pause_min``)
+and the contract's own re-buy hold, and that **a restart forgets which lots were armed** (the
 engine's memory is not re-derived: a lot is armed again by the next fresh printed bid at the arm level).
 
 The report is a function of its arguments and the log. It reads no file and writes nothing.
@@ -20,6 +21,7 @@ from typing import Any
 
 from tbot.config import LONG_TERM_PROFIT_FLOOR_PINNED
 from tbot.paper_trading.compute.long_term import profit_floor_from_config
+from tbot.paper_trading.risk.long_term_exits import profit_floor_pause_min
 from tbot.storage.config_sync import value_sources
 
 log = logging.getLogger(__name__)
@@ -31,6 +33,8 @@ FLOOR_KEY = next(iter(LONG_TERM_PROFIT_FLOOR_PINNED))
 
 ARM_KEY = "long_term_profit_floor_arm"
 LEVEL_KEY = "long_term_profit_floor_level"
+PAUSE_KEY = "long_term_profit_floor_pause_min"
+REBUY_KEY = "reentry_after_profit_cooloff_minutes"
 
 
 def _switch_source(config: Mapping[str, Any], built_in: Mapping[str, Any], rows: Mapping[str, Any],
@@ -65,7 +69,16 @@ def report_long_term_profit_floor(config: Mapping[str, Any], built_in: Mapping[s
         source = _switch_source(config, built_in, rows, env)
         values = (f"Values and sources: {FLOOR_KEY}={config.get(FLOOR_KEY)!r} [{source}], "
                   f"{ARM_KEY}={config.get(ARM_KEY)!r} [{_number_source(ARM_KEY, built_in, rows, env)}], "
-                  f"{LEVEL_KEY}={config.get(LEVEL_KEY)!r} [{_number_source(LEVEL_KEY, built_in, rows, env)}]")
+                  f"{LEVEL_KEY}={config.get(LEVEL_KEY)!r} [{_number_source(LEVEL_KEY, built_in, rows, env)}], "
+                  f"{PAUSE_KEY}={config.get(PAUSE_KEY)!r} [{_number_source(PAUSE_KEY, built_in, rows, env)}]")
+        pause = profit_floor_pause_min(config)
+        rebuy = config.get(REBUY_KEY, 15.0)
+        rebuy_text = (f"The contract it sold is not bought back for {float(rebuy):.0f} trading minutes ({REBUY_KEY}), "
+                      f"whatever the result. ")
+        pause_text = (f"After a floor sale, no new long_term entry (any contract, any side) for {pause:.0f} trading minutes "
+                      f"({PAUSE_KEY}; 0 turns it off). " if pause > 0.0 else
+                      f"There is no pause after a floor sale ({PAUSE_KEY} is 0): a new long_term entry in another contract is "
+                      f"allowed in the cycle of a floor sale. To pause new entries, set {PAUSE_KEY} above 0 and restart. ")
         if enabled and config.get(FLOOR_KEY) is True:
             line = (
                 f"long_term profit floor: ON. A long_term lot is armed once a fresh printed bid has been at or above "
@@ -73,7 +86,7 @@ def report_long_term_profit_floor(config: Mapping[str, Any], built_in: Mapping[s
                 f"{level:+.0%} of the price paid"
                 f"{' (break-even)' if level == 0.0 else ''}. It is not a give-back from the peak, it is not a must-fill "
                 f"offer and it is not a profit sale. It only turns a hold into a sale: the target, stop and same-day sale "
-                f"are unchanged and keep their own labels. The engine arms a lot only off a fresh printed bid. A restart "
+                f"are unchanged and keep their own labels. {pause_text}{rebuy_text}The engine arms a lot only off a fresh printed bid. A restart "
                 f"forgets which lots were armed and does not work it out again: a lot is armed again by the next fresh "
                 f"printed bid at the arm level. Paper only: a prod profile keeps it off. To stop it, set {FLOOR_KEY} to "
                 f"false and restart. {values}")

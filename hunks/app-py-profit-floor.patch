@@ -1,5 +1,5 @@
 diff --git a/src/tbot/app.py b/src/tbot/app.py
-index 7e1c33d4..9403d501 100644
+index 7e1c33d4..621b7813 100644
 --- a/src/tbot/app.py
 +++ b/src/tbot/app.py
 @@ -185,6 +185,7 @@ from tbot.learning.long_term_entry_boot import (
@@ -22,7 +22,40 @@ index 7e1c33d4..9403d501 100644
  
          if not lot_snapshots:
              return _context_for({})
-@@ -13490,6 +13494,9 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
+@@ -9703,6 +9707,7 @@ def _seed_profit_cooloff(engine, conn, *, now: dt.datetime) -> None:
+         from tbot.paper_trading.risk.long_term_exits import (
+             COOLOFF_NEEDS_A_GAIN as LT_COOLOFF_NEEDS_A_GAIN,
+         )
++        from tbot.paper_trading.risk.long_term_exits import REBUY_HOLD_ANY_RESULT
+         from tbot.risk.exits import COOLOFF_AFTER_PROFIT, COOLOFF_NEEDS_A_GAIN
+         from tbot.storage.roundtrips import read_round_trips
+ 
+@@ -9716,6 +9721,11 @@ def _seed_profit_cooloff(engine, conn, *, now: dt.datetime) -> None:
+         # SAME memory the live process would have kept, for either proposer's sale.
+         reasons = {str(r) for r in COOLOFF_AFTER_PROFIT} | {str(r) for r in LT_COOLOFF_AFTER_PROFIT}
+         needs_gain = {str(r) for r in COOLOFF_NEEDS_A_GAIN} | {str(r) for r in LT_COOLOFF_NEEDS_A_GAIN}
++        # LONG-TERM-PROFIT-FLOOR (fix round): a floor sale holds its contract whatever the result (it is NOT in needs_gain: it is struck
++        # at or under the price paid), and the latest one of the day starts the pause on any new long_term entry.
++        floor_reasons = {str(r) for r in REBUY_HOLD_ANY_RESULT}
++        reasons |= floor_reasons
++        floor_sold = {}
+         sold = {}
+         for trip in read[0]:
+             reason = (trip.why_sold or {}).get("reason")
+@@ -9729,6 +9739,12 @@ def _seed_profit_cooloff(engine, conn, *, now: dt.datetime) -> None:
+                 prior = sold.get(trip.occ_symbol)
+                 if prior is None or prior < closed:
+                     sold[trip.occ_symbol] = closed
++                if reason in floor_reasons and (trip.occ_symbol not in floor_sold or floor_sold[trip.occ_symbol] < closed):
++                    floor_sold[trip.occ_symbol] = closed
++        if floor_sold:
++            engine.seed_profit_floor_sales(floor_sold)
++            log.info("recovered %d profit-floor sale(s) of this session from the ledger; the re-buy hold and the pause continue "
++                     "from there", len(floor_sold))
+         if sold:
+             engine.seed_profit_taken(sold)
+             log.info("recovered %d contract(s) sold for a profit this session from the "
+@@ -13490,6 +13506,9 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
      # as the statement right after `report_long_term_same_day`, so a new line goes below it, not between them.
      report_long_term_one_side(config, _built_in, _settings_rows, _merged_env)
      report_long_term_gate_first(config, _built_in, _settings_rows, _merged_env)

@@ -1,7 +1,7 @@
 # HANDOFF: LONG-TERM-PROFIT-FLOOR (builder, 24 Nov 2026)
 
 Branch `ll/p24-profit-floor` from `c349e90f`. Commits (oldest first): `0035e617` tests first (red), `95077fca` the build, `5cbd23c8`
-the two hunk patches, and the commit that adds this file. Worktree `~/tbot-wt/p24-profit-floor`. No merge, no push, no restart, no
+the two hunk patches, `c275d241` this file, then the FIX ROUND of 24 Nov 2026 (section 10): its tests-first commit and its build commit. Worktree `~/tbot-wt/p24-profit-floor`. No merge, no push, no restart, no
 setting, no CLAUDE.md edit, no request to Webull, no read of a credential file or of the live ledger.
 
 ## 1. What changed
@@ -110,28 +110,32 @@ after; app.py 0 and 4 before, 0 and 4 after. The floor sale is a decision of `de
 ## 6. Bot-loaded, settings keys, boot line
 
 Bot-loaded: yes (engine, app, config, exits, page, api). The sidecar loads none of it. Restart needed; the 06:00 restart loads what is on
-disk. New keys `long_term_profit_floor_enabled` (True), `long_term_profit_floor_arm` (0.10), `long_term_profit_floor_level` (0.0): no stale
+disk. New keys `long_term_profit_floor_enabled` (True), `long_term_profit_floor_arm` (0.10), `long_term_profit_floor_level` (0.0), `long_term_profit_floor_pause_min` (15.0): no stale
 settings row can exist, nothing to clear. The numbers are read once at boot like the stop. Every frozen-config hash moves (three new
 DEFAULTS keys; the pins of the opening-drive arms need their pin step again before registration; the stored fixture keeps those tests green).
 
-Boot line (INFO, once per start, after the gate-first line):
+Boot line (INFO, once per start, after the gate-first line), as of the fix round (it names the pause and the contract's own hold):
 `long_term profit floor: ON. A long_term lot is armed once a fresh printed bid has been at or above +10% of the price paid. An armed lot is
 sold at the first later fresh printed bid at or below +0% of the price paid (break-even). It is not a give-back from the peak, it is not a
 must-fill offer and it is not a profit sale. It only turns a hold into a sale: the target, stop and same-day sale are unchanged and keep
-their own labels. The engine arms a lot only off a fresh printed bid. A restart forgets which lots were armed and does not work it out
-again: a lot is armed again by the next fresh printed bid at the arm level. Paper only: a prod profile keeps it off. To stop it, set
-long_term_profit_floor_enabled to false and restart. Values and sources: long_term_profit_floor_enabled=True [default],
-long_term_profit_floor_arm=0.1 [default], long_term_profit_floor_level=0.0 [default]`
+their own labels. After a floor sale, no new long_term entry (any contract, any side) for 15 trading minutes
+(long_term_profit_floor_pause_min; 0 turns it off). The contract it sold is not bought back for 15 trading minutes
+(reentry_after_profit_cooloff_minutes), whatever the result. The engine arms a lot only off a fresh printed bid. A restart forgets which
+lots were armed and does not work it out again: a lot is armed again by the next fresh printed bid at the arm level. Paper only: a prod
+profile keeps it off. To stop it, set long_term_profit_floor_enabled to false and restart. Values and sources:
+long_term_profit_floor_enabled=True [default], long_term_profit_floor_arm=0.1 [default], long_term_profit_floor_level=0.0 [default],
+long_term_profit_floor_pause_min=15.0 [default]`
 Go-live check: that line, no ERROR, and `/api/positions` for a `long_term` lot shows `profit_floor_arm_price` and `profit_floor_price`.
 
 ## 7. Revert order tried on a scratch clone
 
-`git revert --no-commit 5cbd23c8 95077fca 0035e617` (newest first; with the commit that adds this file first of all) on a clone of the branch:
-clean, and `git diff c349e90f` is empty afterwards. The settings-row rollback needs no revert: `long_term_profit_floor_enabled` false, restart.
+See section 10 for the order with the fix round (newest first). The original three commits revert clean on their own and leave the
+tree of `c349e90f`. The settings-row rollback needs no revert: `long_term_profit_floor_enabled` false, restart; the pause alone:
+`long_term_profit_floor_pause_min` 0.
 
 ## 8. Findings against the brief (stop and read)
 
-1. **The loss cool-off does not hold a floor sale AT break-even.** Brief section 4.1 says it holds the contract ("a floor sale realises at
+1. **(Fixed in the fix round, section 10.) The loss cool-off does not hold a floor sale AT break-even.** Brief section 4.1 says it holds the contract ("a floor sale realises at
    most the price paid and pays fees"). `Portfolio.closed_at_a_loss_since` reads `last_round_trip`, the GROSS result (fill prices, no fees),
    and a sale filled exactly at the price paid is 0.0, which is not below zero. A floor sale below the price paid (lot 17 of 23 Nov, sold at
    7.10 on 7.25) is held; a sale at exactly the price paid (lot 18, 8.60 on 8.60) is not, and the picker may buy the contract back at its ask
@@ -149,6 +153,71 @@ clean, and `git diff c349e90f` is empty afterwards. The settings-row rollback ne
 5. Follow-ups NOT built (the brief lists them as not blocking): `long_term_same_day_boot.py` text, an excursion line in `eod_review`, a
    label on S10 of the review (a docstring says "without the profit floor"; `replay_exit` has no floor).
 6. The brief's line numbers differ by a few lines; no behaviour differs.
+
+## 10. FIX ROUND (24 Nov 2026, after REVIEW-FLOOR: MERGE AFTER FIXES, finding 1)
+
+The coordinator's decision: close the re-buy hole the floor itself opens, both ways, tests first.
+
+(a) **The same contract.** `long_term_exits.REBUY_HOLD_ANY_RESULT = {PROFIT_FLOOR}`. `engine.py`: the two re-buy-memory sites (the first
+sale in `_run_exits` and the in-cycle retry `_retry_exit_in_cycle`) now read `decision.reason in _ALL_COOLOFF_AFTER_PROFIT or
+decision.reason in long_term_exits.REBUY_HOLD_ANY_RESULT`; the inner "lost" test is false for the floor (it is not in NEEDS_A_GAIN), so
+`_profit_taken_at` is written whatever the result. `app._seed_profit_cooloff` adds the floor's reason to `reasons` (not to `needs_gain`).
+The floor is NOT added to NEEDS_A_GAIN or the gain sets. The refusal and the `CoolOff` text say "sold by the profit floor" for it.
+
+(b) **Any new entry.** New key `long_term_profit_floor_pause_min` (DEFAULTS 15.0, `LONG_TERM_RANGES` and BOUNDS (0.0, 60.0), the reader's
+`_RANGES`; 0 is off). `Engine._profit_floor_sales` (occ -> when; written beside `_profit_taken_at`, pruned to the day), `_note_floor_sale`,
+`_rebuy_word`, `_profit_floor_pause_left(now)` (active only while the switch is exactly True and the profile exactly paper, pause > 0, same
+session, trading minutes from the exchange calendar, from the LATEST floor sale of the day), `seed_profit_floor_sales` (the app seeds it
+from the ledger's floor sales of today). Applied in the candidate loop right after the last-entry buffer of the same-day sale: a
+`long_term` intent is refused with a routine note `long_term: paused, a lot was sold by the profit floor N trading minutes ago; ...`
+(stem on `ROUTINE_CYCLE_NOTES` and the page's `NORMAL_CYCLE_NOTES`); the refused candidate leaves no `long_term_prediction` row. Prod: pin
+`LONG_TERM_PROFIT_FLOOR_PAUSE_PINNED = {pause: 0.0}` (exact number and type; moot), rollback row `LONG_TERM_PROFIT_FLOOR_PAUSE_ROLLBACK =
+{pause: 0.0}` kept by `standing_rollback_rows` (a number row, equality on a real number, never a bool). Boot line, Switches text,
+`docs/long-term.md` section 4c name the pause.
+
+**The review's one-session oscillation** (`tests/test_long_term_profit_floor_rebuy.py::simulate`, five call strikes, $0.20 spread, 24-minute
+swings of 15%, $2,000 envelope): floor off 2 entries, 0 sales. Floor on, no fix: 5 entries and 3 floor sales, entries at 10:21 and 10:22 in the
+cycles of the first two sales. Floor on with the fix: 4 entries and 2 floor sales (floor sales 10:21 and 10:22; entries 10:00, 10:01, 10:37, 10:38):
+none in a sale's cycle, none inside the 15 minutes, 4 <= 2 + 2. Pause 0 (control, re-buy hold only): the same churn as before (5 and 3).
+
+**Tests (tests first, then red, then green).** New file `tests/test_long_term_profit_floor_rebuy.py` (18 tests, named after the mistakes; the
+oscillation test and the same-contract test among them); `test_a_floor_sale_at_the_price_paid_was_bought_back_the_same_cycle` replaces the
+misnamed "known limit" test; in the engine file the pin now says the loss cool-off does NOT hold the break-even sale and the floor's own hold
+does (`test_a_floor_sale_at_exactly_the_price_paid_was_not_held_by_the_loss_cooloff`), the must-fill test is renamed
+`test_a_floor_sale_went_out_as_an_ordinary_offer`; config file +6 tests (pause key in three doors, prod pin, rollback row, boot line). One
+existing pin moved with its reason: `tests/test_the_signal_desk_line_was_hidden.py` (15 routine notes, the fifteenth the pause).
+Results, final tree: the 5 floor files and the neighbours (decide, engine, config, dependencies, rebuy, floor-ride, decision parity, ladder
+inputs, routine notes, profit cool-off) pass; batch E (129 files: every `test_long_term*`, config, rollback, p21, p21w2, routine-note, held
+read, manual close, parameter candidates, rulebooks, trade book, page and escape tests): 2,234 passed, 2 skipped, and the SAME 5 failed + 5
+errors of `test_long_term_council_proposal_endpoints.py` that fail identically on `c349e90f` (pre-existing); batch F (guards: every
+`*cannot_reach*`, `*boundary*`, `*import*`, `*segregat*`, `test_night_21_nov_claude_md_entries`, `test_nothing_reads*`, data-dir, boot
+reports): 581 passed, 2 skipped. `ruff check .` clean; `scripts/validate_requirements.py --dead` exit 0.
+
+**Mutants (a copy of the tree, defect put back, the named tests run): 17 of 17 caught** (`mutants5.out`): first sale not written to the hold
+(`test_a_floor_sale_at_the_price_paid_was_bought_back_the_same_cycle`); retry not written
+(`test_the_retry_after_a_floor_sale_declined_remembered_nothing_for_the_rebuy`); seed forgot the reason / the pause
+(`test_a_restart_forgot_the_contract_a_floor_sale_had_just_closed`); floor in the needs-a-gain set; the pause never applied
+(`test_a_new_long_term_entry_was_opened_in_the_cycle_of_a_floor_sale`, `test_a_floor_sale_was_followed_by_a_new_entry_in_the_same_cycle`);
+ignores the switch / the profile (`test_the_pause_ran_while_it_was_off[...]`); holds every strategy
+(`test_the_pause_after_a_floor_sale_held_back_a_candidate_of_another_strategy`); crosses the night
+(`test_the_pause_after_a_floor_sale_reached_into_the_next_session`: the first version of this test SURVIVED, a 15:20 sale is 41 trading
+minutes from the next open; the sale is now 15:58 and the mutant is caught); earliest instead of latest
+(`test_the_pause_was_not_the_latest_floor_sale`); note not routine, in either list (`test_the_pause_note_was_drawn_red`); pause pin / rollback
+row / bad value / boot line; the floor worded as a profit sale; the sale clock written 30 minutes late.
+
+**Order sites unchanged:** engine.py `broker.submit(` 3, `OrderIntent(` 2; app.py 0 and 4 (text counts; `test_the_floor_build_added_an_order_site`).
+**Hunks regenerated** (`git diff c349e90f`, `git apply --check` clean on a plain export of `c349e90f`): `hunks/engine-py-profit-floor.patch`,
+`hunks/app-py-profit-floor.patch`. The branch ALREADY contains those changes: use the branch OR the patches, never both.
+
+**Revert order, newest first, tried on a scratch clone of the branch (clean; `git diff c349e90f` empty afterwards):** the commit of this
+fix round's HANDOFF/hunks/docs, the fix-round build commit, `784997e7` (the fix round's tests first), `c275d241`, `5cbd23c8`, `95077fca`,
+`0035e617` (`git revert --no-commit $(git rev-list --no-merges c349e90f..HEAD)` gives exactly this order). The fix round alone reverts clean
+on top (it returns the tree to `c275d241`).
+
+**Findings still open.** The brief's section 4.1 claim ("the loss cool-off holds the contract") is replaced by the floor's own hold. The
+pause costs a good entry inside the 15 minutes after a floor sale; its length is the PROFIT-TURN re-buy length (his to change: one row).
+In the draft CLAUDE.md entry the "not claimed" sentence on the loss cool-off is changed and a paragraph on the churn, the hold and the
+pause is added (section 9).
 
 ## 9. Draft CLAUDE.md entry (not edited in; dated pointers still to be added at LONG-TERM, LONG-TERM-SAME-DAY, W2-MONEY, HELD-WATCH-ACT,
 LONG-TERM-ENTRY-READ, LONG-TERM-STOP-15, PAPER-LOSS-HALTS-OFF; his words to be copied from the transcript by the integrator)
@@ -202,10 +271,25 @@ LONG-TERM-ENTRY-READ, LONG-TERM-STOP-15, PAPER-LOSS-HALTS-OFF; his words to be c
   minute reader), 2.1% on the 23 Nov lot.
 
   **Not claimed.** Any edge. That the floor will change two lots in a week. That the replay is money: hindsight on recorded bids, before
-  fees, no re-entry model. That a sale at the price paid is held by the loss cool-off: `closed_at_a_loss_since` reads the round trip's
-  GROSS result, a fill exactly at the price paid is 0.0, so a floor sale AT break-even is not held and the contract may be bought back at
-  its ask in the next cycle (a floor sale below the price paid is held). That the engine sees what the page or the operator saw at the 5 s
+  fees, no re-entry model. That the loss cool-off holds a floor sale at the price paid (it does not: `closed_at_a_loss_since` reads the
+  GROSS round trip and a fill exactly at the price paid is 0.0; the floor's own re-buy hold and pause, above, exist for that). That the engine sees what the page or the operator saw at the 5 s
   grain. That a lot armed before a restart is still armed. That the page shows whether a lot is armed (it is in `exit_detail`).
+
+  **The churn the floor itself opens, found by the review, and what closes it.** (a) A floor sale AT the price paid is a gross round trip of
+  0.0, which the loss cool-off (`< 0.0`) does not hold, and the floor is in neither profit re-buy set, so the contract was bought back at
+  its ask in the same tick (the entry spread paid twice for one idea). `long_term_exits.REBUY_HOLD_ANY_RESULT` (the floor) now joins the
+  `reentry_after_profit_cooloff_minutes` hold whatever the result, in both the first sale and the in-cycle retry, and is seeded after a
+  restart from the ledger; it is NOT added to the needs-a-gain or gain sets, because a gain reason's in-cycle retry is not sent under the
+  price paid, which is where a floor sale is struck. (b) In a one-session oscillation (five call strikes, $0.20 spread, 24-minute swings of
+  15%, a $2,000 envelope) every floor sale was answered, in its own cycle, by an entry in the neighbouring strike: floor off 2 entries and
+  no sale; floor on, before the fix, 5 entries and 3 floor sales. New key `long_term_profit_floor_pause_min` (default 15, trading minutes,
+  bounds 0 to 60, 0 is off): after a floor sale NO new `long_term` entry (any contract, any side) until the pause has passed, refused in the
+  engine's candidate loop beside the last-entry buffer of the same-day sale (same session only; active only while the floor is on and the
+  profile is paper), said in `result.errors` as a routine note (`long_term: paused, a lot was sold by the profit floor ...`, on both note
+  lists), and seeded across a restart from the ledger's floor sales of today. Same path with the fix: 4 entries and 2 floor sales, none in a
+  sale's cycle and none inside the 15 minutes (re-entries at 10:37 and 10:38 after the 10:22 sale). It restricts ENTRIES only after a floor
+  sale; it changes no exit. Costs: a good entry in the 15 minutes after a floor sale is not taken. Prod: the pause is pinned to 0
+  (`LONG_TERM_PROFIT_FLOOR_PAUSE_PINNED`; moot, `long_term` is off there).
 
   **Paper only, and enforced.** `LONG_TERM_PROFIT_FLOOR_PINNED` holds a prod profile (or any real-money venue's credentials) at False at
   every door (the environment, the settings table, `enforce_profile` called again), judged with `is not`; the engine checks the exact `True`
@@ -213,5 +297,6 @@ LONG-TERM-ENTRY-READ, LONG-TERM-STOP-15, PAPER-LOSS-HALTS-OFF; his words to be c
   not below the arm, or a number out of range, as OFF with one ERROR. **Not locked to paper in code beyond those pins:** the constants
   (`EDGE_TOLERANCE`, the 30 s bound) are module constants. **Rollback needs no deploy and is one row to SET, not clear:**
   `long_term_profit_floor_enabled` false (`config_sync --set long_term_profit_floor_enabled=false`, dry run first; never a bare
-  `--apply`: `standing_rollback_rows` keeps it), then a restart (or the next 06:00 restart). The three keys are new: no stale row to
+  `--apply`: `standing_rollback_rows` keeps it), then a restart (or the next 06:00 restart); the pause alone: `long_term_profit_floor_pause_min`
+  0 (also kept by `standing_rollback_rows`; the floor and the sold contract's re-buy hold stay). The three keys are new: no stale row to
   clear. **Deployment:** the bot loads it; restart while flat, outside 09:30 to 16:00 ET. The boot line starts `long_term profit floor: ON.`

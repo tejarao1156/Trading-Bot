@@ -107,9 +107,21 @@ from tbot.risk.exits import (
 
 log = logging.getLogger(__name__)
 
-__all__ = ["COOLOFF_AFTER_PROFIT", "COOLOFF_NEEDS_A_GAIN", "LONG_TERM_LAST_ENTRY_BUFFER_MIN",
-           "LongTermExitReason", "decide", "next_floor_peak", "profit_floor_look_text", "profit_floor_prices",
-           "profit_floor_profile", "too_late_for_a_long_term_entry"]
+__all__ = [
+    "COOLOFF_AFTER_PROFIT",
+    "COOLOFF_NEEDS_A_GAIN",
+    "LONG_TERM_LAST_ENTRY_BUFFER_MIN",
+    "PROFIT_FLOOR_PAUSE_DEFAULT_MIN",
+    "REBUY_HOLD_ANY_RESULT",
+    "LongTermExitReason",
+    "decide",
+    "next_floor_peak",
+    "profit_floor_look_text",
+    "profit_floor_pause_min",
+    "profit_floor_prices",
+    "profit_floor_profile",
+    "too_late_for_a_long_term_entry",
+]
 
 LONG_TERM_LAST_ENTRY_BUFFER_MIN = 10
 """Minutes added to the flatten window for a NEW ``long_term`` entry (LONG-TERM-SAME-DAY).
@@ -174,6 +186,48 @@ COOLOFF_NEEDS_A_GAIN: frozenset[LongTermExitReason] = frozenset({LongTermExitRea
 the fraction check above reads the fresh PRINTED bid, but the actual fill is struck at that bid
 and can land a cent under the price paid. A round trip that realised a loss is held by the loss
 cooling-off instead (its own, longer window), never filed here as a profit sale."""
+
+
+REBUY_HOLD_ANY_RESULT: frozenset[LongTermExitReason] = frozenset({LongTermExitReason.PROFIT_FLOOR})
+"""The sales after which the contract is not bought straight back WHATEVER the round trip came to (LONG-TERM-PROFIT-FLOOR, fix round,
+24 Nov 2026). A floor sale is struck at or under the price paid, so it is a profit sale in neither re-buy set above, and a sale filled
+exactly at the price paid is a round trip of 0.0 (gross), which the loss cool-off (``Portfolio.closed_at_a_loss_since``: ``< 0.0``)
+does not hold: the contract was bought back at its ask in the same tick, paying the entry spread twice for one idea (review finding 1).
+``Engine`` writes its re-buy memory (``_profit_taken_at``, the same ``reentry_after_profit_cooloff_minutes`` window) for these without the
+needs-a-gain test. **Deliberately NOT in** :data:`COOLOFF_AFTER_PROFIT` or :data:`COOLOFF_NEEDS_A_GAIN`: ``Engine``'s ``_ALL_GAIN_REASONS``
+is the first, and a gain reason's in-cycle retry is not sent under the price paid, which is exactly where a floor sale is struck."""
+
+PROFIT_FLOOR_PAUSE_DEFAULT_MIN = 15.0
+"""The shipped ``long_term_profit_floor_pause_min`` (trading minutes of no new ``long_term`` entry after a floor sale): the PROFIT-TURN
+re-buy hold's length (``reentry_after_profit_cooloff_minutes``). Held equal to ``DEFAULTS`` by a test; a copy here because this module
+imports no configuration."""
+
+_PAUSE_KEY = "long_term_profit_floor_pause_min"
+
+
+def profit_floor_pause_min(config: object) -> float:
+    """Trading minutes of no new ``long_term`` entry after a floor sale, read from ``config``; 0.0 is off.
+
+    A configuration without the key (a rule frozen before it existed, a hand-built mapping) has no pause: a replay places no live entry.
+    A value that is not a number from 0 to 60 (a bool, a string, NaN, a sign typo) is the SHIPPED default, said once at ERROR: unknown
+    RESTRAINS, because the pause only ever refuses an entry. ``in`` is asked first, because a frozen configuration raises on a missing
+    key. Never raises."""
+    try:
+        if _PAUSE_KEY not in config:                                                      # type: ignore[operator]
+            return 0.0
+        raw = config[_PAUSE_KEY]                                                          # type: ignore[index]
+    except Exception:
+        return 0.0
+    if (isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or not 0.0 <= raw <= 60.0):
+        if repr(raw) not in _PAUSE_REPORTED:
+            _PAUSE_REPORTED.add(repr(raw))
+            log.error("%s=%r is not a number from 0 to 60; the long-term profit floor's pause uses the shipped %s instead",
+                      _PAUSE_KEY, raw, PROFIT_FLOOR_PAUSE_DEFAULT_MIN)
+        return PROFIT_FLOOR_PAUSE_DEFAULT_MIN
+    return float(raw)
+
+
+_PAUSE_REPORTED: set[str] = set()
 
 
 _STALE_QUOTE = ExitRules()

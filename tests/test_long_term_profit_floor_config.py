@@ -283,6 +283,7 @@ def test_the_floor_switch_text_was_not_simple_technical_english_or_not_true():
         assert word in DEFAULTS, f"the text names {word}, which is not a setting"
     # the numbers the text names are the defaults the code holds, and the default claim is true
     assert f"{ARM} ({DEFAULTS[ARM]:.0%})" in text and f"{LEVEL} ({DEFAULTS[LEVEL]:.0%})" in text
+    assert f"{PAUSE} ({DEFAULTS[PAUSE]:.0f})" in text, "the pause and its number are named"
     assert "On is the paper default" in text and DEFAULTS[ON] is True
 
 

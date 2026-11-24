@@ -67,6 +67,8 @@ __all__ = [
     "LONG_TERM_ONE_SIDE_PINNED",
     "LONG_TERM_ONE_SIDE_ROLLBACK",
     "LONG_TERM_PINNED",
+    "LONG_TERM_PROFIT_FLOOR_PAUSE_PINNED",
+    "LONG_TERM_PROFIT_FLOOR_PAUSE_ROLLBACK",
     "LONG_TERM_PROFIT_FLOOR_PINNED",
     "LONG_TERM_PROFIT_FLOOR_ROLLBACK",
     "LONG_TERM_RANGES",
@@ -1918,6 +1920,15 @@ DEFAULTS: dict[str, Any] = {
     "long_term_profit_floor_enabled": True,
     "long_term_profit_floor_arm": 0.10,
     "long_term_profit_floor_level": 0.0,
+    # --- the floor's pause (fix round, 24 Nov 2026; review finding 1): after a floor sale NO new `long_term` entry (any contract,
+    # any side) for this many TRADING minutes (the PROFIT-TURN re-buy hold's length), refused in the engine's candidate loop beside
+    # the last-entry buffer of the same-day sale, said as a routine note, and remembered across a restart from the ledger's floor
+    # sales of the day. Without it every floor sale was followed, in its own cycle, by an entry in the neighbouring strike (5
+    # entries and 3 floor sales against 2 entries and none with the floor off, in a 24-minute oscillation of 15%). Active only while
+    # `long_term_profit_floor_enabled` is True (and the profile is paper). 0 is off (`LONG_TERM_PROFIT_FLOOR_PAUSE_ROLLBACK`; kept by
+    # `standing_rollback_rows`). Bounds 0 to 60 (`LONG_TERM_RANGES`). A prod profile runs 0 (`LONG_TERM_PROFIT_FLOOR_PAUSE_PINNED`:
+    # moot, `long_term` is off there). The sold CONTRACT has its own re-buy hold, `reentry_after_profit_cooloff_minutes`, whatever this says.
+    "long_term_profit_floor_pause_min": 15.0,
     # --- LONG-TERM-ENTRY-READ (wave 3, plan row 16; L-C1 and L-C2) --- the price a `long_term` entry
     # is struck at. `off`: the chain row's ask, as before this feature. `shadow`: the contract is read
     # once before an entry and the fresh price is RECORDED (`meta.long_term.entry_read`), nothing is
@@ -3304,6 +3315,7 @@ LONG_TERM_RANGES: dict[str, tuple[float, float]] = {
     "long_term_event_flatten_lead_days": (1.0, 10.0),
     "long_term_profit_floor_arm": (0.03, 0.30),
     "long_term_profit_floor_level": (0.0, 0.10),
+    "long_term_profit_floor_pause_min": (0.0, 60.0),
 }
 """The closed range each long-term dial may take, from ANY source (LONG-TERM, 27 Oct 2026).
 
@@ -3433,6 +3445,18 @@ A row to **keep**, not to clear: the built-in default (``True``) is the paper de
 re-seed ``True`` under the rollback. The key is NEW, so no old default can have seeded a stale ``False``.
 :func:`standing_rollback_rows` names it. The code stays inert (the rung reads the switch). Only a paper profile can hold it.
 """
+
+LONG_TERM_PROFIT_FLOOR_PAUSE_PINNED: dict[str, Any] = {"long_term_profit_floor_pause_min": 0.0}
+"""The pause a PROD profile runs at (fix round, 24 Nov 2026): 0, whatever any source says. Moot today (``long_term`` and the floor are
+off on prod), and the pattern of every ``long_term`` switch: a real-money venue's credentials must not inherit a paper dial. Judged by
+exact value and type (a ``1``, a string, a bool or ``None`` is replaced by the real number), at the environment, the settings table and
+``enforce_profile`` called again after it."""
+
+LONG_TERM_PROFIT_FLOOR_PAUSE_ROLLBACK: dict[str, Any] = {"long_term_profit_floor_pause_min": 0.0}
+"""The one row that switches the floor's pause off and nothing else (the floor, and its sold-contract re-buy hold, stay). Then a restart.
+
+A row to **keep**, not to clear: the built-in default (15) is the decision, so deleting the 0 row would re-seed it under the rollback
+(:func:`standing_rollback_rows`). The key is NEW, so no old default can have seeded a stale 0. Only a paper profile can hold it."""
 
 LONG_TERM_ENTRY_READ_MODES: tuple[str, ...] = ("off", "shadow", "read", "read_resend")
 """The values ``long_term_entry_read_mode`` may hold, from ANY source (LONG-TERM-ENTRY-READ, wave 3, plan row 16).
@@ -4536,6 +4560,9 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # LONG-TERM-PROFIT-FLOOR (24 Nov 2026): the way back is one row (`long_term_profit_floor_enabled` false), a NEW key with no
     # stale seeded copy; a bare `--apply` would delete it and re-seed True under the rollback. A bool only, judged with `is`.
     kept |= frozenset(k for k, v in LONG_TERM_PROFIT_FLOOR_ROLLBACK.items() if k in rows and rows[k] is v)
+    # ...and the pause's (fix round): a NUMBER row, so equality on a real number (never a bool: `False == 0`).
+    kept |= frozenset(k for k, v in LONG_TERM_PROFIT_FLOOR_PAUSE_ROLLBACK.items()
+                      if k in rows and type(rows[k]) in (int, float) and rows[k] == v)
     # PAPER-LOSS-HALTS-OFF (18 Nov 2026): the way back is one row per switch (each set to True), both
     # NEW keys with no stale seeded copy; a bare `--apply` would delete either and re-seed the paper
     # default (False) under the rollback. A bool only, judged with `is`, so a `1` is not the
@@ -5006,6 +5033,13 @@ def enforce_profile(cfg: dict[str, Any],
                 log.warning(
                     "prod: %s=%r is the paper account's long-term profit floor; using %r. The floor runs on paper "
                     "only", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # The floor's pause (fix round): moot on prod, and held at 0 like the switch beside it. Exact number, exact type.
+        for key, pinned in LONG_TERM_PROFIT_FLOOR_PAUSE_PINNED.items():
+            if key in cfg and not (type(cfg[key]) is float and cfg[key] == pinned):
+                log.warning(
+                    "prod: %s=%r would pause long_term after a profit-floor sale; using %r. The floor and its pause run on "
+                    "paper only", key, cfg[key], pinned)
                 cfg[key] = pinned
         # PAPER-LOSS-HALTS-OFF (18 Nov 2026): the three loss halts and R7 are off on the PAPER
         # account only. A prod profile (or any real-money venue's credentials) holds both

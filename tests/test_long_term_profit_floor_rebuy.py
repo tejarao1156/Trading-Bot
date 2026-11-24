@@ -110,22 +110,24 @@ class Desk:
         after = {p.occ_symbol for p in self.pf.open_positions}
         # a BUY is an order the broker was handed this tick (a same-contract re-buy would hide in a set difference); a floor
         # sale is an exit line of the cycle
-        result.bought = sorted(i.legs[0].quote.occ_symbol for i, _k in self.eng.broker.submitted[n_before:]
-                               if i.legs[0].side is Side.BUY)
-        result.sold = sorted(before - after)
-        result.floor_sold = sorted(line.split()[0] for line in result.exits if " long_term_profit_floor" in line)
-        return result
+        return SimpleNamespace(
+            result=result, errors=result.errors, exits=result.exits, cooled_off=result.cooled_off,
+            priced_candidates=result.priced_candidates,
+            bought=sorted(i.legs[0].quote.occ_symbol for i, _k in self.eng.broker.submitted[n_before:]
+                          if i.legs[0].side is Side.BUY),
+            sold=sorted(before - after),
+            floor_sold=sorted(line.split()[0] for line in result.exits if " long_term_profit_floor" in line))
 
 
 # ============================================================================================ (a) the same contract
 def test_a_floor_sale_at_the_price_paid_was_bought_back_the_same_cycle():
-    """The held lot was paid 8.10 and the bid falls to exactly 8.10: the sale is a round trip of 0.0, which the loss cool-off does
+    """The held lot was paid 8.00 and the bid falls to exactly 8.00: the sale is a round trip of 0.0, which the loss cool-off does
     not hold. The very same contract must be refused in the same cycle, by the re-buy hold (the pause is off here to isolate it)."""
-    desk = Desk(config_extra={PAUSE: 0.0}, lot=8.10)
-    desk.tick(at(10, 1), 1.10)                         # bid 8.70: +7.4%, below the arm
-    desk.tick(at(10, 2), 1.13)                         # bid 8.94: +10.4%, armed
-    # the bid falls to 8.10 exactly: factor such that 8.00 * f - 0.10 == 8.10
-    result = desk.tick(at(10, 3), (8.10 + 0.10) / 8.00)
+    desk = Desk(config_extra={PAUSE: 0.0}, lot=8.00)
+    desk.tick(at(10, 1), 1.10)                         # bid 8.70: +8.75%, below the arm
+    desk.tick(at(10, 2), 1.12)                         # bid 8.86: +10.75%, armed
+    # the bid falls to 8.00 exactly (the price paid): 8.00 * 1.0125 - 0.10 == 8.00
+    result = desk.tick(at(10, 3), 8.10 / 8.00)
     occ = occ_of(400.0)
     assert occ in result.floor_sold, "the premise: the floor sold the lot"
     assert desk.eng.last_exit_look[occ][0] == "long_term_profit_floor"
@@ -135,15 +137,14 @@ def test_a_floor_sale_at_the_price_paid_was_bought_back_the_same_cycle():
     assert not desk.pf.positions[occ].is_open
     held = desk.eng.cooled_off(at(10, 3))
     assert occ in held and held[occ].kind == "profit", held
-    assert "sold by the profit floor" in held[occ].text, held[occ].text
-    assert any(e.startswith(f"no entry in {occ}") and "sold by the profit floor" in e for e in result.errors) or \
-        occ in result.cooled_off, (result.errors, result.cooled_off)
+    assert "sold by the profit floor" in held[occ].detail, held[occ].detail
+    assert occ in result.cooled_off, "the proposer was not told to skip the contract (the app passes this to the picker)"
 
 
 def test_the_rebuy_hold_after_a_floor_sale_ended_with_the_window():
-    desk = Desk(config_extra={PAUSE: 0.0}, lot=8.10)
-    desk.tick(at(10, 2), 1.13)
-    desk.tick(at(10, 3), (8.10 + 0.10) / 8.00)
+    desk = Desk(config_extra={PAUSE: 0.0}, lot=8.00)
+    desk.tick(at(10, 2), 1.12)
+    desk.tick(at(10, 3), 8.10 / 8.00)
     occ = occ_of(400.0)
     assert occ in desk.eng.cooled_off(at(10, 17, 59))
     assert occ not in desk.eng.cooled_off(at(10, 18, 30)), "free after 15 trading minutes"
@@ -152,7 +153,7 @@ def test_the_rebuy_hold_after_a_floor_sale_ended_with_the_window():
 def test_the_floor_was_added_to_a_gain_set_by_the_rebuy_fix():
     """The fix must not put the floor in the sets that stop the in-cycle retry under the price paid (a floor sale is struck AT or
     BELOW the price paid by construction), nor in the sets that say a sale was a profit."""
-    assert lte.REBUY_HOLD_ANY_RESULT == frozenset({lte.LongTermExitReason.PROFIT_FLOOR})
+    assert frozenset({lte.LongTermExitReason.PROFIT_FLOOR}) == lte.REBUY_HOLD_ANY_RESULT
     from tbot import engine as engine_module
 
     for reason in lte.REBUY_HOLD_ANY_RESULT:
@@ -165,7 +166,8 @@ def test_the_retry_after_a_floor_sale_declined_remembered_nothing_for_the_rebuy(
     """The in-cycle retry (``_retry_exit_in_cycle``) has its own copy of the re-buy memory: a floor sale that fills only on the
     retry joins the hold too."""
     src = (SRC / "engine.py").read_text()
-    assert src.count("REBUY_HOLD_ANY_RESULT") >= 2, "the first sale and the retry both write the hold"
+    assert src.count("or decision.reason in long_term_exits.REBUY_HOLD_ANY_RESULT") == 2, \
+        "the first sale and the in-cycle retry must both write the hold"
 
 
 def test_a_restart_forgot_the_contract_a_floor_sale_had_just_closed(monkeypatch):
@@ -194,10 +196,10 @@ def test_a_restart_forgot_the_contract_a_floor_sale_had_just_closed(monkeypatch)
 def test_a_new_long_term_entry_was_opened_in_the_cycle_of_a_floor_sale(caplog):
     """The lot is sold by the floor at 10:03; a neighbouring strike is proposed in the same cycle and refused, with a routine note,
     and the cycle that follows 14 minutes later is refused too; at 15 trading minutes the entry goes out."""
-    desk = Desk(lot=8.10)
-    desk.tick(at(10, 2), 1.13)
+    desk = Desk(lot=8.00)
+    desk.tick(at(10, 2), 1.12)
     with caplog.at_level(logging.INFO):
-        result = desk.tick(at(10, 3), (8.10 + 0.10) / 8.00)
+        result = desk.tick(at(10, 3), 8.10 / 8.00)
     assert result.floor_sold == [occ_of(400.0)] and result.bought == [], (result.floor_sold, result.bought, result.errors)
     notes = [e for e in result.errors if "profit floor" in e and "paused" in e]
     assert notes and all(_is_routine_cycle_note(e) for e in notes), result.errors
@@ -210,9 +212,9 @@ def test_a_new_long_term_entry_was_opened_in_the_cycle_of_a_floor_sale(caplog):
 
 def test_the_pause_after_a_floor_sale_held_back_a_candidate_of_another_strategy():
     """Only ``long_term``: another proposer's candidate in the same cycle is not refused by this gate."""
-    desk = Desk(lot=8.10, config_extra={"opening_drive_mode": "act"})
-    desk.tick(at(10, 2), 1.13)
-    sale = desk.tick(at(10, 3), (8.10 + 0.10) / 8.00)
+    desk = Desk(lot=8.00, config_extra={"opening_drive_mode": "act"})
+    desk.tick(at(10, 2), 1.12)
+    sale = desk.tick(at(10, 3), 8.10 / 8.00)
     assert sale.floor_sold, "the premise"
     assert desk.eng._profit_floor_pause_left(at(10, 3)) is not None
     cand = quote(occ_symbol=occ_of(405.0), expiry=EXPIRY, strike=405.0, bid=1.39, ask=1.41, last=1.40, delta=0.35, open_interest=500)
@@ -230,15 +232,15 @@ def test_the_pause_after_a_floor_sale_held_back_a_candidate_of_another_strategy(
     ({"profile": "prod"}, "not the paper profile"),
 ])
 def test_the_pause_ran_while_it_was_off(extra, why):
-    desk = Desk(lot=8.10, config_extra=extra)
+    desk = Desk(lot=8.00, config_extra=extra)
     desk.eng._profit_floor_sales[occ_of(400.0)] = at(10, 3)             # as if the floor had just sold the lot
     assert desk.eng._profit_floor_pause_left(at(10, 3)) is None, why
 
 
 def test_the_pause_after_a_floor_sale_reached_into_the_next_session():
     desk = Desk()
-    desk.eng._profit_floor_sales[occ_of(400.0)] = at(15, 20)
-    next_day = at(9, 31) + dt.timedelta(days=1)
+    desk.eng._profit_floor_sales[occ_of(400.0)] = at(15, 58)       # 2 trading minutes before the bell
+    next_day = at(9, 31) + dt.timedelta(days=1)                   # 1 trading minute after the next open: 3 trading minutes apart
     assert desk.eng._profit_floor_pause_left(next_day) is None, "a night is not a thesis restarted: same session only"
 
 
@@ -279,7 +281,7 @@ def test_a_floor_sale_was_followed_by_a_new_entry_in_the_same_cycle():
     run plus the floor sales."""
     off_buys, off_sales, _ = simulate(False)
     assert off_sales == [] and len(off_buys) == 2, (off_buys, off_sales)
-    buys, sales, desk = simulate(True)
+    buys, sales, _desk = simulate(True)
     assert sales, "the premise: the oscillation reaches the floor"
     sale_times = [t for t, _ in sales]
     for t, _occ in buys:
@@ -292,7 +294,7 @@ def test_a_floor_sale_was_followed_by_a_new_entry_in_the_same_cycle():
 def test_the_pause_of_zero_gave_back_the_review_s_churn():
     """The control: with the pause at 0 (and the re-buy hold only) the same path buys in the cycles of floor sales, which is what the
     pause is for. A test of the test: it must see the churn when the pause is off."""
-    buys, sales, _ = simulate(True, **{PAUSE: 0.0})
+    buys, sales, _desk = simulate(True, **{PAUSE: 0.0})
     sale_times = {t for t, _ in sales}
     assert sales and any(t in sale_times for t, _ in buys), "the control path no longer shows the churn the pause prevents"
 
