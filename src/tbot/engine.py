@@ -117,6 +117,7 @@ from tbot.risk.exits import (
     exit_concession_ticks,
     exit_limit,
     exit_retry_limit,
+    fresh_printed_bid,
     giveback_look_text,
     profit_target_rules,
     sellable_mark,
@@ -1966,13 +1967,17 @@ class Engine:
     here can change which contract is held or what price it sells at.
     """
 
-    _long_term_giveback_shadow: dict[str, object] | None = field(default=None, repr=False)
+    _long_term_giveback_shadow: dict[tuple[str, str, dt.datetime], dict[str, object]] = field(
+        default_factory=dict, repr=False)
     """LONG-TERM-GIVEBACK-SHADOW (10 Nov 2026): the real give-back reading
     (:func:`tbot.risk.exit_arms.giveback_step`, via :meth:`_giveback_reading`) THIS cycle
-    already computed for the one ``long_term`` lot it processed, if any --
+    already computed for EACH ``long_term`` lot it processed -- one entry per lot, keyed
+    ``(venue, occ_symbol, opened_at)`` like the rung's own memory (:attr:`_giveback_states`) --
     ``occ_symbol``/``opened_at``/``venue``/``price_paid``/``quantity``/``reading`` (a
-    :class:`tbot.risk.exits.GivebackReading`). Re-established every cycle (reset to ``None``
-    at the top of :meth:`tick`, set only inside the ``is_long_term`` branch of
+    :class:`tbot.risk.exits.GivebackReading`). One slot held ONE lot until 24 Nov 2026
+    (feature F7, D1): the second lot of the loop overwrote the first, so the first lot's row
+    stopped moving. Re-established every cycle (reset to ``{}``
+    at the top of :meth:`tick`, filled only inside the ``is_long_term`` branch of
     :meth:`_run_exits`), never accumulated across cycles -- the identical pattern
     :attr:`_long_term_exit_snapshots` already established.
 
@@ -1980,26 +1985,30 @@ class Engine:
     strategy check; ``giveback_enabled`` is position-generic) and then discarded for a
     ``long_term`` lot, because ``long_term_exits.decide`` never reads it -- confirmed live:
     two real calls on 9 Nov 2026 peaked at +$40/+$35 and closed at -$110/-$100 with nothing
-    selling them. :meth:`long_term_giveback_shadow` is the one reader, read once per cycle by
+    selling them. :meth:`long_term_giveback_shadows` is the one reader, read once per cycle by
     ``Application``, which persists it as evidence via
     ``tbot.paper_trading.learning.long_term_giveback_shadow.record_giveback_shadow_reading`` -- never fed
     back into this or any other decision.
     """
 
-    _long_term_trend_shadow: dict[str, object] | None = field(default=None, repr=False)
+    _long_term_trend_shadow: dict[tuple[str, str, dt.datetime], dict[str, object]] = field(
+        default_factory=dict, repr=False)
     """LONG-TERM-TREND-SHADOW (11 Nov 2026): the real chart-reading verdict
     (:func:`tbot.risk.exits.donchian_trend_verdict`, via :meth:`_trend_verdict`) THIS cycle
-    already computed for the one ``long_term`` lot it processed, if any --
-    ``occ_symbol``/``opened_at``/``venue``/``price_paid``/``quantity``/``verdict``/
-    ``sellable``. Re-established every cycle (reset to ``None`` at the top of :meth:`tick`,
-    set only inside the ``is_long_term`` branch of :meth:`_run_exits`), never accumulated
+    already computed for EACH ``long_term`` lot it processed -- one entry per lot, keyed
+    ``(venue, occ_symbol, opened_at)`` (one slot held one lot until 24 Nov 2026, feature F7, D1) --
+    ``occ_symbol``/``opened_at``/``venue``/``price_paid``/``quantity``/``verdict``/``sellable``
+    (the cycle's mark) and, since F7 D2, ``fresh_bid`` (that mark as a bid the real ladder could
+    sell at: ``None`` when the quote is older than 30 s or unstamped) and ``quote_age_s``.
+    Re-established every cycle (reset to ``{}`` at the top of :meth:`tick`,
+    filled only inside the ``is_long_term`` branch of :meth:`_run_exits`), never accumulated
     across cycles -- the identical pattern :attr:`_long_term_giveback_shadow` already
     established.
 
     Before this existed, :meth:`_trend_verdict`'s own return value was computed (it has no
     strategy check once ``trend_mode`` is on) and then discarded for a ``long_term`` lot,
     because ``long_term_exits.decide`` has zero trend logic on either side, by design.
-    :meth:`long_term_trend_shadow` is the one reader, read once per cycle by ``Application``,
+    :meth:`long_term_trend_shadows` is the one reader, read once per cycle by ``Application``,
     which persists it as evidence via
     ``tbot.paper_trading.learning.long_term_trend_shadow.record_trend_shadow_reading`` -- never fed back
     into this or any other decision. Unlike the give-back shadow, this one is NOT blind across
@@ -2095,9 +2104,9 @@ class Engine:
         self._long_term_exit_snapshots = {}
         # LONG-TERM-GIVEBACK-SHADOW: the same reset, for the same reason -- a cycle where
         # `_run_exits` does not run (market closed) must not keep serving a stale reading.
-        self._long_term_giveback_shadow = None
+        self._long_term_giveback_shadow = {}
         # LONG-TERM-TREND-SHADOW: the same reset, for the same reason.
-        self._long_term_trend_shadow = None
+        self._long_term_trend_shadow = {}
         # This cycle's two stopwatches (OPS-D1). Claimed here, from the loop,
         # where the clock it holds was made: see `tbot.ops.hostclock` for why a
         # monotonic budget cannot see the host sleep and the wall clock can.
@@ -4277,6 +4286,23 @@ class Engine:
                           getattr(pos, "occ_symbol", "?"))
             return None
 
+    def _trend_shadow_fresh_bid(self, sellable: float | None, quote, quote_age_s: float | None) -> float | None:
+        """The bid the trend SHADOW may price its counterfactual sale on (F7, D2, 24 Nov 2026), or ``None``.
+
+        :func:`tbot.risk.exits.fresh_printed_bid`, the function the give-back rung and the real
+        ``long_term`` target already use: the lower of the sellable bid and the printed bid, ``None`` when
+        the quote is older than ``trail_max_quote_age_s`` (30 s), unstamped, or not a finite positive
+        number. Never raises -- a fault is "no price" and logged: this sits inside the exit stage's own
+        per-position ``try``, and a record must never be able to skip a real exit.
+        """
+        try:
+            return fresh_printed_bid(sellable, None if quote is None else getattr(quote, "bid", None),
+                                     quote_age_s, self.exit_rules or ExitRules())
+        except Exception:
+            log.exception("trend shadow: the fresh bid could not be read; the counterfactual sale is "
+                          "not priced this cycle and every real exit rule still runs")
+            return None
+
     def _macd_rsi_verdict(self, pos, *, now: dt.datetime) -> MacdRsiExitVerdict | None:
         """The MACD/RSI strategy's verdict for ``pos`` this cycle, or ``None`` when it is not in play.
 
@@ -4368,34 +4394,45 @@ class Engine:
         """
         return {occ: dict(snap) for occ, snap in self._long_term_exit_snapshots.items()}
 
-    def long_term_giveback_shadow(self) -> dict[str, object] | None:
+    def long_term_giveback_shadows(self) -> list[dict[str, object]]:
         """The real give-back reading (:class:`tbot.risk.exits.GivebackReading`, already
-        computed by :meth:`_giveback_reading`) THIS cycle held for the one ``long_term`` lot
-        it processed, or ``None`` when there was none this cycle -- the switch off, nothing
-        held, the lot's reading itself unreadable... no: an unreadable reading is still
-        returned (``fired=None`` inside it); ``None`` here means no ``long_term`` lot was
-        processed at all. See :attr:`_long_term_giveback_shadow`'s own docstring.
+        computed by :meth:`_giveback_reading`) THIS cycle held for EACH ``long_term`` lot it
+        processed, oldest lot first -- an empty list when there was none this cycle: the switch
+        off, nothing held, or no ``long_term`` lot processed at all. (An unreadable reading is
+        still returned, with ``fired=None`` inside it.) See :attr:`_long_term_giveback_shadow`'s
+        own docstring.
 
-        The ONE public reader (LONG-TERM-GIVEBACK-SHADOW, 10 Nov 2026) -- a plain accessor,
-        never a mutation. Called from ``Application``, which persists the result via
-        ``tbot.paper_trading.learning.long_term_giveback_shadow.record_giveback_shadow_reading`` -- never
-        fed back into any decision.
+        The ONE public reader (LONG-TERM-GIVEBACK-SHADOW, 10 Nov 2026; one record per lot since
+        24 Nov 2026, feature F7) -- a plain accessor, never a mutation: it returns copies. Plural
+        on purpose: the singular name returned one dict or ``None``, and a changed return type
+        under an old name would hide the change from every caller. Called from ``Application``,
+        which persists each entry via
+        ``tbot.paper_trading.learning.long_term_giveback_shadow.record_giveback_shadow_reading`` --
+        never fed back into any decision.
         """
-        return self._long_term_giveback_shadow
+        return self._long_term_shadow_list(self._long_term_giveback_shadow)
 
-    def long_term_trend_shadow(self) -> dict[str, object] | None:
+    def long_term_trend_shadows(self) -> list[dict[str, object]]:
         """The real chart-reading verdict (:class:`tbot.risk.exits.TrendVerdict`, already
-        computed by :meth:`_trend_verdict`) THIS cycle held for the one ``long_term`` lot it
-        processed, or ``None`` when there was none this cycle -- the mode off, nothing held,
-        or no ``long_term`` lot was processed at all this cycle. See
+        computed by :meth:`_trend_verdict`) THIS cycle held for EACH ``long_term`` lot it
+        processed, oldest lot first -- an empty list when there was none this cycle: the mode
+        off, nothing held, or no ``long_term`` lot processed at all. See
         :attr:`_long_term_trend_shadow`'s own docstring.
 
-        The ONE public reader (LONG-TERM-TREND-SHADOW, 11 Nov 2026) -- a plain accessor,
-        never a mutation. Called from ``Application``, which persists the result via
-        ``tbot.paper_trading.learning.long_term_trend_shadow.record_trend_shadow_reading`` -- never fed
-        back into any decision.
+        The ONE public reader (LONG-TERM-TREND-SHADOW, 11 Nov 2026; one record per lot since
+        24 Nov 2026, feature F7) -- a plain accessor, never a mutation: it returns copies. Called
+        from ``Application``, which persists each entry via
+        ``tbot.paper_trading.learning.long_term_trend_shadow.record_trend_shadow_reading`` -- never
+        fed back into any decision.
         """
-        return self._long_term_trend_shadow
+        return self._long_term_shadow_list(self._long_term_trend_shadow)
+
+    @staticmethod
+    def _long_term_shadow_list(slots: dict[tuple[str, str, dt.datetime], dict[str, object]]
+                               ) -> list[dict[str, object]]:
+        """Copies of a shadow slot's entries, oldest ``opened_at`` first (the contract breaks a tie)."""
+        return [dict(entry) for entry in sorted(
+            slots.values(), key=lambda e: (e["opened_at"], str(e["occ_symbol"])))]
 
     @staticmethod
     def _next_tesla_event_date(now: dt.datetime) -> dt.date | None:
@@ -4936,8 +4973,8 @@ class Engine:
         # never reach the long_term branch that fills these.
         if not lane:
             self._long_term_exit_snapshots = {}
-            self._long_term_giveback_shadow = None
-            self._long_term_trend_shadow = None
+            self._long_term_giveback_shadow = {}
+            self._long_term_trend_shadow = {}
             # N16 (T0): a click that landed after the cycle's pre-tick pickup is sold by THIS exit
             # stage. Before the held read below, which reads the set. Never raises.
             if self.manual_close_refresh is not None and self._fast_lane_on():
@@ -5401,12 +5438,13 @@ class Engine:
                         # already computed by `_giveback_reading` (it has no strategy check)
                         # and was about to be discarded, since `decision` came from
                         # `long_term_exits.decide` and never reads it. Captured here, read back
-                        # once per cycle by `Application` via `long_term_giveback_shadow()`, and
+                        # once per cycle by `Application` via `long_term_giveback_shadows()`, and
                         # persisted as evidence only -- never fed into `decision` above or any
                         # other real choice. `None` when the switch is off (nothing read,
                         # kept or written -- same as `_giveback_reading` itself).
                         if giveback_reading is not None:
-                            self._long_term_giveback_shadow = {
+                            self._long_term_giveback_shadow[
+                                (pos.venue or VENUE_UNKNOWN, pos.occ_symbol, pos.opened_at)] = {
                                 "occ_symbol": pos.occ_symbol,
                                 "opened_at": pos.opened_at,
                                 "venue": pos.venue or VENUE_UNKNOWN,
@@ -5419,12 +5457,13 @@ class Engine:
                         # `trend_mode` is on) and was about to be discarded, since `decision`
                         # came from `long_term_exits.decide` and never reads it. Captured
                         # here, read back once per cycle by `Application` via
-                        # `long_term_trend_shadow()`, and persisted as evidence only -- never
+                        # `long_term_trend_shadows()`, and persisted as evidence only -- never
                         # fed into `decision` above or any other real choice. `None` when the
                         # mode is off (nothing read, kept or written -- same as
                         # `_trend_verdict` itself).
                         if trend_verdict is not None:
-                            self._long_term_trend_shadow = {
+                            self._long_term_trend_shadow[
+                                (pos.venue or VENUE_UNKNOWN, pos.occ_symbol, pos.opened_at)] = {
                                 "occ_symbol": pos.occ_symbol,
                                 "opened_at": pos.opened_at,
                                 "venue": pos.venue or VENUE_UNKNOWN,
@@ -5432,6 +5471,11 @@ class Engine:
                                 "quantity": pos.quantity,
                                 "verdict": trend_verdict,
                                 "sellable": sellable,
+                                # F7 D2: the counterfactual sale may be priced only on a bid the real
+                                # ladder could sell at; `None` is "no price" and the recorder then
+                                # latches nothing. Never raises: this is a record, not a decision.
+                                "fresh_bid": self._trend_shadow_fresh_bid(sellable, quote, quote_age_s),
+                                "quote_age_s": quote_age_s,
                             }
                     else:
                         decision = should_exit(
