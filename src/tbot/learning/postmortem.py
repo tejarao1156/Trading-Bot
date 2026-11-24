@@ -30,11 +30,27 @@ assumed.
 **Unknown is None with a stated reason, never zero and never an estimate.** An
 unknown leg stays inside ``unexplained`` and is never spread across the others
 (rescaling the known legs to absorb it would invent a precision nobody
-measured). A snapshot is usable only from its own timestamps: the row's
-``snapshot_ts``, its ``quoted_at`` and its ``ingest_ts`` must all be at or
-before the fill, so a quote that did not exist yet never prices a fill that
-already happened. Buy at the ask, sell at the bid. A naive datetime is a
-programming error and raises; nothing else raises on data.
+measured). A snapshot is usable only from its own timestamps, so a quote that
+did not exist yet never prices a fill that already happened. **Each stamp is
+compared with a stamp of its own clock (HOST-CLOCK, 24 Nov 2026).** The fill's
+stamp is the VENDOR's clock. A ``webull_chain`` row has three stamps and they are
+not one clock: ``quoted_at`` is the vendor's quote time, ``ingest_ts`` is the HOST's
+(when the chain arrived), and ``snapshot_ts`` is the MEDIAN of the hot rows' vendor
+quote times (``data/webull_chain.py``), so it is the vendor's too and sits about
+18 s behind ``ingest_ts``; only a book with no vendor stamp at all falls back to
+``snapshot_ts = ingest_ts``. With no send time the old rule holds: all three stamps
+must be at or before the fill stamp, which is right for the two vendor stamps and
+wrong for ``ingest_ts`` whenever the host clock leads the vendor's. On 23 Nov 2026 it
+led by about 7.9 s, and the row an order was priced from, ingested before the send,
+read as "later than the fill" and was refused. With the order's host SEND time
+(:attr:`Fill.host_sent_at`): ``ingest_ts`` (host) must be at or before the send
+time, ``quoted_at`` (vendor) at or before the vendor fill stamp, and ``snapshot_ts``
+at or before the LATER of the two (it is the vendor's stamp, or the host's in the
+fallback, so it is never refused for the other clock's lead; the ingest fence is the
+one that says the row was in the bot's hands before the order went out). A host
+stamp is never compared with a vendor stamp to REFUSE a row. Buy at the ask, sell at
+the bid. A naive datetime is a programming error and raises; nothing else raises on
+data.
 
 No I/O, no clock, no network: data in, a :class:`PostMortem` out. Replay
 (``rebuild_portfolio``) never calls it.
@@ -65,6 +81,7 @@ __all__ = [
     "PARTIAL",
     "UNAVAILABLE",
     "UNEXPLAINED_P90_USD",
+    "USE_HOST_SEND_TIME",
     "VALIDATED_MAX_HOLD_S",
     "BookRow",
     "Fill",
@@ -82,7 +99,19 @@ __all__ = [
 ]
 
 METHOD_VERSION = "pm1"
-"""Rows of two method versions are never pooled."""
+"""Rows of two method versions are never pooled.
+
+It stays ``pm1`` through HOST-CLOCK (24 Nov 2026): the legs and their formulas did not change, and at least five
+reads of ``trade_postmortem`` carry no method-version filter (``research/eod_review.py`` twice,
+``shadow_learning/rules/research/parity.py``, ``llm/daily_review_inputs.py`` and the view ``long_term_trades`` in
+``storage/db.py``; ``scripts/param_evidence_report.py`` reads the column and skips other versions), so a ``pm2``
+would write a second row for every trip and each of them would count every trip twice."""
+
+USE_HOST_SEND_TIME = True
+"""The one-edit rollback of HOST-CLOCK (24 Nov 2026). True: a fill that carries its order's host send time
+(:attr:`Fill.host_sent_at`) is judged by the send-time rule (see :func:`usable_at`). False: the send time is
+ignored here and never read by the writer, and every fill is judged by the old rule, stamp against stamp.
+A module constant: no setting, no ``TBOT_*`` variable. Display only (nothing that trades reads this module)."""
 
 CALENDAR_DAY_S = 86_400.0
 """Theta is per calendar day on this vendor (measured, see the module docstring)."""
@@ -154,6 +183,12 @@ class Fill:
     price: float
     fees: float
     at: dt.datetime
+    """The fill's own stamp: the VENDOR's clock (``filled_time_at``)."""
+    host_sent_at: dt.datetime | None = None
+    """When this process sent the order, by the HOST's clock (``order_events`` payload
+    ``timing.sent_at``). The earliest host instant the fill can have. ``None`` for an order this process
+    did not send (a discovered one), an order recorded before the wave-2 go-live, the simulator, and a
+    stamp the writer did not trust: the old rule then runs. Unknown is not a time."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,16 +276,47 @@ def trip_keys(trips: Iterable[Any]) -> list[str]:
     return out
 
 
-def usable_at(row: BookRow, fill_at: dt.datetime) -> bool:
-    """Point-in-time: could this row have been known at ``fill_at``?
+def _uses_send_time(host_sent_at: dt.datetime | None) -> bool:
+    """Is the send-time rule in force for a fill that carries this send time?
 
-    All three of the row's own timestamps must be at or before the fill: when
-    the snapshot was taken, when the quote was true, and when the row was
-    ingested. A row failing any one of them did not exist yet.
+    True only with a send time AND :data:`USE_HOST_SEND_TIME` (the rollback). One place decides it, so
+    :func:`usable_at` and the wording of :func:`explain`'s refusals cannot disagree.
+    """
+    return host_sent_at is not None and USE_HOST_SEND_TIME
+
+
+def usable_at(row: BookRow, fill_at: dt.datetime, host_sent_at: dt.datetime | None = None) -> bool:
+    """Point-in-time: could this row have been known when the order was filled?
+
+    **Without a send time (the old rule, unchanged).** All three of the row's own
+    timestamps must be at or before the fill: when the snapshot was taken, when the
+    quote was true, and when the row was ingested. A row failing any one of them did
+    not exist yet. That is right only while the host clock and the vendor's agree,
+    because ``fill_at`` is the vendor's stamp and two of the row's three are the host's.
+
+    **With ``host_sent_at`` (HOST-CLOCK, 24 Nov 2026): each stamp against a stamp of its
+    own clock.** ``ingest_ts`` (the HOST's clock) must be at or before ``host_sent_at`` (the
+    host's); ``quoted_at`` (the vendor's) at or before ``fill_at`` (the vendor's). A row
+    ingested before the order was sent was in the bot's hands when it sent the order, so
+    nothing in it can come from after the fill; a row ingested between the send and the
+    fill is left out, which is stricter than "at or before the fill" and the right way
+    round. ``snapshot_ts`` is the vendor's median quote time on a ``webull_chain`` row
+    (and the host's ``ingest_ts`` only in the no-vendor-stamp fallback), so it may pass
+    against EITHER clock: at or before ``max(host_sent_at, fill_at)``. The first build
+    compared it with the host send time alone, and a host clock more than about 20 s SLOW
+    refused the cycle's own row (review of 24 Nov, finding 1). An ``ingest_ts`` of None
+    passes, as before.
     """
     _aware(fill_at, "fill_at")
     _aware(row.snapshot_ts, "snapshot_ts")
     _aware(row.quoted_at, "quoted_at")
+    if _uses_send_time(host_sent_at):
+        _aware(host_sent_at, "host_sent_at")
+        if row.ingest_ts is not None:
+            _aware(row.ingest_ts, "ingest_ts")
+            if row.ingest_ts > host_sent_at:
+                return False
+        return row.snapshot_ts <= max(host_sent_at, fill_at) and row.quoted_at <= fill_at
     if row.ingest_ts is not None:
         _aware(row.ingest_ts, "ingest_ts")
         if row.ingest_ts > fill_at:
@@ -258,26 +324,49 @@ def usable_at(row: BookRow, fill_at: dt.datetime) -> bool:
     return row.snapshot_ts <= fill_at and row.quoted_at <= fill_at
 
 
-def pick_snapshot(rows: Iterable[BookRow], occ: str, fill_at: dt.datetime) -> BookRow | None:
-    """The latest row of ``occ`` knowable at ``fill_at``, or None when there is none.
+def pick_snapshot(rows: Iterable[BookRow], occ: str, fill_at: dt.datetime,
+                  host_sent_at: dt.datetime | None = None) -> BookRow | None:
+    """The latest row of ``occ`` knowable at the fill, or None when there is none.
 
     Stricter than the ledger's nearest-in-time touch, which could in principle
-    pick a quote stamped after the fill.
+    pick a quote stamped after the fill. ``host_sent_at`` (HOST-CLOCK) is handed
+    to :func:`usable_at`; the pick among the usable rows is unchanged: the latest.
     """
-    usable = [r for r in rows if r.occ_symbol == occ and usable_at(r, fill_at)]
+    usable = [r for r in rows if r.occ_symbol == occ and usable_at(r, fill_at, host_sent_at)]
     if not usable:
         return None
     return max(usable, key=lambda r: (r.snapshot_ts, r.quoted_at))
 
 
 # ------------------------------------------------------------------ the split
+def _refusal(side: str, row: BookRow, fill: Fill) -> str:
+    """Why ``row`` could not have priced ``fill``, in words that name the clock that refused it.
+
+    The old rule's sentence is kept to the letter (the guard test of the point-in-time rule pins it).
+    With a send time the refusal is one of three different facts (the vendor's quote stamp, the host's ingest
+    stamp, the snapshot stamp), and saying "later than the fill" for them would send a reader to the wrong clock.
+    """
+    if not _uses_send_time(fill.host_sent_at):
+        return f"the {side} row is later than the {side} fill: refused (point-in-time)"
+    if row.quoted_at > fill.at:
+        return f"the {side} row's quote is stamped after the {side} fill: refused (point-in-time)"
+    if row.ingest_ts is not None and fill.host_sent_at is not None and row.ingest_ts > fill.host_sent_at:
+        return (f"the {side} row was written after the {side} order was sent "
+                f"(by the host's own clock): refused (point-in-time)")
+    return (f"the {side} row's snapshot stamp is after both the {side} order's send time and its fill: "
+            f"refused (point-in-time)")
+
+
 def explain(*, quantity: int, entry: Fill, exit: Fill, e: BookRow | None,
             x: BookRow | None, max_gap_s: float = DEFAULT_MAX_GAP_S) -> PostMortem:
     """Split one closed round trip's gross into its causes.
 
     ``e`` and ``x`` are the book rows at the entry and exit fills (see
-    :func:`pick_snapshot`). Never raises on data; raises ``ValueError`` only for
-    a naive datetime.
+    :func:`pick_snapshot`). Each fill may carry its order's host send time
+    (:attr:`Fill.host_sent_at`), which both the picker and this function's own
+    point-in-time re-check then use. The quote's age (the gap ceiling) is the
+    vendor's quote stamp against the vendor's fill stamp, whatever the send time
+    says. Never raises on data; raises ``ValueError`` only for a naive datetime.
     """
     _aware(entry.at, "entry.at")
     _aware(exit.at, "exit.at")
@@ -300,10 +389,12 @@ def explain(*, quantity: int, entry: Fill, exit: Fill, e: BookRow | None,
         return unavailable("no usable book row at the entry fill (none recorded at or before it)")
     if x is None:
         return unavailable("no usable book row at the exit fill (none recorded at or before it)")
-    if not usable_at(e, entry.at):
-        return unavailable("the entry row is later than the entry fill: refused (point-in-time)")
-    if not usable_at(x, exit.at):
-        return unavailable("the exit row is later than the exit fill: refused (point-in-time)")
+    # The picker asked this already; a caller that builds the rows itself is asked again, and the answer
+    # must be the same one, so each fill hands over ITS OWN send time (HOST-CLOCK).
+    if not usable_at(e, entry.at, entry.host_sent_at):
+        return unavailable(_refusal("entry", e, entry))
+    if not usable_at(x, exit.at, exit.host_sent_at):
+        return unavailable(_refusal("exit", x, exit))
     if e.source != x.source:
         return unavailable(f"entry and exit rows come from different sources "
                            f"({e.source!r}, {x.source!r}): never blended")
