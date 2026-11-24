@@ -46,16 +46,18 @@ recompute it after the join (`inspect.getsource` then sha256, as the test does).
 
 ## 3. Files
 
-- `src/tbot/app.py` (wrapper, one call, one docstring sentence): `hunks/app-py-drive-arms.patch` (`git diff c349e90f -- src/tbot/app.py`, 80 lines;
+- `src/tbot/app.py` (wrapper, one call, one docstring sentence): `hunks/app-py-drive-arms.patch` (`git diff c349e90f -- src/tbot/app.py`, regenerated in the fix round, 129 lines;
   `git apply --check` is clean on `c349e90f`; later heads may need the context lines moved).
 - `src/tbot/config.py` (`SHADOW_ARMS_ROLLBACK`).
-- `tests/test_the_drive_arms_stayed_silent_while_the_confidence_gate_refused.py` (new, 19 tests).
-- `tests/test_drive_next_best.py`, `tests/test_friday_mode_capital.py`, `tests/test_macd_rsi_wiring.py` (the three pins).
-- `hunks/app-py-drive-arms.patch`, `HANDOFF.md`.
+- `src/tbot/research/eod_review.py` (fix round: 3 lines, `strategy_samples` leaves the arm rows out; not bot-loaded): `hunks/eod-review-drive-arms.patch`.
+- `tests/test_the_drive_arms_stayed_silent_while_the_confidence_gate_refused.py` (new; 21 tests after the fix round).
+- `tests/test_the_daily_review_counted_arm_rows_as_the_drives_practice_trade.py` (new, fix round, 5 tests).
+- `tests/test_drive_next_best.py`, `tests/test_friday_mode_capital.py`, `tests/test_macd_rsi_wiring.py` (the three pins), `tests/test_daily_review_money_sample.py` (one assertion, fix round).
+- `hunks/app-py-drive-arms.patch`, `hunks/eod-review-drive-arms.patch`, `HANDOFF.md`.
 
 ## 4. Tests (names after the mistake) and results
 
-New file, 19 tests, all pass on the head. Before the build (base code, tests only) 13 of the then 14 failed (the 14th, the one about the
+New file, 19 tests at the first build (21 after the fix round: the persistent-fault test runs at two fault points and one test of the log key was added), all pass on the head. Before the build (base code, tests only) 13 of the then 14 failed (the 14th, the one about the
 earn-back override, guards the main path and passes at base by design).
 
 1. `test_a_confidence_refused_drive_staged_no_arms` (real proposer; arms staged, rows written by the real recorder, `risk_allowed` False, refused confidence on the row)
@@ -114,12 +116,40 @@ removed: `_stage_arms` checks the same key, so the wrapper's check is a cheap ea
 
 ## 6. Revert order tried on a scratch clone
 
-`git revert --no-commit` of every commit that `git rev-list --no-merges c349e90f..HEAD` lists, newest first (three commits: this hand-off and the
-hunk, the pin-test commit `49e4df7e`, the build commit `63b2154c`). Tried on a scratch clone of the head that carries this file: clean, no
-conflict, and the tree equals `c349e90f` afterwards (`git diff --stat c349e90f` empty). To take out only the code and keep the new tests out too,
-the same list is the way: the two code commits are not independent of the pins in `49e4df7e`. A row-only rollback needs no revert: set
+`git revert --no-commit` of every commit that `git rev-list --no-merges c349e90f..HEAD` lists, newest first (the build commit `63b2154c`, the pin
+commit `49e4df7e`, the first hand-off `51b385a5`, the fix-round code commit `db09af1a`, and the fix-round hand-off commit that carries this text). Tried
+on a scratch clone of the head that carries this file: clean, no conflict, and the tree equals `c349e90f` afterwards. The commits are not independent
+(the fix round edits lines of the build commit; the pins sit on the wrapper): revert them all or none. A row-only rollback needs no revert: set
 `shadow_arms_enabled` false and restart. On a join head that has other changes to `_opening_drive_intents`, revert this change first and recompute the digest
-of `tests/test_macd_rsi_wiring.py` after the join.
+of `tests/test_macd_rsi_wiring.py` after the join. The fix round's review change (`eod_review.py`) is not bot-loaded: it needs no restart, and
+`git revert --no-commit db09af1a` alone takes it out together with the fault-log change (the hunk files are copies, not part of any revert).
+
+## 6b. Fix round 1 (24 Nov 2026, after `scratchpad/review-F8/REVIEW.md`: MERGE AFTER FIXES, 0 blocking)
+
+- **SHOULD-FIX 1 (finding 1).** The daily review read an arm row as one of the drive's what-if rows: `eod_review.strategy_samples` (via
+  `rule_review.window_practice`, `DayPractice.traded`) counted it, so a drive day with only arm rows read "traded (what-if), +$60". Rule 4's
+  "no trade: why, then loosen" branch was skipped on that day, a pending loosening step was judged `worked`, and the day's blended figure carried an
+  arm's dollars. Fix: `strategy_samples` leaves `ARM_SIGNALS` out (3 lines in `src/tbot/research/eod_review.py`: one import name, one comment, one filter on
+  `rows`; it covers the counts, the windows and `excluded_rows`). Only the arms: the rich-lifted row (a different counterfactual, older, in
+  `EXPERIMENT_SIGNALS` of the money sample) still counts in the first verdict, as before; the desk's mirror rows too. New file
+  `tests/test_the_daily_review_counted_arm_rows_as_the_drives_practice_trade.py` (5 tests, the reviewer's cases A to D; 4 fail without the fix, the
+  fifth guards that other signals still count). One older pin moves with its reason: `tests/test_daily_review_money_sample.py::
+  test_an_experiment_arm_counted_as_the_drives_trade` pinned "the first verdict counts them: unchanged" at (3, 70.0); it now pins (2, 30.0) (the arm row is out,
+  the rich-lifted row is in). The money sample is unchanged. **For the integrator:** three other branches edit `eod_review.py` tonight; the hunk is
+  `hunks/eod-review-drive-arms.patch` (21 lines).
+- **NOTE 3 (persistent fault).** `_stage_arms` marks a look done only on success, so a fault that repeats logged a warning with a traceback on every refused
+  cycle (about 230 a day). New `_log_arms_fault(where, message)` (`app.py`): the first fault per place (`stage_arms`, `stage_arms_for_refusal`) keeps its traceback; later
+  ones are one line an hour (`ARMS_FAULT_LOG_EVERY_S` 3600, `time.monotonic`) with the count since the last line and the last error, no traceback. Process memory only. It also
+  quiets the main path's own use of `_stage_arms` (the same `except`). Tests: `test_a_persistent_fault_in_the_arms_logged_a_traceback_on_every_refused_cycle`
+  (two fault points), `test_one_fault_of_the_arms_hid_another_with_a_different_cause`. `_opening_drive_intents` is not changed: the digest pin is the same.
+- **NOTE (figure).** "227 of 249" is gone from the docstring of `_stage_arms_for_refusal` and from the draft entry below; they say 235 refused cycles in session on 23 Nov (the
+  review's count on the ledger copy: distinct cycles with the refusal text between 09:30 and 16:00 ET). I did not re-count it.
+- NOTES 2, 4, 5, 6, 7 are taken into the draft entry below (section 8).
+- Mutants of the fix round (harness `drivearms-mut`): M19 filter removed: 4 review tests fail; M20 log on every fault: 2 fail; M21 first fault without traceback: 2 fail;
+  M22 one log key for both places: 1 fails (`test_one_fault_of_the_arms_hid_another_with_a_different_cause`).
+- Regression after the fix, no `-q`, 160 files (the 149 of the first batch plus every test file that names `eod_review`, `rule_review`, `window_practice`,
+  `strategy_samples`, `trade_book`, `practice_splits`, `promotion_freeze` or the daily-review scripts): 3058 passed, 1 failed, 3 skipped, 2 xfailed. The one failure was
+  `test_an_experiment_arm_counted_as_the_drives_trade` (above, fixed; 16 passed in that file). `ruff check` clean on every touched file; `scripts/validate_requirements.py --dead` exit 0.
 
 ## 7. Cost and what a reader sees
 
@@ -136,16 +166,19 @@ Rows: at most 6 a day (3 arms x 2 directions), under `shadow_arms_max_rows_per_d
   stands beside DRIVE-LOCK and DRIVE-EARN-BACK, which it does not touch. It is not DRIVE-ARMS (22 Nov): those are the rule-loop files
   `opening_drive@adx20` and `@inverse`, which nothing here registers or runs.
 
-  **The operator's words (Eastern time).** 24 Nov 2026, 03:04:26 ET: "I'm good with what all you suggested" (copied from the coordinator's hand-off, not
-  checked against the session transcript by the builder; check it at the join). **Readings, said plainly.** (1) It is read as approval of the list the
-  coordinator put to him on 24 Nov; this feature (F8) was on it; he named neither the feature nor a key. (2) "Test variants" is read as the three arms of
-  LEARN-RICH-SHADOW 2, not the rule-loop arms. (3) "Record while refused" is read as: stage the arms on the cycle the drive fires, also when the confidence
-  gate refuses it; shadow rows only; never an order.
+  **The operator's words (Eastern time, copied from the session transcript by the reviewer of 24 Nov 2026).** 24 Nov 2026, 03:04:26 ET (08:04:26Z): "Maybe let's
+  have the stop loss of 15%, not 20%. And one more thing, I asked you depending upon the yesterday's trades it was not working right. I asked what all enhancement
+  the rules or strategies will be doing. I'm good with what all you suggested. I want to know about those as well. And can you add these to the build plan? Friday 20,
+  that particular file. Build plan 2026 11:20 evening build file." It answers the list of 03:02 ET ("Reply with the item numbers you approve, for example 'approve 1-4, 5-11,
+  15' or 'all'"), whose item 8 reads "The opening drive's test variants record even while the drive itself is blocked (they have recorded nothing since 29 Oct)". **Readings,
+  said plainly.** (1) He named no item number, and in the same message he changed item 1 (15%, not 10 or 20). "I'm good with what all you suggested" is read as approval of
+  the whole list, item 8 included: a reading, not his word about item 8. (2) "Test variants" is the assistant's wording for the three arms of LEARN-RICH-SHADOW 2 (a reading
+  that it means them, not the rule-loop arms). (3) "Record even while blocked" is read as: stage the arms on the cycle the drive fires, also when the confidence gate
+  refuses it; shadow rows only; never an order.
 
   **The mistake.** `shadow_arm_session` holds 21 rows (7 session-directions in 6 sessions, 16 to 29 Oct); the last is dated 29 Oct 2026. Since 29 Oct the drive's
   earned confidence is under the acting bar, and `_opening_drive_intents` refuses every fire at the confidence gate, stages the what-if row and returns `[]`
-  before `_stage_arms`, which sits below the gate. Thirteen refused fires in 10 sessions (10 to 23 Nov) left no arm row; on 23 Nov the gate refused 227 of 249
-  usable cycles. The arms exist to measure what the friction ceiling hides; they recorded only while the drive was allowed to act.
+  before `_stage_arms`, which sits below the gate. Thirteen refused fires in 10 sessions (10 to 23 Nov) left no arm row; on 23 Nov the gate refused 235 cycles in session (the review's count on the ledger copy). The arms exist to measure what the friction ceiling hides; they recorded only while the drive was allowed to act.
 
   **What changes.** `_stage_arms_for_refusal` (`src/tbot/app.py`), called in the gate's refusal branch right after `_stage_confidence_refusal` and before the
   unchanged `return []`. It rebuilds `vols`, `budget` (`drive_budget` on the cap R2 sizes off and the float in force), `held` and `cooled` as the main path
@@ -158,18 +191,24 @@ Rows: at most 6 a day (3 arms x 2 directions), under `shadow_arms_max_rows_per_d
 
   **What does not change.** The cycle returns no intent, as before. `earned_confidence`, the drive lock, the tier gate (`_tier_blocks_submission`), the
   earn-back override, `result.errors` and the chip are not read or moved (a differential test through `Application.run_once`; an AST test that the wrapper names none
-  of them). It builds no `OrderIntent` and calls no broker (`broker.submit(` 0 and `OrderIntent(` 4 in `app.py`, as before). A fault in the wrapper logs one
-  warning and costs only the arms. Three existing source pins follow the new reader by design, each with its reason in the file: the readers of `held_contracts`
+  of them). It builds no `OrderIntent` and calls no broker (`broker.submit(` 0 and `OrderIntent(` 4 in `app.py`, as before). A fault in the wrapper or in `arm_picks` costs only the arms: the first one per place is logged with its traceback, later ones
+  once an hour with a count (`_log_arms_fault`). Three existing source pins follow the new reader by design, each with its reason in the file: the readers of `held_contracts`
   in `app.py` (5 to 6), the callers of `drive_budget` (3 to 4) and the sha256 of `_opening_drive_intents` (`tests/test_macd_rsi_wiring.py`).
 
   **What a reader will see.** Arm rows for refused sessions, `risk_allowed` False, the refused confidence, the lifted stages named in `refusing_rule`. The arm
   signals are in `COUNTERFACTUAL_SIGNALS`, so they never count as the drive's own record, feed `tier_promotion`, the tuner or shadow auto-promotion, or make
-  `/api/shadow` look fresh (`test_an_arm_row_of_a_refused_drive_was_counted_as_the_drives_own_trade`). **A gap, said plainly:** the arm series has no row from 30 Oct
+  `/api/shadow` look fresh (`test_an_arm_row_of_a_refused_drive_was_counted_as_the_drives_own_trade`). The daily review's first verdict (`eod_review.strategy_samples`,
+  `DayPractice.traded`) used to count an arm row as one of the drive's what-if rows; the fix round leaves the arm rows out there as the money sample always did
+  (`tests/test_the_daily_review_counted_arm_rows_as_the_drives_practice_trade.py`). **This amends DR-MONEY's "Not claimed":** "the first verdict still counts the mirror and the
+  arms in `DayPractice.traded`" is true for the desk's mirror rows only; the arms are out. The rich-lifted row still counts there. **A gap, said plainly:** the arm series has no row from 30 Oct
   to the go-live day, and the drive's what-if record has none for the 7 sessions of 30 Oct to 9 Nov (it was built on 9 Nov), so those fires are unknown.
 
   **Not claimed.** Any edge. n = 7 per arm in the old record (N0 +$62, L1 +$97, L2 -$27; far under 30). The floor is 30 independent session-directions; at about
   1.3 a session that is about 23 sessions (about 28 Dec 2026, an inference). That the drive's refusal is wrong: DRIVE-LOCK and DRIVE-EARN-BACK stand. That the arms
-  recover what 30 Oct to 9 Nov would have shown. What a refused-drive arm measures: the contract each arm WOULD take had the drive been allowed to act, with the cost
+  recover what 30 Oct to 9 Nov would have shown. **`DRIVE` in a row's `same_as`** means "the contract the drive's what-if row names", which is not always the drive's pick
+  (the what-if prices with `entry_limit(..., max_cost=budget)`, the main path's `_offer` prices uncapped; `_stage_confidence_refusal` calls itself "a reasonable, not exact, stand-in").
+  **A look can be spent with no row** (older, not changed here): `_stage_arms` calls a look taken as soon as `arm_picks` is not `None`, even with no pick; a first fire at 09:31 on a
+  book where no quote is quoted since the open yet spends that session-direction, and with the drive refused every day that is the only chance a day gets. What a refused-drive arm measures: the contract each arm WOULD take had the drive been allowed to act, with the cost
   gate, the spread rule and the rich skip lifted; the drive was refused, so none would have been bought. The row measures the contracts, not the drive's skill. That the cost on the
   live host is small: the figures are the brief's (0.9 to 1.5 ms a look), not re-measured.
 
@@ -181,10 +220,14 @@ Rows: at most 6 a day (3 arms x 2 directions), under `shadow_arms_max_rows_per_d
   the first refused fire with a priceable book, `SELECT market_date, signal, right, occ_symbol FROM shadow_arm_session` holds a row of that day and
   `shadow_prediction` holds up to three rows of `opening_drive_arm_*`.
 
-  Files: `src/tbot/app.py`, `src/tbot/config.py`. Tests: `tests/test_the_drive_arms_stayed_silent_while_the_confidence_gate_refused.py` (19), and the three pins
-  `tests/test_drive_next_best.py`, `tests/test_friday_mode_capital.py`, `tests/test_macd_rsi_wiring.py`. Tests named after the mistake: the first eight and
+  Files: `src/tbot/app.py`, `src/tbot/config.py`, `src/tbot/research/eod_review.py` (three lines; the review is not bot-loaded). Tests: `tests/test_the_drive_arms_stayed_silent_while_the_confidence_gate_refused.py` (21),
+  `tests/test_the_daily_review_counted_arm_rows_as_the_drives_practice_trade.py` (5), and the pins `tests/test_drive_next_best.py`, `tests/test_friday_mode_capital.py`,
+  `tests/test_macd_rsi_wiring.py`, `tests/test_daily_review_money_sample.py`. Tests named after the mistake: the first eight and
   `test_the_arms_were_staged_twice_when_the_drive_was_allowed_to_act`, `test_a_refused_cycles_arms_differed_from_the_arms_the_main_path_stages`,
   `test_the_arms_in_the_refusal_branch_were_a_second_path_to_an_order`, `test_an_arm_row_of_a_refused_drive_was_counted_as_the_drives_own_trade`,
   `test_the_arms_rollback_row_was_deleted_by_the_remedy_the_sync_tool_prints`.
+
+  **For the join (not for the entry):** the hunks are copies of what the branch already holds (merging the branch is enough; applying them on the branch head fails);
+  `HANDOFF.md` is removed at the join as the other items' were; the digest of `_opening_drive_intents` needs recomputing if another item edits that function.
 
   The research brief `docs/audit/research/drive-arms-record-while-refused-2026-11-24.md` is local only (`docs/audit/` is git-ignored); by Working practice it is deleted once the task has merged.
