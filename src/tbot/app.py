@@ -1748,7 +1748,7 @@ class Application:
     on; the day's file under ``macd_rsi_watch/`` is the state. Places no order; see
     ``docs/macd-rsi-pages.md``."""
     market_lane: MarketLane | None = None
-    """The RECORD-ONLY market lane (F16, 24 Nov 2026): SPY and QQQ one-minute bars, ONE batched request a
+    """The RECORD-ONLY market lane (F16, 24 Nov 2026): the market ETFs' one-minute bars, ONE batched request a
     cycle, in session, after the tick. ``None``: switched off, a prod profile, real-money credentials, a
     reporting process, no Webull data reader or the host's bar switch off. **Writer:** :func:`build`, once
     (:func:`_build_market_lane`). **Reader:** :meth:`_run_market_lane`, once a cycle after the tick, inside
@@ -2485,7 +2485,7 @@ class Application:
         except Exception:
             log.exception("MACD/RSI watcher failed; cycle unaffected")
 
-        # The record-only market lane (F16, SPY and QQQ bars): AFTER the tick, so it can never delay an exit
+        # The record-only market lane (F16, two market ETFs' bars): AFTER the tick, so it can never delay an exit
         # or an entry, and after the watcher. Class B (resumable, network): skipped with less than
         # TAIL_NETWORK_MIN_ROOM_S left, forced after TAIL_MAX_CONSECUTIVE_SKIPS skips; its request has a wall
         # of its own and the next request asks for the minutes it missed. Nothing reads what it writes.
@@ -11349,7 +11349,7 @@ def _build_macd_rsi_watcher(config: dict, quotes, chain_builder, bar_stage, *, r
 
 def _build_market_lane(config: dict, quotes, chain_builder, bar_stage, *, read_only: bool,
                        env) -> MarketLane | None:
-    """The record-only market lane (F16, 24 Nov 2026: SPY and QQQ bars), or ``None`` -- the loop exactly as
+    """The record-only market lane (F16, 24 Nov 2026: two market ETFs' bars), or ``None`` -- the loop exactly as
     it was.
 
     ``None`` when the switch is off, on a prod profile or with real-money credentials, in a reporting

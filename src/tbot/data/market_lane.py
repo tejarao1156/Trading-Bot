@@ -91,8 +91,8 @@ __all__ = [
 ]
 
 MARKET_SYMBOLS = ("SPY", "QQQ")
-"""The lane's two symbols, in the order of the request. ``tbot.data.webull_quotes.MARKET_BARS_SYMBOLS`` is
-the reader's own copy (this module never imports the reader: only the application may), and
+"""The lane's two symbols, in the order of the request. The venue reader's ``MARKET_BARS_SYMBOLS`` is its
+own copy (this module never imports the reader: only the application may), and
 ``test_the_market_lane_guard_lists_disagreed`` holds the two equal."""
 
 MARKET_CATEGORY = "US_ETF"
