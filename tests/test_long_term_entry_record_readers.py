@@ -14,7 +14,7 @@ import pytest
 from tbot.research import eod_review as er
 from tbot.research import trade_book as tb
 from tbot.storage.chain_iv_history import RANK_FLOOR_SESSIONS
-from tests.eod_review_fixture import DAY, OPEN, make_ledger, seed
+from tests.eod_review_fixture import AFTER_CLOSE, DAY, OPEN, make_ledger, seed
 from tests.test_eod_review_cancels_by_quote_age import _order
 from tests.test_review_trade_book import SETTINGS, trip
 
@@ -172,17 +172,22 @@ def test_another_strategys_card_carried_an_entry_context():
 
 
 def test_the_review_record_never_reached_the_card(tmp_path):
-    """DayReview carries the records by order id, built from the same read, so the script can hand them to the book."""
+    """The whole review, through ``build_review``: ``DayReview`` carries the records by order id (the script hands them to the
+    trade book) and the context lines (the day file prints them); an order with no record is left out of the first and read as
+    unknown in the second."""
     def fill(conn):
         _order(conn, 0, event="filled", long_term={"direction": "up", "entry_record": RECORD})
         _order(conn, 1, event="filled", long_term={"direction": "up"})
     ro = _ledger(tmp_path, fill)
     try:
-        orders = er.load_entry_orders(ro, DAY)
+        snaps = [OPEN + dt.timedelta(minutes=i, seconds=5) for i in range(390)]
+        review = er.build_review(ro, DAY, now=AFTER_CLOSE, snapshot_times=snaps, bar_set=None)
     finally:
         ro.close()
-    records = {o["order_id"]: o["entry_record"] for o in orders if o.get("entry_record") is not None}
-    assert list(records.values()) == [RECORD]
+    assert list(review.entry_records.values()) == [RECORD]
+    assert list(review.entry_records) == [f"o{DAY}-0"]
+    text = "\n".join(review.entry_context)
+    assert "gap +8.39%" in text and "unknown (the order carries no entry record" in text
+    assert "Entry context of the day's long_term buys" in er.render_markdown(review)
     assert er.DayReview.__dataclass_fields__["entry_records"].default is None
     assert er.DayReview.__dataclass_fields__["entry_context"].default == ()
-    assert OPEN is not None

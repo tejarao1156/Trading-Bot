@@ -59,6 +59,7 @@ def test_the_iv_rank_read_today_or_a_later_session(conn):
     _row(conn, _at(TODAY), 0.99)                                          # today's own row (written earlier in the day)
     _row(conn, _at(TODAY + dt.timedelta(days=1)), 0.99)                   # a later date
     _row(conn, _at(_day(5)), 0.99, source="cboe_delayed")                 # another source
+    _row(conn, _at(_day(6)), 0.10, source="cboe_delayed")                 # another source, another session
     out = EntryIvHistory(conn).rank("webull_chain", AT, 0.55)
     assert out["atm_iv_prior_n"] == 4
     assert out["atm_iv_rank"] == pytest.approx(0.75)                      # 3 of the 4 earlier sessions are lower
