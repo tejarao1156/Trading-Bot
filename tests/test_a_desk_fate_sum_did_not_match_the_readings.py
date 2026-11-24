@@ -173,3 +173,39 @@ def test_an_unread_fate_table_said_unread(tmp_path):
 def test_a_day_before_the_fates_said_zero_through_the_review(tmp_path):
     text = _report(tmp_path, _seed_day(tmp_path / "d.sqlite3", readings=3, fates=[]))
     assert "none recorded" in text and "not a measured zero" in text, text
+
+
+def test_a_fault_in_the_fate_section_killed_the_report(tmp_path, monkeypatch):
+    """Review S3 (F10): the fate section is optional. A fault in it that is not an sqlite error ends the script with a traceback
+    after every other section was built and before the report is written. The report is written, with one line that says the
+    section could not be built."""
+    def boom(conn, day):
+        raise RuntimeError("the fate section broke")
+
+    monkeypatch.setattr(desk_fates, "day_lines", boom)
+    text = _report(tmp_path, _seed_day(tmp_path / "e.sqlite3", readings=2, fates=[("momentum", "row_written")]))
+    assert "what became of each reading" in text and "could not be built (RuntimeError)" in text, text
+    assert "Per-lot excursions" in text, "the rest of the report is there"
+
+
+def test_a_fault_that_was_not_an_sqlite_error_stopped_the_fate_section(tmp_path, monkeypatch):
+    """Review S3, the inner half: ``day_lines`` reads three tables and never raises. A loader that fails with another error is
+    "could not be read", and a fault while the lines are built is said, never raised."""
+    ledger = _seed_day(tmp_path / "f.sqlite3", readings=1, fates=[("momentum", "row_written")])
+    from tbot.research import eod_review as er
+
+    conn = er.open_readonly(ledger)
+    try:
+        assert "add up to the day's readings: 1 of 1" in "\n".join(desk_fates.day_lines(conn, DAY))
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("a loader broke")
+
+        monkeypatch.setattr(desk_fates, "load_desk_fates", boom)
+        assert "the fate table could not be read" in "\n".join(desk_fates.day_lines(conn, DAY))
+        monkeypatch.undo()
+        monkeypatch.setattr(desk_fates, "desk_fate_lines", boom)
+        assert "could not be built (RuntimeError)" in "\n".join(desk_fates.day_lines(conn, DAY))
+    finally:
+        conn.close()
+

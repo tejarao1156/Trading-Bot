@@ -25,7 +25,8 @@ from typing import Any
 
 from tbot.research import eod_review as er
 
-__all__ = ["FATE_FAMILIES", "count_desk_crashes", "count_desk_readings", "day_lines", "desk_fate_lines", "load_desk_fates"]
+__all__ = ["FATE_FAMILIES", "count_desk_crashes", "count_desk_readings", "day_lines", "desk_fate_lines", "load_desk_fates",
+           "unbuilt_line"]
 
 
 def load_desk_fates(conn: sqlite3.Connection, day: dt.date) -> list[Any]:
@@ -152,18 +153,28 @@ def desk_fate_lines(rows: Sequence[Any] | None, features_count: int | None, *, c
 
 
 def day_lines(conn: sqlite3.Connection, day: dt.date) -> list[str]:
-    """The section of the report for the Eastern ``day``: the fates, the day's readings and the check. Never raises: a table
-    that cannot be read is said so in the lines (unknown is not zero), and the check is then not made."""
+    """The section of the report for the Eastern ``day``: the fates, the day's readings and the check. Never raises: a table that
+    cannot be read (any error, not only an sqlite one) is said so in the lines (unknown is not zero) and the check is then not
+    made; a fault while the lines are built is said as "could not be built"."""
     try:
         fates: list[Any] | None = load_desk_fates(conn, day)
-    except sqlite3.Error:
+    except Exception:
         fates = None
     try:
         readings: int | None = count_desk_readings(conn, day)
-    except sqlite3.Error:
+    except Exception:
         readings = None
     try:
         crashed: int | None = count_desk_crashes(conn, day)
-    except sqlite3.Error:
+    except Exception:
         crashed = None
-    return desk_fate_lines(fates, readings, crashed_cycles=crashed)
+    try:
+        return desk_fate_lines(fates, readings, crashed_cycles=crashed)
+    except Exception as exc:
+        return unbuilt_line(exc)
+
+
+def unbuilt_line(exc: BaseException) -> list[str]:
+    """The one line that stands for the section when it could not be built (the command uses it too)."""
+    return [f"**signal_desk, what became of each reading**: the section could not be built ({type(exc).__name__}), so no "
+            "figure is shown."]

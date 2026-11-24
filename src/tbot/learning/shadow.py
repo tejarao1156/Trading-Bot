@@ -1346,8 +1346,14 @@ def record_desk_shadow(conn: sqlite3.Connection, batch: DeskShadowBatch, *, conf
                     used += 1
             else:
                 stats.rows_collided += 1
-                displaced, holder = shadow_db.desk_view_displaced(
-                    conn, cycle_at=batch.cycle_at, occ_symbol=row.quote.occ_symbol, signal=row.signal)
+                # F10: an annotation. Any fault in this read (not only an sqlite error) leaves the row `write_failed`
+                # (unknown is not displaced) and must not cost the rows after it their turn.
+                try:
+                    displaced, holder = shadow_db.desk_view_displaced(
+                        conn, cycle_at=batch.cycle_at, occ_symbol=row.quote.occ_symbol, signal=row.signal)
+                except Exception:
+                    log.debug("shadow loop: the displaced-view read failed", exc_info=True)
+                    displaced, holder = False, None
                 outcomes[index] = (
                     (FATE_DISPLACED, f"the contract is held by {holder or 'a row whose signal was not recorded'}")
                     if displaced else

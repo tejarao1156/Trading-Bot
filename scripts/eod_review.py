@@ -187,8 +187,11 @@ def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -
             round_trips=_round_trips(conn))
         # F10: what became of each desk reading, after the silence section. A module of its own, so `eod_review.py` is not edited
         # (DR-LEARN's stated rollback order must still restore that file exactly); it reads this connection and never raises.
-        review = dataclasses.replace(
-            review, desk_silence=(*review.desk_silence, "", *desk_fates.day_lines(conn, day)))
+        try:
+            fate_lines = desk_fates.day_lines(conn, day)
+        except Exception as exc:                            # one section must not take the report down
+            fate_lines = desk_fates.unbuilt_line(exc)
+        review = dataclasses.replace(review, desk_silence=(*review.desk_silence, "", *fate_lines))
     finally:
         conn.close()
 

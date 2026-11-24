@@ -315,6 +315,49 @@ def test_a_row_the_recorder_never_reached_had_no_fate(hot_view, cfg, conn, monke
     assert cycle.stats.failures == 1
 
 
+def test_a_fault_in_the_displaced_read_cost_the_cycle_its_later_rows(hot_view, cfg, conn, monkeypatch):  # noqa: F811
+    """Review S2 (F10): the read that tells a displaced view from a failed write is an annotation. When it raises (not an sqlite
+    error: a defect in the read itself), the row that collided is ``write_failed`` (unknown is not displaced), and the rows after it
+    are still written: before the fix the exception left the loop, so the second row was never tried and both were
+    ``write_failed``."""
+    real = shadow_db.record_shadow_candidate
+    calls = []
+
+    def collide_once(*a, **k):
+        calls.append(1)
+        return False if len(calls) == 1 else real(*a, **k)
+
+    def boom(*a, **k):
+        raise RuntimeError("the displaced read broke")
+
+    monkeypatch.setattr(shadow_db, "record_shadow_candidate", collide_once)
+    monkeypatch.setattr(shadow_db, "desk_view_displaced", boom)
+    cycle = Cycle(hot_view, cfg, conn)
+    assert cycle.written == 1, "the row after the collision was never tried"
+    assert cycle.stats.failures == 0 and cycle.stats.rows_collided == 1
+    assert cycle.codes() == {"write_failed": 1, "row_written": 1, "duplicate_contract_in_cycle": 4}, cycle.codes()
+    _one_fate_each(cycle)
+
+
+def test_the_desk_staged_fates_with_no_silence_entry(chain, cfg):  # noqa: F811
+    """Review N2 (F10): ``stage_desk_shadow`` returns ``None`` for a list with no rows, faults or silence entries, so a batch
+    of fates is only kept because the desk stages its silence entries beside them. Over the grid of charts and bars: whenever the
+    desk stages a fate it stages at least one silence entry (and one per signal), so that rule cannot lose a fate."""
+    seen = 0
+    for view in _grid_views(chain):
+        for act, bar in GRID_BARS[:-1]:
+            out: list = []
+            propose_signal_desk(view=view, rows=_rows(view, cfg), snapshot=view.snapshot, config=cfg, cap=250.0,
+                                act_threshold=act, chart_cap=1.0, level=Level.L4_FULL, venue_is_remote=None,
+                                shadow_bar=bar, shadow_out=out)
+            fates = [e for e in out if isinstance(e, desk.DeskFate)]
+            silence = [e for e in out if isinstance(e, desk.DeskSilence)]
+            if fates:
+                seen += 1
+                assert len(silence) == len(LIVE_SIGNALS), (act, bar, len(silence))
+    assert seen > 10
+
+
 def test_a_failed_row_count_was_not_a_fate(hot_view, cfg, conn, monkeypatch):  # noqa: F811
     """The day's row count that cannot be read stops the loop before any row; the rows are ``write_failed`` (unknown is not
     written) and the readings dropped before it keep their own."""
