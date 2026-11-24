@@ -423,10 +423,6 @@ def test_the_market_reading_key_has_no_reader_in_src():
 
 
 # ============================================================================== the reach
-_TRADING_PATH = ("engine", "risk", "paper_trading", "shadow_learning.compute", "broker",
-                 "compute", "learning", "llm")
-
-
 def test_the_market_reading_reached_the_live_desk():
     """Nothing that trades imports the lane: only ``tbot.app`` wires it. Read as import statements
     over all of ``src``, and as the import closure of the engine in a fresh interpreter."""

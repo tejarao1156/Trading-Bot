@@ -273,6 +273,43 @@ def test_one_429_shut_the_market_lane_for_fifteen_minutes_and_no_request_went_th
     assert len(market.calls) == 2 and q.market_bars_breaker_reason() is None
 
 
+def test_a_market_lane_429_line_was_counted_as_the_chains_or_the_bars_429():
+    """The boards count log lines: the quality monitor reads ``webull quotes: rate limited (HTTP 429)
+    against api.webull.com`` as the option reader's 429 (an R4 rollback trigger), the session checker
+    reads ``webull quotes: bars rate limited`` as the TSLA bars reader's, and the nightly loop's regex
+    reads ``webull quotes: (bars )?rate limited ... not asking again for Ns`` as a Webull breaker. The
+    lane's lines carry their own name (``market bars``), so none of those readers counts a lane 429 as
+    the chain's or the TSLA bars'."""
+    import logging
+    import re
+
+    seen: list[str] = []
+
+    class _Keep(logging.Handler):
+        def emit(self, record):
+            seen.append(record.getMessage())
+
+    keep = _Keep(level=logging.DEBUG)
+    wq.log.addHandler(keep)
+    old_level = wq.log.level
+    wq.log.setLevel(logging.DEBUG)
+    try:
+        q, _m, _ = _quotes(_Market(raises=_RateLimited("too many requests")))
+        q.market_bars_fetch(PAIR, 10, now=NOW)
+    finally:
+        wq.log.removeHandler(keep)
+        wq.log.setLevel(old_level)
+    assert any(m.startswith("webull quotes: market bars rate limited (HTTP 429)") for m in seen), seen
+    chain = "webull quotes: rate limited (HTTP 429) against api.webull.com"
+    nightly = re.compile(r"webull quotes: (bars )?(?:rate limited \(HTTP \d+\)|\d+ consecutive "
+                         r"(?:failures|timeouts)) against (\S+?); not asking again for (\d+)s")
+    for line in seen:
+        assert chain not in line, line
+        assert not line.startswith(("webull quotes: bars rate limited (HTTP 429)",
+                                    "webull quotes: rate limited (HTTP 429)")), line
+        assert not nightly.search(line), line
+
+
 def test_two_failures_are_not_three_and_three_hold_the_lane_for_five_minutes():
     q, market, clock = _quotes(_Market(raises=RuntimeError("boom")))
     assert MARKET_BARS_FAILURE_HOLD_S == 300.0
