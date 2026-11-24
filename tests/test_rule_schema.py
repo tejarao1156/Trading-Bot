@@ -668,8 +668,8 @@ def test_a_refusal_has_no_rule_and_never_a_clamped_value():
 
 
 def test_the_vocabulary_version_a_rule_names_must_be_one_this_code_knows():
-    # 22 Nov 2026 (opening-drive shadow arms): this code reads vocabularies 1, 2 and 3, so the unknown one is 4
-    assert "vocabulary" in refusal(good_rule(vocabulary=4)).reason
+    # 24 Nov 2026 (vocabulary 4): this code reads vocabularies 1, 2, 3 and 4, so the unknown one is 5
+    assert "vocabulary" in refusal(good_rule(vocabulary=5)).reason
     assert "schema" in refusal(good_rule(schema=2)).reason
 
 

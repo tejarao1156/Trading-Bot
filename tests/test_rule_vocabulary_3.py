@@ -121,10 +121,12 @@ def _refused(raw, tmp_path, **kw) -> str:
 
 
 # --------------------------------------------------------------------------------- the versions
-def test_the_vocabulary_knows_three_versions_and_the_newest_is_three():
-    assert vocab.VOCABULARY_VERSIONS == (1, 2, 3) and vocab.VOCABULARY_VERSION == 3
+def test_the_vocabulary_knows_version_three_and_its_one_feature():
+    # 24 Nov 2026 (vocabulary 4): the list now ends at 4 (tests/test_rule_vocabulary_4.py holds it); version 3 still adds
+    # drive_adx5 and nothing else, and the rungs are as they were
+    assert vocab.VOCABULARY_VERSIONS[:3] == (1, 2, 3) and vocab.VOCABULARY_VERSION >= 3
     assert vocab.RUNG_SINCE == {"floor_ride": 2}
-    assert vocab.FEATURE_SINCE == {"drive_adx5": 3}
+    assert {k: v for k, v in vocab.FEATURE_SINCE.items() if v == 3} == {"drive_adx5": 3}
     assert "drive_adx5" in vocab.FEATURES
 
 
@@ -187,9 +189,10 @@ def test_a_vocabulary_3_copy_of_an_old_rule_was_registered_as_a_second_rule(tmp_
     assert "vocabulary 3" in reason and "vocabulary 2" in reason and "one hash" in reason, reason
 
 
-def test_a_vocabulary_4_file_was_read(tmp_path):
-    reason = _refused(_arm(vocabulary=4), tmp_path)
-    assert "vocabulary" in reason and "1, 2, 3" in reason
+def test_a_vocabulary_5_file_was_read(tmp_path):
+    # 24 Nov 2026: this code reads vocabularies 1 to 4, so the unknown one is 5
+    reason = _refused(_arm(vocabulary=5), tmp_path)
+    assert "vocabulary" in reason and "1, 2, 3, 4" in reason
     assert "vocabulary" in _refused(_arm(vocabulary=True), tmp_path)
 
 
