@@ -514,6 +514,13 @@ BASE_DIGESTS: dict[str, str] = {
     # the note, `readings_out` or `decision_features_out`: the same readings with the record on and
     # off give identical results (tests/test_signal_desk_silence.py). Every other function above
     # still matches.
+    # F10 (24 Nov 2026) edited `propose_signal_desk` on purpose: a record-only list of `DeskFate` entries (one per
+    # directional reading that is not staged as a what-if view: cleared and held, no contract and the furthest stage a
+    # candidate reached, under the shadow bar, a fault of the what-if branch) is built beside the loop and staged AFTER
+    # the silence entries in `shadow_out`, only when `shadow_out` and a shadow bar are given and the money gate is open;
+    # `_best_intent` gets an optional list it only appends to. It adds nothing to the returned intents, the note,
+    # `readings_out` or `decision_features_out`: the same readings with the record on and off give identical results
+    # (tests/test_a_desk_reading_left_no_row_and_no_reason.py, 6,048 calls). Every other function above still matches.
     # DRIVE-LOCK (21 Nov 2026) edited `_opening_drive_intents` on purpose: the one call of `earned_confidence` now also
     # passes `judged=`, the last record the drive reached the sample floor with (`Calibration.judged_at_floor`), so a path
     # judged at 30 windows or more and refused is not returned to its prior by a later count under 30. It can only keep a
@@ -529,7 +536,7 @@ BASE_DIGESTS: dict[str, str] = {
     "select_contract": "751e1a7af8a1c2fe3ae83d4fd89dc77b9438d54af9b1a862d6cdea71d7ec5f90",
     "read_drive": "300f6759cfd62c92bdea96adde1793169c440993fc47672862d3547c8e0ae6b5",
     "DriveFilter": "fdf118a46b65aec72c8caed75d68b0fdb0f18e6639f8edf46dac8c9c6f6d16b4",
-    "propose_signal_desk": "04945532e6e8fd285b14526a914c43b41b048c8b37c2308a4393809cd47a2c86",
+    "propose_signal_desk": "bb097d75af5ee29feda516a8b3069bdc7534bed35c3884463c55ad84611391fc",
     "_opening_drive_intents": "77de7127b51ff0d78f41cb49344d5f5e54a89ee10ed906f9395c6a4362514ee6",
 }
 

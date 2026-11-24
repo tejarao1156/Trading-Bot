@@ -943,6 +943,25 @@ def has_prediction(conn: sqlite3.Connection, *, cycle_at: dt.datetime,
     return row is not None
 
 
+def desk_view_displaced(conn: sqlite3.Connection, *, cycle_at: dt.datetime, occ_symbol: str,
+                        signal: str) -> tuple[bool, str | None]:
+    """Did this desk what-if lose its row to another row, and to whom? ``(True, holder)`` when ``shadow_prediction_also``
+    holds the attribution row (F-19a) of ``(cycle_at, occ_symbol, signal)``; ``holder`` is the signal of the row that holds
+    the key, ``None`` when it was not recorded. ``(False, None)`` when no such row exists, for a naive stamp and on any
+    database error: unknown is not "displaced" (F10 tells a displaced view from a failed write by this read). A READ only."""
+    if cycle_at.tzinfo is None:
+        return False, None
+    try:
+        row = conn.execute(
+            "SELECT held_by_signal FROM shadow_prediction_also WHERE cycle_at = ? AND occ_symbol = ? AND signal = ?",
+            (cycle_at.astimezone(dt.UTC).isoformat(), occ_symbol, signal)).fetchone()
+    except sqlite3.Error:
+        return False, None
+    if row is None:
+        return False, None
+    return True, None if row[0] is None else str(row[0])
+
+
 def count_signal_rows(conn: sqlite3.Connection, signal: str,
                       market_date: dt.date) -> int | None:
     """How many rows ``signal`` has on one Eastern market date, or ``None`` if unreadable.

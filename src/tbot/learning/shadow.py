@@ -1046,6 +1046,17 @@ the table so a restart does not reset it; the day's row count is a lower bound o
 sat between the two bars, never the count itself."""
 
 
+FATE_VIEW_UNREADABLE = "view_unreadable"
+FATE_DUPLICATE_CONTRACT = "duplicate_contract_in_cycle"
+FATE_ROW_WRITTEN = "row_written"
+FATE_ROW_UPDATED = "row_updated"
+FATE_OVER_CEILING = "over_ceiling"
+FATE_DISPLACED = "displaced"
+FATE_WRITE_FAILED = "write_failed"
+"""The fates this module decides (F10, 24 Nov 2026): what became of a desk reading whose what-if view was staged. The desk
+decides the rest. The closed set is ``tbot.storage.signal_silence.FATE_CODES``; a test pins every code named here to it."""
+
+
 def _is_paper_and_on(config: Mapping[str, object] | None) -> bool:
     """The record-only switch is on AND this is provably the paper profile.
 
@@ -1114,6 +1125,12 @@ class DeskShadowBatch:
     silence: tuple[tuple[str, str, str | None], ...] = ()
     """``(signal, code, text)`` of every desk signal this cycle: why it read nothing, or ``read`` (S-C7). Counted per
     day by :func:`tbot.storage.signal_silence.record_cycle`; it adds no row to any prediction table."""
+    fates: tuple[tuple[str, str, str | None], ...] = ()
+    """``(tag, fate, text)`` of the readings whose fate was decided BEFORE a row was tried (F10): the desk's own
+    (``cleared_*``, ``under_shadow_bar``, ``no_contract:<stage>``, ``stage_fault``) and the staging's (a duplicate contract in
+    the cycle, an unreadable view). The fate of each row in ``rows`` is decided by :func:`record_desk_shadow`. Counted per day
+    by :func:`tbot.storage.signal_silence.record_fates`; it adds no row to any prediction table, and ``silence`` is not
+    touched."""
 
 
 @dataclass(slots=True)
@@ -1135,6 +1152,8 @@ class DeskShadowStats:
     """The market date the day's ceiling was last SAID for (once a date, never every cycle)."""
     silence_cycles: int = 0
     """Cycles whose silence entries were counted (S-C7)."""
+    fate_cycles: int = 0
+    """Cycles whose reading fates were counted (F10)."""
 
 
 def stage_desk_shadow(views, *, cycle_at: dt.datetime, act_threshold: float,
@@ -1151,10 +1170,22 @@ def stage_desk_shadow(views, *, cycle_at: dt.datetime, act_threshold: float,
     rows: list[DeskShadowRow] = []
     faults: list[str] = []
     silence: list[tuple[str, str, str | None]] = []
-    claimed: set[str] = set()
+    fates: list[tuple[str, str, str | None]] = []
+    claimed: dict[str, str] = {}
+
+    def unreadable(view, why: str) -> None:
+        tag = str(getattr(view, "tag", "") or "")
+        if tag:
+            fates.append((tag, FATE_VIEW_UNREADABLE, why))
+
     try:
         for view in views:
             try:
+                fate = getattr(view, "fate_code", None)
+                if fate is not None:
+                    text = getattr(view, "fate_text", None)
+                    fates.append((str(view.tag), str(fate), None if text is None else str(text)))
+                    continue
                 code = getattr(view, "silence_code", None)
                 if code is not None:
                     text = getattr(view, "silence_text", None)
@@ -1168,16 +1199,20 @@ def stage_desk_shadow(views, *, cycle_at: dt.datetime, act_threshold: float,
                 price = _finite_or_none(view.limit_price)
                 score = _finite_or_none(view.score)
                 if signal is None or price is None or price <= 0.0 or score is None:
+                    unreadable(view, "no what-if name, or no finite positive limit or score")
                     continue
                 if getattr(view, "quote", None) is None:
+                    unreadable(view, "the view carries no quote")
                     continue
                 if view.quote.occ_symbol in claimed:
                     # Two views on one contract in one cycle: the table is unique on
                     # `(cycle_at, occ_symbol)`, so only the FIRST (the desk stages them in its
                     # clock-rotated order) could ever keep a row. Dropped here, so a certain
                     # collision is not written, queried or counted against the day's ceiling.
+                    fates.append((str(view.tag), FATE_DUPLICATE_CONTRACT,
+                                  f"{view.quote.occ_symbol} was already claimed by {claimed[view.quote.occ_symbol]}"))
                     continue
-                claimed.add(view.quote.occ_symbol)
+                claimed[view.quote.occ_symbol] = str(view.tag)
                 rows.append(DeskShadowRow(
                     signal=signal, tag=str(view.tag), direction=str(view.direction),
                     quote=view.quote, limit_price=price, confidence=score,
@@ -1188,16 +1223,20 @@ def stage_desk_shadow(views, *, cycle_at: dt.datetime, act_threshold: float,
                     underlying_age_s=_finite_or_none(view.underlying_age_s)))
             except Exception:
                 log.debug("shadow loop: a desk what-if record could not be read", exc_info=True)
+                unreadable(view, "the view could not be read")
     except Exception:
         log.debug("shadow loop: the desk what-if records could not be staged", exc_info=True)
         return None
+    # F10: fates alone do not make a batch. The desk stages its silence entries (one per signal, always) beside its fates, so a
+    # batch of fates with no silence cannot come from the desk; a list of views the recorder cannot read at all stays `None`,
+    # as it was before the fates (`test_a_desk_view_with_no_priced_contract_became_a_row`).
     if not rows and not faults and not silence:
         return None
     return DeskShadowBatch(
         cycle_at=cycle_at, rows=tuple(rows), faults=tuple(faults),
         act_threshold=_finite_or_none(act_threshold) or 0.0,
         shadow_bar=_finite_or_none(shadow_bar) or 0.0, spot=spot, spot_source=spot_source,
-        silence=tuple(silence))
+        silence=tuple(silence), fates=tuple(fates))
 
 
 def _count_silence(conn: sqlite3.Connection, batch: DeskShadowBatch, stats: DeskShadowStats) -> None:
@@ -1210,6 +1249,20 @@ def _count_silence(conn: sqlite3.Connection, batch: DeskShadowBatch, stats: Desk
             stats.silence_cycles += 1
     except Exception:
         log.debug("shadow loop: the desk's silence count failed", exc_info=True)
+
+
+def _count_fates(conn: sqlite3.Connection, batch: DeskShadowBatch, stats: DeskShadowStats,
+                 outcomes: list[tuple[str, str | None]]) -> None:
+    """Count this cycle's reading fates per day (F10): the fates decided before a row was tried (``batch.fates``) and the
+    outcome of each row (``outcomes``, one per row of the batch, in order). Never raises and never changes a row written: the
+    store logs its own failure and returns 0, and any other fault is caught here (the count is an annotation)."""
+    try:
+        entries = list(batch.fates)
+        entries.extend((row.tag, fate, text) for row, (fate, text) in zip(batch.rows, outcomes, strict=False))
+        if entries and signal_silence.record_fates(conn, entries, cycle_at=batch.cycle_at):
+            stats.fate_cycles += 1
+    except Exception:
+        log.debug("shadow loop: the desk's fate count failed", exc_info=True)
 
 
 def record_desk_shadow(conn: sqlite3.Connection, batch: DeskShadowBatch, *, config: dict,
@@ -1228,10 +1281,14 @@ def record_desk_shadow(conn: sqlite3.Connection, batch: DeskShadowBatch, *, conf
     """
     stats = stats if stats is not None else DeskShadowStats()
     written_now = 0
+    outcomes: list[tuple[str, str | None]] | None = None
     try:
         if not _is_paper_and_on(config):
             return 0
         stats.cycles_staged += 1
+        # F10: every staged row ends with ONE fate. A row this function never reaches (an exception, an early return) is
+        # `write_failed` with the reason: unknown is not "written". Counted in the `finally`, after the rows.
+        outcomes = [(FATE_WRITE_FAILED, "the recorder stopped before this row")] * len(batch.rows)
         for cause in batch.faults:
             stats.failures += 1
             stats.last_failure = cause[:200]
@@ -1242,6 +1299,7 @@ def record_desk_shadow(conn: sqlite3.Connection, batch: DeskShadowBatch, *, conf
         if isinstance(ceiling, bool) or not isinstance(ceiling, int):
             raise RuntimeError(f"the daily row ceiling is not a whole number: {ceiling!r}")
         if ceiling <= 0:
+            outcomes = [(FATE_OVER_CEILING, f"the daily ceiling is {ceiling}")] * len(batch.rows)
             return 0
         asof = market_date(batch.cycle_at)
         used = 0
@@ -1250,12 +1308,13 @@ def record_desk_shadow(conn: sqlite3.Connection, batch: DeskShadowBatch, *, conf
             if count is None:
                 raise RuntimeError("the day's desk what-if row count could not be read")
             used += count
-        for row in batch.rows:
+        for index, row in enumerate(batch.rows):
             is_update = shadow_db.has_prediction(
                 conn, cycle_at=batch.cycle_at, occ_symbol=row.quote.occ_symbol,
                 signal=row.signal)
             if not is_update and used >= ceiling:
                 stats.rows_over_ceiling += 1
+                outcomes[index] = (FATE_OVER_CEILING, f"{used} of {ceiling} rows already written today")
                 if stats.ceiling_logged_for != asof:
                     stats.ceiling_logged_for = asof
                     log.warning(
@@ -1272,8 +1331,8 @@ def record_desk_shadow(conn: sqlite3.Connection, batch: DeskShadowBatch, *, conf
                 entry_price=row.limit_price,
                 spot=batch.spot, spot_source=batch.spot_source,
                 signal=row.signal, confidence=row.confidence, hold_hours=hold_hours(config),
-                # Never confusable with a candidate a risk rule refused: the desk's own shared
-                # bar stopped it one stage earlier, and no risk rule ever saw it.
+                # Never confusable with a candidate a risk rule refused: the desk's own
+                # shared bar stopped it one stage earlier, and no risk rule ever saw it.
                 risk_allowed=False, refusing_rule=shadow_db.DESK_BELOW_BAR_RULE,
                 quantity=1, resolve_after=exit_instant(batch.cycle_at, config),
                 context={"limit_basis": row.limit_basis, "limit_shift": row.limit_shift},
@@ -1282,10 +1341,23 @@ def record_desk_shadow(conn: sqlite3.Connection, batch: DeskShadowBatch, *, conf
             if ok:
                 written_now += 1
                 stats.rows_written += 1
+                outcomes[index] = (FATE_ROW_UPDATED if is_update else FATE_ROW_WRITTEN, None)
                 if not is_update:
                     used += 1
             else:
                 stats.rows_collided += 1
+                # F10: an annotation. Any fault in this read (not only an sqlite error) leaves the row `write_failed`
+                # (unknown is not displaced) and must not cost the rows after it their turn.
+                try:
+                    displaced, holder = shadow_db.desk_view_displaced(
+                        conn, cycle_at=batch.cycle_at, occ_symbol=row.quote.occ_symbol, signal=row.signal)
+                except Exception:
+                    log.debug("shadow loop: the displaced-view read failed", exc_info=True)
+                    displaced, holder = False, None
+                outcomes[index] = (
+                    (FATE_DISPLACED, f"the contract is held by {holder or 'a row whose signal was not recorded'}")
+                    if displaced else
+                    (FATE_WRITE_FAILED, "the writer declined the row and left no attribution row"))
         if written_now:
             stats.cycles_written += 1
             stats.last_written_at = batch.cycle_at
@@ -1303,6 +1375,9 @@ def record_desk_shadow(conn: sqlite3.Connection, batch: DeskShadowBatch, *, conf
         else:
             log.debug("shadow loop: the desk what-if recorder failed again: %s", cause)
         return written_now
+    finally:
+        if outcomes is not None:
+            _count_fates(conn, batch, stats, outcomes)
 
 
 # =========================================================================

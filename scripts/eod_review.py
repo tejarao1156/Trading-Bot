@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import datetime as dt
 import os
 import sys
@@ -30,6 +31,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from tbot.market_calendar import ET, is_trading_day, session_for
+from tbot.research import desk_fates
 from tbot.research import eod_review as er
 
 NICE = 19
@@ -183,6 +185,13 @@ def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -
             settings=settings, settings_note=settings_note, previous_changes=kept,
             trades_by_kind=_trades_by_kind(conn, day, clock, settings), notes=notes, log_facts=log_facts,
             round_trips=_round_trips(conn))
+        # F10: what became of each desk reading, after the silence section. A module of its own, so `eod_review.py` is not edited
+        # (DR-LEARN's stated rollback order must still restore that file exactly); it reads this connection and never raises.
+        try:
+            fate_lines = desk_fates.day_lines(conn, day)
+        except Exception as exc:                            # one section must not take the report down
+            fate_lines = desk_fates.unbuilt_line(exc)
+        review = dataclasses.replace(review, desk_silence=(*review.desk_silence, "", *fate_lines))
     finally:
         conn.close()
 
