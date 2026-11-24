@@ -5,6 +5,12 @@ plan, remove it." The watcher keeps TSLA: its pre-market look and its second, re
 (``learned_15m``). The stored SPY and QQQ files stay on disk. Each test is named after the way it
 goes wrong; the first fails on the code before N13 (the watcher sent two bars requests a cycle for
 SPY and QQQ all session).
+
+*24 Nov 2026 (F16):* the operator's 19 Nov words removed SPY and QQQ from the WATCHER, and the watcher is
+unchanged: its modules still hold no SPY, QQQ or US_ETF string and it still sends no request in session.
+His approval of 24 Nov 2026 at 03:04:26 ET added a separate record-only market lane
+(``tbot.data.market_lane``, ``WebullQuotes.market_bars_fetch``) that the watcher never holds
+(``tests/test_market_lane_wiring.py::test_the_market_lane_guard_lists_disagreed``).
 """
 from __future__ import annotations
 
