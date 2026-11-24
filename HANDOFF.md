@@ -188,13 +188,13 @@ overlap with the held-read, archive or drive-lock edits (the build call sits rig
 
 ## 7. Revert order (tried on a scratch clone)
 
-Tried on a scratch clone of the fix-round code head (`git revert --no-commit`, newest first, then compared the staged tree with `c349e90f`: **empty difference**):
+Tried on a scratch clone of the branch at `3465d557` (twelve commits, `git revert --no-commit`, newest first, then compared the staged tree with `c349e90f`: **empty difference**; if a commit was added after `3465d557` it holds only this file's last edit, and it goes first):
 
 ```
-git revert --no-commit <the newest docs commit: git log -1 --format=%h -- HANDOFF.md> 5786b8fb f514dbd6 cd08e885 cbc06267 e6c9d768 4c6b8ec7 25ef8380 b51c5d0f 9d6e0c13 ad92eeea d347ccc5
+git revert --no-commit 3465d557 5786b8fb f514dbd6 cd08e885 cbc06267 e6c9d768 4c6b8ec7 25ef8380 b51c5d0f 9d6e0c13 ad92eeea d347ccc5
 ```
 
-(`5786b8fb` is the fix round; `f514dbd6` is the first docs commit, which adds this file and `hunks/app-py-market-bars.patch`; the other eight are the code commits of the first build. The docs commits touch nothing in `src` or `tests`; the one that holds section 10 is the newest commit of the branch and goes first.)
+(`3465d557` is the docs commit of the fix round; `5786b8fb` is the fix round's code; `f514dbd6` is the first docs commit, which adds this file and `hunks/app-py-market-bars.patch`; the other eight are the code commits of the first build. The docs commits touch nothing in `src` or `tests`. The ten code commits alone, without the three docs ones, also revert clean in this order.)
 Partial orders tried on the same clone, all newest first, all clean: **the fix round alone** (`5786b8fb`: it gives back the reviewed head's reader, which sizes the batch by the book's count); **the loop only** (`cd08e885 cbc06267 e6c9d768 4c6b8ec7 25ef8380 b51c5d0f`, with or without `5786b8fb` first: it leaves the module and the reader's method, with the lane never built); **the loop and the module** (`5786b8fb cd08e885 cbc06267 e6c9d768 4c6b8ec7 25ef8380 b51c5d0f 9d6e0c13`). A single commit from the middle conflicts (`4c6b8ec7` alone does).
 **At the join** the CLAUDE.md commit of this item (and any join fix) goes before all of these. The switch is the way back that needs no deploy: `market_reading_enabled` false, then a restart.
 
