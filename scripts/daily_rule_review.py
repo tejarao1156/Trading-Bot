@@ -159,7 +159,7 @@ def _week_lines(day: dt.date, practice: dict, ledger_rows: Sequence[door.LedgerR
         cells = []
         for d in week:
             p = practice.get((strategy, d))
-            cells.append("-" if p is None else f"{d:%a} {p.label} n={p.n}")
+            cells.append("-" if p is None else f"{d:%a} {p.label} {rec.practice_count_words(p)}")
         lines.append(f"`{strategy}`: " + "; ".join(cells))
     start = week[0].isoformat()
     for r in ledger_rows:

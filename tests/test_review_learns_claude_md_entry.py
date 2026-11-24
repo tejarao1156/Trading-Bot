@@ -6,7 +6,7 @@ every claim about a constant, a function, a file, a test and a rollback to the t
 
 * The operator's words are compared with the session transcript (the same reader as `tests/test_night_21_nov_claude_md_entries.py`). The check
   is skipped when the transcript is not on this machine.
-* The rollback order is APPLIED, in a throwaway shared clone of this repository checked out at HEAD (skipped when git cannot do it).
+* The rollback order is APPLIED, in a throwaway shared clone of this repository checked out at ``LIVE_HEAD`` (see below; skipped when git cannot do it).
 
 Each test is named after the mistake it prevents.
 """

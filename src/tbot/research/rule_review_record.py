@@ -125,11 +125,40 @@ def practice_cell(p: rr.DayPractice) -> str:
         return f"{p.label} n={p.n} {_money(p.net)}"
     if p.label == "own":
         head = f"own n={p.own_n} w{p.own_wins} {_money(p.own_net)}"
+    elif p.what_if_n == 0:
+        # a stream with no window has no net: "none", never a measured-looking "n=0 w0 +$0.00" (review of 24 Nov, F13 finding 1)
+        head = "what-if: none (no plain window)"
     else:
         head = f"what-if n={p.what_if_n} w{p.what_if_wins} {_money(p.what_if_net)}"
     if p.mirror_n:
         head += f" | {MIRROR_WORDS} n={p.mirror_n} w{p.mirror_wins} {_money(p.mirror_net)}"
     return head
+
+
+def _desk_streams(p: rr.DayPractice) -> bool:
+    """True for the signal desk's what-if basis with its two streams (an own trade, or another strategy, has one count)."""
+    return p.strategy == "signal_desk" and p.pooled_n is not None and p.own_n == 0
+
+
+def practice_count_words(p: rr.DayPractice) -> str:
+    """What the ``n`` of a day's practice trade counts, in words (F13, the review of 24 Nov, finding 2). The desk's ``n`` is the union of its
+    plain and mirror windows (the first verdict's "did it trade" count) while its ``net`` is the plain stream's: on 23 Nov the cell said
+    plain 3 and mirror 4 and the week line said 5. So the week line says ``n=7 windows of both streams (plain 3, mirror 4)``. Every other
+    strategy keeps ``n=<count>``."""
+    if _desk_streams(p) and p.mirror_n:
+        return f"n={p.n} windows of both streams (plain {p.what_if_n}, mirror {p.mirror_n})"
+    return f"n={p.n}"
+
+
+def _n_words(p: rr.DayPractice) -> tuple[str, str]:
+    """``(what the JSON's n counts, what its net is)`` for one day of one strategy."""
+    if p.label == "none":
+        return "no window", "no window"
+    if p.label == "own":
+        return "the strategy's own windows", "the strategy's own windows"
+    if _desk_streams(p):
+        return "windows of both streams (plain and mirror): the first verdict's count", "the plain stream"
+    return "what-if windows", "what-if windows"
 
 
 def _mirror_json(p: rr.DayPractice) -> dict[str, Any] | None:
@@ -475,8 +504,10 @@ def render_markdown(rec: DayRecord) -> str:
         p = sd.today
         mirror_today = ("" if not (p.strategy == "signal_desk" and p.pooled_n is not None and p.mirror_n)
                         else f"; {MIRROR_WORDS} n={p.mirror_n}, {p.mirror_wins} right, net {_money(p.mirror_net)}")
-        w(f"- Practice trade today: **{p.label}** (own n={p.own_n}, net {_money(p.own_net)}; what-if n={p.what_if_n}, "
-          f"net {_money(p.what_if_net)}{mirror_today}; {p.pending} still open or ungraded; {p.excluded_rows} row(s) left out as degraded).")
+        what_if_today = ("what-if: no plain window" if p.strategy == "signal_desk" and p.pooled_n is not None and p.what_if_n == 0
+                         else f"what-if n={p.what_if_n}, net {_money(p.what_if_net)}")
+        w(f"- Practice trade today: **{p.label}** (own n={p.own_n}, net {_money(p.own_net)}; {what_if_today}"
+          f"{mirror_today}; {p.pending} still open or ungraded; {p.excluded_rows} row(s) left out as degraded).")
         if sd.lock is not None:
             w(f"- Profit lock: {sd.lock.text()}.")
         if sd.progress is not None or sd.freeze_reason is not None:
@@ -610,7 +641,9 @@ def record_json(rec: DayRecord) -> dict[str, Any]:
                            for c in s.conditions],
             "decision": step(s.decision), "change_id": s.change_id,
             "window": [{"day": p.day.isoformat(), "label": p.label, "n": p.n, "net": p.net, "money": _day_money_json(p),
-                        "mirror": _mirror_json(p), "pooled_n": p.pooled_n}
+                        "mirror": _mirror_json(p), "pooled_n": p.pooled_n,
+                        "plain_n": p.what_if_n if _desk_streams(p) else None,
+                        "n_counts": _n_words(p)[0], "net_counts": _n_words(p)[1]}
                        for p in s.window],
             "money": {"ten_sessions": None if s.ten is None else _sample_json(s.ten), "lock": _lock_json(s.lock)}}
             for s in rec.strategies],

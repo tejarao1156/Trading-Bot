@@ -142,6 +142,16 @@ def test_a_tie_inside_one_stream_chose_by_load_order():
     assert len(outcomes) == 1, outcomes
 
 
+def test_the_tie_break_dropped_the_signal():
+    """The documented key puts the SIGNAL before the contract. Two rows tie on ``(resolve_after, cycle_at)``; the one with the earlier
+    signal name sits on the LATER contract and the higher id, so a key without ``signal`` would keep the other row (the review's surviving
+    mutant: still total and order-free, so only a two-signal tie can see it)."""
+    a = prediction(at=at(DAY, 10, 0), rid=9, signal="aaa_below_bar", risk_allowed=False, pnl=5.0, occ="TSLA261204C00410000")
+    b = prediction(at=at(DAY, 10, 0), rid=1, signal="zzz_below_bar", risk_allowed=False, pnl=-5.0, occ="TSLA261204C00400000")
+    for order in ([a, b], [b, a]):
+        assert [r.signal for r in er.independent_rows_in_total_order(order)] == ["aaa_below_bar"]
+
+
 def test_the_sweep_total_key_was_not_total():
     """Rows that tie on ``(resolve_after, cycle_at)`` AND signal, on different contracts or in different tables, are still ordered
     by the rows: every permutation of the input gives the same kept rows."""
@@ -217,7 +227,65 @@ def test_a_mirror_only_day_changed_the_first_verdict():
     p = _practice([_desk(DAY, 10, pnl=30.0, rid=1, mirror=True), _desk(DAY, 12, pnl=-8.0, rid=2, mirror=True)])
     assert p.traded and p.label == "what-if" and p.n == 2 and p.pooled_n == 2
     assert (p.what_if_n, p.mirror_n, p.mirror_wins) == (0, 2, 1)
-    assert rec.practice_cell(p) == ("what-if n=0 w0 +$0.00 | mirror (the opposite bet; not the desk's trade) n=2 w1 +$22.00")
+    # the review of 24 Nov (F13 finding 1): an empty plain stream is "none", never "n=0 w0 +$0.00" (a net nobody measured)
+    assert rec.practice_cell(p) == ("what-if: none (no plain window) | mirror (the opposite bet; not the desk's trade) n=2 w1 +$22.00")
+
+
+def test_a_mirror_only_day_printed_a_zero_for_the_plain_stream():
+    """The review of 24 Nov, F13 finding 1: on a day with mirror rows only the cell read ``what-if n=0 w0 +$0.00``, and the day's line
+    ``what-if n=0, net +$0.00``. The ``+$0.00`` is not a measured net, it is the absence of a window. Both now say "none"."""
+    rows = [_desk(DAY, 10, pnl=30.0, rid=1, mirror=True), _desk(DAY, 12, pnl=-8.0, rid=2, mirror=True)]
+    cell = rec.practice_cell(_practice(rows))
+    assert "+$0.00" not in cell and "n=0" not in cell and cell.startswith("what-if: none (no plain window) | mirror"), cell
+    md = rec.render_markdown(_day_record(rows))
+    today = md[md.index("### `signal_desk`"):]
+    assert "what-if: no plain window" in today and "what-if n=0" not in today, today[:600]
+    assert "mirror (the opposite bet; not the desk's trade) n=2, 1 right, net +$22.00" in today
+    # a plain stream with windows keeps its numbers, and a plain loss of exactly zero dollars is a number, not "none"
+    flat = rec.practice_cell(_practice([_desk(DAY, 10, pnl=0.0, rid=1)]))
+    assert flat.startswith("what-if n=1 w0 +$0.00") or flat.startswith("what-if n=1 w0 -$0.00"), flat
+
+
+def test_the_week_line_and_the_json_n_disagreed_with_the_cell():
+    """The review of 24 Nov, F13 finding 2: on 23 Nov the cell said plain n=3 and mirror n=4, and the week line and the JSON said n=5, the
+    union's count, beside a net that is the plain stream's. Each ``n`` now says which stream it counts."""
+    rows = []
+    for i, hour in enumerate((10, 12, 14)):
+        rows.append(_desk(DAY, hour, pnl=-10.0 - i, rid=10 + i))
+    for i, hour in enumerate((9, 11, 13, 15)):
+        rows.append(_desk(DAY, hour, pnl=20.0 + i, rid=20 + i, mirror=True))
+    p = _practice(rows)
+    assert (p.what_if_n, p.mirror_n, p.pooled_n) == (3, 4, 7), "the premise: three different counts of one day"
+    cell = rec.practice_cell(p)
+    assert "what-if n=3 " in cell and "n=4 " in cell
+    words = rec.practice_count_words(p)
+    assert words == "n=7 windows of both streams (plain 3, mirror 4)", words
+    script = _script()
+    lines = script._week_lines(dt.date(2026, 11, 20), {("signal_desk", dt.date(2026, 11, 20)): p, ("opening_drive", dt.date(2026, 11, 20)):
+                                                       _practice_of("opening_drive")}, [], {})
+    desk_line = next(line for line in lines if line.startswith("`signal_desk`"))
+    assert "n=7 windows of both streams (plain 3, mirror 4)" in desk_line, desk_line
+    drive_line = next(line for line in lines if line.startswith("`opening_drive`"))
+    assert drive_line.endswith("none n=0") or "n=0" in drive_line, drive_line
+    js = rec.record_json(_day_record(rows))["strategies"][0]
+    item = next(w for w in js["window"] if w["day"] == DAY.isoformat())
+    assert (item["plain_n"], item["mirror"]["n"], item["pooled_n"], item["n"]) == (3, 4, 7, 7)
+    assert item["n_counts"] == "windows of both streams (plain and mirror): the first verdict's count" and item["net_counts"] == "the plain stream"
+    other = rec.record_json(_day_record(rows))["strategies"][0]
+    assert other["strategy"] == "signal_desk"
+
+
+def _practice_of(strategy):
+    return rr.window_practice([], [DAY])[(strategy, DAY)]
+
+
+def _script():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("daily_rule_review_f13", pathlib.Path(__file__).resolve().parents[1] / "scripts"
+                                                  / "daily_rule_review.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def test_a_day_with_no_desk_row_drew_a_mirror_part():
