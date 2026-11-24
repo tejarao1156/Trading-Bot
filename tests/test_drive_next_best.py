@@ -491,17 +491,12 @@ def test_the_held_set_was_read_from_a_different_book_than_r2s():
     # fix, MODEL-SOURCED-NUDGE, 9 Nov 2026): `_build_long_term_candidate_context` re-derives
     # what the real cycle's own entry pick would have been, from the SAME held set the real
     # `_long_term_intents` call already read this cycle -- a fifth, record-only reader, never
-    # a live decision, the same shape as the fourth -- and once more for the opening drive's arms
-    # on a refused cycle (ARMS-WHILE-REFUSED, 24 Nov 2026): `_stage_arms_for_refusal` rebuilds the
-    # held set the main path below the confidence gate would have read, because that path is not
-    # reached while the gate refuses -- a sixth, record-only reader (it stages shadow rows and
-    # builds no intent), the same shape as the fourth.
+    # a live decision, the same shape as the fourth.
     owners = sorted(fn.name for fn in ast.walk(tree) if isinstance(fn, ast.FunctionDef)
                     for c in ast.walk(fn) if c in calls)
-    assert len(calls) == 6 and set(owners) == {
+    assert len(calls) == 5 and set(owners) == {
         "_opening_drive_intents", "_macd_rsi_intents", "_long_term_intents",
-        "_stage_confidence_refusal", "_build_long_term_candidate_context",
-        "_stage_arms_for_refusal"}, (
+        "_stage_confidence_refusal", "_build_long_term_candidate_context"}, (
         f"each proposer must read the held set exactly once per cycle: {owners}")
 
 

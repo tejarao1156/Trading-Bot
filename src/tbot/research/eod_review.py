@@ -54,7 +54,6 @@ from typing import Any
 from tbot.learning.shadow import independent_rows, independent_windows, parse_no_row_line
 from tbot.market_calendar import ET, Session, is_trading_day, session_for
 from tbot.storage.shadow import (
-    ARM_SIGNALS,
     CONFIDENCE_REFUSAL_SIGNAL,
     COUNTERFACTUAL_SIGNALS,
     DESK_BELOW_BAR_SIGNALS,
@@ -1001,7 +1000,7 @@ def stream_stats(strategy: str, kind: str, label: str, rows: Sequence[Prediction
     kept = drop_degraded(rows, windows)
     excluded = len(rows) - len(kept)
     graded = [r for r in kept if is_graded(r)]
-    indep = independent_rows_in_total_order(graded)
+    indep = independent_rows(graded)
     sets = [_rule_set(r.refusing_rule) for r in kept if r.refusing_rule]
     times = sorted(r.cycle_at for r in kept)
     return StreamStats(
@@ -1632,7 +1631,7 @@ def after_bump(rows: Sequence[PredictionRow], started_at: dt.datetime | None) ->
 def judge_change(rows: Sequence[PredictionRow], started_at: dt.datetime | None) -> dict[str, Any]:
     """Independent count, wins, net and judged sessions of a change's own window."""
     graded = [r for r in after_bump(rows, started_at) if is_graded(r) and r.risk_allowed]
-    indep = independent_rows_in_total_order(graded)
+    indep = independent_rows(graded)
     return {"independent_n": len(indep),
             "wins": sum(1 for r in indep if (r.pnl_dollars or 0.0) > 0),
             "net": round(sum(r.pnl_dollars or 0.0 for r in indep), 2),
@@ -1665,42 +1664,8 @@ class DaySample:
     """``(signal, side)`` of the group of today's own trades that lost the most, or ``None`` when none lost."""
 
 
-def _placed(row: Any) -> bool:
-    """True when the row has an aware ``cycle_at`` and an aware ``resolve_after``: a window the sweep can place."""
-    start, end = getattr(row, "cycle_at", None), getattr(row, "resolve_after", None)
-    return (isinstance(start, dt.datetime) and isinstance(end, dt.datetime)
-            and start.tzinfo is not None and end.tzinfo is not None)
-
-
-def _total_key(row: Any) -> tuple[Any, ...]:
-    return (row.resolve_after, row.cycle_at, str(getattr(row, "signal", None) or ""), str(getattr(row, "occ_symbol", None) or ""),
-            str(getattr(row, "table", None) or ""), getattr(row, "id", None) or 0)
-
-
-def independent_rows_in_total_order(rows: Iterable[Any]) -> list[Any]:
-    """:func:`tbot.learning.shadow.independent_rows`, with the input put in a TOTAL order first (F13, 24 Nov 2026).
-
-    **The mistake.** The shared sweep sorts on ``(resolve_after, cycle_at)`` only and keeps the first row of a tie, so the
-    row it kept was the one that came first in the INPUT list: the order the ledger gave. A desk plain row and its mirror
-    (the opposite bet) often tie on both; which one a day's figure kept was a fact about the load order, not about the
-    day: on 20 Nov 2026 the pooled desk figure was +$205 or -$25 with the same rows, and on 23 Nov -$62 or -$77 (300
-    random shuffles gave both outcomes). The window COUNT never depends on the order (tied rows are the same interval);
-    the wins and the dollars do.
-
-    **The rule.** ``(resolve_after, cycle_at, signal, occ_symbol, table, id)``. The table is unique on
-    ``(cycle_at, occ_symbol)`` and ``(table, id)`` names one row, so the key is total. The tie-break (alphabetical by
-    signal, then contract) is arbitrary: it is a fixed rule, not a statement about which row is better. Rows the sweep
-    cannot place (no time, or a naive one) are passed on unsorted for the shared sweep to exclude, count and warn about.
-
-    The shared function is NOT edited: the bot and every learner load it. Every review module calls this one, and
-    ``tests/test_the_desk_streams_were_pooled.py`` fails the build if one calls the shared sweep directly."""
-    rows = list(rows)
-    placed = sorted((r for r in rows if _placed(r)), key=_total_key)
-    return independent_rows(placed + [r for r in rows if not _placed(r)])
-
-
 def _independent_net(rows: Sequence[PredictionRow]) -> tuple[int, int, float]:
-    indep = independent_rows_in_total_order([r for r in rows if is_graded(r)])
+    indep = independent_rows([r for r in rows if is_graded(r)])
     return (len(indep), sum(1 for r in indep if (r.pnl_dollars or 0.0) > 0),
             round(sum(r.pnl_dollars or 0.0 for r in indep), 2))
 
@@ -1710,8 +1675,6 @@ def strategy_samples(rows: Sequence[PredictionRow], day: dt.date, windows: Seque
     """One :class:`DaySample` per shadow strategy from ``rows`` (every shadow prediction through ``day``).
     Independent counts are taken per Eastern day, as a window never crosses a session. A strategy's
     trades are judged only from its current parameter-version bump (``bumps``), never before it."""
-    # ARMS-WHILE-REFUSED fix round (24 Nov 2026): an arm row (N0, L1, L2) tests the contract filters; it is not the drive's practice trade.
-    rows = [r for r in rows if r.signal not in ARM_SIGNALS]
     kept = [r for r in drop_degraded(rows, windows) if r.market_date <= day]
     out: dict[str, DaySample] = {}
     for strategy in SHADOW_STRATEGIES:
@@ -1731,7 +1694,7 @@ def strategy_samples(rows: Sequence[PredictionRow], day: dt.date, windows: Seque
         today_own = [r for r in kept_s if r.signal in tags and r.risk_allowed and r.market_date == day]
         pending = sum(1 for r in today_own if not is_graded(r))
         groups: dict[tuple[str, str], float] = {}
-        for r in independent_rows_in_total_order([r for r in today_own if is_graded(r)]):
+        for r in independent_rows([r for r in today_own if is_graded(r)]):
             key = (r.signal or "", str(r.right).upper()[:1])
             groups[key] = groups.get(key, 0.0) + (r.pnl_dollars or 0.0)
         worst = min(groups, key=lambda k: groups[k]) if groups and min(groups.values()) < 0 else None
@@ -2058,7 +2021,7 @@ def _gradient_block(label: str, rows: Sequence[PredictionRow],
         cells.setdefault(bucket, []).append(r)
 
     def windows(group: Sequence[PredictionRow]) -> tuple[int, int, float]:
-        kept = independent_rows_in_total_order(group)
+        kept = independent_rows(group)
         return len(kept), sum(1 for r in kept if (r.pnl_dollars or 0.0) > 0), round(
             sum(r.pnl_dollars or 0.0 for r in kept), 2)
 
@@ -2279,10 +2242,7 @@ def load_entry_orders(conn: sqlite3.Connection, day: dt.date) -> list[dict[str, 
         detail = meta.get("long_term")
         detail = detail if isinstance(detail, dict) else {}
         first = entries.get(order_id, {}).get("at", at)
-        entries[order_id] = {"order_id": order_id, "at": first, **{key: detail.get(key) for key in ENTRY_QUOTE_KEYS},
-                             # LONG-TERM-ENTRY-RECORD (24 Nov 2026): the record of the buy, as written (``None`` on an
-                             # order from before it existed or with the switch off), and the side the order bought.
-                             "entry_record": detail.get("entry_record"), "direction": detail.get("direction")}
+        entries[order_id] = {"order_id": order_id, "at": first, **{key: detail.get(key) for key in ENTRY_QUOTE_KEYS}}
     return [{**entry, "event": last_event[order_id]} for order_id, entry in entries.items()
             if entry["at"].astimezone(ET).date() == day]
 
@@ -2340,150 +2300,6 @@ def cancel_lines(orders: Sequence[Mapping[str, Any]] | None) -> list[str]:
                       for o in orders)
     out.append(f"  - Priced off a carried (cached) warm copy: {carried.get('yes', 0)} yes, {carried.get('no', 0)} no, "
                f"{carried.get('not stated', 0)} not stated.")
-    return out
-
-
-ENTRY_RECORD_RANK_FLOOR = 30
-"""Under this many earlier sessions the IV rank of the entry record is a description, not a finding (CLAUDE.md section 5).
-Typed here (the review does not import the bot's storage code); ``tests/test_the_review_printed_a_rank_of_26_sessions_as_a_finding.py``
-compares it with ``tbot.storage.chain_iv_history.RANK_FLOOR_SESSIONS``."""
-
-
-def _entry_num(value: object) -> float | None:
-    return float(value) if isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value) else None
-
-
-def _entry_clause(label: str, value: object, fmt: str) -> str | None:
-    number = _entry_num(value)
-    return None if number is None else f"{label} {format(number, fmt)}"
-
-
-def entry_record_text(record: object, *, hindsight: str | None = None) -> str:
-    """One sentence from the entry record of a ``long_term`` buy (LONG-TERM-ENTRY-RECORD, 24 Nov 2026): the gap and the
-    climb, the move the target and the stop need, the IV context and the three other readings, each only where it was
-    recorded. ``None``, a record that is not a table and an old order say "unknown", never zero. A group that faulted says
-    so; a field that is not a number is left out. The IV rank is printed WITH its session count and, under
-    :data:`ENTRY_RECORD_RANK_FLOOR` sessions, as insufficient: it is a rank of an INDEX (the recorder's ATM IV), never of the
-    contract. ``hindsight`` (the share of the open-to-high climb, which needs the day's final high) is added by the caller and
-    labelled."""
-    if not isinstance(record, Mapping):
-        return "unknown (the order carries no entry record: it was placed before the record existed, or the record was off)"
-    if record.get("fault"):
-        return f"the entry record faulted ({str(record['fault'])[:120]}), so nothing is known of the day at the buy"
-    parts: list[str] = []
-    tape = record.get("tape")
-    if isinstance(tape, Mapping) and "fault" in tape:
-        parts.append(f"tape: the record faulted ({str(tape['fault'])[:80]})")
-    elif isinstance(tape, Mapping):
-        gap = _entry_num(tape.get("gap"))
-        if gap is not None:
-            opened, closed = _entry_num(tape.get("open_px")), _entry_num(tape.get("prev_close"))
-            detail = ("" if opened is None or closed is None else
-                      f" (open {opened:.2f} against a close of {closed:.2f} on {tape.get('prev_close_date')})")
-            parts.append(f"gap {gap:+.2%}{detail}")
-        for label, key in (("from the open", "from_open"), ("off the day's high so far", "off_high"),
-                           ("off the day's low so far", "off_low")):
-            number = _entry_num(tape.get(key))
-            if number is not None:
-                parts.append(f"{number:+.2%} {label}")
-        for clause in (_entry_clause("range position", tape.get("range_pos"), ".2f"),
-                       _entry_clause("minutes after the open:", tape.get("minutes_since_open"), ".0f")):
-            if clause:
-                parts.append(clause)
-        if tape.get("why") and gap is None and _entry_num(tape.get("from_open")) is None:
-            parts.append(f"tape: {tape['why']}")
-    if hindsight:
-        parts.append(hindsight)
-    needed = record.get("needed")
-    if isinstance(needed, Mapping) and "fault" in needed:
-        parts.append(f"needed move: the record faulted ({str(needed['fault'])[:80]})")
-    elif isinstance(needed, Mapping):
-        target, stop = _entry_num(needed.get("needed_target_usd")), _entry_num(needed.get("needed_stop_usd"))
-        if target is not None or stop is not None:
-            def one(usd: float | None, pct: object, name: str) -> str:
-                if usd is None:
-                    return f"the {name} unknown"
-                share = _entry_num(pct)
-                return f"the {name} needs {usd:+.2f} dollars" + ("" if share is None else f" ({share:+.2%})")
-
-            method, stop_method = needed.get("method"), needed.get("stop_method")
-            # a stop price at or above the bid is a KNOWN zero ("already past"), and must not read as a measured move
-            stop_text = ("the stop is already past at the bid" if stop_method == "already_past" and stop == 0.0
-                         else one(stop, needed.get("needed_stop_pct"), "stop"))
-            notes = [f"{name} by {'delta alone' if used == 'delta_only' else used}"
-                     for name, used in (("target", method), ("stop", stop_method))
-                     if used not in (None, "delta_gamma", "already_past")]
-            parts.append(f"{one(target, needed.get('needed_target_pct'), 'target')}, {stop_text} (IV flat"
-                         + "".join(f", {n}" for n in notes) + ")")
-    iv = record.get("iv")
-    if isinstance(iv, Mapping) and "fault" in iv:
-        parts.append(f"IV: the record faulted ({str(iv['fault'])[:80]})")
-    elif isinstance(iv, Mapping):
-        atm, rank, n = _entry_num(iv.get("atm_iv")), _entry_num(iv.get("atm_iv_rank")), iv.get("atm_iv_prior_n")
-        if rank is not None and isinstance(n, int) and not isinstance(n, bool):
-            note = (f"insufficient ({n} of {ENTRY_RECORD_RANK_FLOOR}): a description, not a finding"
-                    if n < ENTRY_RECORD_RANK_FLOOR else "an index rank, not the contract's")
-            parts.append((f"ATM IV {atm:.3f}" if atm is not None else "ATM IV unknown")
-                         + f" ranks {rank:.2f} among {n} earlier sessions at this clock, {note}")
-        elif atm is not None:
-            parts.append(f"ATM IV {atm:.3f}, rank unknown" + (f" ({iv['why']})" if iv.get("why") else ""))
-        spread = _entry_num(iv.get("put_minus_call_pts"))
-        if spread is not None:
-            parts.append(f"put minus call {spread:+.1f} vol points")
-    readings = record.get("readings")
-    if isinstance(readings, Mapping):
-        drive, macd, regime = readings.get("drive"), readings.get("macd_rsi"), readings.get("regime")
-        if isinstance(drive, Mapping) and drive.get("state"):
-            failed = drive.get("failed") or []
-            parts.append(f"drive chart: {drive['state']}"
-                         + (f" ({', '.join(str(f) for f in failed)})" if failed else "")
-                         + (f", {drive['mode']} mode" if drive.get("mode") else ""))
-        if isinstance(macd, Mapping) and (macd.get("side") or macd.get("state")):
-            parts.append(f"MACD/RSI: {macd.get('state')}" + (f" {macd['side']}" if macd.get("side") else "")
-                         + (f", {macd['outcome']}" if macd.get("outcome") else ""))
-        if isinstance(regime, Mapping) and regime.get("momentum"):
-            parts.append(f"regime: momentum {regime['momentum']}")
-    return "; ".join(parts) if parts else "the entry record holds nothing readable"
-
-
-def _hindsight_climb(record: object, direction: object, bars: Sequence[Any] | None) -> str | None:
-    """The share of the open-to-extreme climb already made at the buy, from the day's FINAL bars: HINDSIGHT (the day's final high
-    or low is not known at the buy), labelled so. ``None`` when the bars or the record's numbers are not there."""
-    if not bars or not isinstance(record, Mapping) or not isinstance(record.get("tape"), Mapping):
-        return None
-    tape = record["tape"]
-    last, open_px = _entry_num(tape.get("last_close")), _entry_num(tape.get("open_px"))
-    if last is None or open_px is None:
-        return None
-    if direction == "up":
-        extreme = max((_entry_num(getattr(b, "hi", None)) or -math.inf) for b in bars)
-        span, done = extreme - open_px, last - open_px
-    elif direction == "down":
-        extreme = min((_entry_num(getattr(b, "lo", None)) or math.inf) for b in bars)
-        span, done = open_px - extreme, open_px - last
-    else:
-        return None
-    if not math.isfinite(extreme) or span <= 0.0:
-        return None
-    return f"HINDSIGHT: {done / span:.0%} of the open-to-{'high' if direction == 'up' else 'low'} climb was done (the day's final {extreme:.2f})"
-
-
-def entry_context_lines(orders: Sequence[Mapping[str, Any]] | None, *, bars: Sequence[Any] | None = None) -> list[str]:
-    """The section "Entry context of the day's long_term buys" (LONG-TERM-ENTRY-RECORD): one line for each entry order of the
-    day, from the record on its payload. ``None`` says the order events could not be read. An order with no record reads
-    "unknown". Reports; never judges; changes nothing. The share of the climb already made is added from the day's final bars
-    and labelled hindsight."""
-    head = "Entry context of the day's long_term buys"
-    if orders is None:
-        return [f"{head}: the order events could not be read, so no entry context is shown."]
-    if not orders:
-        return [f"{head}: no long_term entry order on this day."]
-    out = [f"{head} (from the entry record on each order; a rank is of an index, never of the contract):"]
-    for order in sorted(orders, key=lambda o: o["at"]):
-        record = order.get("entry_record")
-        hindsight = _hindsight_climb(record, order.get("direction"), bars)
-        out.append(f"  - {order['at'].astimezone(ET):%H:%M:%S} ET ({order.get('event')}): "
-                   f"{entry_record_text(record, hindsight=hindsight)}.")
     return out
 
 
@@ -2752,11 +2568,6 @@ class DayReview:
     """The per-lot excursion and rule-path table (RD20-3)."""
     cancels: Sequence[str] = ()
     """Entry orders, fills and cancels by quote age and band (RD20-4's reader)."""
-    entry_context: Sequence[str] = ()
-    """What the market looked like at each ``long_term`` buy, from the entry record on its order (LONG-TERM-ENTRY-RECORD)."""
-    entry_records: Mapping[str, Any] | None = None
-    """The entry record of each entry order of the day, by order id (the trade book's paper card reads it); ``None`` when the
-    order events could not be read."""
     gradient: Sequence[str] = ()
     """The drive's what-if rows by size of move and side (S-C4)."""
     spreads: Sequence[str] = ()
@@ -3364,9 +3175,6 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
         postmortem=postmortem_gap_lines(paper, unreadable="trade_postmortem" in failed),
         excursions=excursion_lines(conn, day, round_trips, settings),
         cancels=cancel_lines(entry_orders),
-        entry_context=entry_context_lines(entry_orders, bars=bars),
-        entry_records=(None if entry_orders is None else
-                       {o["order_id"]: o["entry_record"] for o in entry_orders if o.get("entry_record") is not None}),
         gradient=what_if_gradient_lines(
             [r for r in by_strategy.get("opening_drive", []) if kind_of_row(r) == "what_if"],
             [r for r in drop_degraded(history, [*exclusion, *prior_windows])
@@ -3521,8 +3329,6 @@ def render_markdown(review: DayReview) -> str:
     for line in review.excursions:
         w(line if line.startswith("  ") else f"- {line}")
     for line in review.cancels:
-        w(line if line.startswith("  ") else f"- {line}")
-    for line in review.entry_context:
         w(line if line.startswith("  ") else f"- {line}")
     for line in review.gradient:
         w(line if line.startswith("  ") else f"- {line}")

@@ -46,7 +46,6 @@ ROW_BEHIND_FIELD = {
     ("macd_rsi", "instrument.dte_min"): "macd_rsi_min_dte",
     ("macd_rsi", "exit.stop_fraction"): "stop_fraction",
     ("macd_rsi", "exit.max_hold_minutes"): "max_hold_hours",
-    ("long_term", "exit.stop_fraction"): "long_term_stop_fraction (a trial row of 24 Nov 2026: PAPER_TRIAL_ROWS)",
 }
 
 

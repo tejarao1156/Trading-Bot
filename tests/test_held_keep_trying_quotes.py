@@ -361,29 +361,23 @@ def test_an_authorisation_error_was_retried_every_5_seconds(make, caplog):
     assert len(q.held_snapshot(_symbols(1))) == 1
     errors = [r for r in _held_lines(caplog) if r.levelno >= logging.ERROR]
     assert errors and "refused access" in errors[0].getMessage()
-    assert "tries again in 60s and every 60s after" in errors[0].getMessage().replace("  ", " ")
     assert q._failures == 1, "the shared reader did not hear the refusal"
     assert all(not consumer_hits(r.getMessage()) for r in errors), [consumer_hits(r.getMessage()) for r in errors]
 
 
 def test_the_page_words_name_the_refused_access_and_the_wait():
-    """The red words say what was refused, which request, when the held path last got an answer, and when the bot
-    asks again. They name NO cause (F11, 24 Nov 2026): a 403 used to say "a key, a permission or a block of the
-    source address" and a 401 "the credentials ... until the API key is fixed", which the code cannot know (the key
-    had answered 43 s before the 401 of 23 Nov). Fix round 1, N7 said "claim no cause"; the text of 401 did claim one."""
+    """The red words say what was refused and do not blame the key alone: a 403 can be a key, a permission or a block of
+    the source address (fix round 1, N7). A 401 is the credentials."""
     q, _api, _clock = _on(lambda n, c: _Forbidden() if n == 1 else None)
     q.held_snapshot(_symbols(1))
     why = q.held_hold_reason()
     assert why is not None and HELD_REFUSED_WORDS in why and "60s" in why.replace(" ", ""), why
-    assert "HTTP 403" in why and "a held read of 1 symbol(s)" in why and "last held answer none in this run" in why, why
-    for claim in ("a block", "a permission", "a key", "credentials", "API key", "fixed", "restored"):
-        assert claim not in why, (claim, why)
+    assert "HTTP 403" in why and "a block" in why and "a permission" in why and "a key" in why, why
+    assert "API key is fixed" not in why, "a 403 was drawn as a key fault alone"
     q, _api, _clock = _on(lambda n, c: _Unclassified() if n == 1 else None)
     q.held_snapshot(_symbols(1))
     why = q.held_hold_reason()
-    assert why is not None and HELD_REFUSED_WORDS in why and "HTTP 401" in why, why
-    for claim in ("credentials", "API key", "fixed", "restored"):
-        assert claim not in why, (claim, why)
+    assert why is not None and HELD_REFUSED_WORDS in why and "HTTP 401" in why and "credentials" in why, why
     q, _api, _clock = _on(lambda n, c: _rate_limited() if n == 1 else None)
     q.held_snapshot(_symbols(1))
     why = q.held_hold_reason()

@@ -114,10 +114,8 @@ His decisions of 21 Nov 2026 (times ET, from the transcript; the record is in `d
      waits; the tighter direction stays free, so rule 6 can tighten what the step just loosened. A tighten verdict (`worse`) reads the same
      money sample.
    - **The money sample.** It is a second record (`DayPractice.money`), not `DayPractice.n` and `.net` (those answer "did it trade", and
-     they count the desk's mirror rows as windows, the drive's experiment arms and rows graded by the old window, and they blend own
-     and what-if rows; the desk's `net` is its PLAIN rows, and its mirror rows are printed apart, with wins, beside it: the two were swept into one
-     set of windows and the dollars of that sweep depended on the order the ledger gave the rows, F13, 24 Nov 2026; no pooled desk
-     money figure exists). The money sample: graded rows outside degraded windows; own rows and what-if rows are **never added together**, and **both
+     they count the desk's mirror rows, the drive's experiment arms and rows graded by the old window, and they blend own and what-if
+     rows). The money sample: graded rows outside degraded windows; own rows and what-if rows are **never added together**, and **both
      are always shown** (a verdict reads one basis: own if there is any own trade, else what-if for the drive and the desk; one own trade
      does not hide the what-if windows); the desk's `_inverted` mirror rows are the opposite bet and are shown apart, never counted; the
      drive's experiment arms and rich-lifted rows are left out by name; rows with `graded_before_hold_ended` (the old grading window,
@@ -186,19 +184,6 @@ His decisions of 21 Nov 2026 (times ET, from the transcript; the record is in `d
    The JSON holds every card. A repeat row is counted in its window, never listed as a trade; a degraded row is listed and marked (a
    `macd_rsi` signal bar inside a degraded window too; fix round 1). The fixed split list does not read a stored MACD/RSI reading inside
    a degraded window: it is dropped before the replay, and the bar after it replays as unknown.
-   **Section 1d (F12, 24 Nov 2026) sets each paper lot against a modelled fair-price null:** the expected net of the same rule on a fairly
-   priced option (Black-Scholes at the implied volatility of the entry mid, a driftless stock, the lot's own entry spread and fees, the
-   target and the stop tested on the bid every minute, the same-day sale), with a range over four conventions, the break-even drift in
-   the lot's favour and the drift that happened. Every row starts "modelled". The null is never added to a recorded figure, is never one
-   point and never gives a verdict word: a day is one window ("insufficient" under 30). The module is `tbot/research/fair_price_null.py`
-   (a grid, no random numbers); the stop and target are the settings read at the run.
-   **Section 5b (F14, 24 Nov 2026) replays the same paper lots at a 15% stop and at a 20% stop** (the two fixed values, the target at the
-   setting), on the lot's recorded fresh bids while held and the option book's fresh bids after its real exit, to the same-day sale: hindsight,
-   before fees, a comparison and not a vote ("insufficient" under 30 windows). A lot whose path ends before the same-day sale is left out of BOTH
-   arms and counted; a hand sale is replaced by the rule's exit; the post-exit trace is never a fallback. A running table of the week
-   (from 24 Nov) is built from the day files already written. The week of the 15% trial ends Fri 27 Nov: after it the section is deleted from
-   `tbot/research/stop_pair.py` and `rule_review_record.py` (or left printing the pair, harmlessly). `practice_splits.replay_exit` (S10) still
-   scans the held path only; its "looser" arm has the same fault (not fixed here, its own plan row).
 10. **Frozen for promotion** (14:13:07 ET, 22 Nov 2026: "yes"). Promotion needs 30 trades over 5 days on ONE parameter version, and every
     step of this review bumps the version. To promote a shadow strategy, it is frozen first: `./.venv/bin/python scripts/review_freeze.py
     freeze <strategy> --words "<his words>"` (dry run first; `--apply` writes `<data_dir>/rules-daily/promotion_freeze.json`). Only that

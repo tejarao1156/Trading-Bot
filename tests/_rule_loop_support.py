@@ -174,28 +174,10 @@ def acknowledged_rows() -> dict[str, Any]:
     return {key: value for key, (value, _why) in ACKNOWLEDGED_SHADOW_ROWS.items()}
 
 
-PAPER_TRIAL_ROWS: dict[str, tuple[Any, str]] = {
-    "long_term_stop_fraction": (
-        0.15,
-        "24 Nov 2026 03:05:51 ET: the operator's one-week stop trial (CLAUDE.md, LONG-TERM-STOP-15), a settings row "
-        "that differs from the built-in default 0.20. The control seed long_term@base is the strategy as frozen, so it "
-        "says 0.15. Revert note: he decides after the Fri 27 Nov 13:00 ET close; if the row returns to 0.20 the control "
-        "seed must be re-based BEFORE the next registration (a registered control keeps the 0.15 it was frozen with)."),
-}
-"""The paper settings rows that are deliberate, dated and NOT shadow rows (``ACKNOWLEDGED_SHADOW_ROWS`` holds the shadow
-ones): ``{key: (value, why)}``. A live seed is held against them as well, so a control seed that follows a trial row is
-named here, with the dated reason and the way back, and does not read as a stale copy."""
-
-
-def trial_rows() -> dict[str, Any]:
-    """``{key: value}`` of :data:`PAPER_TRIAL_ROWS`."""
-    return {key: value for key, (value, _why) in PAPER_TRIAL_ROWS.items()}
-
-
 def live_seed_rows() -> dict[str, Any]:
-    """The rows a live seed is held against: the paper default ``long_term_same_day_only`` True, every acknowledged shadow
-    row and every deliberate paper trial row (the stop of 15%)."""
-    return {"long_term_same_day_only": True, **acknowledged_rows(), **trial_rows()}
+    """The rows a live seed is held against: the paper default ``long_term_same_day_only`` True and
+    every acknowledged shadow row."""
+    return {"long_term_same_day_only": True, **acknowledged_rows()}
 
 
 def seed_rule(name: str) -> dict[str, Any]:

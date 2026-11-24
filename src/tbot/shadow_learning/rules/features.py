@@ -21,24 +21,6 @@ close and is readable at 09:31, when it is the previous session's last value. Th
 minute of the day, position in the session range, spot against the session VWAP) are new code and
 are tested against hand arithmetic.
 
-Vocabulary 4 (24 Nov 2026) adds three readings from the same closed one-minute bars, none of which reads a setting. ``ret15_pct``
-and ``ret30_pct`` are TSLA's own return over the last 15 and 30 minutes, from the CLOSE of the bar stamped exactly N minutes
-before the newest closed bar to that bar's close, both bars regular-session bars of today (the overnight change is ``gap_pct``,
-never a return; a missing reference bar is unknown, never the nearest one). **They are unknown when the newest closed bar is more
-than three minutes old** (``long_term``'s own direction bound, ``DIRECTION_MAX_BAR_AGE_BARS``); ``move_from_open_pct`` has no such
-bound, and neither is to be "fixed" to match the other (``tests/test_rule_features_vocabulary_4.py`` pins both). ``gap_pct`` is
-the open of the 09:30 bar over the close of the LAST regular-session bar of the previous trading day (the exchange calendar's,
-never "yesterday"; its last bar must be the session's last minute, 15:59 or 12:59), in percent. Both days are placed by the
-Eastern date.
-
-**When each is known (review of 24 Nov 2026).** By the bars' stamps, ``gap_pct`` is known from 09:31:00 (the 09:30 bar's minute has
-ended) and ``ret15_pct`` / ``ret30_pct`` from 09:46:00 / 10:01:00. A reader sees a bar only when the bar book has made it FINAL
-(:class:`BarTape`, ``final_at``), which took 7 to 63 s after the minute on the recorded sessions of 28 Oct to 23 Nov: ``gap_pct``
-is first known at about 09:31:07 and by 09:32:05 on all 18 of them (never at 09:31:05); of the 40 recorded sessions 8 have no served bar
-and 8 more finalised late. A rule gated on ``gap_pct`` therefore loses its 09:31 fires, which is where about 75% of the opening
-drive's first fires are. Pinned by ``tests/test_rule_features_vocabulary_4.py`` (a lagged recording read through ``BarTape.load``) and
-``tests/test_rule_features_vocabulary_4_real_bars.py``.
-
 The book features (``iv``, ``delta``) belong to the contract a picker would choose, so they are
 read from that contract's row (:func:`book_feature`), honouring the row's ``*_known`` flags.
 ``trend5_with_position`` is the one position-relative reading, used only in an exit hold
@@ -55,7 +37,7 @@ from typing import Any
 
 from tbot.compute.regime import Momentum, Regime, read_regime
 from tbot.data.bars import Bar, BarSeries
-from tbot.market_calendar import ET, is_trading_day, session_for
+from tbot.market_calendar import ET, session_for
 from tbot.shadow_learning.compute import macd_rsi, opening_drive
 from tbot.shadow_learning.compute.macd_rsi import BarReading
 from tbot.shadow_learning.rules import vocabulary
@@ -75,15 +57,6 @@ BOOK_FEATURES = ("iv", "delta")
 """The features read from a contract's row, not from the bars."""
 
 _MINUTE = dt.timedelta(minutes=1)
-
-_RETURN_MAX_BAR_AGE_S = 180.0
-"""A trailing return is read only while the newest closed bar's stamp is at most this many seconds before ``now``: three bars on
-the one-minute tape, ``long_term``'s own direction bound (``DIRECTION_MAX_BAR_AGE_BARS`` times the bar width). A vendor that
-stopped advancing still answers; an old return is unknown, not the last one it had."""
-
-_GAP_WALK_DAYS = 5
-"""How many calendar days back the previous trading day is looked for: the longest run of closed days (a weekend with a Friday
-or a Monday holiday, or a two-day closure) is under five."""
 
 
 def _require_aware(at: dt.datetime, name: str = "now") -> None:
@@ -178,66 +151,6 @@ class FeatureSet:
 
 def _finite(*values: float | None) -> bool:
     return all(v is not None and math.isfinite(v) for v in values)
-
-
-def _trailing_return_pct(today: Sequence[Bar], minutes: int, now: dt.datetime) -> tuple[float | None, str]:
-    """``(percent, "")``: the newest closed bar's close over the close of the bar stamped exactly ``minutes`` earlier, both
-    from ``today`` (the closed regular-session bars of today's Eastern date, oldest first). ``(None, why)`` when it cannot be
-    read: no bar yet, a newest bar more than :data:`_RETURN_MAX_BAR_AGE_S` old, no bar at the exact reference stamp, or a close
-    that is not finite and above zero. Never the nearest bar, never a bar of another day."""
-    if not today:
-        return None, "no closed regular-session bar of today yet"
-    newest = today[-1]
-    age = (now - newest.ts).total_seconds()
-    if age > _RETURN_MAX_BAR_AGE_S:
-        return None, (f"the newest closed bar is {age / 60:.1f} minutes old, past the "
-                      f"{_RETURN_MAX_BAR_AGE_S / 60:.0f}-minute limit")
-    want = newest.ts - dt.timedelta(minutes=minutes)
-    reference = next((b for b in today if b.ts == want), None)
-    if reference is None:
-        return None, (f"no closed regular-session bar of today is stamped exactly {minutes} minutes before the newest "
-                      f"({want.astimezone(ET):%H:%M} ET), and the nearest bar is never used")
-    if not _finite(newest.close, reference.close) or newest.close <= 0.0 or reference.close <= 0.0:
-        return None, "the newest bar or the bar it is measured against has no usable close"
-    return (newest.close / reference.close - 1.0) * 100.0, ""
-
-
-def _overnight_gap_pct(closed: Sequence[Bar], day: dt.date, open_px: float) -> tuple[float | None, str]:
-    """``(percent, "")``: ``open_px`` (the open of the 09:30 bar of ``day``) over the close of the last regular-session bar of
-    the previous trading day, minus one, in percent. ``(None, why)`` when the previous trading day is not found, has no bar in
-    ``closed``, does not end at its session's last minute (15:59, or 12:59 on an early close), or has no usable close.
-
-    ``closed`` is sorted oldest first, so the previous day's bars are found by walking back from the end: the one scan the
-    three features share, and it stops at the first bar of the day it wants."""
-    previous = None
-    probe = day
-    for _ in range(_GAP_WALK_DAYS):
-        probe -= dt.timedelta(days=1)
-        if is_trading_day(probe):
-            previous = probe
-            break
-    if previous is None:
-        return None, f"no trading day in the {_GAP_WALK_DAYS} days before {day}"
-    last = None
-    for bar in reversed(closed):
-        bar_day = bar.ts.astimezone(ET).date()
-        if bar_day > previous:
-            continue
-        if bar_day < previous:
-            break
-        if bar.is_regular_session:
-            last = bar
-            break
-    if last is None:
-        return None, f"the tape holds no regular-session bar of the previous trading day ({previous})"
-    session = session_for(previous)
-    final_minute = session.close - _MINUTE
-    if last.ts != final_minute:
-        return None, (f"the previous session's last bar is stamped {last.ts.astimezone(ET):%H:%M} ET, not "
-                      f"{final_minute.astimezone(ET):%H:%M}, so its close is not known")
-    if not _finite(last.close) or last.close <= 0.0:
-        return None, "the previous session's last bar has no usable close"
-    return (open_px / last.close - 1.0) * 100.0, ""
 
 
 def _bar_features_declared() -> tuple[str, ...]:
@@ -341,27 +254,6 @@ def compute_bar_features(one_minute: Sequence[Bar], *, now: dt.datetime,
             vwap = (sum(((b.high + b.low + b.close) / 3.0) * b.volume for b in today)
                     / sum(volumes))
             values["vwap_gap_pct"] = (last - vwap) / vwap * 100.0
-    # ---- vocabulary 4: ret15_pct, ret30_pct, gap_pct (closed one-minute bars only; no setting is read)
-    new_names = ("ret15_pct", "ret30_pct")
-    if not in_session:
-        for name in (*new_names, "gap_pct"):
-            unknown(name, "the market is not in session at this instant")
-    else:
-        for name, minutes in (("ret15_pct", 15), ("ret30_pct", 30)):
-            value, why = _trailing_return_pct(today, minutes, now)
-            if value is None:
-                unknown(name, why)
-            else:
-                values[name] = value
-        if open_bar is None or not _finite(open_px) or open_px <= 0.0:
-            unknown("gap_pct", "no closed bar stamped at the official open (the 09:30 bar closes at 09:31), so there is no "
-                               "open to measure the gap from")
-        else:
-            gap, why = _overnight_gap_pct(closed, local.date(), open_px)
-            if gap is None:
-                unknown("gap_pct", why)
-            else:
-                values["gap_pct"] = gap
     return FeatureSet(at=now, values=values, reasons=reasons, five=five, regime=regime,
                       closed_one_minute=closed, closed_five_minute=tuple(five_bars),
                       last_close=last if in_session else None,

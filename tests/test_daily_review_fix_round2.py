@@ -312,8 +312,5 @@ def test_the_desk_losses_were_never_traced_to_a_below_bar_row():
 @pytest.mark.parametrize("signal", DESK_BELOW_BAR_SIGNALS)
 def test_every_desk_what_if_signal_counts_for_the_desk(signal):
     desk = rr.window_practice([_desk_what_if(DAY, signal=signal)], [DAY])[("signal_desk", DAY)]
-    # F13 (24 Nov 2026): the desk's plain rows and its mirror rows (the opposite bet) are two streams. Either counts as a day the
-    # desk "traded" (``traded``, ``n`` and ``label`` are the union's window count, as before); the stream figures are apart.
-    assert desk.traded and desk.n == 1 and desk.label == "what-if" and desk.pooled_n == 1
-    assert (desk.what_if_n, desk.mirror_n) == ((0, 1) if "_inverted_" in signal else (1, 0))
+    assert desk.what_if_n == 1
 

@@ -12,7 +12,7 @@ and never populated for a lot another strategy opened.
 
 Reuses ``tests/test_long_term_exit_isolation.py``'s own ``engine_for`` fixture shape exactly.
 
-Also covers ``Engine.long_term_giveback_shadows`` (LONG-TERM-GIVEBACK-SHADOW, 10 Nov 2026; one entry per lot since F7, 24 Nov 2026),
+Also covers ``Engine.long_term_giveback_shadow`` (LONG-TERM-GIVEBACK-SHADOW, 10 Nov 2026),
 the sibling snapshot carrying the real give-back reading `_giveback_reading` already
 computes for a ``long_term`` lot every cycle and `long_term_exits.decide` never reads --
 reusing this exact fixture, since it is reset and populated at the identical two points.
@@ -191,7 +191,7 @@ def test_no_long_term_lot_held_reads_as_none_for_the_giveback_shadow_too():
     pf = Portfolio(starting_cash=5000.0)
     eng = engine_for(pf, snap, marks=lambda: {})
     eng.tick(OPEN)
-    assert eng.long_term_giveback_shadows() == []
+    assert eng.long_term_giveback_shadow() is None
 
 
 def test_a_held_long_term_lot_populates_the_giveback_shadow_this_cycle():
@@ -216,7 +216,8 @@ def test_a_held_long_term_lot_populates_the_giveback_shadow_this_cycle():
                      process_started_at=opened)
     eng.tick(OPEN)
 
-    [shadow] = eng.long_term_giveback_shadows()
+    shadow = eng.long_term_giveback_shadow()
+    assert shadow is not None
     assert shadow["occ_symbol"] == occ
     assert shadow["opened_at"] == opened
     assert shadow["price_paid"] == 9.00
@@ -238,7 +239,7 @@ def test_a_lot_another_strategy_opened_never_populates_the_giveback_shadow():
 
     eng = engine_for(pf, snap, marks=lambda: {occ: 10.05})
     eng.tick(OPEN)
-    assert eng.long_term_giveback_shadows() == []
+    assert eng.long_term_giveback_shadow() is None
 
 
 def test_the_giveback_shadow_does_not_survive_a_cycle_where_run_exits_is_skipped():
@@ -259,11 +260,11 @@ def test_the_giveback_shadow_does_not_survive_a_cycle_where_run_exits_is_skipped
                                           giveback_fraction=0.25),
                      process_started_at=opened)
     eng.tick(OPEN)
-    assert len(eng.long_term_giveback_shadows()) == 1
+    assert eng.long_term_giveback_shadow() is not None
 
     after_close = OPEN.replace(hour=21, minute=0)
     eng.tick(after_close)
-    assert eng.long_term_giveback_shadows() == []
+    assert eng.long_term_giveback_shadow() is None
 
 
 # -------------------------------------------------------- long_term_trend_shadow
@@ -275,7 +276,7 @@ def test_no_long_term_lot_held_reads_as_none_for_the_trend_shadow_too():
     pf = Portfolio(starting_cash=5000.0)
     eng = engine_for(pf, snap, marks=lambda: {})
     eng.tick(OPEN)
-    assert eng.long_term_trend_shadows() == []
+    assert eng.long_term_trend_shadow() is None
 
 
 def test_a_held_long_term_lot_populates_the_trend_shadow_this_cycle():
@@ -298,7 +299,8 @@ def test_a_held_long_term_lot_populates_the_trend_shadow_this_cycle():
                      fetch_bars=lambda _now: _falling_chart())
     eng.tick(OPEN)
 
-    [shadow] = eng.long_term_trend_shadows()
+    shadow = eng.long_term_trend_shadow()
+    assert shadow is not None
     assert shadow["occ_symbol"] == occ
     assert shadow["opened_at"] == opened
     assert shadow["price_paid"] == 12.00
@@ -321,7 +323,7 @@ def test_a_lot_another_strategy_opened_never_populates_the_trend_shadow():
                      exit_rules=ExitRules(trend_mode="shadow"),
                      fetch_bars=lambda _now: _falling_chart())
     eng.tick(OPEN)
-    assert eng.long_term_trend_shadows() == []
+    assert eng.long_term_trend_shadow() is None
 
 
 def test_the_trend_shadow_does_not_survive_a_cycle_where_run_exits_is_skipped():
@@ -341,11 +343,11 @@ def test_the_trend_shadow_does_not_survive_a_cycle_where_run_exits_is_skipped():
                      exit_rules=ExitRules(trend_mode="shadow"),
                      fetch_bars=lambda _now: _falling_chart())
     eng.tick(OPEN)
-    assert len(eng.long_term_trend_shadows()) == 1
+    assert eng.long_term_trend_shadow() is not None
 
     after_close = OPEN.replace(hour=21, minute=0)
     eng.tick(after_close)
-    assert eng.long_term_trend_shadows() == []
+    assert eng.long_term_trend_shadow() is None
 
 
 def test_a_lot_opened_before_process_started_at_still_produces_a_real_trend_verdict():
@@ -374,6 +376,7 @@ def test_a_lot_opened_before_process_started_at_still_produces_a_real_trend_verd
                      process_started_at=OPEN)
     eng.tick(OPEN)
 
-    [shadow] = eng.long_term_trend_shadows()
-    assert shadow["verdict"].fired is True, (
+    shadow = eng.long_term_trend_shadow()
+    assert shadow is not None, (
         "a restart must not blind the trend shadow the way it blinds the giveback shadow")
+    assert shadow["verdict"].fired is True

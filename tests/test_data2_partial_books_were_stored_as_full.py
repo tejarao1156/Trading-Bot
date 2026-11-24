@@ -307,10 +307,6 @@ INVENTORY: dict[str, tuple[str, bool, str]] = {
     "storage/premarket_call.py": ("reader", False,
                                   "gex_candidates(): the newest gex_levels rows of one source, newest "
                                   "first -- the last row before 09:25 is a pre-market partial book"),
-    "storage/chain_iv_history.py": ("reader", False,
-                                    "LONG-TERM-ENTRY-RECORD (24 Nov 2026): the atm_iv of the row NEAREST one in-session "
-                                    "clock (within 5 minutes) of each earlier Eastern date, to rank today's value; neither the "
-                                    "first nor the last row of a date, and an in-session clock reaches an in-session row"),
     "storage/history.py": ("writer", True, "record_snapshot writes both columns"),
     "storage/db.py": ("migration", True, "adds the columns (v23)"),
     "storage/postgres.py": ("mirror", False, "copies rows by column name; reads no date"),

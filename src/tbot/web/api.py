@@ -100,7 +100,6 @@ from tbot.ops.health import SourceRegistry
 from tbot.paper_trading.compute.long_term import (
     profile_from_config as long_term_profile_from_config,
 )
-from tbot.paper_trading.risk.long_term_exits import profit_floor_prices
 from tbot.risk.cost_gate import cost_gate
 from tbot.risk.drawdown import CLEAR_COMMAND, float_state
 from tbot.risk.exits import (
@@ -143,7 +142,6 @@ from tbot.web.buystate import (
     buy_state,
     index_signals,
 )
-from tbot.web.prior_close import drive_prior_close_fields
 
 log = logging.getLogger(__name__)
 
@@ -366,8 +364,6 @@ NORMAL_CYCLE_NOTES = (
     "long_term: refused on the fresh quote",
     "long_term: re-send after a cancel with no fill",
     "long_term: re-send not sent",
-    # LONG-TERM-PROFIT-FLOOR (fix round, 24 Nov 2026): the pause after a floor sale, in the same order as tbot.engine.ROUTINE_CYCLE_NOTES.
-    "long_term: paused, a lot was sold by the profit floor",
 )
 """Entries the engine records on ``CycleResult.errors`` that are not failures.
 
@@ -9351,19 +9347,6 @@ _SWITCH_WHAT: dict[str, str] = {
         "order that passes every risk rule. It places no order and changes no pick. The rows are never "
         "counted as trades. A prod profile always sets this switch to OFF. To stop the record, set the "
         "settings row long_term_gate_first_shadow_enabled to false, and then restart."),
-    "long_term_entry_record_enabled": (
-        "Entry record for long_term, record only. On writes one record on the order of each long_term buy. It holds the "
-        "gap and the climb of the day, the move the target and the stop need, and the ATM IV with its rank. It also "
-        "copies what the drive's chart, MACD/RSI and the chart regime said. Nothing reads it to decide. To stop the "
-        "record, set the settings row long_term_entry_record_enabled to false, and then restart."),
-    "long_term_profit_floor_enabled": (
-        "Profit floor for long_term, paper only. On is the paper default. A lot is armed when a fresh printed bid "
-        "reaches long_term_profit_floor_arm (10%) above its price paid. An armed lot is sold at the first fresh "
-        "printed bid at or below long_term_profit_floor_level (0%) above its price paid. The target, the stop and "
-        "the same-day sale keep their own labels. After a floor sale it opens no new long_term entry for "
-        "long_term_profit_floor_pause_min (15) trading minutes. A restart forgets which lots were armed. A prod profile always "
-        "sets this switch to OFF. To stop it, set the settings row long_term_profit_floor_enabled to false, and "
-        "then restart."),
     "capability_events_enabled": (
         "Capability record. It writes each change of the capability level, and the reason, to "
         "the ledger. Only the --status command and the end-of-day review read it. It only "
@@ -9383,12 +9366,6 @@ _SWITCH_WHAT: dict[str, str] = {
         "step. A rate limit (HTTP 429) holds it for 60 seconds, then 120, 300 and 900 seconds when it repeats. A "
         "refused access (HTTP 401 or 403) holds it for 60 seconds. The chain scan keeps its own pause. It "
         "places no order. Off holds the read as before. A prod profile always sets this switch to OFF."),
-    "market_reading_enabled": (
-        "Market lane, paper only. On, the bot records SPY and QQQ one-minute bars in session, after the tick. "
-        "It sends one batched request each cycle, with its own breaker and its own time limit. A refusal there "
-        "cannot stop the chain, the held read or the TSLA bars. It places no order, and nothing that trades reads "
-        "the bars. It is not a measured edge. Off sends no request and writes no bar. A prod profile always sets "
-        "this switch to OFF."),
     "premarket_recorder_enabled": (
         "Pre-market recorder. It records a gap reading before the open. It ships OFF because "
         "its price source is not a live Webull feed. It only records."),
@@ -11613,17 +11590,8 @@ def create_app(state: DashboardState) -> FastAPI:
             event_flatten_lead_days = None
             hold_note = None
             same_day_only = None
-            # LONG-TERM-PROFIT-FLOOR (24 Nov 2026): the bids at which the floor arms a lot and sells it, from the rung's own
-            # comparisons. `None` for every lot that is not long_term's, and for a long_term lot while the floor is off.
-            profit_floor_enabled = None
-            profit_floor_arm_price = None
-            profit_floor_price = None
             if long_term_side is not None:
                 prof = long_term_profile_from_config(state.config)
-                profit_floor_enabled = bool(prof.profit_floor_enabled)
-                if profit_floor_enabled:
-                    profit_floor_arm_price, profit_floor_price = profit_floor_prices(
-                        entry, prof.profit_floor_arm, prof.profit_floor_level)
                 target_price = _trigger_cent(entry, prof.take_profit_fraction, up=True)
                 stop_price = _trigger_cent(entry, prof.stop_fraction, up=False)
                 target_gain = ((target_price - entry) * 100.0 * size
@@ -11745,11 +11713,6 @@ def create_app(state: DashboardState) -> FastAPI:
                 # for the page's hold column. `None` for every lot that is not long_term's.
                 "same_day_only": same_day_only,
                 "hold_note": hold_note,
-                # LONG-TERM-PROFIT-FLOOR: display only. Armed or not is in `exit_detail` (the engine's memory is not the
-                # page's to read): the page draws the two prices and says what they are.
-                "profit_floor_enabled": profit_floor_enabled,
-                "profit_floor_arm_price": profit_floor_arm_price,
-                "profit_floor_price": profit_floor_price,
                 # Which strategy opened this lot, when known -- `None` for every lot no
                 # strategy-specific log claims (the ordinary drive/MACD-RSI/desk path).
                 "strategy": strategy_label,
@@ -14005,11 +13968,6 @@ def create_app(state: DashboardState) -> FastAPI:
             "last": getattr(r, "last", None),
             "bar_age_s": getattr(r, "bar_age_s", None),
             "why": getattr(r, "why", ""),
-            # F15 (24 Nov 2026): the previous session's close and the move against it, beside the move from today's open
-            # (``move``). The chip said "drive up" all day after a gap; it now says both. Read from the stored final
-            # bars (``tbot.web.prior_close``), from ``config["data_dir"]`` only. Display only: nothing reads these but the chip.
-            **drive_prior_close_fields((state.config or {}).get("data_dir"), getattr(r, "at", None),
-                                       getattr(r, "session_open", None), getattr(r, "last", None)),
         }
 
     @app.get("/api/macd_rsi")

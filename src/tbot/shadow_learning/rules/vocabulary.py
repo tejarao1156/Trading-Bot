@@ -33,23 +33,6 @@ version it names**, a feature that is newer than the file's version is refused, 
 anything in it needs is refused too (one rule, one hash). The trial of the new version is the one registration of the arm
 that needs it, as for version 2.
 
-**Version 4 (24 Nov 2026)** adds THREE features, ``ret15_pct``, ``ret30_pct`` and ``gap_pct`` (see :data:`FEATURES` and
-:data:`FEATURE_SINCE`): TSLA's own 15- and 30-minute return from bar close to bar close, and its overnight gap (the 09:30 bar's
-open over the previous trading day's last regular-session bar close). All three are read from the closed one-minute bars the loop
-already freezes and are unknown (``None``, never 0.0) when a bar is missing or too old; none reads a setting. They are NOT
-side-relative (a condition does not know the bet), and they sit in the dead family ``direction_filters_on_tape``, so a rule that
-uses one needs a ``stated_reason``. The validator accepts versions 1 to 4, **a file keeps the version it names**, a feature newer
-than the file's version is refused, and a file that says a newer version than anything in it needs is refused too (one rule, one
-hash). The trial of the new version is the one registration of the arm that needs it, as for versions 2 and 3.
-
-**When they are known is a point-in-time question (review of 24 Nov 2026).** By the bars' own stamps ``gap_pct`` is known once the 09:30
-bar's minute has ended (09:31:00) and the returns once the reference bar's minute has. A reader sees a bar only when the bar book has
-made it FINAL, and on the recorded sessions of 28 Oct to 23 Nov that took 7 to 63 s after the minute: ``gap_pct`` is first known at
-about 09:31:07 and on all 18 of those sessions by 09:32:05, never at 09:31:05. Of the 40 recorded sessions 8 have no served bar at all
-and 8 more finalised late (510 to 6,129 s). So **a rule gated on ``gap_pct`` loses its 09:31 fires** (about 75% of the opening drive's
-first fires are at 09:31), and it differs from its control on the time of its entries as well as on the filter; any arm's
-pre-registration says so.
-
 **Dead families** are named in a JSON file the operator keeps beside the research ledger
 (``dead-families/1``, see :func:`load_dead_families`); the predicate that says whether a rule is
 in one lives HERE, in code, keyed by the family's id (:data:`DEAD_FAMILY_MATCH`), because a rule
@@ -74,9 +57,9 @@ __all__ = [
     "VOCABULARY_VERSIONS", "DeadFamilies", "Feature", "load_dead_families",
 ]
 
-VOCABULARY_VERSIONS = (1, 2, 3, 4)
+VOCABULARY_VERSIONS = (1, 2, 3)
 """The versions this code reads. A rule file names the version it was written against and keeps it."""
-VOCABULARY_VERSION = 4
+VOCABULARY_VERSION = 3
 """The newest version. A rule that uses nothing newer than version 1 may still say 1 (``rule_loop.py new``
 writes 1, the oldest version that can say what its template says)."""
 
@@ -155,7 +138,7 @@ code, not rule fields: a second set of numbers is a new profile, a new code chan
 RUNG_SINCE: Mapping[str, int] = MappingProxyType({"floor_ride": 2})
 """The vocabulary version each rung kind first appeared in; a kind not listed is version 1."""
 
-FEATURE_SINCE: Mapping[str, int] = MappingProxyType({"drive_adx5": 3, "ret15_pct": 4, "ret30_pct": 4, "gap_pct": 4})
+FEATURE_SINCE: Mapping[str, int] = MappingProxyType({"drive_adx5": 3})
 """The vocabulary version each feature first appeared in; a feature not listed is version 1."""
 
 
@@ -224,33 +207,6 @@ FEATURES: Mapping[str, Feature] = MappingProxyType(dict([
     _f("vwap_gap_pct", "stock against its session VWAP, in percent",
        "closed 1-minute bars of the session (new)", "number",
        (-2.0, -1.0, -0.5, -0.25, 0.0, 0.25, 0.5, 1.0, 2.0), 0.0),
-    _f("ret15_pct", ("TSLA's own return over the last 15 minutes, in percent, from bar close to bar close: the newest closed "
-                     "regular-session bar's close over the close of the bar stamped exactly 15 minutes earlier, the same session "
-                     "(never the overnight change: that is gap_pct). Known from the first observation after the bar 15 minutes into "
-                     "the session is final (09:46:00 by the stamps, plus the bar book's 7 to 63 s on the recorded sessions); unknown "
-                     "when the newest closed bar is more than 3 minutes old, or when the bar exactly 15 minutes earlier is missing"),
-       ("closed 1-minute bars of the session: the newest closed bar's close over the close of the bar stamped exactly 15 minutes "
-        "earlier (no nearest bar); unknown if the newest closed bar is more than 3 minutes old, which move_from_open_pct does "
-        "not require (vocabulary 4)"),
-       "number", (-1.0, -0.6, -0.4, -0.2, -0.1, 0.0, 0.1, 0.2, 0.4, 0.6, 1.0), 0.0),
-    _f("ret30_pct", ("TSLA's own return over the last 30 minutes, in percent, from bar close to bar close: the newest closed "
-                     "regular-session bar's close over the close of the bar stamped exactly 30 minutes earlier, the same session "
-                     "(never the overnight change: that is gap_pct). Known from the first observation after the bar 30 minutes into "
-                     "the session is final (10:01:00 by the stamps, plus the bar book's 7 to 63 s on the recorded sessions); unknown "
-                     "when the newest closed bar is more than 3 minutes old, or when the bar exactly 30 minutes earlier is missing"),
-       ("closed 1-minute bars of the session: the newest closed bar's close over the close of the bar stamped exactly 30 minutes "
-        "earlier (no nearest bar); unknown if the newest closed bar is more than 3 minutes old, which move_from_open_pct does "
-        "not require (vocabulary 4)"),
-       "number", (-1.5, -1.0, -0.6, -0.3, 0.0, 0.3, 0.6, 1.0, 1.5), 0.0),
-    _f("gap_pct", ("TSLA's overnight gap in percent: the open of the bar stamped 09:30 ET today over the close of the last "
-                   "regular-session bar of the previous trading day (15:59 ET, or 12:59 on an early close), minus one. A bar "
-                   "open and a bar close, not the official opening or closing auction price. Known from the first observation "
-                   "after the 09:30 bar is final: the bar book finalises a bar 7 to 63 s after its minute on the recorded sessions of 28 Oct to 23 Nov, so "
-                   "09:31:07 at the earliest and 09:32:05 at the latest there (a rule gated on it loses its 09:31 fires); unknown "
-                   "when the previous session is not in the tape or its last bar is not its last minute"),
-       ("closed 1-minute bars: the 09:30 bar's open over the close of the previous trading day's last regular-session bar; the "
-        "previous trading day comes from the exchange calendar, never 'yesterday' (vocabulary 4)"),
-       "number", (-5.0, -3.0, -2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0, 3.0, 5.0), 0.0),
     _f("trend5_with_position", ("whether the closed 5-minute trend still agrees with the lot's "
                                 "side: rising for a call, falling for a put"),
        "compute/regime.py:read_regime (Regime.momentum) against the lot's side", "flag",
@@ -361,7 +317,7 @@ def _exit_tuning_on_current_entries(rule: Mapping[str, Any]) -> bool:
 
 DEAD_FAMILY_MATCH: Mapping[str, Callable[[Mapping[str, Any]], bool]] = MappingProxyType({
     "direction_filters_on_tape": _features_any(
-        "move_from_open_pct", "vwap_gap_pct", "session_range_pos", "ret15_pct", "ret30_pct", "gap_pct"),
+        "move_from_open_pct", "vwap_gap_pct", "session_range_pos"),
     "macd_rsi_threshold_forms": _features_any("rsi5", "macd_hist5", "macd_hist_slope5"),
     "price_bar_regime_classifiers": _features_any("adx5", "drive_adx5", "momentum_regime"),
     "time_of_day_alone": _time_of_day_alone,

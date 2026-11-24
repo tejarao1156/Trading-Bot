@@ -498,11 +498,7 @@ def test_a_control_copy_ran_exit_rules_that_were_not_the_live_ones(seed):
 
 def test_the_long_term_control_ran_a_profile_that_was_not_the_live_one():
     plan = _plan("long_term@base")
-    # LONG-TERM-PROFIT-FLOOR (24 Nov 2026): the live profile now carries the floor (ON on paper) and a replay keeps no floor
-    # memory, so a rule's profile says the floor is OFF: equal to the live one in every other field.
-    from dataclasses import replace
-
-    assert interpret.long_term_profile_for(plan) == replace(long_term_profile(plan.plain), profit_floor_enabled=False)
+    assert interpret.long_term_profile_for(plan) == long_term_profile(plan.plain)
 
 
 def test_a_stop_in_the_rule_was_not_the_stop_in_the_rules():

@@ -178,7 +178,7 @@ from tbot.data.held_read import (
     HELD_AUTH_RETRY_S,
     HELD_RATE_LIMIT_LADDER_S,
     HELD_RATE_LIMIT_WAIT_WORDS,
-    held_refusal_words,
+    HELD_REFUSED_WORDS,
 )
 from tbot.data.quote_overlay import Overlay
 from tbot.market_calendar import ET, session_for
@@ -2080,11 +2080,7 @@ SHADOW_BARS_CATEGORIES = ("US_STOCK",)
 symbol the MACD/RSI watcher still asks about (its pre-market look). ``US_ETF``, which was SPY and
 QQQ (`docs/audit/webull-premarket-probe-2026-10-05.json`), was removed on 20 Nov 2026 (N13): the
 operator does not want the watcher on SPY or QQQ, and a category that is not listed is not asked,
-whoever calls. Anything else is not asked.
-
-*24 Nov 2026 (F16):* the market lane asks ``US_ETF`` through :meth:`WebullQuotes.market_bars_fetch`,
-a method of its own with its own list and its own breaker (the operator approved it at 03:04 ET);
-this door, ``shadow_bars_fetch``, stays closed to the ETF category."""
+whoever calls. Anything else is not asked."""
 
 SHADOW_BARS_SYMBOLS = ("TSLA",)
 """The symbols the record-only bars lane may ask for: TSLA, the one symbol the MACD/RSI watcher
@@ -2106,29 +2102,6 @@ SHADOW_BARS_RATE_LIMIT_HOLD_S = 900.0
 """The record-only lane's OWN breaker: three failures in a row shut it for five minutes, and a
 single HTTP 429 for fifteen. It is not the TSLA bars breaker (``_bar_*``) and not the shared pair
 (``_failures``): see :meth:`WebullQuotes.shadow_bars_fetch`."""
-
-MARKET_BARS_SYMBOLS = ("SPY", "QQQ")
-"""The two symbols of the market lane (F16, 24 Nov 2026): a record-only reading of the market, SPY and
-QQQ one-minute bars, asked in ONE batched request. Matched exactly as an ordered pair, with no case
-folding, no trimming, no subset and no extra symbol: a list that is not exactly this pair is refused
-before any request, never corrected. The operator removed SPY and QQQ from the MACD/RSI WATCHER on 19
-Nov 2026 (N13) and approved this separate, record-only lane on 24 Nov 2026 at 03:04 ET; the watcher's
-own door (:data:`SHADOW_BARS_SYMBOLS`) stays TSLA-only. ``tbot.data.market_lane.MARKET_SYMBOLS`` is the
-lane's own copy and a test holds the two equal."""
-
-MARKET_BARS_CATEGORY = "US_ETF"
-"""The venue category of the market lane. Not an argument of :meth:`WebullQuotes.market_bars_fetch`: a
-caller cannot ask this lane for another category."""
-
-MARKET_BARS_FAILURES = 3
-MARKET_BARS_FAILURE_HOLD_S = 300.0
-MARKET_BARS_RATE_LIMIT_HOLD_S = 900.0
-"""The market lane's OWN breaker, copied from the watcher lane's: three failures in a row shut it for
-five minutes, one HTTP 429 for fifteen. It is not the shared pair (``_failures``: the chain, the
-listing, the stock print, the held read and the entry read), not the TSLA bars breaker (``_bar_*``: the
-bars the exits and the MACD/RSI rule read) and not the watcher lane's (``_shadow_bars_*``). The vendor
-counts per endpoint and per key, so a local breaker cannot lower the vendor's count; it decides only how
-the bot reacts after a 429."""
 
 DEFAULT_BAR_COUNT = 200
 """The SDK's own default, used when a caller's count is not a usable number."""
@@ -2376,18 +2349,6 @@ class WebullQuotes:
         self._shadow_bars_failures = 0
         self._shadow_bars_open_until: float | None = None
         self._shadow_bars_open_reason: str | None = None
-        # The market lane (F16, 24 Nov 2026: SPY and QQQ, one batched `US_ETF` request a cycle, record
-        # only) gets its OWN breaker too, apart from `_failures` (the shared pair), `_bar_*` (the TSLA
-        # bars breaker) and `_shadow_bars_*` (the watcher's lane). Its request runs on a daemon thread
-        # behind a wall (`tbot.data.market_lane`), so its state is changed from that thread and read from
-        # the loop's: one small lock. In memory only: a restart starts closed.
-        self._market_bars_lock = threading.Lock()
-        self._market_bars_failures = 0
-        self._market_bars_open_until: float | None = None
-        self._market_bars_open_reason: str | None = None
-        # The symbols whose group the last answer did not name: a missing group is said ONCE for the episode
-        # (a WARNING), and its return once (an INFO), never once a cycle (F16 fix round, review F4).
-        self._market_bars_missing: set[str] = set()
 
     # ------------------------------------------------------------------ arming
     @classmethod
@@ -3451,11 +3412,6 @@ class WebullQuotes:
     _held_ep_summary_at: float | None = None
     _held_ep_error_at: float | None = None
     _held_ep_last_at: float | None = None
-    # F11 (24 Nov 2026): the wall-clock instant (aware UTC) of the last ANSWER to a held request in this process, or None.
-    # The held path only: a scan answer says nothing about a held request. Memory only; a restart forgets it, and so does
-    # switching the mode off. It exists for one reason: the words of a refusal of access say when the held path last got an
-    # answer, so the reader sees at once that the key was working (:func:`tbot.data.held_read.held_refusal_words`).
-    _held_last_answer_at: dt.datetime | None = None
 
     @property
     def held_keep_trying(self) -> bool:
@@ -3475,7 +3431,6 @@ class WebullQuotes:
                 self._held_ep_start = None
                 self._held_ep_attempts = 0
                 self._held_ep_last_at = None
-                self._held_last_answer_at = None
 
     @staticmethod
     def _fmt_span(seconds: float) -> str:
@@ -3556,18 +3511,13 @@ class WebullQuotes:
         elif auth:
             self._record_failure(exc, n, "snapshot", sent=sent)
             self._held_refused_until = now + HELD_AUTH_RETRY_S
-            # F11 (24 Nov 2026): the words state facts and claim no cause. A 401 used to say "the credentials ... until the
-            # API key is fixed", which the code cannot know and which was false on 23 Nov (the key had answered 43 s
-            # before and answered again six minutes after). One function builds them (tbot.data.held_read).
-            try:
-                wall_now = self._wall_clock()
-            except Exception:
-                wall_now = None
-            self._held_refused_words = held_refusal_words(status, getattr(exc, "error_code", None), n,
-                                                          self._held_last_answer_at, wall_now,
-                                                          message=getattr(exc, "error_msg", None))
-            log.error("webull quotes: held keep-trying: %s. It tries again in %.0fs and every %.0fs after.",
-                      self._held_refused_words, HELD_AUTH_RETRY_S, HELD_AUTH_RETRY_S)
+            # The words name the status and what it can mean, and claim no cause: a 401 is the credentials, a 403 can be
+            # a key, a permission or a block of the source address (fix round 1, N7).
+            meaning = ("the credentials: no price check can work until the API key is fixed" if status == 401 else
+                       "a key, a permission or a block: no price check can work until access is restored")
+            self._held_refused_words = f"{HELD_REFUSED_WORDS} (HTTP {status}, {meaning})"
+            log.error("webull quotes: held keep-trying: %s (HTTP %d, %s) on the held read. It tries again in %.0fs and "
+                      "every %.0fs after.", HELD_REFUSED_WORDS, status, meaning, HELD_AUTH_RETRY_S, HELD_AUTH_RETRY_S)
         elif kind == FAILURE_UNCLASSIFIED:
             self._record_failure(exc, n, "snapshot", sent=sent)
             self._held_refused_until = now + WATCH_BACKOFF_S
@@ -3586,10 +3536,6 @@ class WebullQuotes:
         the shared reader and extends nothing there: a held answer is no evidence the scan's pause is over."""
         self._held_429_streak = 0
         self._held_refused_until = None
-        try:
-            self._held_last_answer_at = self._wall_clock()
-        except Exception:                       # a clock that fails must not fail the held read
-            self._held_last_answer_at = None
         if self._held_ep_start is not None:
             log.info("webull quotes: held keep-trying: answered again after %s and %d failed attempt(s)",
                      self._fmt_span(self._clock() - self._held_ep_start), self._held_ep_attempts)
@@ -4017,140 +3963,6 @@ class WebullQuotes:
             return None
         return BarFetch(series=series, delay_minutes=delay, endpoint=self._endpoint,
                         requested_at=requested_at, count=sent)
-
-    # ------------------------------------------------------- the market lane (F16)
-    def _market_bars_breaker_open(self) -> bool:
-        with self._market_bars_lock:
-            return (self._market_bars_open_until is not None
-                    and self._clock() < self._market_bars_open_until)
-
-    def market_bars_breaker_reason(self) -> str | None:
-        """Why the market lane is shut and until when, or ``None`` if it is open.
-
-        Read-only. This is the market lane's breaker and no other: ``breaker_reason`` (the chain's),
-        ``bar_breaker_reason`` (the TSLA bars book's) and ``shadow_bars_breaker_reason`` (the
-        watcher's lane) are untouched by it.
-        """
-        with self._market_bars_lock:
-            until, cause = self._market_bars_open_until, self._market_bars_open_reason
-            if until is None or not self._clock() < until:
-                return None
-            remaining = max(0.0, until - self._clock())
-        reopen = (self._wall_clock().astimezone(dt.UTC)
-                  + dt.timedelta(seconds=remaining)).astimezone(ET)
-        return (f"market bars: {cause or 'breaker open'}; not asking again until "
-                f"{reopen.strftime('%H:%M:%S')} ET")
-
-    def _market_bars_failed(self, exc: BaseException) -> None:
-        kind = classify_failure(exc)
-        with self._market_bars_lock:
-            self._market_bars_failures += 1
-            failures = self._market_bars_failures
-        log.warning("webull quotes: market bars fetch failed (%s: %s)",
-                    type(exc).__name__, self._redacted(exc))
-        if kind == FAILURE_RATE_LIMIT:
-            hold, cause = MARKET_BARS_RATE_LIMIT_HOLD_S, "rate limited (HTTP 429)"
-        elif failures >= MARKET_BARS_FAILURES:
-            hold = MARKET_BARS_FAILURE_HOLD_S
-            cause = f"{failures} failures in a row ({kind})"
-        else:
-            return
-        with self._market_bars_lock:
-            self._market_bars_open_until = self._clock() + hold
-            self._market_bars_open_reason = cause
-        log.warning("webull quotes: market bars %s against %s; not asking again for %.0fs. "
-                    "The chain, the held read, the TSLA bars and the watcher's look are unaffected "
-                    "-- they have their own breakers.", cause, self._endpoint, hold)
-
-    def _market_bars_answered(self) -> None:
-        with self._market_bars_lock:
-            was_open = self._market_bars_open_until is not None
-            self._market_bars_failures = 0
-            self._market_bars_open_until = None
-            self._market_bars_open_reason = None
-        if was_open:
-            log.info("webull quotes: market bars answered again; its breaker closed")
-
-    def market_bars_fetch(self, symbols: Any, count: int = 200, *,
-                          now: dt.datetime) -> dict[str, BarFetch | None] | None:
-        """ONE batched one-minute bars request for SPY and QQQ: the record-only market lane (F16).
-
-        **Why a method of its own.** ``stock_bars_fetch`` is the TSLA bars book's reader and shares
-        the TSLA bars breaker (a 429 there blinds the exits' bars for 900 s); ``stock_snapshot``
-        shares the pair every chain read stops on; ``shadow_bars_fetch`` is the watcher's door and is
-        TSLA-only by the N13 guards. This method shares the credentialed client, the host and the body
-        parser (one HTTP client, no new host) and NO failure state:
-        ``test_a_market_lane_429_opened_the_shared_breaker``.
-
-        ``symbols`` must be exactly :data:`MARKET_BARS_SYMBOLS` as an ordered pair; anything else is
-        refused before any request (and is not a failure). The category is always
-        :data:`MARKET_BARS_CATEGORY` and is not an argument. One request carries both symbols
-        (``count`` bars each, clamped to the venue's maximum); no session field, no end time: the
-        same regular-session request the TSLA book sends.
-
-        Returns ``None`` when nothing was read: a refused list, the lane's breaker, a failed request
-        or an unreadable body. Otherwise a dict of both symbols: a :class:`BarFetch` for each symbol
-        whose OWN group (matched by its own ``symbol``, never as "the lone group") is in the answer
-        (``series`` is ``None`` when the venue had no regular-session minute), and ``None`` for a
-        symbol the answer does not name. A missing group is not a transport failure and is not
-        counted toward the breaker. A naive ``now`` raises ``ValueError`` (a caller's error).
-        Never sleeps, never retries.
-        """
-        _require_aware(now, "now")
-        if not isinstance(symbols, (tuple, list)) \
-                or tuple(symbols) != MARKET_BARS_SYMBOLS:
-            return None
-        if self._market_bars_breaker_open():
-            return None
-        sent = _clamp_bar_count(count)
-        requested_at = self._wall_clock().astimezone(dt.UTC)
-        try:
-            resp = self._market_client().get_batch_history_bar(
-                list(MARKET_BARS_SYMBOLS), MARKET_BARS_CATEGORY, _BAR_TIMESPAN_1M,
-                count=str(sent))
-        except Exception as exc:
-            self._market_bars_failed(exc)
-            return None
-        self._market_bars_answered()
-        try:
-            body = resp.json() if hasattr(resp, "json") else resp
-        except Exception:
-            log.warning("webull quotes: market bars body was not readable JSON")
-            return None
-        out: dict[str, BarFetch | None] = {}
-        for symbol in MARKET_BARS_SYMBOLS:
-            try:
-                group, rows = _bar_group_for_symbol(body, symbol)
-                # A batch of two reads a group only by its OWN name: the single-symbol rule's "lone
-                # un-keyed group is this symbol's" would hand one group to both symbols, and a flat
-                # body has no group at all.
-                if group is None \
-                        or str(group.get("symbol") or "").strip().upper() != symbol:
-                    with self._market_bars_lock:
-                        first = symbol not in self._market_bars_missing
-                        self._market_bars_missing.add(symbol)
-                    if first:
-                        log.warning("webull quotes: the market bars answer holds no group named %s; "
-                                    "that symbol records nothing until it is named again (said once "
-                                    "for this episode, not once a cycle)", symbol)
-                    out[symbol] = None
-                    continue
-                with self._market_bars_lock:
-                    back = symbol in self._market_bars_missing
-                    self._market_bars_missing.discard(symbol)
-                if back:
-                    log.info("webull quotes: the market bars answer names %s again; it records "
-                             "again", symbol)
-                delay = _delay_minutes_from_group(group)
-                series = _series_from_rows(symbol, rows, now)
-            except Exception as exc:
-                log.warning("webull quotes: market bars body for %s could not be read (%s)",
-                            symbol, type(exc).__name__)
-                out[symbol] = None
-                continue
-            out[symbol] = BarFetch(series=series, delay_minutes=delay, endpoint=self._endpoint,
-                                   requested_at=requested_at, count=sent)
-        return out
 
     def overlays(self, symbols: list[str]) -> dict[str, Overlay]:
         """:meth:`snapshot`, translated into what the chain layer can use.

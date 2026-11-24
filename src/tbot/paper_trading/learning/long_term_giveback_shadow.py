@@ -21,7 +21,7 @@ silently thrown away for a `long_term` lot, because `long_term_exits.decide` is 
 that actually decides that lot's exit and never reads it -- the exact "built, computed, and
 never called" trap this project's own working-practice rules name. This module is the
 missing call: capture the reading `Engine` already held this cycle
-(`Engine.long_term_giveback_shadows()`, one per lot) and persist it as evidence, nothing more.
+(`Engine.long_term_giveback_shadow()`) and persist it as evidence, nothing more.
 
 **Never applied, never will be by this module.** `long_term`'s real exit decision is
 computed independently, earlier in the same cycle, by `Engine._run_exits`; this module is
@@ -65,7 +65,7 @@ def record_giveback_shadow_reading(
     """Upsert this cycle's already-computed give-back reading for one `long_term` lot.
 
     ``reading`` is never recomputed here -- it is exactly what
-    :meth:`tbot.engine.Engine.long_term_giveback_shadows` held this cycle, the same reading
+    :meth:`tbot.engine.Engine.long_term_giveback_shadow` held this cycle, the same reading
     :meth:`tbot.engine.Engine._giveback_reading` already produced and `long_term_exits.decide`
     never read. A reading with ``fired is None`` (unreadable or stale bid, or a lot opened
     before this process started) is still recorded -- CLAUDE.md section 2: unknown is not

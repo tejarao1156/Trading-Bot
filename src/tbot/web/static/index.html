@@ -2806,8 +2806,6 @@ const EXIT_REASON_LABELS={
   macd_rsi_exit:"MACD/RSI exit (the indicators read as topping, sold in profit)",
   loser_cut:"loser cut (under its price, never got into profit)",
   operator_manual:"operator requested this close",
-  // The profit floor of `long_term` (24 Nov 2026): no percentage here, the arm and the level are dials.
-  long_term_profit_floor:"profit floor (it had been up, and fell back to its price paid)",
   theta:"time decay",
   time:"hold-time limit",
   session_end:"session-end flatten",
@@ -3951,19 +3949,10 @@ function renderDrive(d){
   const win=(d&&d.window&&d.window.label)?` · entry window ${esc(d.window.label)}`:"";
   if(!d||!d.available){el.textContent="drive —";el.className="chip";
     el.title=((d&&d.why)||"no reading yet this session")+win;return}
-  // F15 (24 Nov 2026): the move is measured from TODAY's open, so the chip says so, and beside it the move against the
-  // previous close, drawn as the server computed it (this page divides nothing). The old chip put the direction word after
-  // "drive" and it was read as a market direction or a signal; the drive's rule is a level above or below the open, not a
-  // direction of motion. The colour still means "fires". An unknown previous close is drawn "unknown", never +0.00%.
-  const pct=(x)=>`${x>=0?"+":""}${(x*100).toFixed(2)}%`;
-  const openWords=d.move==null?"":(d.move===0?"at today's open 0.00%"
-    :`${d.move>0?"above":"below"} today's open ${pct(d.move)}`);
-  const prevWords=(typeof d.vs_prior_close==="number"&&isFinite(d.vs_prior_close))
-    ?`vs previous close ${pct(d.vs_prior_close)}`:"vs previous close unknown";
-  const mv=d.move==null?"":` · ${openWords} · ${prevWords}`;
+  const mv=d.move==null?"":` ${d.move>=0?"+":""}${(d.move*100).toFixed(2)}%`;
   // The reading is rewritten only when the proposer is reached, so `fires` can stay
   // true through halted cycles. A reading the server calls stale is never drawn as
-  // "drive fires" or as live, whatever `fires` says (TEN-SEC).
+  // "drive up/down" or as live, whatever `fires` says (TEN-SEC).
   if(d.stale===true){
     el.textContent=d.age_s==null?"drive: stale":`drive: stale ${Math.round(d.age_s)}s`;
     el.className="chip warn";
@@ -3973,16 +3962,13 @@ function renderDrive(d){
   }
   // A closed market has no live drive, whatever the last reading said when it closed.
   const fires=d.market_closed===true?false:d.fires, inWin=d.market_closed===true?false:d.in_window;
-  el.textContent=fires?`drive fires${mv}`
+  el.textContent=fires?`drive ${d.direction}${mv}`
     :(inWin?`drive: no${mv}`:"drive: outside window");
   el.className="chip "+(fires?"live":"");
   // Stale is always visibly stale: the move is measured off a five-minute bar,
   // and a bar too old to trust is the difference between a signal and a guess.
   const age=d.bar_age_s==null?"":` (bar ${Math.round(d.bar_age_s)}s old)`;
-  const prevClose=(typeof d.prior_close==="number"&&isFinite(d.prior_close))
-    ?` · previous close $${d.prior_close.toFixed(2)}${d.prior_close_label?` (${esc(d.prior_close_label)})`:""}`:"";
-  const prevWhy=d.prior_close_why?` · ${prevClose?"not compared":"previous close unknown"}: ${esc(d.prior_close_why)}`:"";
-  el.title=esc(d.why||"")+age+win+prevClose+prevWhy;
+  el.title=esc(d.why||"")+age+win;
 }
 
 function freshSummary(f){
@@ -4588,11 +4574,6 @@ function renderPositions(pos, acct, mk, fr, st, cy){
       ? `<div style="font-size:9.5px" title="${esc(p.quick_profit_basis||"")}">`
         +`quick profit: sells at a bid of ${money(p.quick_profit_price)}`
         +`${p.quick_profit_dollars!=null?` (+$${Number(p.quick_profit_dollars).toFixed(2)} a contract)`:""}</div>`:"";
-    // LONG-TERM-PROFIT-FLOOR (24 Nov 2026): a long_term lot is sold back at its price paid once it has been up; the two prices are
-    // the server's, and whether THIS lot is armed is in the exit words (`exit_detail`), not here.
-    const floorLine=(p.profit_floor_enabled===true&&p.profit_floor_arm_price!=null&&p.profit_floor_price!=null)
-      ? `<div class="muted" style="font-size:9.5px" title="profit floor: once a fresh printed bid reaches the first price the lot is armed, and it is sold at the first fresh printed bid at or below the second">`
-        +`profit floor: arms at a bid of ${money(p.profit_floor_arm_price)}, then sells at ${money(p.profit_floor_price)} or less</div>`:"";
     // The clock is an exit too, and it has closed as many of this bot's
     // positions as the target has. Unknown stays a dash: a hold that could not
     // be measured is not a hold of zero hours.
@@ -4652,7 +4633,7 @@ function renderPositions(pos, acct, mk, fr, st, cy){
       +`<td title="${esc(p.mark_source==="watch"&&p.mark_basis?p.mark_basis:markTitle)}">${p.mark==null?'<span style="color:var(--warn)">no price</span>':money(p.mark)}${wAge}</td>`
       +`<td class="${p.unrealised>0?'pos':p.unrealised<0?'neg':''}">${p.unrealised==null?"—":money(p.unrealised)}</td>`
       +`<td style="color:var(--accent)">${p.target_price==null?"—":money(p.target_price)}`
-        +`${frac(p.target_fraction)}${bar}${togo}${quick}${floorLine}</td>`
+        +`${frac(p.target_fraction)}${bar}${togo}${quick}</td>`
       +`<td class="neg">${p.stop_price==null?"—":money(p.stop_price)}${frac(p.stop_fraction,true)}</td>`
       +`<td class="muted">${held}</td>`
       +`<td class="muted">${esc(p.venue||"unknown")}</td></tr>`

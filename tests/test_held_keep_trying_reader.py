@@ -296,9 +296,7 @@ def test_the_keep_trying_change_added_an_order_site():
     calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
              and n.func.attr in {"get_option_snapshot", "get_snapshot", "list_option_contracts",
                                  "get_batch_history_bar"}]
-    # nine since F16 (24 Nov 2026): the eight below plus the market lane's one batched bars request
-    # (``market_bars_fetch``, SPY and QQQ, ``US_ETF``; ``tests/test_market_bars_fetch.py`` pins that call)
-    assert len(calls) == 9, [c.lineno for c in calls]
+    assert len(calls) == 8, [c.lineno for c in calls]
     callers = set()
     base = Path(wq.__file__).parent.parent.parent
     for path in base.rglob("*.py"):

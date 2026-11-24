@@ -20,16 +20,6 @@ later, degraded one (a restart on a day whose book file went missing).
 It reads the ledger and a Parquet book, writes one display table, and touches no
 order path.
 
-**Two clocks (HOST-CLOCK, 24 Nov 2026).** A fill's stamp is the vendor's clock. A book row's ``ingest_ts``
-is the host's, while ``quoted_at`` and (for a ``webull_chain`` row) ``snapshot_ts``, the median of the hot rows'
-quote times, are the vendor's. On 23 Nov 2026 the host ran about 7.9 s fast, so the row an order was priced from
-looked "later than the fill" by its ``ingest_ts`` and was refused. The writer reads each order's host SEND time
-from the ledger (``order_events`` payload ``timing.sent_at``, kept since the wave-2 go-live) and hands it to
-:func:`tbot.learning.postmortem.pick_snapshot` and ``explain``, which then compare ``ingest_ts`` with the send
-time and the vendor stamps with the vendor's fill stamp. An order with no readable, believable send time is judged
-by the old rule, and the row says which clock priced each fill (``conditions_json`` -> ``clock``). The three
-"unavailable" rows already stored for 23 Nov are not rewritten.
-
 **Who is asked, and from which book.** Only a ``recorded`` trip (both halves at
 one real venue) is explained, and only from that venue's own recorded book
 (``webull`` -> ``webull_chain``). A delayed Cboe/Nasdaq book is not the state of
@@ -52,7 +42,6 @@ from typing import Any
 
 from tbot.compute.timeto import market_date
 from tbot.data.chain import parse_occ_symbol
-from tbot.learning import postmortem as _rule
 from tbot.learning.money_confidence import UNATTRIBUTED, strategy_of
 from tbot.learning.postmortem import (
     BOOK_SOURCE_FOR_VENUE,
@@ -93,20 +82,6 @@ BOOK_COLUMNS = ["occ_symbol", "snapshot_ts", "quoted_at", "ingest_ts", "bid", "a
 added by the loader for its de-duplication. ``gamma`` (RAW-GREEKS-DAILY-REVIEW,
 9 Nov 2026) was already recorded on every row by ``tbot.storage.option_book`` --
 nothing wrote it here until now, because nothing read it."""
-
-MAX_HOST_LEAD_S = 60.0
-"""How far the host clock may LEAD the vendor's before its send time is not believed: the send time minus
-the fill stamp may be at most this. Measured on 23 Nov 2026: 5.4 to 7.1 s, on a clock the operator's own
-``sntp`` read 7.9 s fast. A larger lead is a clock fault or a stamp that does not belong to this fill."""
-
-MAX_SEND_TO_FILL_S = 120.0
-"""How long after the send the fill may be stamped (the fill stamp minus the send time): an order that rests
-longer than two cycles is not this fill's order, or the host is that far behind. Past it, the send time is
-not believed and the old rule runs."""
-
-_WARNED_SEND_TIMES: set[str] = set()
-"""Order ids whose unreadable send time has been said once: a trip waiting for its book is asked again
-every five minutes, and a bad stamp is a fact about the order, not about the ask."""
 
 MAX_EXAMINED_FACTOR = 3
 """A run looks at no more than ``max_trips`` x this many trips. A trip waiting on
@@ -184,122 +159,6 @@ def _aware_stamp(value: Any) -> dt.datetime | None:
     if not isinstance(stamp, dt.datetime) or stamp.tzinfo is None:
         return None
     return stamp
-
-
-def _parse_send_time(order_id: str, timing: Any) -> dt.datetime | None:
-    """The aware ``sent_at`` of one ``timing`` object, or None. Said once per order when it is there and
-    unreadable; a missing or null ``sent_at`` is unknown and is said nowhere. Never raises."""
-    if not isinstance(timing, dict):
-        _warn_send_time_once(order_id, "its timing is not an object")
-        return None
-    raw = timing.get("sent_at")
-    if raw is None:
-        return None
-    if not isinstance(raw, str):
-        _warn_send_time_once(order_id, f"sent_at is a {type(raw).__name__}, not ISO text")
-        return None
-    try:
-        sent = dt.datetime.fromisoformat(raw)
-    except ValueError:
-        _warn_send_time_once(order_id, f"sent_at {raw[:40]!r} is not a time")
-        return None
-    if sent.tzinfo is None:
-        _warn_send_time_once(order_id, f"sent_at {raw[:40]!r} is a naive time (no zone)")
-        return None
-    return sent
-
-
-def _warn_send_time_once(order_id: str, why: str) -> None:
-    if order_id in _WARNED_SEND_TIMES:
-        return
-    if len(_WARNED_SEND_TIMES) > 1000:
-        _WARNED_SEND_TIMES.clear()
-    _WARNED_SEND_TIMES.add(order_id)
-    log.warning("post-mortem: the send time of order %s could not be read (%s); the old point-in-time "
-                "rule judges that fill", order_id, why)
-
-
-def _timing_by_order(conn: sqlite3.Connection, order_ids: Iterable[str | None]) -> dict[str, dt.datetime]:
-    """The host send time of each named order, from the ledger: ``{order_id: aware datetime}``.
-
-    One SELECT, of the named orders only (a trip has two). The newest event that carries a ``timing``
-    object is read (``record_order`` writes it beside ``meta``; an order this process did not send, and every
-    order before the wave-2 go-live, has none). Aware ISO text only: a naive, unreadable or absent
-    ``sent_at`` is left out, so the caller judges that fill by the old rule. Never raises; an unreadable
-    ledger says nothing.
-    """
-    ids = sorted({i for i in order_ids if isinstance(i, str) and i})
-    if not ids:
-        return {}
-    try:
-        with write_lock():
-            events = conn.execute(
-                "SELECT order_id, payload_json FROM order_events WHERE order_id IN "
-                f"({','.join('?' * len(ids))}) ORDER BY event_id", ids).fetchall()
-    except sqlite3.Error as exc:
-        log.warning("post-mortem: the send times could not be read from the ledger (%s)", exc)
-        return {}
-    newest: dict[str, Any] = {}
-    for event in events:
-        try:
-            order_id, payload = event[0], event[1]
-            timing = (json.loads(payload) or {}).get("timing")
-        except (TypeError, ValueError, AttributeError, IndexError):
-            continue
-        if timing is not None:
-            newest[order_id] = timing
-    out: dict[str, dt.datetime] = {}
-    for order_id, timing in newest.items():
-        try:
-            sent = _parse_send_time(order_id, timing)
-        except Exception:
-            log.debug("post-mortem: the send time of %s failed", order_id, exc_info=True)
-            continue
-        if sent is not None:
-            out[order_id] = sent
-    return out
-
-
-def _trusted_send_time(sent_at: dt.datetime | None, filled_at: dt.datetime) -> dt.datetime | None:
-    """``sent_at`` if it is believable for a fill stamped ``filled_at``, else None (the old rule runs).
-
-    The two stamps are different clocks, so they are never equal; what is checked is that they are close
-    enough to describe ONE order: the fill stamp minus the send time lies between ``-MAX_HOST_LEAD_S`` (the
-    host clock fast) and ``+MAX_SEND_TO_FILL_S`` (a slow host, or an order that rested). Outside that range
-    the stamp is a fault or belongs to another order.
-    """
-    if sent_at is None or filled_at is None:
-        return None
-    try:
-        delta = (filled_at - sent_at).total_seconds()
-    except TypeError:                    # one of them is naive: never compared, never trusted
-        return None
-    return sent_at if -MAX_HOST_LEAD_S <= delta <= MAX_SEND_TO_FILL_S else None
-
-
-def _clock_record(trip: RoundTrip, entry_sent: dt.datetime | None, exit_sent: dt.datetime | None,
-                  notes: list[str]) -> dict[str, Any]:
-    """Which clock priced each fill, and how far the host's clock led the vendor's at each.
-
-    ``*_host_lead_s`` is the send time minus the vendor fill stamp: a LOWER bound of the host's offset (the
-    venue fills after the order is sent), None where no send time priced the fill. It lets a reader see
-    the host clock drift on every trade.
-    """
-    def side(sent: dt.datetime | None, fill_at: dt.datetime) -> tuple[str, float | None]:
-        if sent is None:
-            return "vendor_fill_stamp", None
-        return "host_send_time", round((sent - fill_at).total_seconds(), 3)
-
-    entry_how, entry_lead = side(entry_sent, trip.opened_at)
-    exit_how, exit_lead = side(exit_sent, trip.closed_at)
-    clock: dict[str, Any] = {
-        "fill_instant": entry_how if entry_how == exit_how else "mixed",
-        "entry_fill_instant": entry_how, "exit_fill_instant": exit_how,
-        "entry_host_lead_s": entry_lead, "exit_host_lead_s": exit_lead,
-    }
-    if notes:
-        clock["notes"] = list(notes)
-    return clock
 
 
 def _rows_of(frame: Any, source: str) -> list[BookRow]:
@@ -406,14 +265,8 @@ def _settle(conn: sqlite3.Connection, *, parquet_dir: str | Path | None,
             break
         examined += 1
         try:
-            # The host's own send time of each order (HOST-CLOCK): one read of two orders, none at all
-            # when the rollback constant is off.
-            sent = (_timing_by_order(conn, [trip.entry_order_id, trip.exit_order_id])
-                    if _rule.USE_HOST_SEND_TIME else {})
             verdict = _answer(trip, root=root, now=now, ceiling=ceiling,
-                              entry_meta=metas.get(trip.entry_order_id or "", {}),
-                              entry_sent_at=sent.get(trip.entry_order_id or ""),
-                              exit_sent_at=sent.get(trip.exit_order_id or ""))
+                              entry_meta=metas.get(trip.entry_order_id or "", {}))
         except Exception:
             log.exception("post-mortem of %s failed; left for the next run", key)
             errors += 1
@@ -439,14 +292,10 @@ def _settle(conn: sqlite3.Connection, *, parquet_dir: str | Path | None,
 
 
 def _answer(trip: RoundTrip, *, root: Path, now: dt.datetime, ceiling: float,
-            entry_meta: dict, entry_sent_at: dt.datetime | None = None,
-            exit_sent_at: dt.datetime | None = None) -> Any:
+            entry_meta: dict) -> Any:
     """``"waiting"``, ``"deferred"`` or ``(pm | None, why, source, conditions)``.
 
-    ``pm`` is None when nothing was computed (the reason is in ``why``). ``entry_sent_at`` and
-    ``exit_sent_at`` are the orders' host send times as the ledger holds them (None: not recorded, or
-    unreadable); each is believed only if it is close enough to its fill stamp to describe the same
-    order (:func:`_trusted_send_time`), and a fill with no believable send time is judged by the old rule.
+    ``pm`` is None when nothing was computed (the reason is in ``why``).
     """
     if tier_of(trip) != RECORDED:
         return None, ["tier_not_recorded"], None, None
@@ -491,25 +340,13 @@ def _answer(trip: RoundTrip, *, root: Path, now: dt.datetime, ceiling: float,
         ends = max(r.quoted_at for r in rows_x).isoformat()
         return None, [f"the book ends at {ends}, before the exit"], None, None
 
-    entry_sent = exit_sent = None
-    notes: list[str] = []
-    if _rule.USE_HOST_SEND_TIME:
-        entry_sent = _trusted_send_time(entry_sent_at, trip.opened_at)
-        exit_sent = _trusted_send_time(exit_sent_at, trip.closed_at)
-        for side, raw, trusted, fill_at in (("entry", entry_sent_at, entry_sent, trip.opened_at),
-                                            ("exit", exit_sent_at, exit_sent, trip.closed_at)):
-            if raw is not None and trusted is None:
-                notes.append(
-                    f"the {side} order's send time is {(fill_at - raw).total_seconds():+.0f} s from its "
-                    f"fill stamp (believed from {-MAX_HOST_LEAD_S:.0f} to {MAX_SEND_TO_FILL_S:.0f} s): "
-                    f"ignored, the old rule judged the {side} fill")
-    e = pick_snapshot(rows_e, occ, trip.opened_at, entry_sent)
-    x = pick_snapshot(rows_x, occ, trip.closed_at, exit_sent)
+    e = pick_snapshot(rows_e, occ, trip.opened_at)
+    x = pick_snapshot(rows_x, occ, trip.closed_at)
     if e is None or x is None:
         return None, [f"no_{source}_row_at_or_before_the_fill (sources that day: {srcs})"], None, None
     pm = explain(quantity=trip.quantity,
-                 entry=Fill(trip.entry_price, trip.entry_fees, trip.opened_at, entry_sent),
-                 exit=Fill(trip.exit_price, trip.exit_fees, trip.closed_at, exit_sent),
+                 entry=Fill(trip.entry_price, trip.entry_fees, trip.opened_at),
+                 exit=Fill(trip.exit_price, trip.exit_fees, trip.closed_at),
                  e=e, x=x, max_gap_s=ceiling)
     conditions = None
     if pm.status != UNAVAILABLE:
@@ -523,7 +360,6 @@ def _answer(trip: RoundTrip, *, root: Path, now: dt.datetime, ceiling: float,
                        if r.underlying_last is not None],
             iv_path=[(r.snapshot_ts, r.iv) for r in rows_e if r.iv is not None],
             expiry=expiry)
-        conditions["clock"] = _clock_record(trip, entry_sent, exit_sent, notes)
     return pm, list(pm.why), source, conditions
 
 

@@ -68,7 +68,6 @@ def test_the_drive_chip_says_stale_when_the_proposer_was_not_reached(tmp_path):
     assert "stale" in chip["text"], chip
     assert "312" in chip["text"], "the chip does not say how stale"
     assert "drive up" not in chip["text"] and "live" not in chip["cls"].split(), chip
-    assert "above today's open" not in chip["text"] and "drive fires" not in chip["text"], chip     # F15
     assert "warn" in chip["cls"].split(), chip
     assert "the proposer was not reached" in chip["title"], "the title lost the reason"
     assert "bar 42s old" in chip["title"], "the title lost the existing bar age"
@@ -81,10 +80,7 @@ def test_a_fresh_drive_reading_stopped_saying_it_fires(tmp_path):
                "move": 0.0123, "bar_age_s": 42.0, "age_s": 8.0, "stale": False, "stale_why": "",
                "market_closed": False, "why": "up", "window": {"label": "09:31-10:16 ET"}}
     chip = _chip(payload, tmp_path)
-    # F15 (24 Nov 2026): the chip used to say "drive up +1.23%", which was read as a direction. It says what is measured.
-    # This payload has no previous-close figure, so that part reads "unknown" (never +0.00%).
-    assert chip["text"] == "drive fires · above today's open +1.23% · vs previous close unknown", chip
-    assert "live" in chip["cls"].split(), chip
+    assert chip["text"] == "drive up +1.23%" and "live" in chip["cls"].split(), chip
 
 
 def test_a_drive_reading_from_four_halted_cycles_still_said_it_fires():
@@ -162,7 +158,6 @@ def test_a_drive_that_fired_before_the_close_still_said_drive_up_all_night(tmp_p
     body = _served(old, view_at=NIGHT - dt.timedelta(seconds=10), when=NIGHT)
     chip = _chip(body, tmp_path)
     assert "drive up" not in chip["text"] and "live" not in chip["cls"].split(), chip
-    assert "above today's open" not in chip["text"] and "drive fires" not in chip["text"], chip     # F15
 
 
 def test_a_naive_drive_reading_time_was_guessed_into_a_zone():

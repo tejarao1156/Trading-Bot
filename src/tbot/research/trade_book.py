@@ -8,7 +8,7 @@ optimized to decrease wrong trades yyou look at previous trades and chanegs adn 
 window of the shadow strategies and of `long_term`'s refused picks (a modelled one-hour grade, net BEFORE fees), and one for each raw
 `macd_rsi` signal bar (graded on the underlying, in basis points, before any option cost). Each card says who, what, in, out, money (and
 whether it is before or after fees), why it went in (the readings), the path and the cost split where they were recorded, and one
-sentence of **what went right or wrong**, built by code from RECORDED prices out of a fixed vocabulary of thirteen clauses (V13, a sale by the profit floor, was added on 24 Nov 2026).
+sentence of **what went right or wrong**, built by code from RECORDED prices out of a fixed vocabulary of twelve clauses.
 
 **What it never does.** It never writes a word of a clause from a model (CLAUDE.md section 3). A clause states what the prices show and
 never a cause they do not show: a clause whose input is not recorded is V12 ("not recorded"), never a guess. It reads rows it is given: it
@@ -49,11 +49,7 @@ NEAR_TARGET_SHARE = 0.80
 """V6: a lot whose highest bid reached this share of the target distance but was sold under the target."""
 
 MAX_CLAUSES = 3
-CLAUSE_IDS = tuple(f"V{i}" for i in range(1, 14))
-CLAUSE_PRIORITY = ("V1", "V2", "V3", "V13", "V4", "V5", "V6", "V7", "V8", "V9", "V10", "V11", "V12")
-"""The order the three-clause cap keeps clauses in. V13 (LONG-TERM-PROFIT-FLOOR, 24 Nov 2026: a sale by the profit floor) is
-a sale-reason clause and ranks beside V1 to V3, so a cost clause never drops it; V12 ("not recorded") stays the lowest. The ids
-stay V1 to V13 in :data:`CLAUSE_IDS`."""
+CLAUSE_IDS = tuple(f"V{i}" for i in range(1, 13))
 UNDERLYING_COST_BP = 18.0
 """V10: about what a one-hour ticket costs, in basis points of the underlying (the same hurdle as `practice_splits.UNDERLYING_COST_BP`)."""
 
@@ -117,11 +113,6 @@ class TradeCard:
     went_text: str = ""
     missing: tuple[str, ...] = ()
     evidence_label: str = "I"
-    entry_context: str = ""
-    """A paper ``long_term`` lot's entry context in words, from the entry record of its entry order (LONG-TERM-ENTRY-RECORD, 24 Nov
-    2026); "unknown (...)" when the order carries none. Empty for every other card."""
-    entry_record: Mapping[str, Any] | None = None
-    """The entry record as written on the order (JSON only; ``None`` when there is none)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,8 +156,8 @@ def _json_value(value: Any) -> Any:
 
 # --------------------------------------------------------------------------------------------------------- the clauses
 def _cap(clauses: list[Clause]) -> tuple[Clause, ...]:
-    """At most :data:`MAX_CLAUSES`, in the order of :data:`CLAUSE_PRIORITY` (V1 first); V12 is the lowest priority."""
-    order = {cid: i for i, cid in enumerate(CLAUSE_PRIORITY)}
+    """At most :data:`MAX_CLAUSES`, in the order the vocabulary lists them (V1 first); V12 is the lowest priority."""
+    order = {cid: i for i, cid in enumerate(CLAUSE_IDS)}
     return tuple(sorted(clauses, key=lambda c: order[c.cid])[:MAX_CLAUSES])
 
 
@@ -187,15 +178,6 @@ def _paper_clauses(*, entry: float, exit_price: float, reason: str, path: Mappin
             clauses.append(Clause("V2", f"sold at the target at ${exit_price:.2f}; no fresh printed bid at the target was recorded"))
     if reason.endswith("session_end") and move is not None:
         clauses.append(Clause("V3", f"sold by the same-day rule at {_pct(move)}"))
-    if reason == "long_term_profit_floor" and move is not None:
-        # LONG-TERM-PROFIT-FLOOR: the peak is the lot's own highest recorded bid while held (a recorded price, or "not
-        # recorded"); the clause names no cause the prices do not show.
-        peak = path.get("high_bid")
-        if peak is not None and entry:
-            clauses.append(Clause("V13", f"sold by the profit floor at {_pct(move)}; the lot had been up {_pct((peak - entry) / entry)} "
-                                         f"(high bid ${peak:.2f}) and came back to its price paid"))
-        else:
-            clauses.append(Clause("V13", f"sold by the profit floor at {_pct(move)}; the peak bid was not recorded"))
     if reason == er.OPERATOR_SELL_REASON and move is not None:
         after = path.get("after_reached_target")
         hits, total = path.get("after_at_target", 0), path.get("after_samples", 0)
@@ -265,7 +247,7 @@ def _fresh_at_target(entry: float, target: float | None, samples: Sequence[tuple
 
 
 def _paper_card(trip: Any, *, posts: Sequence[Mapping[str, Any]], paths: Mapping[Any, Any] | None, features: Sequence[Mapping[str, Any]],
-                settings: Mapping[str, Any], entry_records: Mapping[str, Any] | None = None) -> TradeCard:
+                settings: Mapping[str, Any]) -> TradeCard:
     why_bought = dict(getattr(trip, "why_bought", None) or {})
     why_sold = dict(getattr(trip, "why_sold", None) or {})
     strategy = str(why_bought.get("strategy") or "unattributed")
@@ -324,13 +306,6 @@ def _paper_card(trip: Any, *, posts: Sequence[Mapping[str, Any]], paths: Mapping
             readings = {k: f.get(k) for k in ("why", "direction", "dte", "target_dte", "delta", "cost", "spread_fraction", "fires_today")}
             quote_age = _num(f.get("quote_age_s"))
     meta = dict(why_bought.get("long_term") or {}) if isinstance(why_bought.get("long_term"), Mapping) else {}
-    # The entry record of the entry order (LONG-TERM-ENTRY-RECORD): by order id from the review's read of `order_events`
-    # (a trip's `why_bought` does not carry `meta.long_term`), else from `why_bought` when a caller put it there.
-    record = None
-    if is_lt:
-        record = (entry_records or {}).get(getattr(trip, "entry_order_id", None))
-        if record is None:
-            record = meta.get("entry_record")
     clauses, missing = _paper_clauses(entry=entry, exit_price=exit_price, reason=reason, path=path, split=split, stop=stop, target=target,
                                       split_why=split_why, is_long_term=is_lt)
     went = _cap(clauses)
@@ -343,9 +318,7 @@ def _paper_card(trip: Any, *, posts: Sequence[Mapping[str, Any]], paths: Mapping
         book_tier=meta.get("book_tier"), exited_at=trip.closed_at, exit_price=exit_price, exit_reason=reason, held_minutes=held,
         gross=_num(trip.gross), fees=_num(trip.fees), net=_num(trip.net), fee_basis="after fees",
         pnl_pct=(exit_price - entry) / entry if entry else None, signal=strategy, readings=readings, path=path, cost_split=split,
-        went=went, went_text="; ".join(c.text for c in went), missing=tuple(missing),
-        entry_context=er.entry_record_text(record) if is_lt else "",
-        entry_record=record if isinstance(record, Mapping) else None)
+        went=went, went_text="; ".join(c.text for c in went), missing=tuple(missing))
 
 
 # --------------------------------------------------------------------------------------------------------- practice cards
@@ -464,8 +437,7 @@ def _signal_card(bar: Mapping[str, Any], *, windows: Sequence[Any] = ()) -> Trad
 def build_cards(day: dt.date, *, trips: Sequence[Any] | None, postmortems: Sequence[Mapping[str, Any]] | None,
                 lot_paths: Mapping[Any, Any] | None, rows: Sequence[PredictionRow], features: Mapping[Any, Any] | None,
                 macd_bars: Sequence[Mapping[str, Any]], desk_readings: Mapping[Any, Any] | None,
-                long_term_features: Sequence[Mapping[str, Any]] | None, settings: Mapping[str, Any], windows: Sequence[Any] = (),
-                entry_records: Mapping[str, Any] | None = None) -> TradeBook:
+                long_term_features: Sequence[Mapping[str, Any]] | None, settings: Mapping[str, Any], windows: Sequence[Any] = ()) -> TradeBook:
     """Every card of ``day``: the paper lots closed that Eastern day, then each stream's independent practice windows, then the raw
     `macd_rsi` signal bars. ``trips`` ``None`` means the round trips were not read (said in ``notes``, never an empty list)."""
     cards: list[TradeCard] = []
@@ -477,8 +449,7 @@ def build_cards(day: dt.date, *, trips: Sequence[Any] | None, postmortems: Seque
     else:
         lots = sorted((t for t in trips if getattr(t, "venue", None) == "webull" and t.closed_on == day), key=lambda t: t.closed_at)
         for trip in lots:
-            cards.append(_paper_card(trip, posts=postmortems or (), paths=lot_paths, features=long_term_features or (), settings=settings,
-                                     entry_records=entry_records))
+            cards.append(_paper_card(trip, posts=postmortems or (), paths=lot_paths, features=long_term_features or (), settings=settings))
         counts["paper_lots"] = len(lots)
         if postmortems is None:
             notes.append("the post-mortem rows were not read: no paper lot has a cost split")
@@ -502,7 +473,7 @@ def build_cards(day: dt.date, *, trips: Sequence[Any] | None, postmortems: Seque
         by_stream.setdefault(stream_key, []).append(row)
     for (_strategy_name, kind), group in sorted(by_stream.items()):
         counts["practice_rows"] += len(group)
-        for win in er.independent_rows_in_total_order(group):
+        for win in er.independent_rows(group):
             cards.append(_practice_card(win, group=group, kind=kind, windows=windows, features=features, desk_readings=desk_readings,
                                         settings=settings, long_term_features=long_term_features))
             counts["practice_windows"] += 1
@@ -578,8 +549,4 @@ def render_cards(book: TradeBook) -> list[str]:
         out.extend(["", f"**Trades of `{strategy}`**", "", "| Entered | Kind | Contract | In | Out | Money | Why in | What went right or wrong |",
                     "|---|---|---|---|---|---|---|---|"])
         out.extend(_line(c) for c in mine)
-        context = [c for c in mine if c.kind == "paper" and c.entry_context]
-        if context:                 # LONG-TERM-ENTRY-RECORD: what the market looked like at each paper buy (a record, never a score)
-            out.append("")
-            out.extend(f"- Entry context of {c.contract or 'the lot'} ({_clock(c.entered_at)}): {c.entry_context}." for c in context)
     return out

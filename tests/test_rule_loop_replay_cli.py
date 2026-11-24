@@ -16,7 +16,6 @@ from pathlib import Path
 import pytest
 
 from tbot.market_calendar import ET
-from tests._rule_loop_support import trial_rows
 from tests._rule_replay_support import (
     SEED_DIR,
     chain,
@@ -51,7 +50,7 @@ def _world(tmp_path) -> World:
 
 def _run(tmp_path, world, *extra, now=NOW, session=D2):
     cache = tmp_path / "config_cache.json"
-    cache.write_text(json.dumps(trial_rows()))        # the live seeds say the stop of 15% (24 Nov 2026): the freeze must carry that row
+    cache.write_text("{}")
     out = io.StringIO()
     argv = ["--rules-root", str(tmp_path / "rules"), "--config-cache", str(cache),
             "--trials-json", str(tmp_path / "trials.json"),

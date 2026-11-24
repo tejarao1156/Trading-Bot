@@ -156,9 +156,7 @@ def test_every_relation_holds_in_a_default_merge_with_no_rows_refused(caplog):
     rows = {START: 20.0, END: 27.0,
             "single_leg_delta_min": 0.3, "single_leg_delta_max": 0.3,
             "spread_width_min": 40.0, "spread_width_max": 40.0,
-            "option_book_min_abs_delta": 0.25, "option_book_max_abs_delta": 0.25,
-            # the profit floor's strict pair (wave 5, 24 Nov 2026): the level below the arm, both off their defaults
-            "long_term_profit_floor_level": 0.05, "long_term_profit_floor_arm": 0.12}
+            "option_book_min_abs_delta": 0.25, "option_book_max_abs_delta": 0.25}
     assert set(rows) == {k for rel in RELATIONS for k in rel[:2]}, (
         "a pair added to RELATIONS must be offered here too")
     assert {rel[:3] for rel in RELATIONS} >= {

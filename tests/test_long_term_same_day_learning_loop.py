@@ -21,12 +21,11 @@ from tbot.shadow_learning.rules import bases, intake, interpret
 from tbot.shadow_learning.rules import schema as sc
 from tbot.shadow_learning.rules.frozen import FrozenConfig
 from tbot.storage.config_table import NEVER_SHARED
-from tests._rule_loop_support import frozen_for_tests, real_dead_families, trial_rows
+from tests._rule_loop_support import frozen_for_tests, real_dead_families
 
-SAME_DAY = {"long_term_same_day_only": True, **trial_rows()}
-"""The paper default and the stop trial of 24 Nov 2026 (``PAPER_TRIAL_ROWS``): the control seed is the strategy as the freeze
-runs it, stop included. The loop's own tests freeze the rollback row (``tests/_rule_loop_support``); the live seeds are held
-against this one."""
+SAME_DAY = {"long_term_same_day_only": True}
+"""The paper default. The loop's own tests freeze the rollback row (``tests/_rule_loop_support``); the live
+seeds are held against this one."""
 
 KEY = "long_term_same_day_only"
 SEED_DIR = pathlib.Path(__file__).resolve().parents[1] / "rules" / "seed"
@@ -66,7 +65,7 @@ def test_the_base_control_followed_the_old_overnight_hold_after_the_switch_was_o
     ok = sc.validate_rule(raw, frozen=frozen_for_tests(tmp_path, SAME_DAY), dead_families=real_dead_families())
     assert isinstance(ok, sc.Rule), getattr(ok, "reason", "")
     (tmp_path / "rolled").mkdir()
-    rolled = frozen_for_tests(tmp_path / "rolled", rows={KEY: False, **trial_rows()})
+    rolled = frozen_for_tests(tmp_path / "rolled", rows={KEY: False})
     refused = sc.validate_rule(raw, frozen=rolled, dead_families=real_dead_families())
     assert isinstance(refused, sc.Refusal), "the same-day control was accepted for an overnight freeze"
     assert "overnight" in " ".join(refused.reasons) or "max_hold" in " ".join(refused.reasons)

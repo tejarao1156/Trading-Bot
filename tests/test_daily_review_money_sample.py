@@ -47,12 +47,7 @@ def test_the_desks_mirror_rows_made_the_desk_look_profitable():
     mirror = _desk_row(DAY, 10, pnl=30.0, rid=1, signal="macd_cross_inverted_below_bar")
     plain = _desk_row(DAY, 10, pnl=-10.0, rid=2)
     p = rr.window_practice([mirror, plain], [DAY])[("signal_desk", DAY)]
-    # F13 (24 Nov 2026): the old assertion here was `(what_if_n, what_if_net) == (1, 30.0)`: the pooled figure, which kept the mirror
-    # because it came first in the input (with the rows the other way round it was -10). No pooled desk money figure exists now:
-    # `what_if_*` is the plain stream, `mirror_*` the opposite bet, and `n` / `traded` keep answering "did it trade" (one window).
-    assert (p.what_if_n, p.what_if_net) == (1, -10.0), "the desk's figure is its plain rows"
-    assert (p.mirror_n, p.mirror_net) == (1, 30.0), "the mirror is apart"
-    assert p.n == 1 and p.traded and p.pooled_n == 1, "`n` and `traded` answer 'did it trade': one window, as before"
+    assert (p.what_if_n, p.what_if_net) == (1, 30.0), "`DayPractice` keeps its old blended figure: it answers 'did it trade'"
     money = p.money
     assert money is not None
     assert (money.what_if_n, money.what_if_wins, money.what_if_net) == (1, 0, -10.0), "the money sample counts the plain rows only"
@@ -92,9 +87,7 @@ def test_an_experiment_arm_counted_as_the_drives_trade():
             _drive_row(DAY, 11, pnl=40.0, rid=2, signal="opening_drive_rich_lifted"),
             _drive_row(DAY, 12, pnl=-10.0, rid=3)]
     p = rr.window_practice(rows, [DAY])[("opening_drive", DAY)]
-    # ARMS-WHILE-REFUSED fix round (24 Nov 2026): the first verdict now leaves the ARM rows out too (they are tests of the contract
-    # filters, and the drive's arms are written again on refused days); the rich-lifted row still counts there, as before.
-    assert (p.what_if_n, p.what_if_net) == (2, 30.0), "the first verdict leaves the arm row out and still counts the rich-lifted one"
+    assert (p.what_if_n, p.what_if_net) == (3, 70.0), "the first verdict counts them: unchanged"
     assert (p.money.what_if_n, p.money.what_if_net) == (1, -10.0)
     assert p.money.experiment_rows == 2
 

@@ -62,16 +62,11 @@ __all__ = [
     "LONG_TERM_ENTRY_READ_MODES",
     "LONG_TERM_ENTRY_READ_PINNED",
     "LONG_TERM_ENTRY_READ_ROLLBACK",
-    "LONG_TERM_ENTRY_RECORD_ROLLBACK",
     "LONG_TERM_GATE_FIRST_PINNED",
     "LONG_TERM_GATE_FIRST_ROLLBACK",
     "LONG_TERM_ONE_SIDE_PINNED",
     "LONG_TERM_ONE_SIDE_ROLLBACK",
     "LONG_TERM_PINNED",
-    "LONG_TERM_PROFIT_FLOOR_PAUSE_PINNED",
-    "LONG_TERM_PROFIT_FLOOR_PAUSE_ROLLBACK",
-    "LONG_TERM_PROFIT_FLOOR_PINNED",
-    "LONG_TERM_PROFIT_FLOOR_ROLLBACK",
     "LONG_TERM_RANGES",
     "LONG_TERM_ROLLBACK",
     "LONG_TERM_SAME_DAY_PINNED",
@@ -86,8 +81,6 @@ __all__ = [
     "MANUAL_CLOSE_FAST_LANE_ROLLBACK",
     "MANUAL_CLOSE_PINNED",
     "MANUAL_CLOSE_ROLLBACK",
-    "MARKET_READING_PINNED",
-    "MARKET_READING_ROLLBACK",
     "NAN_REFUSED_DOWNSTREAM",
     "OPENING_DRIVE_EARN_BACK_PINNED",
     "PAPER",
@@ -115,7 +108,6 @@ __all__ = [
     "RULE_PROMOTION_GATE_ROLLBACK",
     "RUN_NOW_TRIGGER_PINNED",
     "RUN_NOW_TRIGGER_ROLLBACK",
-    "SHADOW_ARMS_ROLLBACK",
     "SHADOW_AUTO_PROMOTION_PINNED",
     "SHADOW_AUTO_PROMOTION_ROLLBACK",
     "SIGNAL_DESK_SHADOW_BAR_PINNED",
@@ -1907,42 +1899,6 @@ DEFAULTS: dict[str, Any] = {
     # at False. Rollback is one row to SET, not clear: `long_term_gate_first_shadow_enabled` false
     # (`LONG_TERM_GATE_FIRST_ROLLBACK`; `standing_rollback_rows` keeps it), then a restart. The key is NEW.
     "long_term_gate_first_shadow_enabled": True,
-    # --- LONG-TERM-ENTRY-RECORD (24 Nov 2026) --- one dict, `meta["long_term"]["entry_record"]`, on the order of a
-    # `long_term` buy: the gap, the climb and the distance from the day's high and low, the move the target and the
-    # stop need, the ATM IV and its rank among earlier sessions, the call and put IV of a fixed window, and a COPY of
-    # what the drive's chart, MACD/RSI and the chart regime said. RECORD ONLY: no order, limit, size, rule or setting
-    # reads it (`tests/test_the_entry_record_reached_a_decision.py`). Ships ON. Not locked to paper in code: it has no
-    # pin of its own, and `long_term` is held off on a prod profile by `LONG_TERM_PINNED`. Rollback is one row to SET,
-    # not clear: `long_term_entry_record_enabled` false (`LONG_TERM_ENTRY_RECORD_ROLLBACK`; `standing_rollback_rows`
-    # keeps it), then a restart. The key is NEW: no stale settings row can outrank it. Orders already written keep
-    # their record.
-    "long_term_entry_record_enabled": True,
-    # --- LONG-TERM-PROFIT-FLOOR (24 Nov 2026, paper account only; brief docs/audit/research/long-term-profit-floor-
-    # 2026-11-24.md) --- a lot is ARMED once a fresh printed bid has been at or above +`long_term_profit_floor_arm` of the
-    # price paid (default +10%); an armed lot is sold at the first later fresh printed bid at or below +`long_term_profit_
-    # floor_level` of the price paid (default 0.0, break-even). It is NOT a give-back from the peak. One rung in
-    # `long_term_exits.decide` (7a: after the same-day sale, before the final hold), so it only turns a HOLD into a sale; the
-    # target, the stop, the event flatten, the max hold and the same-day sale keep their labels, prices and timing. Its reason
-    # is `long_term_profit_floor`, not a must-fill reason and not a profit sale. The engine remembers each lot's highest fresh
-    # printed bid; a restart forgets it and does NOT re-derive it (a lot is armed again by the next fresh printed bid at the
-    # arm level). **Not a measured edge**: hindsight on 19 lots, 2 of them changed, one window. **Paper only, and enforced**:
-    # `LONG_TERM_PROFIT_FLOOR_PINNED` holds a prod profile (or any real-money venue's credentials) at False. Rollback is one
-    # row to SET, not clear: `long_term_profit_floor_enabled` false (`LONG_TERM_PROFIT_FLOOR_ROLLBACK`;
-    # `standing_rollback_rows` keeps it), then a restart. All three keys are NEW: no stale settings row can outrank them.
-    # The numbers are read once at boot like the stop: a row needs a restart. Bounds: `LONG_TERM_RANGES`, and the level must
-    # stay below the arm (`config_table.RELATIONS`).
-    "long_term_profit_floor_enabled": True,
-    "long_term_profit_floor_arm": 0.10,
-    "long_term_profit_floor_level": 0.0,
-    # --- the floor's pause (fix round, 24 Nov 2026; review finding 1): after a floor sale NO new `long_term` entry (any contract,
-    # any side) for this many TRADING minutes (the PROFIT-TURN re-buy hold's length), refused in the engine's candidate loop beside
-    # the last-entry buffer of the same-day sale, said as a routine note, and remembered across a restart from the ledger's floor
-    # sales of the day. Without it every floor sale was followed, in its own cycle, by an entry in the neighbouring strike (5
-    # entries and 3 floor sales against 2 entries and none with the floor off, in a 24-minute oscillation of 15%). Active only while
-    # `long_term_profit_floor_enabled` is True (and the profile is paper). 0 is off (`LONG_TERM_PROFIT_FLOOR_PAUSE_ROLLBACK`; kept by
-    # `standing_rollback_rows`). Bounds 0 to 60 (`LONG_TERM_RANGES`). A prod profile runs 0 (`LONG_TERM_PROFIT_FLOOR_PAUSE_PINNED`:
-    # moot, `long_term` is off there). The sold CONTRACT has its own re-buy hold, `reentry_after_profit_cooloff_minutes`, whatever this says.
-    "long_term_profit_floor_pause_min": 15.0,
     # --- LONG-TERM-ENTRY-READ (wave 3, plan row 16; L-C1 and L-C2) --- the price a `long_term` entry
     # is struck at. `off`: the chain row's ask, as before this feature. `shadow`: the contract is read
     # once before an entry and the fresh price is RECORDED (`meta.long_term.entry_read`), nothing is
@@ -2603,16 +2559,6 @@ DEFAULTS: dict[str, Any] = {
     # It places no order and reads no setting; it runs on every profile (no pin). Rollback needs no deploy and is one row to
     # SET, not clear: `learning_archive_enabled` false, then a restart (the archive folder and its flags stay as they are).
     "learning_archive_enabled": True,
-    # --- the market lane (F16, 24 Nov 2026) --- CLAUDE.md section 2 (the N13 entry and its dated amendment). A RECORD-ONLY
-    # reading of the market: SPY and QQQ one-minute bars, ONE batched `US_ETF` request a cycle, in session only, after the
-    # tick, as a class-B tail step with its own wall and its own breaker (`tbot.data.market_lane`). Nothing on the trading
-    # path reads it; it places no order; the MACD/RSI watcher stays TSLA-only. The operator approved it on 24 Nov 2026 at
-    # 03:04:26 ET ("I'm good with what all you suggested"), after he was told that it partly reverses his 19 Nov 2026 removal
-    # of SPY and QQQ requests. **Paper only, and enforced**: `MARKET_READING_PINNED` holds a prod profile (or any real-money
-    # venue's credentials) at OFF, whatever a row or a line says. The key is NEW, so no stale settings row can outrank it.
-    # Rollback needs no deploy and is one row to SET, not clear: `market_reading_enabled` false, then a restart (the bar
-    # files already written stay on disk).
-    "market_reading_enabled": True,
     # --- the nightly learning loop and the Apply gate (LEARNING-LOOP, 17 Nov 2026) ---
     # CLAUDE.md section 5 (LEARNING-LOOP) and section 7 (the dashboard's write controls). Two
     # switches, each with its own pin and rollback row below.
@@ -3337,9 +3283,6 @@ LONG_TERM_RANGES: dict[str, tuple[float, float]] = {
     "long_term_stop_fraction": (0.10, 0.50),
     "long_term_max_hold_days": (14.0, 90.0),
     "long_term_event_flatten_lead_days": (1.0, 10.0),
-    "long_term_profit_floor_arm": (0.03, 0.30),
-    "long_term_profit_floor_level": (0.0, 0.10),
-    "long_term_profit_floor_pause_min": (0.0, 60.0),
 }
 """The closed range each long-term dial may take, from ANY source (LONG-TERM, 27 Oct 2026).
 
@@ -3451,47 +3394,6 @@ LONG_TERM_GATE_FIRST_ROLLBACK: dict[str, Any] = {"long_term_gate_first_shadow_en
 A row to **keep**, not to clear: the built-in default (``True``) is the paper decision, so deleting the ``False`` row
 re-seeds ``True``. The key is NEW. :func:`standing_rollback_rows` names it. Then a restart.
 """
-
-LONG_TERM_ENTRY_RECORD_ROLLBACK: dict[str, Any] = {"long_term_entry_record_enabled": False}
-"""The one row that stops the entry record of a ``long_term`` buy (LONG-TERM-ENTRY-RECORD, 24 Nov 2026). Orders already
-written keep their record, and every reader reads named keys only.
-
-A row to **keep**, not to clear: the built-in default (``True``) is the decision, so deleting the ``False`` row
-re-seeds ``True`` and silently undoes the rollback. The key is NEW, so no old default can have seeded a stale ``False``.
-:func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync` leaves it. There is no pin: the record only
-describes, and ``long_term`` is off on a prod profile (``LONG_TERM_PINNED``). Then a restart: the configuration is read
-once at boot.
-"""
-
-LONG_TERM_PROFIT_FLOOR_PINNED: dict[str, Any] = {"long_term_profit_floor_enabled": False}
-"""Keys a PROD profile runs at exactly this value, whatever any source says (LONG-TERM-PROFIT-FLOOR, 24 Nov 2026).
-
-The profit floor sells a ``long_term`` lot that was up and came back to its price paid. It is the paper account's own
-decision and rests on no measured edge (the replay is hindsight on 19 lots, one window), and ``long_term`` is off on prod
-anyway, so a prod profile (or any real-money venue's credentials) holds it OFF at every door: the environment, the
-settings table and ``enforce_profile`` called again after it. Judged with ``is not`` so a ``1``, a string or ``None`` is
-replaced by the real boolean. A separate dict from :data:`PROD_PINNED` (held to an exact equality by its own test).
-"""
-
-LONG_TERM_PROFIT_FLOOR_ROLLBACK: dict[str, Any] = {"long_term_profit_floor_enabled": False}
-"""The one row that stops the profit floor (LONG-TERM-PROFIT-FLOOR). Then a restart: the configuration is read once at boot.
-
-A row to **keep**, not to clear: the built-in default (``True``) is the paper decision, so deleting the ``False`` row would
-re-seed ``True`` under the rollback. The key is NEW, so no old default can have seeded a stale ``False``.
-:func:`standing_rollback_rows` names it. The code stays inert (the rung reads the switch). Only a paper profile can hold it.
-"""
-
-LONG_TERM_PROFIT_FLOOR_PAUSE_PINNED: dict[str, Any] = {"long_term_profit_floor_pause_min": 0.0}
-"""The pause a PROD profile runs at (fix round, 24 Nov 2026): 0, whatever any source says. Moot today (``long_term`` and the floor are
-off on prod), and the pattern of every ``long_term`` switch: a real-money venue's credentials must not inherit a paper dial. Judged by
-exact value and type (a ``1``, a string, a bool or ``None`` is replaced by the real number), at the environment, the settings table and
-``enforce_profile`` called again after it."""
-
-LONG_TERM_PROFIT_FLOOR_PAUSE_ROLLBACK: dict[str, Any] = {"long_term_profit_floor_pause_min": 0.0}
-"""The one row that switches the floor's pause off and nothing else (the floor, and its sold-contract re-buy hold, stay). Then a restart.
-
-A row to **keep**, not to clear: the built-in default (15) is the decision, so deleting the 0 row would re-seed it under the rollback
-(:func:`standing_rollback_rows`). The key is NEW, so no old default can have seeded a stale 0. Only a paper profile can hold it."""
 
 LONG_TERM_ENTRY_READ_MODES: tuple[str, ...] = ("off", "shadow", "read", "read_resend")
 """The values ``long_term_entry_read_mode`` may hold, from ANY source (LONG-TERM-ENTRY-READ, wave 3, plan row 16).
@@ -3875,38 +3777,6 @@ default (``True``) IS the paper decision, so deleting the ``False`` row re-seeds
 silently undoes the rollback. The key is NEW, so no old default can have seeded a stale
 ``False``. :func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync` leaves it.
 Rows already written stay on disk and are graded.
-"""
-
-SHADOW_ARMS_ROLLBACK: dict[str, Any] = {"shadow_arms_enabled": False}
-"""The one row that turns the opening drive's arms (N0, L1, L2) off (LEARN-RICH-SHADOW 2, and
-ARMS-WHILE-REFUSED, 24 Nov 2026): the switch false, which stops them both while the drive
-acts and while the confidence gate refuses it.
-
-A row to **keep**, not to clear, for the reason :data:`SIGNAL_DESK_SHADOW_BAR_ROLLBACK`'s is: the
-built-in default (``True``) IS the paper decision, so deleting the ``False`` row re-seeds ``True``
-and silently undoes the rollback. :func:`standing_rollback_rows` names it so
-:mod:`tbot.storage.config_sync` leaves it. Rows already written stay on disk and are graded.
-"""
-
-MARKET_READING_PINNED: dict[str, Any] = {"market_reading_enabled": False}
-"""Keys a PROD profile runs at exactly this value, whatever any source says (F16, 24 Nov 2026).
-
-The market lane only records, but it sends requests on the data key of an account that may hold
-real money, so a prod profile (or any real-money venue's credentials) runs it OFF at every door.
-A separate dict from :data:`PROD_PINNED` for the reason :data:`MACD_RSI_WATCH_PINNED` is.
-:func:`enforce_profile` applies it after the environment AND the settings table, judged with
-``is not`` so a ``1`` or a string is replaced. ``tbot.data.market_lane.market_lane_allowed`` reads
-a second lock of its own: anything that is not provably the paper profile reads as off.
-"""
-
-MARKET_READING_ROLLBACK: dict[str, Any] = {"market_reading_enabled": False}
-"""The one row that turns the market lane off (F16): the switch false.
-
-A row to **keep**, not to clear, because the built-in default (``True``) IS the paper decision, so
-deleting the ``False`` row would re-seed ``True`` and silently undo the rollback
-(:func:`standing_rollback_rows`). The key is NEW, so no old default can have seeded a stale
-``False``. The bar files already written (``bars/webull-SPY-*``, ``bars/webull-QQQ-*``) and the
-lane's ledger stay on disk and nothing reads them.
 """
 
 SHADOW_AUTO_PROMOTION_ROLLBACK: dict[str, Any] = {"shadow_auto_promotion_enabled": False}
@@ -4622,14 +4492,8 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # LONG-TERM-ONE-SIDE and LONG-TERM-GATE-FIRST-SHADOW (wave 3): the way back is one row each (each set to
     # False), both NEW keys with no stale seeded copy; a bare `--apply` would delete either and re-seed True
     # under the rollback. A bool only, judged with `is`.
-    for rollback in (LONG_TERM_ONE_SIDE_ROLLBACK, LONG_TERM_GATE_FIRST_ROLLBACK, LONG_TERM_ENTRY_RECORD_ROLLBACK):
+    for rollback in (LONG_TERM_ONE_SIDE_ROLLBACK, LONG_TERM_GATE_FIRST_ROLLBACK):
         kept |= frozenset(k for k, v in rollback.items() if k in rows and rows[k] is v)
-    # LONG-TERM-PROFIT-FLOOR (24 Nov 2026): the way back is one row (`long_term_profit_floor_enabled` false), a NEW key with no
-    # stale seeded copy; a bare `--apply` would delete it and re-seed True under the rollback. A bool only, judged with `is`.
-    kept |= frozenset(k for k, v in LONG_TERM_PROFIT_FLOOR_ROLLBACK.items() if k in rows and rows[k] is v)
-    # ...and the pause's (fix round): a NUMBER row, so equality on a real number (never a bool: `False == 0`).
-    kept |= frozenset(k for k, v in LONG_TERM_PROFIT_FLOOR_PAUSE_ROLLBACK.items()
-                      if k in rows and type(rows[k]) in (int, float) and rows[k] == v)
     # PAPER-LOSS-HALTS-OFF (18 Nov 2026): the way back is one row per switch (each set to True), both
     # NEW keys with no stale seeded copy; a bare `--apply` would delete either and re-seed the paper
     # default (False) under the rollback. A bool only, judged with `is`, so a `1` is not the
@@ -4690,16 +4554,6 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # with no stale seeded copy; a bare `--apply` would delete it and re-seed the paper default
     # (True) under the rollback. A bool only, judged with `is`.
     kept |= frozenset(k for k, v in SIGNAL_DESK_SHADOW_BAR_ROLLBACK.items()
-                      if k in rows and rows[k] is v)
-    # ARMS-WHILE-REFUSED (24 Nov 2026): the way back is one row (`shadow_arms_enabled` false); a bare
-    # `--apply` would delete it and re-seed the paper default (True) under the rollback. A bool only,
-    # judged with `is`, so a `0` is not the operator going back.
-    kept |= frozenset(k for k, v in SHADOW_ARMS_ROLLBACK.items()
-                      if k in rows and rows[k] is v)
-    # MARKET-READING (F16, 24 Nov 2026): the way back is one row (the lane's switch false), a NEW key
-    # with no stale seeded copy; a bare `--apply` would delete it and re-seed the paper default (True)
-    # under the rollback. A bool only, judged with `is`.
-    kept |= frozenset(k for k, v in MARKET_READING_ROLLBACK.items()
                       if k in rows and rows[k] is v)
     # HELD-WATCH-ACT (17 Nov 2026): the way back is one row (`held_read_mode` off), a NEW key with
     # no stale seeded copy, deliberate in either state of every switch above; a bare `--apply`
@@ -5103,21 +4957,6 @@ def enforce_profile(cfg: dict[str, Any],
                     "prod: %s=%r is the paper account's gate-first record; using %r. The record runs "
                     "on paper only", key, cfg[key], pinned)
                 cfg[key] = pinned
-        # LONG-TERM-PROFIT-FLOOR (24 Nov 2026): the floor is the paper account's own decision. A prod profile (or any
-        # real-money venue's credentials) holds it OFF at every door, judged with `is not`.
-        for key, pinned in LONG_TERM_PROFIT_FLOOR_PINNED.items():
-            if key in cfg and cfg[key] is not pinned:
-                log.warning(
-                    "prod: %s=%r is the paper account's long-term profit floor; using %r. The floor runs on paper "
-                    "only", key, cfg[key], pinned)
-                cfg[key] = pinned
-        # The floor's pause (fix round): moot on prod, and held at 0 like the switch beside it. Exact number, exact type.
-        for key, pinned in LONG_TERM_PROFIT_FLOOR_PAUSE_PINNED.items():
-            if key in cfg and not (type(cfg[key]) is float and cfg[key] == pinned):
-                log.warning(
-                    "prod: %s=%r would pause long_term after a profit-floor sale; using %r. The floor and its pause run on "
-                    "paper only", key, cfg[key], pinned)
-                cfg[key] = pinned
         # PAPER-LOSS-HALTS-OFF (18 Nov 2026): the three loss halts and R7 are off on the PAPER
         # account only. A prod profile (or any real-money venue's credentials) holds both
         # switches ON at every door, judged with `is not` so a `0`, a string or None is replaced
@@ -5238,15 +5077,6 @@ def enforce_profile(cfg: dict[str, Any],
                 log.warning(
                     "prod: %s=%r is the paper account's desk what-if record; using %r. The "
                     "desk records what-if rows on paper only", key, cfg[key], pinned)
-                cfg[key] = pinned
-        # MARKET-READING (F16, 24 Nov 2026): the market lane is a record-only reading of SPY and QQQ,
-        # but it sends requests on the data key of an account that may hold real money. OFF on prod at
-        # every door, judged with `is not`: a `1` or a string is replaced.
-        for key, pinned in MARKET_READING_PINNED.items():
-            if key in cfg and cfg[key] is not pinned:
-                log.warning(
-                    "prod: %s=%r is the paper account's market lane; using %r. The market "
-                    "lane records on paper only", key, cfg[key], pinned)
                 cfg[key] = pinned
         # DRIVE-TRIGGER (13 Oct 2026): the earlier trigger and the one-minute re-entry gap are the
         # paper account's own decision. A FLOOR, because for both a higher number is the safer

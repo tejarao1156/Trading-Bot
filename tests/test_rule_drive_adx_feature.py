@@ -62,9 +62,7 @@ def test_the_drive_adx_feature_was_not_declared_as_a_closed_bar_entry_feature():
     assert spec.grid == (10.0, 15.0, 20.0, 25.0, 30.0, 40.0) and spec.default == 20.0
     assert spec.grid == vocabulary.FEATURES["adx5"].grid, "the drive's ADX is read against the same grid as adx5"
     assert "trend_strength_reading" in spec.source and "od_adx" in spec.source
-    # 24 Nov 2026 (vocabulary 4): three more features came in at version 4; drive_adx5 is still the one that came in at 3
-    assert vocabulary.FEATURE_SINCE[FEATURE] == 3
-    assert {k: v for k, v in vocabulary.FEATURE_SINCE.items() if v == 3} == {FEATURE: 3}
+    assert vocabulary.FEATURE_SINCE == {FEATURE: 3}
 
 
 # ------------------------------------------------------------- equal to the number the drive records

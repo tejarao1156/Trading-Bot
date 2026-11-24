@@ -95,12 +95,7 @@ def test_long_term_intents_attaches_its_own_reading_to_the_intent_meta():
                        "fires_today", "fires_cap", "why",
                        # RD20-4 (20 Nov 2026): what the order was priced from, record only
                        # (`tests/test_an_entry_order_left_no_trace_of_the_quote_it_was_priced_from.py`).
-                       "quote_age_s", "quote_stamp", "carried", "book_tier",
-                       # LONG-TERM-ENTRY-RECORD (24 Nov 2026): what the market looked like at this buy (the gap, the
-                       # climb, the needed move, the IV context and a copy of three other readings), record only.
-                       # `long_term_decision_features` does NOT read it (v1: the order payload only), so `decision_features`
-                       # and the table stay as they were; 13 keys became 14 with the switch at its shipped default.
-                       "entry_record"}
+                       "quote_age_s", "quote_stamp", "carried", "book_tier"}
     assert lt["direction"] == "up"
     assert lt["dte"] == 28
     assert lt["target_dte"] == int(config["long_term_target_dte"])
