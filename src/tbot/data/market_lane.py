@@ -84,6 +84,8 @@ __all__ = [
     "MARKET_SYMBOLS",
     "MIN_REQUEST_ROOM_S",
     "OWN_CAP_PER_60S",
+    "SILENT_AFTER_CYCLES",
+    "SILENT_RETRY_S",
     "MarketBarReader",
     "MarketLane",
     "MarketLaneGate",
@@ -139,6 +141,16 @@ the close and may take up to three attempts."""
 
 _LOG_EVERY_S = 3600.0
 """One summary INFO line this often (the cycle clock)."""
+
+SILENT_AFTER_CYCLES = 3
+"""Asked cycles in a row in which the venue ANSWERED and a symbol delivered no bar, before the symbol is called silent
+(F16 fix round, review F4). One request has one ``count`` for both symbols, so a symbol that never comes back kept every
+request at the 1,200-bar history for both: a full-size request, a 15 s deadline and a warning a cycle for the whole session.
+A silent symbol no longer sets the count (the short window), is said once (WARNING), and is asked for its long history
+once every :data:`SILENT_RETRY_S`."""
+
+SILENT_RETRY_S = 1800.0
+"""Seconds between the long-history probes of a silent symbol."""
 
 _WARN_AFTER_FAILED_CYCLES = 3
 _WARN_EVERY_FAILED_CYCLES = 30
@@ -384,26 +396,38 @@ class MarketBarReader:
 
     The book's contract is two methods: ``stock_bars_fetch(symbol, count, now=, end_time=)`` and
     ``bar_breaker_reason()``. Two books (SPY, QQQ) share one reader: the FIRST call of a cycle sends the
-    one batched request for both symbols; the second call returns the cached answer for its symbol. The
-    batch asks the larger of the first book's count and the other symbol's own need (minutes since this
-    reader last got bars for it, plus three; 1,200 for a symbol it has never read), so a symbol that
-    missed a cycle alone still heals. A failed first request caches "no answer" for both: **no second
-    request**. ``end_time`` is refused (the lane never pages back). A symbol that is not one of the two
-    gets ``None`` and no request.
+    one batched request for both symbols; the second call returns the cached answer for its symbol. A failed
+    first request caches "no answer" for both: **no second request**. ``end_time`` is refused (the lane
+    never pages back). A symbol that is not one of the two gets ``None`` and no request.
+
+    **The batch size is the reader's, not the book's** (F16 fix round, review F4). One request has one
+    ``count``, so it is the larger of what the two symbols need. A symbol needs: the 1,200-bar history when it
+    has no bar at all, neither delivered in this process nor stored (a book seeds from disk before it asks);
+    otherwise the minutes since its newest bar, plus three, at least ten. A symbol that the venue answered
+    without a bar for :data:`SILENT_AFTER_CYCLES` asked cycles in a row is **silent**: it needs only the short
+    window (ten bars), it is said once (WARNING), it is asked for its long history once every
+    :data:`SILENT_RETRY_S`, and a return is said once (INFO). The book's own ``count`` is not used: a book
+    that never delivered asks 1,200 for ever, which is the mistake.
 
     ``bar_breaker_reason`` is what makes a held cycle a recorded cycle: it returns why the gate said no
     this cycle, or why this cycle's request gave nothing, or the lane breaker's reason, so the book writes
-    a ``serve`` line with ``answered: false`` and the reason in ``problem``, and no bar.
+    a ``serve`` line with ``answered: false`` and the reason in ``problem``, and no bar. (The book writes
+    ``asked: true`` on that line although nothing was sent; the reason is in ``problem``.)
     """
 
-    def __init__(self, quotes: Any, wall: _WallDeadlineBatch | None = None) -> None:
+    def __init__(self, quotes: Any, wall: _WallDeadlineBatch | None = None, *,
+                 stored_newest: Callable[[str, dt.datetime], dt.datetime | None] | None = None) -> None:
         self._quotes = quotes
         self._wall = wall if wall is not None else _WallDeadlineBatch(quotes)
+        self._stored_newest = stored_newest
         self._hold: str | None = None
         self._note: str | None = None
         self._batch_at: dt.datetime | None = None
         self._answer: dict[str, Any] | None = None
         self._last_ok: dict[str, dt.datetime] = {}
+        self._misses: dict[str, int] = {}
+        self._silent_since: dict[str, dt.datetime] = {}
+        self._probe_at: dict[str, dt.datetime] = {}
         self.request_started = False
 
     # ----------------------------------------------------------------- the cycle
@@ -417,16 +441,51 @@ class MarketBarReader:
         self.request_started = False
         self._wall.room_s = room_s
 
-    def _need(self, symbol: str, now: dt.datetime) -> int:
-        last = self._last_ok.get(symbol)
-        if last is None:
-            return _BOOT_COUNT
-        minutes = math.ceil(max(0.0, (now - last).total_seconds()) / 60)
+    @staticmethod
+    def _gap_count(since: dt.datetime, now: dt.datetime) -> int:
+        minutes = math.ceil(max(0.0, (now - since).total_seconds()) / 60)
         return max(_MIN_COUNT, min(_BOOT_COUNT, minutes + _COUNT_PAD_MINUTES))
+
+    def _need(self, symbol: str, now: dt.datetime) -> int:
+        """Bars this symbol needs. Sets the probe time of a silent symbol when it returns the long history."""
+        since = self._last_ok.get(symbol)
+        if since is None and self._stored_newest is not None:
+            try:
+                since = self._stored_newest(symbol, now)
+            except Exception:                    # a disk that cannot be read is no stored bar
+                since = None
+        wanted = _BOOT_COUNT if since is None else self._gap_count(since, now)
+        silent_at = self._silent_since.get(symbol)
+        if silent_at is None:
+            return wanted
+        if (now - self._probe_at.get(symbol, silent_at)).total_seconds() >= SILENT_RETRY_S:
+            self._probe_at[symbol] = now
+            return wanted
+        return _MIN_COUNT
+
+    def _note_delivery(self, answer: dict[str, Any], now: dt.datetime) -> None:
+        for sym in MARKET_SYMBOLS:
+            fetch = answer.get(sym)
+            if fetch is not None and getattr(getattr(fetch, "series", None), "bars", None):
+                self._last_ok[sym] = now
+                self._misses[sym] = 0
+                if self._silent_since.pop(sym, None) is not None:
+                    self._probe_at.pop(sym, None)
+                    log.info("market lane: %s delivers again; the back-off is over", sym)
+                continue
+            self._misses[sym] = self._misses.get(sym, 0) + 1
+            if self._misses[sym] >= SILENT_AFTER_CYCLES and sym not in self._silent_since:
+                self._silent_since[sym] = now
+                log.warning("market lane: %s has delivered no bar in %d asked cycles; backing off: the "
+                            "short window (%d bars) sets the size of the request, and its long history "
+                            "is asked once every %.0f minutes (said once for this episode)",
+                            sym, self._misses[sym], _MIN_COUNT, SILENT_RETRY_S / 60.0)
 
     # ---------------------------------------------------------- the book's contract
     def stock_bars_fetch(self, symbol: str, count: int = 200, *, now: dt.datetime,
                          end_time: dt.datetime | None = None) -> Any | None:
+        """The cached answer for ``symbol``; the first call of a cycle sends the batch. ``count`` (the
+        book's own) is not used: the reader sizes the batch (see the class)."""
         if symbol not in MARKET_SYMBOLS or end_time is not None or self._hold is not None:
             return None
         if self._batch_at is not None and now == self._batch_at:
@@ -434,7 +493,7 @@ class MarketBarReader:
         self._batch_at = now
         self._answer = None
         try:
-            asked = max(int(count), *(self._need(s, now) for s in MARKET_SYMBOLS if s != symbol))
+            asked = max(self._need(s, now) for s in MARKET_SYMBOLS)
         except (TypeError, ValueError, OverflowError):
             asked = _BOOT_COUNT
         try:
@@ -448,10 +507,7 @@ class MarketBarReader:
                           or self._reason_from_quotes() or "the market bars endpoint gave no answer")
             return None
         self._answer = answer
-        for sym in MARKET_SYMBOLS:
-            fetch = answer.get(sym)
-            if fetch is not None and getattr(getattr(fetch, "series", None), "bars", None):
-                self._last_ok[sym] = now
+        self._note_delivery(answer, now)
         return answer.get(symbol)
 
     def _reason_from_quotes(self) -> str | None:
@@ -471,7 +527,7 @@ class MarketLane:
     def __init__(self, *, quotes: Any, recorder: BarBook | None, gate: MarketLaneGate | None = None,
                  wall: _WallDeadlineBatch | None = None) -> None:
         self.gate = gate if gate is not None else MarketLaneGate()
-        self.reader = MarketBarReader(quotes, wall)
+        self.reader = MarketBarReader(quotes, wall, stored_newest=self._stored_newest)
         self.books: dict[str, WebullBarBook] = {
             symbol: WebullBarBook(self.reader, symbol=symbol, recorder=recorder,
                                   source=MARKET_SOURCES[symbol])
@@ -487,6 +543,16 @@ class MarketLane:
                                         "no_answer": 0}
         self._window_reasons: dict[str, int] = {}
         self._last_logged: dt.datetime | None = None
+        self._ep_kind: str | None = None             # "room" or "hold": the lane is not asking
+        self._ep_cycles = 0
+
+    def _stored_newest(self, symbol: str, now: dt.datetime) -> dt.datetime | None:
+        """The start of the newest FINAL stored bar of ``symbol`` (seeding its book from disk first), or ``None``:
+        the reader sizes its first request from this, so a symbol with bars on disk asks for the minutes it
+        missed and only a symbol with none asks for the history."""
+        book = self.books[symbol]
+        book.seed(now)
+        return book.series("1m", now).newest_final_ts
 
     # ------------------------------------------------------------------------- the cycle
     @staticmethod
@@ -511,14 +577,18 @@ class MarketLane:
                         at)
             return {"skipped": "naive clock"}
         if not self.in_window(at):
+            self._ep_kind, self._ep_cycles = None, 0       # the session's end ends an episode, silently
             return {"skipped": "outside the session"}
         if isinstance(room_s, bool) or not isinstance(room_s, (int, float)) \
                 or math.isnan(room_s) or room_s == math.inf:
             room_s = None                       # no limit; NaN, a string or infinity is not zero
         if room_s is not None and room_s < MIN_REQUEST_ROOM_S:
             self._count_skip("no room")
-            return {"skipped": f"only {max(0.0, room_s):.1f} s of the cycle is left"}
+            why = f"only {max(0.0, room_s):.1f} s of the cycle is left"
+            self._episode("room", why)
+            return {"skipped": why}
         hold = self.gate.check(at)
+        self._episode("hold" if hold is not None else None, hold or "")
         self.reader.begin_cycle(at, hold=hold, room_s=room_s)
         outcomes: dict[str, RefreshOutcome] = {s: b.refresh(at) for s, b in self.books.items()}
         if self.reader.request_started:
@@ -526,6 +596,20 @@ class MarketLane:
         return self._account(at, hold, outcomes)
 
     # --------------------------------------------------------------------------- the account
+    def _episode(self, kind: str | None, why: str) -> None:
+        """Say ONCE (INFO) when the lane stops asking (no room, or the gate says no), and once when it asks again:
+        a lane that only yields was silent (review F5), and a hole in the tape is the product here."""
+        if kind == self._ep_kind:
+            if kind is not None:
+                self._ep_cycles += 1
+            return
+        if self._ep_kind is not None:
+            log.info("market lane: asking again after %d cycle(s) with no request", self._ep_cycles)
+        self._ep_kind, self._ep_cycles = kind, (1 if kind is not None else 0)
+        if kind is not None:
+            log.info("market lane: not asking this cycle (%s); said once for the episode, and again "
+                     "when the lane asks again", why)
+
     def _count_skip(self, why: str) -> None:
         self._window_reasons[why] = self._window_reasons.get(why, 0) + 1
 
@@ -533,6 +617,9 @@ class MarketLane:
                  outcomes: dict[str, RefreshOutcome]) -> dict[str, Any]:
         asked = any(o.asked for o in outcomes.values()) and hold is None
         answered = bool(outcomes) and all(o.answered for o in outcomes.values())
+        # a request-level failure is a cycle in which NO symbol was answered; one symbol that the venue
+        # leaves out of its answer is the reader's silent-symbol episode, said once, not a failed cycle
+        answered_any = any(o.answered for o in outcomes.values())
         problem = next((o.problem for o in outcomes.values() if o.problem), None)
         self.cycles += 1
         self._window["cycles"] += 1
@@ -550,7 +637,7 @@ class MarketLane:
             else:
                 self._window["no_answer"] += 1
         self.last_problem = problem
-        if asked and not answered:
+        if asked and not answered_any:
             self.failed_in_a_row += 1
             n = self.failed_in_a_row
             if n == _WARN_AFTER_FAILED_CYCLES or (
@@ -558,7 +645,7 @@ class MarketLane:
                 log.warning("market lane: no usable answer for %d asked cycle(s) in a row (%s); "
                             "nothing is recorded for those minutes, and the next request asks for "
                             "the minutes it missed", n, problem or "no problem named")
-        elif asked and answered:
+        elif asked and answered_any:
             if self.failed_in_a_row >= _WARN_AFTER_FAILED_CYCLES:
                 log.info("market lane: answered again after %d cycle(s)", self.failed_in_a_row)
             self.failed_in_a_row = 0

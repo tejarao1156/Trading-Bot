@@ -2385,6 +2385,9 @@ class WebullQuotes:
         self._market_bars_failures = 0
         self._market_bars_open_until: float | None = None
         self._market_bars_open_reason: str | None = None
+        # The symbols whose group the last answer did not name: a missing group is said ONCE for the episode
+        # (a WARNING), and its return once (an INFO), never once a cycle (F16 fix round, review F4).
+        self._market_bars_missing: set[str] = set()
 
     # ------------------------------------------------------------------ arming
     @classmethod
@@ -4108,10 +4111,21 @@ class WebullQuotes:
                 # body has no group at all.
                 if group is None \
                         or str(group.get("symbol") or "").strip().upper() != symbol:
-                    log.warning("webull quotes: the market bars answer holds no group named %s; "
-                                "that symbol records nothing this cycle", symbol)
+                    with self._market_bars_lock:
+                        first = symbol not in self._market_bars_missing
+                        self._market_bars_missing.add(symbol)
+                    if first:
+                        log.warning("webull quotes: the market bars answer holds no group named %s; "
+                                    "that symbol records nothing until it is named again (said once "
+                                    "for this episode, not once a cycle)", symbol)
                     out[symbol] = None
                     continue
+                with self._market_bars_lock:
+                    back = symbol in self._market_bars_missing
+                    self._market_bars_missing.discard(symbol)
+                if back:
+                    log.info("webull quotes: the market bars answer names %s again; it records "
+                             "again", symbol)
                 delay = _delay_minutes_from_group(group)
                 series = _series_from_rows(symbol, rows, now)
             except Exception as exc:
