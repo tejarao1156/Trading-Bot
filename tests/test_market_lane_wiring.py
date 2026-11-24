@@ -23,6 +23,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from macd_rsi_watch_support import FakeQuotes
 
 import tbot
 import tbot.app as app_module
@@ -46,7 +47,7 @@ from tbot.ops.health import CapabilityLadder, Level, SourceRegistry
 from tbot.storage import config_sync
 from tbot.storage.config_sync import apply_overlay
 from tbot.web import api as api_mod
-from tests.test_cycle_tail_budget import Rig, handler  # noqa: F401  (a fixture: the app logger's own handler)
+from tests.test_cycle_tail_budget import Rig
 from tests.test_quick_profit_fix_rollback import _Rows, _Table
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -63,6 +64,24 @@ def _no_tbot_environment(monkeypatch):
     for name in list(os.environ):
         if name.startswith("TBOT_") and name != "TBOT_CHAIN_RATE_DIR":
             monkeypatch.delenv(name)
+
+
+@pytest.fixture()
+def handler():
+    """The application's own logger, because a caplog handler can be dropped by ``build``."""
+    seen: list[logging.LogRecord] = []
+
+    class _Keep(logging.Handler):
+        def emit(self, record):
+            seen.append(record)
+
+    keep = _Keep(level=logging.DEBUG)
+    app_module.log.addHandler(keep)
+    old = app_module.log.level
+    app_module.log.setLevel(logging.DEBUG)
+    yield seen
+    app_module.log.removeHandler(keep)
+    app_module.log.setLevel(old)
 
 
 def test_the_code_under_test_is_this_checkout():
@@ -341,6 +360,113 @@ def test_a_paper_host_with_no_reader_built_no_lane(tmp_path):
     try:
         assert app.config[SWITCH] is True
         assert app.market_lane is None              # no Webull credentials in the suite: nothing to ask
+    finally:
+        app.close()
+
+
+# ================================================================== built, and called
+class _BuildReader(FakeQuotes):
+    """The shared Webull reader as ``build`` wants it: the overlay, the TSLA bars, the watcher's lane and
+    the market lane. It records every request the lane would send."""
+
+    def __init__(self) -> None:
+        super().__init__({})
+        self.market_calls: list = []
+
+    def overlays(self, symbols):
+        return {}
+
+    def stock_bars_fetch(self, symbol, count=200, *, now, end_time=None):
+        return None
+
+    def bar_breaker_reason(self):
+        return None
+
+    def market_bars_fetch(self, symbols, count=200, *, now):
+        self.market_calls.append((tuple(symbols), count))
+        return None
+
+    def market_bars_breaker_reason(self):
+        return None
+
+
+def _boot(tmp_path, env=None, **kw):
+    return build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "false", "TBOT_WEBULL_BARS": "on",
+                  **(env or {})}, **kw)
+
+
+def test_the_market_lane_was_built_and_never_called(tmp_path):
+    """The call path from the entry point: ``build`` makes the lane and hands it to the application,
+    ``run_once`` calls it exactly once, after the tick, inside its own ``try`` that logs and does not
+    re-raise. A component that is built, tested and never called is not a feature."""
+    import inspect
+    import textwrap
+
+    build_src = inspect.getsource(build)
+    assert "_build_market_lane(" in build_src and "market_lane=market_lane" in build_src
+    run = ast.parse(textwrap.dedent(inspect.getsource(app_module.Application.run_once)))
+    calls = [(n.lineno, ast.unparse(n)) for n in ast.walk(run) if isinstance(n, ast.Call)]
+    lane = [ln for ln, text in calls if text.startswith("self._run_market_lane(")]
+    tick = [ln for ln, text in calls if ".tick(" in text]
+    assert len(lane) == 1 and tick and lane[0] > max(tick), (lane, tick)
+    tries = [n for n in ast.walk(run) if isinstance(n, ast.Try)
+             and any(isinstance(c, ast.Call) and ast.unparse(c).startswith("self._run_market_lane(")
+                     for b in n.body for c in ast.walk(b))]
+    assert len(tries) == 1
+    handler_ = tries[0].handlers[0]
+    assert ast.unparse(handler_.type) == "Exception"
+    assert not any(isinstance(n, ast.Raise) for n in ast.walk(handler_))
+    assert "log.exception" in ast.unparse(handler_)
+    method = ast.unparse(ast.parse(textwrap.dedent(inspect.getsource(app_module.Application._run_market_lane))))
+    assert "lane.run_cycle(at)" in method and "if lane is not None" in method
+
+    # and through the real build: the lane lands on the application with the reader's breaker wired
+    reader = _BuildReader()
+    app = _boot(tmp_path / "paper", quotes_source=reader)
+    try:
+        assert isinstance(app.market_lane, MarketLane)
+        assert app.market_lane.gate._tsla_bars_hold == reader.bar_breaker_reason
+        assert app.market_lane.gate._own_hold == reader.market_bars_breaker_reason
+        assert app.macd_rsi_watcher is not None and app.market_lane is not app.macd_rsi_watcher
+        assert reader.market_calls == [], "building the lane sent a request"
+    finally:
+        app.close()
+
+
+@pytest.mark.parametrize("label", ["switched off", "a prod profile", "real-money credentials",
+                                   "a reporting process", "the bar switch off", "no reader",
+                                   "a reader without the lane"])
+def test_the_market_lane_was_built_where_it_must_not_be(tmp_path, label):
+    class NoLane:
+        def overlays(self, symbols):
+            return {}
+
+        def stock_bars_fetch(self, symbol, count=200, *, now, end_time=None):
+            return None
+
+        def bar_breaker_reason(self):
+            return None
+
+    reader = _BuildReader()
+    env, kw = {}, {"quotes_source": reader}
+    if label == "switched off":
+        env = {"TBOT_MARKET_READING_ENABLED": "false"}
+    elif label == "a prod profile":
+        env = {"TBOT_PROFILE": "prod"}
+    elif label == "real-money credentials":
+        env = {"IBKR_ACCOUNT": "set"}
+    elif label == "a reporting process":
+        kw["read_only"] = True
+    elif label == "the bar switch off":
+        env = {"TBOT_WEBULL_BARS": "off"}
+    elif label == "no reader":
+        kw = {}
+    else:
+        kw = {"quotes_source": NoLane()}
+    app = _boot(tmp_path / label.replace(" ", "_"), env, **kw)
+    try:
+        assert app.market_lane is None, label
+        assert reader.market_calls == []
     finally:
         app.close()
 
