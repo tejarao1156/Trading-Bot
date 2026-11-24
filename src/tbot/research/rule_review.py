@@ -378,6 +378,7 @@ class DayMoney:
     own_raw_net: float | None = None
     what_if_raw_n: int | None = None
     what_if_raw_net: float | None = None
+    mirror_wins: int = 0
 
     @property
     def n(self) -> int:
@@ -399,10 +400,16 @@ class DayPractice:
     """One strategy on one session. ``own_*`` are risk-allowed graded rows of the strategy; ``what_if_*`` its counterfactual or
     risk-refused graded rows. Independent windows, never raw rows.
 
-    ``n`` and ``net`` (and ``traded``) answer "did it trade" for the FIRST verdict and for rule 4. They count the desk's mirror
-    rows, the drive's experiment arms and rows graded by the old window, and they blend own and what-if rows day by day. They are NOT
-    a money figure: ``money`` is (``None`` = not computed; unknown is not zero). Since fix round 1 (22 Nov 2026) rule 6's losing
-    streak reads ``money`` too."""
+    ``n`` and ``traded`` answer "did it trade" for the FIRST verdict and for rule 4. They count the desk's mirror rows (as a number
+    of windows: ``pooled_n``), the drive's experiment arms and rows graded by the old window, and they blend own and what-if rows
+    day by day. They are NOT a money figure: ``money`` is (``None`` = not computed; unknown is not zero). Since fix round 1 (22 Nov
+    2026) rule 6's losing streak reads ``money`` too.
+
+    **The desk's two streams (F13, 24 Nov 2026).** ``what_if_n/_wins/_net`` of the signal desk are its PLAIN rows
+    (``<tag>_below_bar``) and the desk's own refused rows; ``mirror_n/_wins/_net`` are the ``_inverted`` rows, the OPPOSITE bet,
+    reported apart and never added. The two were swept into one set of windows, and when a plain row and a mirror row tied the
+    sweep kept the one that came first in the input, so the pooled dollars were a fact about the load order (20 Nov: +$205 or
+    -$25 on the same rows). No pooled desk money figure exists anywhere in the review now. ``net`` is the desk's plain figure."""
 
     strategy: str
     day: dt.date
@@ -415,23 +422,35 @@ class DayPractice:
     pending: int = 0
     excluded_rows: int = 0
     money: DayMoney | None = None
+    mirror_n: int = 0
+    mirror_wins: int = 0
+    mirror_net: float = 0.0
+    pooled_n: int | None = None
+
+    @property
+    def _what_if_count(self) -> int:
+        """The what-if windows that answer "did it trade". For the desk (F13, 24 Nov 2026) ``what_if_*`` hold its PLAIN rows
+        only and ``mirror_*`` the opposite bet, and this is the union's window count (``pooled_n``): a count, never a money
+        figure, and independent of row order (tied rows are the same interval). Every other strategy: ``what_if_n``."""
+        return self.what_if_n if self.pooled_n is None else self.pooled_n
 
     @property
     def traded(self) -> bool:
-        """The operator's "traded or not" (Q1): an own practice trade, or, for the drive and the desk only, a graded what-if row."""
-        return self.own_n > 0 or (self.strategy in WHAT_IF_COUNTS_FOR and self.what_if_n > 0)
+        """The operator's "traded or not" (Q1): an own practice trade, or, for the drive and the desk only, a graded what-if row.
+        A day with only the desk's mirror rows still counts (open question (a) of F13: the default keeps today's rule)."""
+        return self.own_n > 0 or (self.strategy in WHAT_IF_COUNTS_FOR and self._what_if_count > 0)
 
     @property
     def label(self) -> str:
         if self.own_n > 0:
             return "own"
-        if self.strategy in WHAT_IF_COUNTS_FOR and self.what_if_n > 0:
+        if self.strategy in WHAT_IF_COUNTS_FOR and self._what_if_count > 0:
             return "what-if"
         return "none"
 
     @property
     def n(self) -> int:
-        return self.own_n if self.own_n > 0 else (self.what_if_n if self.strategy in WHAT_IF_COUNTS_FOR else 0)
+        return self.own_n if self.own_n > 0 else (self._what_if_count if self.strategy in WHAT_IF_COUNTS_FOR else 0)
 
     @property
     def net(self) -> float:
@@ -448,7 +467,7 @@ def _without_old_window(rows: Sequence[Any]) -> tuple[list[Any], int, int]:
     comes FIRST; the caller sweeps what is left (:class:`DayMoney`)."""
     graded = [r for r in rows if er.is_graded(r)]
     fresh = [r for r in graded if not getattr(r, "graded_before_hold_ended", False)]
-    old_windows = sum(1 for r in er.independent_rows(graded) if getattr(r, "graded_before_hold_ended", False))
+    old_windows = sum(1 for r in er.independent_rows_in_total_order(graded) if getattr(r, "graded_before_hold_ended", False))
     return fresh, old_windows, len(graded) - len(fresh)
 
 
@@ -480,11 +499,11 @@ def day_money(rows_of_day: Sequence[Any], strategy: str, day: dt.date, windows: 
     mirror, _mirror_old_n, _mirror_old_rows = _without_old_window(mirror_rows)
     own_n, own_wins, own_net = er._independent_net(own)
     wi_n, wi_wins, wi_net = er._independent_net(what_if)
-    mirror_n, _mirror_wins, mirror_net = er._independent_net(mirror)
+    mirror_n, mirror_wins, mirror_net = er._independent_net(mirror)
     return DayMoney(strategy, day, own_n, own_wins, own_net, wi_n, wi_wins, wi_net, mirror_n, mirror_net,
                     own_old_n + wi_old_n, own_old_rows + wi_old_rows, experiments,
                     len(own), round(sum(r.pnl_dollars or 0.0 for r in own), 2),
-                    len(what_if), round(sum(r.pnl_dollars or 0.0 for r in what_if), 2))
+                    len(what_if), round(sum(r.pnl_dollars or 0.0 for r in what_if), 2), mirror_wins)
 
 
 def window_practice(history: Sequence[Any], days: Sequence[dt.date], windows: Sequence[Any] = ()
@@ -508,14 +527,19 @@ def window_practice(history: Sequence[Any], days: Sequence[dt.date], windows: Se
         samples = er.strategy_samples(history, day, windows, None)
         desk_rows = [r for r in history if r.market_date == day and r.signal in er.DESK_BELOW_BAR_SIGNALS]
         desk_kept = er.drop_degraded(desk_rows, windows)
-        desk_n, desk_wins, desk_net = er._independent_net([r for r in desk_kept if er.is_graded(r)])
+        desk_graded = [r for r in desk_kept if er.is_graded(r)]
+        # F13: the plain rows and the mirror rows are two streams, each swept alone; the union's window COUNT answers "did it trade".
+        plain_n, plain_wins, plain_net = er._independent_net([r for r in desk_graded if not _is_mirror(r.signal)])
+        mirror_n, mirror_wins, mirror_net = er._independent_net([r for r in desk_graded if _is_mirror(r.signal)])
+        union_n, _union_wins, _union_net = er._independent_net(desk_graded)
         today_rows = rows_by_day.get(day, [])
         for strategy, s in samples.items():
             money = day_money(today_rows, strategy, day, windows)
             if strategy == "signal_desk":
                 out[(strategy, day)] = DayPractice(
-                    strategy, day, s.n, s.wins, s.net, s.what_if_n + desk_n, s.what_if_wins + desk_wins, s.what_if_net + desk_net,
-                    s.pending, s.excluded_rows + len(desk_rows) - len(desk_kept), money)
+                    strategy, day, s.n, s.wins, s.net, s.what_if_n + plain_n, s.what_if_wins + plain_wins, s.what_if_net + plain_net,
+                    s.pending, s.excluded_rows + len(desk_rows) - len(desk_kept), money,
+                    mirror_n, mirror_wins, round(mirror_net, 2), s.what_if_n + union_n)
             else:
                 out[(strategy, day)] = DayPractice(strategy, day, s.n, s.wins, s.net, s.what_if_n, s.what_if_wins, s.what_if_net,
                                                    s.pending, s.excluded_rows, money)
@@ -586,6 +610,7 @@ class MoneySample:
     mirror_n: int = 0
     mirror_net: float = 0.0
     asked: int = 0
+    mirror_wins: int = 0
 
     @property
     def known(self) -> bool:
@@ -649,7 +674,8 @@ def window_money(practice: Mapping[tuple[str, dt.date], DayPractice], strategy: 
         basis = "none"                                  # the other side had no trade, or no sample: nothing to compare on
     return MoneySample(strategy, basis, own, what_if, tuple(used), tuple(skipped),
                        sum(m.old_window_n for m in clean), sum(m.old_window_rows for m in clean), sum(m.experiment_rows for m in clean),
-                       sum(m.mirror_n for m in clean), round(sum(m.mirror_net for m in clean), 2), len(asked))
+                       sum(m.mirror_n for m in clean), round(sum(m.mirror_net for m in clean), 2), len(asked),
+                       sum(m.mirror_wins for m in clean))
 
 
 def money_noise(n: int, other: int | None = None) -> str:
@@ -670,7 +696,8 @@ def _left_out(sample: MoneySample) -> list[str]:
     if sample.skipped:
         parts.append(f"{len(sample.skipped)} degraded session(s) skipped ({', '.join(d.isoformat() for d in sample.skipped)})")
     if sample.mirror_n:
-        parts.append(f"mirror rows not counted: n={sample.mirror_n}, net {_dollars(sample.mirror_net)}")
+        parts.append(f"mirror rows (the opposite bet; reported apart, never counted): n={sample.mirror_n}, {sample.mirror_wins} right, "
+                     f"net {_dollars(sample.mirror_net)} before fees, {er.noise_label(sample.mirror_n)}")
     return parts
 
 
@@ -1673,7 +1700,7 @@ def worst_group(strategy: str, rows: Sequence[Any], windows: Sequence[Any] = ())
         own, _o1, _o2 = _without_old_window(own_rows)
         what_if, _w1, _w2 = _without_old_window(what_if_rows)
         chosen = own if own else what_if
-        for r in er.independent_rows(chosen):
+        for r in er.independent_rows_in_total_order(chosen):
             right = str(r.right).upper()[:1]
             if strategy == "signal_desk":
                 base = str(r.signal or "").replace("_below_bar", "").replace("_inverted", "")
@@ -1892,8 +1919,8 @@ def split_windows(strategy: str, rows: Sequence[Any], days: Sequence[dt.date], w
         own_rows, what_if_rows, _mirror, _experiments = _money_rows(by_day.get(day, []), strategy)
         own, _a, _b = _without_old_window(own_rows)
         what_if, _c, _d = _without_old_window(what_if_rows)
-        own_all += er.independent_rows(own)
-        wi_all += er.independent_rows(what_if)
+        own_all += er.independent_rows_in_total_order(own)
+        wi_all += er.independent_rows_in_total_order(what_if)
     if own_all:
         return own_all, "own"
     if strategy in WHAT_IF_COUNTS_FOR and wi_all:

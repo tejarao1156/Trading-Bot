@@ -114,8 +114,10 @@ His decisions of 21 Nov 2026 (times ET, from the transcript; the record is in `d
      waits; the tighter direction stays free, so rule 6 can tighten what the step just loosened. A tighten verdict (`worse`) reads the same
      money sample.
    - **The money sample.** It is a second record (`DayPractice.money`), not `DayPractice.n` and `.net` (those answer "did it trade", and
-     they count the desk's mirror rows, the drive's experiment arms and rows graded by the old window, and they blend own and what-if
-     rows). The money sample: graded rows outside degraded windows; own rows and what-if rows are **never added together**, and **both
+     they count the desk's mirror rows as windows, the drive's experiment arms and rows graded by the old window, and they blend own
+     and what-if rows; the desk's `net` is its PLAIN rows, and its mirror rows are printed apart, with wins, beside it: the two were swept into one
+     set of windows and the dollars of that sweep depended on the order the ledger gave the rows, F13, 24 Nov 2026; no pooled desk
+     money figure exists). The money sample: graded rows outside degraded windows; own rows and what-if rows are **never added together**, and **both
      are always shown** (a verdict reads one basis: own if there is any own trade, else what-if for the drive and the desk; one own trade
      does not hide the what-if windows); the desk's `_inverted` mirror rows are the opposite bet and are shown apart, never counted; the
      drive's experiment arms and rich-lifted rows are left out by name; rows with `graded_before_hold_ended` (the old grading window,

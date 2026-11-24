@@ -154,7 +154,11 @@ def test_a_mirror_row_made_a_losing_streak():
         rows.append(_row(day, 10, 0, pnl=-30.0, rid=10 + i, signal="macd_cross_inverted_below_bar"))
         rows.append(_row(day, 10, 0, pnl=10.0, rid=20 + i, signal="macd_cross_below_bar"))
     practice = rr.window_practice(rows, WINDOW)
-    assert all(practice[("signal_desk", d)].net < 0 for d in WINDOW[-3:]), "the premise: the blended figure lost on each session"
+    # F13 (24 Nov 2026): the premise changed with the build. The section-1 figure used to be the two streams swept into one set of
+    # windows (and kept the mirror: -30 on each session). It is the PLAIN stream now (+10), the mirror is apart (-30), and nothing
+    # pools them. The streak still reads the money sample, which counts the plain rows only.
+    for d in WINDOW[-3:]:
+        assert (practice[("signal_desk", d)].net, practice[("signal_desk", d)].mirror_net) == (10.0, -30.0)
     assert rr.losing_streak(practice, "signal_desk", WINDOW) == [], "the money sample won on each"
     today = practice[("signal_desk", DAY)]
     out = rr.decide("signal_desk", today=today, conditions=[], ctx=_ctx(practice=practice, settings=LIVE), marker="macd_cross")
@@ -210,8 +214,13 @@ def test_the_day_file_showed_two_signs_without_a_word():
                            sessions=tuple(WINDOW), strategies=(drive,), ledger=(), verdicts={})
     md = rec.render_markdown(record)
     section = md[md.index("## 1. "):md.index("## 1b.")]
-    assert "this table counts the mirror rows" in section and "section 1b is the money" in section
+    # F13 (24 Nov 2026): the table no longer counts the desk's mirror rows into the desk's figure; it says so, and still says the rest.
+    assert "this table counts the drive's experiment arms" in section and "section 1b is the money" in section
+    assert "printed apart, never added to the desk's figure" in section
     assert "Sections 1 and 1b disagree" in section, section
+    # F13: the paragraph no longer says section 1 counts the desk's mirror rows: it does not (it prints them apart).
+    paragraph = section[section.index("Sections 1 and 1b disagree"):]
+    assert "mirror" not in paragraph, paragraph
     assert "`opening_drive`: section 1 (blended) reads +$30.00" in section and "section 1b (money) reads -$20.00" in section
     agree = rr.window_practice([_row(WINDOW[-1], 10, 0, pnl=-20.0, rid=2)], WINDOW)
     lock = rr.profit_lock(agree, "opening_drive", WINDOW)

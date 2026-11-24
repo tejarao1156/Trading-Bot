@@ -104,6 +104,35 @@ def _money(value: float) -> str:
     return f"{'-' if value < 0 else '+'}${abs(value):,.2f}"
 
 
+MIRROR_WORDS = "mirror (the opposite bet; not the desk's trade)"
+"""How the desk's ``_inverted`` rows are named wherever they are printed (F13)."""
+
+
+def practice_cell(p: rr.DayPractice) -> str:
+    """One cell of the section 1 table. The desk's plain and mirror rows are printed apart (F13, 24 Nov 2026), each with its windows,
+    wins and dollars, and NO pooled desk figure exists: ``what-if n=6 w0 -$162.00 | mirror (the opposite bet; not the desk's trade)
+    n=4 w4 +$547.00``. Every other strategy keeps its cell. ``n`` of a desk's what-if cell is its PLAIN stream's windows (the union's
+    count, which answers "did it trade", is in the JSON as ``pooled_n``)."""
+    if p.label == "none":
+        return "no trade"
+    if p.strategy != "signal_desk" or p.pooled_n is None:
+        return f"{p.label} n={p.n} {_money(p.net)}"
+    if p.label == "own":
+        head = f"own n={p.own_n} w{p.own_wins} {_money(p.own_net)}"
+    else:
+        head = f"what-if n={p.what_if_n} w{p.what_if_wins} {_money(p.what_if_net)}"
+    if p.mirror_n:
+        head += f" | {MIRROR_WORDS} n={p.mirror_n} w{p.mirror_wins} {_money(p.mirror_net)}"
+    return head
+
+
+def _mirror_json(p: rr.DayPractice) -> dict[str, Any] | None:
+    """The desk's mirror stream of one session (``n``, ``wins``, ``net``); ``None`` for every other strategy."""
+    if p.strategy != "signal_desk" or p.pooled_n is None:
+        return None
+    return {"n": p.mirror_n, "wins": p.mirror_wins, "net": p.mirror_net, "what": "the opposite bet; not the desk's trade"}
+
+
 def why_facts(strategy: str, *, review: er.DayReview, settings: Mapping[str, Any], bars_today: Sequence[Mapping[str, Any]] = (),
               rows_today: Sequence[Any] = ()) -> WhyFacts:
     """The nearest miss, the data gaps and the recorders' own lines for ``strategy`` (DR-LEARN, brief section 4). Pure.
@@ -181,7 +210,8 @@ def _sample_json(s: rr.MoneySample) -> dict[str, Any]:
             "sessions": [d.isoformat() for d in s.sessions], "skipped_degraded": [d.isoformat() for d in s.skipped],
             "clean_sessions": len(s.sessions), "asked_sessions": s.asked,
             "old_window_n": s.old_window_n, "old_window_rows": s.old_window_rows, "experiment_rows": s.experiment_rows,
-            "mirror_n": s.mirror_n, "mirror_net": s.mirror_net, "fees": "before fees", "noise": er.noise_label(s.n),
+            "mirror_n": s.mirror_n, "mirror_wins": s.mirror_wins, "mirror_net": s.mirror_net, "fees": "before fees",
+            "noise": er.noise_label(s.n),
             "text": rr.money_text(s)}
 
 
@@ -198,8 +228,8 @@ def _day_money_json(p: rr.DayPractice) -> dict[str, Any] | None:
         return None
     return {"own_n": m.own_n, "own_wins": m.own_wins, "own_net": m.own_net, "what_if_n": m.what_if_n,
             "what_if_wins": m.what_if_wins, "what_if_net": m.what_if_net, "mirror_n": m.mirror_n, "mirror_net": m.mirror_net,
-            "old_window_n": m.old_window_n, "old_window_rows": m.old_window_rows, "experiment_rows": m.experiment_rows,
-            "own_raw_n": m.own_raw_n, "own_raw_net": m.own_raw_net, "what_if_raw_n": m.what_if_raw_n,
+            "mirror_wins": m.mirror_wins, "old_window_n": m.old_window_n, "old_window_rows": m.old_window_rows,
+            "experiment_rows": m.experiment_rows, "own_raw_n": m.own_raw_n, "own_raw_net": m.own_raw_net, "what_if_raw_n": m.what_if_raw_n,
             "what_if_raw_net": m.what_if_raw_net}
 
 
@@ -345,9 +375,10 @@ def render_markdown(rec: DayRecord) -> str:
     w(f"## 1. The last {len(rec.sessions)} sessions of each shadow strategy (read across parameter versions; each change marked)")
     w("")
     w("Session counts are independent windows (`independent_rows`), never raw rows. `own` = risk-allowed graded rows of the strategy; "
-      "`what-if` = counterfactual or risk-refused graded rows, counted as practice trades for the drive and the desk only. Note: this "
-      "table counts the mirror rows, the drive's experiment arms and the rows graded by the old window, adds own and what-if rows, and "
-      "skips no degraded session; section 1b is the money.")
+      "`what-if` = counterfactual or risk-refused graded rows, counted as practice trades for the drive and the desk only. The desk's "
+      "`mirror` rows are the OPPOSITE bet of its plain rows: they are printed apart, never added to the desk's figure, and are not the "
+      "desk's trades (a day with only mirror rows still counts as a day the desk traded). Note: this table counts the drive's experiment "
+      "arms and the rows graded by the old window, adds own and what-if rows, and skips no degraded session; section 1b is the money.")
     w("")
     w("| Strategy | " + " | ".join(f"{d:%d %b}" for d in rec.sessions) + " |")
     w("|---|" + "---|" * len(rec.sessions))
@@ -356,7 +387,7 @@ def render_markdown(rec: DayRecord) -> str:
         by_day = {p.day: p for p in sd.window}
         for d in rec.sessions:
             p = by_day.get(d)
-            cells.append("-" if p is None else (f"{p.label} n={p.n} {_money(p.net)}" if p.label != "none" else "no trade"))
+            cells.append("-" if p is None else practice_cell(p))
         w(f"| `{sd.strategy}` | " + " | ".join(cells) + " |")
     w("")
     split = []
@@ -368,7 +399,7 @@ def render_markdown(rec: DayRecord) -> str:
         if (blended > 0) - (blended < 0) != (money > 0) - (money < 0):
             reads = _money(money) if sd.ten.n else "no independent trade counted"
             split.append(f"- `{sd.strategy}`: section 1 (blended) reads {_money(blended)} over these sessions; section 1b (money) "
-                         f"reads {reads}. Section 1 counts rows that the money sample leaves out (the desk's mirror rows, the drive's "
+                         f"reads {reads}. Section 1 counts rows that the money sample leaves out (the drive's "
                          "arms, rows graded by the old window), adds own and what-if rows, and skips no degraded session.")
     if split:
         w("**Sections 1 and 1b disagree in sign for:**")
@@ -378,8 +409,8 @@ def render_markdown(rec: DayRecord) -> str:
         w("")
     w("## 1b. Money of the look-back (the sample the money verdict and the profit lock use)")
     w("")
-    w("Own shadow trades and what-if windows are never added together (one basis a window). The desk's mirror rows (`_inverted`) are "
-      "shown apart and never counted. Rows graded by the old window and the drive's experiment arms are left out and counted. Every dollar "
+    w("Own shadow trades and what-if windows are never added together (one basis a window). The desk's mirror rows (`_inverted`, the "
+      "opposite bet) are shown apart and never counted. Rows graded by the old window and the drive's experiment arms are left out and counted. Every dollar "
       "is modelled and holds no fee (\"before fees\"). Under 10 independent trades a figure is \"noisy\", under 30 \"still noisy\".")
     w("")
     for sd in rec.strategies:
@@ -428,8 +459,10 @@ def render_markdown(rec: DayRecord) -> str:
         w(f"### `{sd.strategy}`")
         w("")
         p = sd.today
+        mirror_today = ("" if not (p.strategy == "signal_desk" and p.pooled_n is not None and p.mirror_n)
+                        else f"; {MIRROR_WORDS} n={p.mirror_n}, {p.mirror_wins} right, net {_money(p.mirror_net)}")
         w(f"- Practice trade today: **{p.label}** (own n={p.own_n}, net {_money(p.own_net)}; what-if n={p.what_if_n}, "
-          f"net {_money(p.what_if_net)}; {p.pending} still open or ungraded; {p.excluded_rows} row(s) left out as degraded).")
+          f"net {_money(p.what_if_net)}{mirror_today}; {p.pending} still open or ungraded; {p.excluded_rows} row(s) left out as degraded).")
         if sd.lock is not None:
             w(f"- Profit lock: {sd.lock.text()}.")
         if sd.progress is not None or sd.freeze_reason is not None:
@@ -550,10 +583,12 @@ def record_json(rec: DayRecord) -> dict[str, Any]:
         "sessions": [d.isoformat() for d in rec.sessions],
         "strategies": [{
             "strategy": s.strategy, "practice_today": s.today.label, "own_n": s.today.own_n, "what_if_n": s.today.what_if_n,
+            "mirror_today": _mirror_json(s.today),
             "conditions": [{"cid": c.cid, "count": c.count, "keys": list(c.keys), "no_lever": None if c.keys else c.no_lever_reason}
                            for c in s.conditions],
             "decision": step(s.decision), "change_id": s.change_id,
-            "window": [{"day": p.day.isoformat(), "label": p.label, "n": p.n, "net": p.net, "money": _day_money_json(p)}
+            "window": [{"day": p.day.isoformat(), "label": p.label, "n": p.n, "net": p.net, "money": _day_money_json(p),
+                        "mirror": _mirror_json(p), "pooled_n": p.pooled_n}
                        for p in s.window],
             "money": {"ten_sessions": None if s.ten is None else _sample_json(s.ten), "lock": _lock_json(s.lock)}}
             for s in rec.strategies],
