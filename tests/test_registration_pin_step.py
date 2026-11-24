@@ -22,6 +22,7 @@ import pytest
 from tbot.config import DEFAULTS
 from tbot.shadow_learning.rules import intake, store
 from tbot.shadow_learning.rules.frozen import FrozenConfig
+from tbot.storage.config_table import NEVER_SHARED
 from tests._rule_loop_support import NOW, real_dead_families, write_trials
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -68,7 +69,14 @@ def _reset_pins(repo: Path) -> None:
 
 
 def _record_with(**over) -> dict:
+    """The sealed fixture, with every settings key added since it was sealed set to its built-in value, then ``over``.
+
+    The freeze holds every key of ``DEFAULTS`` that is not ``NEVER_SHARED``. A key added after the fixture was sealed (the
+    wave-5 join of 24 Nov 2026 added ``long_term_entry_record_enabled`` and the profit floor's two keys) is in the live freeze
+    and not in the fixture, so without this the scratch world's freeze moved by more than the one key each test names."""
     record = json.loads((ROOT / FIXTURE).read_text(encoding="utf-8"))
+    for key in sorted(set(DEFAULTS) - set(NEVER_SHARED) - set(record["values"])):
+        record["values"][key] = json.loads(json.dumps(DEFAULTS[key]))
     record["values"].update(over)
     return record
 
