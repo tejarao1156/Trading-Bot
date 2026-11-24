@@ -237,7 +237,7 @@ def forward_table(snap: ChainSnapshot, asof: dt.date, *, max_dte: int = 65
 
     out: list[ExpiryRow] = []
     for expiry, quotes in sorted(by_expiry.items()):
-        # The median, matching `storage.history._atm_iv` and for its written
+        # The median, matching `storage.history.atm_iv` and for its written
         # reason: one stale or crossed wing must not move the recorded value.
         # Two ATM readings of the same book by two different rules is one too
         # many. On the live Cboe book the two agree closely -- the largest

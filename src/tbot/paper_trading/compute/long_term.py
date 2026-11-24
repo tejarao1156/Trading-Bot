@@ -56,7 +56,7 @@ import datetime as dt
 import logging
 import math
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from tbot.compute.money_gate import real_money_refusal
 from tbot.config import DEFAULTS
@@ -152,6 +152,11 @@ class LongTermDirection:
     direction: str | None
     move: float | None
     why: str
+    tape: BarSeries | None = field(default=None, compare=False, repr=False)
+    """The one-minute series this reading was made from, handed on so the entry record of the buy
+    (LONG-TERM-ENTRY-RECORD, 24 Nov 2026) is built from the SAME tape and never asks for a second one. ``None``
+    unless ``tbot.app._long_term_direction`` sets it. Not part of equality and not read by :func:`read_direction`,
+    which is unedited: nothing in a decision depends on it."""
 
 NO_BACKTEST_CAVEAT = (
     "no real backtest of this strategy's multi-week option-hold economics (decay, spread "

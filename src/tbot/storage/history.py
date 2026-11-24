@@ -45,8 +45,11 @@ available: the two rows are one fact and there is one way to write them.
 """
 
 
-def _atm_iv(snap: ChainSnapshot, near: float = 0.02) -> float | None:
+def atm_iv(snap: ChainSnapshot, near: float = 0.02) -> float | None:
     """Median implied volatility at the money, or ``None``.
+
+    Public since 24 Nov 2026 (LONG-TERM-ENTRY-RECORD): the entry record of a ``long_term`` buy ranks THIS value, the
+    recorder's own, against earlier sessions, so the rank compares like with like. The body is unchanged.
 
     The median rather than the mean, so a single stale wing quote cannot move
     the recorded value. ``None`` rather than zero when nothing qualifies.
@@ -153,7 +156,7 @@ def _chain_summary_row(snap: ChainSnapshot, cycle_s: float | None) -> tuple:
     return (snapshot_key(snap, cycle_s=cycle_s), snap.snapshot_ts.isoformat(),
             snap.source,
             snap.spot,
-            len(snap.quotes), len(snap.quotable()), _atm_iv(snap),
+            len(snap.quotes), len(snap.quotable()), atm_iv(snap),
             (put_oi / call_oi) if puts and call_oi else None,
             int(snap.data_age_s), int(snap.age_is_measured),
             None if snap.age_is_measured else float(snap.assumed_delay_s),
