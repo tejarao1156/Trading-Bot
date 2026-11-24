@@ -47,7 +47,12 @@ def test_the_desks_mirror_rows_made_the_desk_look_profitable():
     mirror = _desk_row(DAY, 10, pnl=30.0, rid=1, signal="macd_cross_inverted_below_bar")
     plain = _desk_row(DAY, 10, pnl=-10.0, rid=2)
     p = rr.window_practice([mirror, plain], [DAY])[("signal_desk", DAY)]
-    assert (p.what_if_n, p.what_if_net) == (1, 30.0), "`DayPractice` keeps its old blended figure: it answers 'did it trade'"
+    # F13 (24 Nov 2026): the old assertion here was `(what_if_n, what_if_net) == (1, 30.0)`: the pooled figure, which kept the mirror
+    # because it came first in the input (with the rows the other way round it was -10). No pooled desk money figure exists now:
+    # `what_if_*` is the plain stream, `mirror_*` the opposite bet, and `n` / `traded` keep answering "did it trade" (one window).
+    assert (p.what_if_n, p.what_if_net) == (1, -10.0), "the desk's figure is its plain rows"
+    assert (p.mirror_n, p.mirror_net) == (1, 30.0), "the mirror is apart"
+    assert p.n == 1 and p.traded and p.pooled_n == 1, "`n` and `traded` answer 'did it trade': one window, as before"
     money = p.money
     assert money is not None
     assert (money.what_if_n, money.what_if_wins, money.what_if_net) == (1, 0, -10.0), "the money sample counts the plain rows only"

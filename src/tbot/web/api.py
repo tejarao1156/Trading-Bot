@@ -143,6 +143,7 @@ from tbot.web.buystate import (
     buy_state,
     index_signals,
 )
+from tbot.web.prior_close import drive_prior_close_fields
 
 log = logging.getLogger(__name__)
 
@@ -13998,6 +13999,11 @@ def create_app(state: DashboardState) -> FastAPI:
             "last": getattr(r, "last", None),
             "bar_age_s": getattr(r, "bar_age_s", None),
             "why": getattr(r, "why", ""),
+            # F15 (24 Nov 2026): the previous session's close and the move against it, beside the move from today's open
+            # (``move``). The chip said "drive up" all day after a gap; it now says both. Read from the stored final
+            # bars (``tbot.web.prior_close``), from ``config["data_dir"]`` only. Display only: nothing reads these but the chip.
+            **drive_prior_close_fields((state.config or {}).get("data_dir"), getattr(r, "at", None),
+                                       getattr(r, "session_open", None), getattr(r, "last", None)),
         }
 
     @app.get("/api/macd_rsi")

@@ -3951,10 +3951,19 @@ function renderDrive(d){
   const win=(d&&d.window&&d.window.label)?` · entry window ${esc(d.window.label)}`:"";
   if(!d||!d.available){el.textContent="drive —";el.className="chip";
     el.title=((d&&d.why)||"no reading yet this session")+win;return}
-  const mv=d.move==null?"":` ${d.move>=0?"+":""}${(d.move*100).toFixed(2)}%`;
+  // F15 (24 Nov 2026): the move is measured from TODAY's open, so the chip says so, and beside it the move against the
+  // previous close, drawn as the server computed it (this page divides nothing). The old chip put the direction word after
+  // "drive" and it was read as a market direction or a signal; the drive's rule is a level above or below the open, not a
+  // direction of motion. The colour still means "fires". An unknown previous close is drawn "unknown", never +0.00%.
+  const pct=(x)=>`${x>=0?"+":""}${(x*100).toFixed(2)}%`;
+  const openWords=d.move==null?"":(d.move===0?"at today's open 0.00%"
+    :`${d.move>0?"above":"below"} today's open ${pct(d.move)}`);
+  const prevWords=(typeof d.vs_prior_close==="number"&&isFinite(d.vs_prior_close))
+    ?`vs previous close ${pct(d.vs_prior_close)}`:"vs previous close unknown";
+  const mv=d.move==null?"":` · ${openWords} · ${prevWords}`;
   // The reading is rewritten only when the proposer is reached, so `fires` can stay
   // true through halted cycles. A reading the server calls stale is never drawn as
-  // "drive up/down" or as live, whatever `fires` says (TEN-SEC).
+  // "drive fires" or as live, whatever `fires` says (TEN-SEC).
   if(d.stale===true){
     el.textContent=d.age_s==null?"drive: stale":`drive: stale ${Math.round(d.age_s)}s`;
     el.className="chip warn";
@@ -3964,13 +3973,16 @@ function renderDrive(d){
   }
   // A closed market has no live drive, whatever the last reading said when it closed.
   const fires=d.market_closed===true?false:d.fires, inWin=d.market_closed===true?false:d.in_window;
-  el.textContent=fires?`drive ${d.direction}${mv}`
+  el.textContent=fires?`drive fires${mv}`
     :(inWin?`drive: no${mv}`:"drive: outside window");
   el.className="chip "+(fires?"live":"");
   // Stale is always visibly stale: the move is measured off a five-minute bar,
   // and a bar too old to trust is the difference between a signal and a guess.
   const age=d.bar_age_s==null?"":` (bar ${Math.round(d.bar_age_s)}s old)`;
-  el.title=esc(d.why||"")+age+win;
+  const prevClose=(typeof d.prior_close==="number"&&isFinite(d.prior_close))
+    ?` · previous close $${d.prior_close.toFixed(2)}${d.prior_close_label?` (${esc(d.prior_close_label)})`:""}`:"";
+  const prevWhy=d.prior_close_why?` · ${prevClose?"not compared":"previous close unknown"}: ${esc(d.prior_close_why)}`:"";
+  el.title=esc(d.why||"")+age+win+prevClose+prevWhy;
 }
 
 function freshSummary(f){

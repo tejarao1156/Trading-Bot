@@ -502,7 +502,7 @@ def build_cards(day: dt.date, *, trips: Sequence[Any] | None, postmortems: Seque
         by_stream.setdefault(stream_key, []).append(row)
     for (_strategy_name, kind), group in sorted(by_stream.items()):
         counts["practice_rows"] += len(group)
-        for win in er.independent_rows(group):
+        for win in er.independent_rows_in_total_order(group):
             cards.append(_practice_card(win, group=group, kind=kind, windows=windows, features=features, desk_readings=desk_readings,
                                         settings=settings, long_term_features=long_term_features))
             counts["practice_windows"] += 1

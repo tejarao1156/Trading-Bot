@@ -1001,7 +1001,7 @@ def stream_stats(strategy: str, kind: str, label: str, rows: Sequence[Prediction
     kept = drop_degraded(rows, windows)
     excluded = len(rows) - len(kept)
     graded = [r for r in kept if is_graded(r)]
-    indep = independent_rows(graded)
+    indep = independent_rows_in_total_order(graded)
     sets = [_rule_set(r.refusing_rule) for r in kept if r.refusing_rule]
     times = sorted(r.cycle_at for r in kept)
     return StreamStats(
@@ -1632,7 +1632,7 @@ def after_bump(rows: Sequence[PredictionRow], started_at: dt.datetime | None) ->
 def judge_change(rows: Sequence[PredictionRow], started_at: dt.datetime | None) -> dict[str, Any]:
     """Independent count, wins, net and judged sessions of a change's own window."""
     graded = [r for r in after_bump(rows, started_at) if is_graded(r) and r.risk_allowed]
-    indep = independent_rows(graded)
+    indep = independent_rows_in_total_order(graded)
     return {"independent_n": len(indep),
             "wins": sum(1 for r in indep if (r.pnl_dollars or 0.0) > 0),
             "net": round(sum(r.pnl_dollars or 0.0 for r in indep), 2),
@@ -1665,8 +1665,42 @@ class DaySample:
     """``(signal, side)`` of the group of today's own trades that lost the most, or ``None`` when none lost."""
 
 
+def _placed(row: Any) -> bool:
+    """True when the row has an aware ``cycle_at`` and an aware ``resolve_after``: a window the sweep can place."""
+    start, end = getattr(row, "cycle_at", None), getattr(row, "resolve_after", None)
+    return (isinstance(start, dt.datetime) and isinstance(end, dt.datetime)
+            and start.tzinfo is not None and end.tzinfo is not None)
+
+
+def _total_key(row: Any) -> tuple[Any, ...]:
+    return (row.resolve_after, row.cycle_at, str(getattr(row, "signal", None) or ""), str(getattr(row, "occ_symbol", None) or ""),
+            str(getattr(row, "table", None) or ""), getattr(row, "id", None) or 0)
+
+
+def independent_rows_in_total_order(rows: Iterable[Any]) -> list[Any]:
+    """:func:`tbot.learning.shadow.independent_rows`, with the input put in a TOTAL order first (F13, 24 Nov 2026).
+
+    **The mistake.** The shared sweep sorts on ``(resolve_after, cycle_at)`` only and keeps the first row of a tie, so the
+    row it kept was the one that came first in the INPUT list: the order the ledger gave. A desk plain row and its mirror
+    (the opposite bet) often tie on both; which one a day's figure kept was a fact about the load order, not about the
+    day: on 20 Nov 2026 the pooled desk figure was +$205 or -$25 with the same rows, and on 23 Nov -$62 or -$77 (300
+    random shuffles gave both outcomes). The window COUNT never depends on the order (tied rows are the same interval);
+    the wins and the dollars do.
+
+    **The rule.** ``(resolve_after, cycle_at, signal, occ_symbol, table, id)``. The table is unique on
+    ``(cycle_at, occ_symbol)`` and ``(table, id)`` names one row, so the key is total. The tie-break (alphabetical by
+    signal, then contract) is arbitrary: it is a fixed rule, not a statement about which row is better. Rows the sweep
+    cannot place (no time, or a naive one) are passed on unsorted for the shared sweep to exclude, count and warn about.
+
+    The shared function is NOT edited: the bot and every learner load it. Every review module calls this one, and
+    ``tests/test_the_desk_streams_were_pooled.py`` fails the build if one calls the shared sweep directly."""
+    rows = list(rows)
+    placed = sorted((r for r in rows if _placed(r)), key=_total_key)
+    return independent_rows(placed + [r for r in rows if not _placed(r)])
+
+
 def _independent_net(rows: Sequence[PredictionRow]) -> tuple[int, int, float]:
-    indep = independent_rows([r for r in rows if is_graded(r)])
+    indep = independent_rows_in_total_order([r for r in rows if is_graded(r)])
     return (len(indep), sum(1 for r in indep if (r.pnl_dollars or 0.0) > 0),
             round(sum(r.pnl_dollars or 0.0 for r in indep), 2))
 
@@ -1697,7 +1731,7 @@ def strategy_samples(rows: Sequence[PredictionRow], day: dt.date, windows: Seque
         today_own = [r for r in kept_s if r.signal in tags and r.risk_allowed and r.market_date == day]
         pending = sum(1 for r in today_own if not is_graded(r))
         groups: dict[tuple[str, str], float] = {}
-        for r in independent_rows([r for r in today_own if is_graded(r)]):
+        for r in independent_rows_in_total_order([r for r in today_own if is_graded(r)]):
             key = (r.signal or "", str(r.right).upper()[:1])
             groups[key] = groups.get(key, 0.0) + (r.pnl_dollars or 0.0)
         worst = min(groups, key=lambda k: groups[k]) if groups and min(groups.values()) < 0 else None
@@ -2024,7 +2058,7 @@ def _gradient_block(label: str, rows: Sequence[PredictionRow],
         cells.setdefault(bucket, []).append(r)
 
     def windows(group: Sequence[PredictionRow]) -> tuple[int, int, float]:
-        kept = independent_rows(group)
+        kept = independent_rows_in_total_order(group)
         return len(kept), sum(1 for r in kept if (r.pnl_dollars or 0.0) > 0), round(
             sum(r.pnl_dollars or 0.0 for r in kept), 2)
 
