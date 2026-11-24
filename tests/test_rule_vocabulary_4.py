@@ -27,6 +27,7 @@ from tbot.shadow_learning.rules import vocabulary as vocab
 from tbot.shadow_learning.rules.research import learner
 from tests._rule_loop_support import (
     NOW,
+    acknowledged_rows,
     frozen_for_tests,
     live_seed_rows,
     real_dead_families,
@@ -138,9 +139,13 @@ def test_the_vocabulary_knows_four_versions_and_the_newest_is_four():
 
 def test_a_registered_rule_hash_changed_after_vocabulary_4(tmp_path):
     """Every seed and the version file that existed before this change keep their version and their hash: the normalised
-    rule is byte for byte what it was on the base commit, and so is the rule hash under one fixed freeze."""
+    rule is byte for byte what it was on the base commit, and so is the rule hash under one fixed freeze.
+
+    The freeze is the one those files were written for (the acknowledged shadow rows, without this week's trial rows): since the
+    registration prep of 24 Nov 2026, ``live_seed_rows()`` also holds the 0.15 stop row, and the base's copy of
+    ``long_term@base`` (stop 0.20) is then refused as a control that no longer equals the strategy (wave-5 join, 24 Nov 2026)."""
     seen = {}
-    freeze = frozen_for_tests(tmp_path, live_seed_rows())
+    freeze = frozen_for_tests(tmp_path, {"long_term_same_day_only": True, **acknowledged_rows()})
     for folder in ("seed", "versions"):
         for path in sorted((BEFORE / folder).glob("*.json")):
             out = sc.validate_rule(intake.read_rule_file(path), frozen=freeze, dead_families=real_dead_families())
