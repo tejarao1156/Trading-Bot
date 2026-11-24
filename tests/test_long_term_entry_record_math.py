@@ -354,10 +354,10 @@ def test_the_entry_record_slowed_the_proposer():
     snap = _snapshot(quotes)
     times = []
     for _ in range(7):
-        start = time.perf_counter()
+        start = time.process_time()                  # CPU time of this process: a loaded host does not make the record slow
         build_entry_record(at=dt.datetime(2026, 11, 23, 11, 30, tzinfo=ET), series=series, snapshot=snap, quote=pick,
                            profile=_Profile(), asof=ASOF, atm_iv=0.5, iv_rank={"atm_iv_rank": 0.5}, readings={})
-        times.append(time.perf_counter() - start)
+        times.append(time.process_time() - start)
     assert statistics.median(times) < 0.020, times
 
 
