@@ -87,7 +87,9 @@ def test_an_experiment_arm_counted_as_the_drives_trade():
             _drive_row(DAY, 11, pnl=40.0, rid=2, signal="opening_drive_rich_lifted"),
             _drive_row(DAY, 12, pnl=-10.0, rid=3)]
     p = rr.window_practice(rows, [DAY])[("opening_drive", DAY)]
-    assert (p.what_if_n, p.what_if_net) == (3, 70.0), "the first verdict counts them: unchanged"
+    # ARMS-WHILE-REFUSED fix round (24 Nov 2026): the first verdict now leaves the ARM rows out too (they are tests of the contract
+    # filters, and the drive's arms are written again on refused days); the rich-lifted row still counts there, as before.
+    assert (p.what_if_n, p.what_if_net) == (2, 30.0), "the first verdict leaves the arm row out and still counts the rich-lifted one"
     assert (p.money.what_if_n, p.money.what_if_net) == (1, -10.0)
     assert p.money.experiment_rows == 2
 

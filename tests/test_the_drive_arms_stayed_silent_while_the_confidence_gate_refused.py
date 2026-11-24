@@ -65,6 +65,16 @@ def _build(tmp_path, **extra):
     return a
 
 
+@pytest.fixture(autouse=True)
+def _fresh_arms_fault_log():
+    """The once-per-hour fault log is process state: every test starts and ends with it empty."""
+    if hasattr(app_module, "_arms_fault_log"):
+        app_module._arms_fault_log.clear()
+    yield
+    if hasattr(app_module, "_arms_fault_log"):
+        app_module._arms_fault_log.clear()
+
+
 @pytest.fixture()
 def app(tmp_path):
     a = _build(tmp_path)
@@ -222,6 +232,7 @@ def test_a_fault_while_staging_the_arms_in_the_refusal_branch_raised_out_of_the_
     for name in ("arm_picks", "drive_budget", "held_contracts", "_float_in_force", "_stage_arms"):
         app.dashboard.arm_sessions_done.clear()
         app.dashboard.arms = None
+        app_module._arms_fault_log.clear()
         caplog.clear()
         with pytest.MonkeyPatch.context() as m:
             def raising(*args, _name=name, **kwargs):
@@ -235,6 +246,60 @@ def test_a_fault_while_staging_the_arms_in_the_refusal_branch_raised_out_of_the_
         assert app.dashboard.arm_sessions_done == set(), (
             f"a failed look was recorded as taken ({name})")
         assert any("could not stage the arms" in r.getMessage() for r in caplog.records), name
+
+
+@pytest.mark.parametrize("fault", ["arm_picks", "drive_budget"])
+def test_a_persistent_fault_in_the_arms_logged_a_traceback_on_every_refused_cycle(
+        app, snapshot, monkeypatch, caplog, fault):
+    """A fault that repeats (one odd quote that raises inside ``arm_picks``, a pricing bug, a book the wrapper cannot read) is not
+    a taken look, so it repeats on every refused cycle: about 230 warnings a day with a traceback each. The first one keeps its
+    traceback; the later ones are one line an hour with a count."""
+    clock = [5000.0]
+    monkeypatch.setattr(app_module, "_arms_fault_clock", lambda: clock[0])
+
+    def raising(*args, **kwargs):
+        raise ValueError("one odd quote")
+    monkeypatch.setattr(app_module, fault, raising)
+
+    def lines():
+        return [r for r in caplog.records if "could not stage the arms" in r.getMessage()]
+
+    with caplog.at_level(logging.WARNING, logger="tbot.app"):
+        for k in range(5):
+            _, result, _ = _cycle(app, snapshot, at=AT + dt.timedelta(minutes=k))
+            assert _refusal_errors(result)
+            clock[0] += 60.0
+        assert len(lines()) == 1, "a persistent fault logged on every refused cycle"
+        assert lines()[0].exc_info is not None and "one odd quote" in repr(lines()[0].exc_info[1])
+        _cycle(app, snapshot, at=AT + dt.timedelta(minutes=5))
+        assert len(lines()) == 1, "the hour had not passed"
+        clock[0] += 3600.0
+        _cycle(app, snapshot, at=AT + dt.timedelta(minutes=6))
+        assert len(lines()) == 2
+        again = lines()[1]
+        assert again.exc_info is None and "6 such faults" in again.getMessage()
+        assert "ValueError" in again.getMessage()
+        _cycle(app, snapshot, at=AT + dt.timedelta(minutes=7))
+        assert len(lines()) == 2
+    assert app.dashboard.arms is None and app.dashboard.arm_sessions_done == set()
+
+
+def test_one_fault_of_the_arms_hid_another_with_a_different_cause(app, snapshot, monkeypatch, caplog):
+    """The once-an-hour rule is per place: a fault inside ``arm_picks`` does not silence a later fault of the wrapper's own reads
+    (the first of each place keeps its traceback)."""
+    real = app_module.arm_picks
+
+    def raising(*args, **kwargs):
+        raise ValueError("one odd quote")
+    with caplog.at_level(logging.WARNING, logger="tbot.app"):
+        monkeypatch.setattr(app_module, "arm_picks", raising)
+        _cycle(app, snapshot, at=AT)
+        monkeypatch.setattr(app_module, "arm_picks", real)
+        monkeypatch.setattr(app_module, "drive_budget", raising)
+        _cycle(app, snapshot, at=AT + dt.timedelta(minutes=1))
+    lines = [r for r in caplog.records if "could not stage the arms" in r.getMessage()]
+    assert len(lines) == 2 and all(r.exc_info is not None for r in lines)
+    assert "refused cycle" not in lines[0].getMessage() and "refused cycle" in lines[1].getMessage()
 
 
 def test_a_malformed_call_raised_out_of_the_refusal_arms_wrapper():
