@@ -211,8 +211,9 @@ class LongTermProfile:
     profit_floor_arm: float = 0.10
     """A lot is armed once a fresh printed bid has been at or above this fraction above the price paid."""
     profit_floor_level: float = 0.0
-    """An armed lot is sold at the first later fresh printed bid at or below this fraction above the price paid (0.0 is
-    break-even). Below :attr:`profit_floor_arm` by construction in :func:`profit_floor_from_config`."""
+    """An armed lot is sold at the first later fresh printed bid at or below this fraction above the price paid (0.0, the
+    built-in level, is the price paid itself; the settings row of 25 Nov 2026 holds 0.05, E2). Below :attr:`profit_floor_arm` by
+    construction in :func:`profit_floor_from_config`."""
 
 
 _RANGES: dict[str, tuple[float, float]] = {

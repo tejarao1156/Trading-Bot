@@ -2957,7 +2957,7 @@ const EXIT_REASON_LABELS={
   loser_cut:"loser cut (under its price, never got into profit)",
   operator_manual:"operator requested this close",
   // The profit floor of `long_term` (24 Nov 2026): no percentage here, the arm and the level are dials.
-  long_term_profit_floor:"profit floor (it had been up, and fell back to its price paid)",
+  long_term_profit_floor:"profit floor (it had been up, and fell back to the floor level, a share of its price paid)",
   // The same-day sale of `long_term` struck from the last known bid (24 Nov 2026), in the last ten minutes before the close.
   long_term_session_end_stale:"same-day sale on an old price (no fresh bid in the last minutes before the close)",
   theta:"time decay",
@@ -4740,7 +4740,8 @@ function renderPositions(pos, acct, mk, fr, st, cy){
       ? `<div style="font-size:9.5px" title="${esc(p.quick_profit_basis||"")}">`
         +`quick profit: sells at a bid of ${money(p.quick_profit_price)}`
         +`${p.quick_profit_dollars!=null?` (+$${Number(p.quick_profit_dollars).toFixed(2)} a contract)`:""}</div>`:"";
-    // LONG-TERM-PROFIT-FLOOR (24 Nov 2026): a long_term lot is sold back at its price paid once it has been up; the two prices are
+    // LONG-TERM-PROFIT-FLOOR (24 Nov 2026): a long_term lot is sold once it has been up and a fresh printed bid falls back to the floor
+    // level (a share of its price paid: the price paid itself at level 0.0, +5% since the row of 25 Nov 2026); the two prices are
     // the server's, and whether THIS lot is armed is in the exit words (`exit_detail`), not here.
     const floorLine=(p.profit_floor_enabled===true&&p.profit_floor_arm_price!=null&&p.profit_floor_price!=null)
       ? `<div class="muted" style="font-size:9.5px" title="profit floor: once a fresh printed bid reaches the first price the lot is armed, and it is sold at the first fresh printed bid at or below the second">`

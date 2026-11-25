@@ -97,8 +97,8 @@ def report_long_term_profit_floor(config: Mapping[str, Any], built_in: Mapping[s
                 f"0.03 to 0.30 and {LEVEL_KEY} 0.0 to 0.10. Fix the row and restart. {values}")
         else:
             line = (
-                f"long_term profit floor: OFF. A lot that was up and fell back to its price paid is not sold by this rule: "
-                f"the target, stop and same-day sale decide it as before. A prod profile keeps it off. To run it (paper "
+                f"long_term profit floor: OFF. A lot that was up and fell back to its floor level ({LEVEL_KEY}, a share of its "
+                f"price paid) is not sold by this rule: the target, stop and same-day sale decide it as before. A prod profile keeps it off. To run it (paper "
                 f"only), set {FLOOR_KEY} to true and restart. {values}")
         log.info("%s", line)
         return [line]

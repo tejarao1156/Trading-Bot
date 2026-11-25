@@ -9523,12 +9523,14 @@ _SWITCH_WHAT: dict[str, str] = {
         "gap and the climb of the day, the move the target and the stop need, and the ATM IV with its rank. It also "
         "copies what the drive's chart, MACD/RSI and the chart regime said. Nothing reads it to decide. To stop the "
         "record, set the settings row long_term_entry_record_enabled to false, and then restart."),
+    # A template: `_profit_floor_switch_text` fills the three numbers from the configuration this process runs with (E2, 25 Nov
+    # 2026: the level is a settings row, so a typed "(0%)" said that the floor sells at the price paid while it sold at +5%).
     "long_term_profit_floor_enabled": (
         "Profit floor for long_term, paper only. On is the paper default. A lot is armed when a fresh printed bid "
-        "reaches long_term_profit_floor_arm (10%) above its price paid. An armed lot is sold at the first fresh "
-        "printed bid at or below long_term_profit_floor_level (0%) above its price paid. The target, the stop and "
+        "reaches long_term_profit_floor_arm ({arm}) above its price paid. An armed lot is sold at the first fresh "
+        "printed bid at or below long_term_profit_floor_level ({level}) above its price paid. The target, the stop and "
         "the same-day sale keep their own labels. After a floor sale it opens no new long_term entry for "
-        "long_term_profit_floor_pause_min (15) trading minutes. A restart forgets which lots were armed. A prod profile always "
+        "long_term_profit_floor_pause_min ({pause}) trading minutes. A restart forgets which lots were armed. A prod profile always "
         "sets this switch to OFF. To stop it, set the settings row long_term_profit_floor_enabled to false, and "
         "then restart."),
     "long_term_session_end_stale_ok": (
@@ -9686,9 +9688,24 @@ def _macd_rsi_switch_text(cfg: Mapping[str, Any]) -> str:
         target="unreadable" if target is None else f"${target:g}", r17_detail=r17)
 
 
+def _profit_floor_switch_text(cfg: Mapping[str, Any]) -> str:
+    """The profit floor switch's words, filled from the configuration this process runs with (E2, 25 Nov 2026).
+
+    The arm and the level are percentages of the price paid and the pause is in trading minutes. A number it cannot read is the word
+    "unreadable" in its own place, never a default typed here. Never raises."""
+    def percent(key: str) -> str:
+        number = _switch_number(cfg, key)
+        return "unreadable" if number is None else f"{round(number * 100.0, 6):g}%"
+
+    return _SWITCH_WHAT["long_term_profit_floor_enabled"].format(
+        arm=percent("long_term_profit_floor_arm"), level=percent("long_term_profit_floor_level"),
+        pause=_switch_plain_number(_switch_number(cfg, "long_term_profit_floor_pause_min")))
+
+
 # Keys whose words depend on the running configuration: {key: builder(cfg) -> text}. The entry in
 # `_SWITCH_WHAT` for such a key is the template the builder fills.
-_SWITCH_WHAT_BUILT: dict[str, Any] = {"macd_rsi_enabled": _macd_rsi_switch_text}
+_SWITCH_WHAT_BUILT: dict[str, Any] = {"macd_rsi_enabled": _macd_rsi_switch_text,
+                                      "long_term_profit_floor_enabled": _profit_floor_switch_text}
 
 
 # Keys that are COPIES of another key, written by the application at start so older readers

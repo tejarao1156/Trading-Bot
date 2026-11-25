@@ -177,6 +177,9 @@ STALE_SALE_REASON = "long_term_session_end_stale"
 imports the review, not the exit rules); a test holds the two equal."""
 
 _SEEN_AGO = re.compile(r"seen (\d+) s ago")
+_FLOOR_LEVEL = re.compile(r"at or below the ([+-]\d+)% floor")
+"""The level a floor sale was struck at, read from the sale's own recorded exit words (``long_term_exits.decide``: "... at or below the
++5% floor"), so a card never says "back at its price paid" for a sale the prices show above it (E2, 25 Nov 2026)."""
 
 
 def _paper_clauses(*, entry: float, exit_price: float, reason: str, path: Mapping[str, Any], split: Mapping[str, Any] | None,
@@ -207,9 +210,20 @@ def _paper_clauses(*, entry: float, exit_price: float, reason: str, path: Mappin
         # LONG-TERM-PROFIT-FLOOR: the peak is the lot's own highest recorded bid while held (a recorded price, or "not
         # recorded"); the clause names no cause the prices do not show.
         peak = path.get("high_bid")
+        level = _FLOOR_LEVEL.search(sold_detail or "")
+        # the level is the sale's own word (E2): "+0%" is the price paid itself (every sale before the level row of 25 Nov 2026), any
+        # other level is named; a detail that does not carry it is "not recorded", never a guess.
+        # "its price paid plus 5%", never "+5% of its price paid" (which reads as 5% OF the price: review note of E2, 25 Nov 2026)
+        if level is None:
+            back = "fell back to its floor level (the level was not recorded)"
+        elif int(level.group(1)) == 0:
+            back = "came back to its price paid"
+        else:
+            points = int(level.group(1))
+            back = f"fell back to its floor level, at its price paid {'plus' if points > 0 else 'minus'} {abs(points)}%"
         if peak is not None and entry:
             clauses.append(Clause("V13", f"sold by the profit floor at {_pct(move)}; the lot had been up {_pct((peak - entry) / entry)} "
-                                         f"(high bid ${peak:.2f}) and came back to its price paid"))
+                                         f"(high bid ${peak:.2f}) and {back}"))
         else:
             clauses.append(Clause("V13", f"sold by the profit floor at {_pct(move)}; the peak bid was not recorded"))
     if reason == er.OPERATOR_SELL_REASON and move is not None:

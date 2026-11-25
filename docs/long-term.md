@@ -83,7 +83,7 @@ entries elsewhere, CLAUDE.md included, still name the paths they had before.
 | `long_term_same_day_only` (18 Nov 2026, section 4b) | `True` | `True` (`LONG_TERM_SAME_DAY_PINNED`) | bool |
 | `long_term_profit_floor_enabled` (24 Nov 2026, section 4c) | `True` | `False` (`LONG_TERM_PROFIT_FLOOR_PINNED`) | bool |
 | `long_term_profit_floor_arm` (24 Nov 2026, section 4c) | `0.10` | moot (off) | 0.03-0.30 |
-| `long_term_profit_floor_level` (24 Nov 2026, section 4c) | `0.0` | moot (off) | 0.0-0.10, and below the arm |
+| `long_term_profit_floor_level` (24 Nov 2026, section 4c) | `0.0` (the settings row of 25 Nov 2026 holds `0.05`, E2) | moot (off) | 0.0-0.10, and below the arm |
 | `long_term_profit_floor_pause_min` (24 Nov 2026, section 4c) | `15.0` | `0.0` (`LONG_TERM_PROFIT_FLOOR_PAUSE_PINNED`) | 0-60 (0 is off) |
 | `long_term_session_end_stale_ok` (24 Nov 2026, section 4d) | `True` | `False` (`LONG_TERM_SESSION_END_STALE_PINNED`) | bool |
 
@@ -94,8 +94,9 @@ settings row holds the stop at 0.15 for one week, see CLAUDE.md section 4, LONG-
 
 Paper account only. Brief: `docs/audit/research/long-term-profit-floor-2026-11-24.md`. A lot is **armed** once a fresh
 printed bid has been at or above +10% of the price paid (`long_term_profit_floor_arm`). An armed lot is sold at the first
-later fresh printed bid at or below the price paid (`long_term_profit_floor_level`, 0.0, break-even). It is **not** a
-give-back from the peak.
+later fresh printed bid at or below the floor level, a share of the price paid (`long_term_profit_floor_level`: built in at 0.0,
+the price paid itself, break-even; **+5% since the operator's settings row of Wed 25 Nov 2026**, E2: an armed lot is sold at or below
++5% of the price paid). It is **not** a give-back from the peak.
 
 * **Where it sits.** `long_term_exits.decide`, rung 7a: after the same-day sale and before the final hold, so it can only
   turn a HOLD into a sale. The target, the stop, the event flatten, the max hold and the same-day sale keep their labels,
@@ -120,7 +121,9 @@ give-back from the peak.
   sale's cycle and none inside the 15 minutes. 0 turns the pause off (one row, kept by `standing_rollback_rows`).
 * **Paper only, and enforced:** `LONG_TERM_PROFIT_FLOOR_PINNED` holds a prod profile at False, and the engine checks the exact
   `True` and the exact `paper` profile again. Rollback is one row to SET: `long_term_profit_floor_enabled` false
-  (`LONG_TERM_PROFIT_FLOOR_ROLLBACK`; kept by `standing_rollback_rows`), then a restart.
+  (`LONG_TERM_PROFIT_FLOOR_ROLLBACK`; kept by `standing_rollback_rows`), then a restart. The level alone goes back with
+  `config_sync --set long_term_profit_floor_level=0.0` (the row is on `tbot.config.OPERATOR_SET_ROWS`, so a bare `--apply` leaves it),
+  then a restart; the configuration is read once at boot.
 * **Not claimed:** any edge. The replay is hindsight on 19 same-day lots (2 changed, one window) and 14 lots of an older
   era (the floor cost money there).
 
