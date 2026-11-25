@@ -630,7 +630,7 @@ def test_a_second_lot_was_swallowed_by_the_once_a_day_error_key(caplog):
     their own line, naming their own contract, and neither is written twice by the next cycle."""
     now = at(15, 50)
     broker = Declining(clock=now)
-    eng, pf = two_lot_engine(now, broker)
+    eng, _pf = two_lot_engine(now, broker)
     with caplog.at_level(logging.ERROR, logger="tbot.engine"):
         eng.tick(now)
         eng.tick(at(15, 51))

@@ -163,7 +163,8 @@ flatten stay as backstops for a lot whose sale did not fill.
   window (`close_before_end_min`: 20 minutes before the close, 30 on the two days before a
   release, from the exchange calendar, so 12:40 on a 13:00 half day). A due lot with no fresh
   printed bid HOLDS and its `exit_detail` says "same-day sale due, no fresh printed bid"; it is
-  asked again every cycle. A fault in the rung's own reading holds and says so, and cannot skip
+  asked again every cycle, except in the last 10 minutes before the close while `long_term_session_end_stale_ok` is on (paper
+  only): then it is offered for sale off the last known bid of the day (section 4d). A fault in the rung's own reading holds and says so, and cannot skip
   the target or the stop. `close_before_end_min=None` means "no window" (only a hand-built context
   passes none; the parameter-candidate test passes the engine's own window). The sale is a must-fill offer (`MUST_FILL_REASONS`, twice
   `exit_first_concession_ticks`); the -20% stop keeps its own concession.

@@ -4486,17 +4486,22 @@ class Engine:
             return None
 
     def _note_stale_close_sale(self, pos, decision, now: dt.datetime) -> None:
-        """One ERROR line, the first cycle the close sale off an old print fires for a lot on an Eastern day. Never raises."""
+        """One ERROR line, the first cycle the close sale off an old print is DECIDED for a lot on an Eastern day. Never raises.
+
+        It is written right after ``decide``, before the exit loop's own checks (the dry run, the interlocks, the venue), so it says the lot is
+        DUE to be offered and never that an order was sent: a later cycle that does send writes no second line (the exit line and the order's
+        meta carry every attempt). The key is the contract AND the Eastern date, so a second lot has its own line (``test_a_second_lot_was_swallowed_by_the_once_a_day_error_key``)."""
         try:
             key = (pos.occ_symbol, now.astimezone(ET).date())
             if key in self._stale_sale_logged:
                 return
             self._stale_sale_logged.add(key)
             log.error(
-                "long_term session end on an OLD print: %s is due for its same day sale and has no fresh printed bid, so it %s "
-                "off the last known bid (a limit under it; the venue fills at its own bid; a sale that does not fill leaves the "
-                "lot overnight, and the next cycles offer lower). %s", pos.occ_symbol,
-                "would be offered for sale (dry run: nothing is sent)" if self.dry_run else "is offered for sale", decision.detail)
+                "long_term session end on an OLD print: %s is due for its same day sale and has no fresh printed bid, so it is due to be "
+                "offered for sale off the last known bid (the exit loop's own checks still apply: a dry run, a sell resting on the contract, "
+                "an earlier order whose outcome is unknown or a venue mismatch send nothing this cycle; every attempt is in the exit line "
+                "and the order's meta). The offer is a limit under the old bid, the venue fills at its own bid, a sale that does not fill "
+                "leaves the lot overnight, and the next cycles offer lower. %s", pos.occ_symbol, decision.detail)
         except Exception:
             log.exception("the close sale off an old print could not be logged for %s",
                           getattr(pos, "occ_symbol", "?"))

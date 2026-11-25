@@ -44,7 +44,9 @@ every caller that does not know the window (the parameter-candidate test, the re
 
 A degraded or stale quote (no fresh printed bid) means "no sale this cycle", exactly the universal
 behaviour ``fresh_printed_bid`` already gives every other strategy -- no new degraded-mode logic
-was invented here.
+was invented here -- **except** for a lot that is due for the same-day sale in the last
+:data:`STALE_SALE_LEAD_MIN` minutes before the close, while ``long_term_session_end_stale_ok`` is on and the live
+exit stage passes the window: that one case is offered off the last known bid of the day (the rung of the amendment above).
 
 **Precedence, cheapest and most decisive first:**
 
@@ -249,8 +251,10 @@ STALE_SALE_LEAD_MIN = 10.0
 """Minutes before the exchange calendar's close at which a due ``long_term`` lot with no fresh printed bid is offered for sale
 off the last known bid (LONG-TERM-SESSION-END-STALE, 24 Nov 2026): 15:50 on a full day, 12:50 on a 13:00 close, never typed. A
 module constant, not a settings key: it is a margin, not a tuning dial (``LONG_TERM_LAST_ENTRY_BUFFER_MIN`` has the same status).
-It is also why the rung cannot fire in an intermittent blind spell: the normal same-day rung runs from the flatten window (15:40)
-and sells at the first fresh bid, so a lot still held at the lead had no fresh bid in any cycle since 15:40."""
+Why the rung cannot sell a lot that has a fresh bid: the rung is only the branch of a due lot with NO fresh printed bid in THIS cycle,
+and the normal same-day rung (from the flatten window, 15:40) sells at the first fresh bid. **A lot still held at the lead did not
+necessarily have no fresh bid since 15:40:** it may have been held because its fresh-bid offers were declined (the unfilled count, not a
+blind spell, held it). What the rung needs is a blind cycle inside the lead, whatever held the lot before."""
 
 _STALE_KEY = "long_term_session_end_stale_ok"
 
