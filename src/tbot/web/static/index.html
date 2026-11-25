@@ -2564,6 +2564,42 @@ function archiveCell(a){
     +`<span class="muted">· ${newest} · locked with ${esc(String(a.locked||"unknown"))} · off-machine copy: ${a.off_machine==="configured"?"configured":"none configured"}${restore}</span>`;
 }
 
+// HOST-CLOCK-ALARM (25 Nov 2026): how far this machine's clock is from the venue's stamps, bounded from the day's fills, off
+// `/api/resilience` `host_clock`. Absent is "nobody published a reading", never "ok". `unknown` (no fill with a send time today) is muted,
+// never green. Red when two orders agree the clock is off by more than 2 s (FAST or SLOW), amber for one order or stamps that disagree,
+// and a reading older than 15 minutes says STALE (an ok one turns amber). Display only: the bot stops no order on it.
+const HOST_CLOCK_LEFT_OUT={no_timing:"no timing on the order",no_send_time:"no send time",unreadable_time:"an unreadable stamp",
+  cycle_clock_stamp:"stamped by the cycle clock, not the venue",outside_band:"more than a minute from the send time"};
+function hostClockCell(h){
+  if(!h||typeof h!=="object") return '<span class="muted">no reading published</span>';
+  if(h.enabled===false) return '<span class="muted">off in this build</span>';
+  const num=v=>(v==null||v===""||!isFinite(Number(v)))?null:Number(v);
+  const signed=v=>{ const n=num(v); return n==null?null:(n<0?"-":"+")+Math.abs(n).toFixed(2); };
+  const lo=signed(h.offset_lo_s), hi=signed(h.offset_hi_s);
+  const span=lo&&hi?`between ${lo} and ${hi} s`:lo?`above ${lo} s`:hi?`below ${hi} s`:"no bound";
+  const n=num(h.fills)||0, seen=num(h.seen)||0;
+  const fills=`${n} fill${n===1?"":"s"} today`;
+  const stamp=Date.parse(h.as_of);
+  const stale=!isNaN(stamp)&&(Date.now()-stamp)/1000>900;
+  const asOf=isNaN(stamp)?"":` <span class="muted">· as of ${esc(etTime(h.as_of))}</span>`;
+  const noteHtml=h.note?` — ${esc(String(h.note))}`:"";
+  const failed=h.error?' <span style="color:#ff9d3d">· the last read of the ledger failed</span>':"";
+  const staleWord=stale?"STALE · ":"";
+  if(h.state==="unknown"){
+    if(h.error) return `<span class="muted">${staleWord}not measured: the ledger could not be read (${esc(String(h.error))})</span>`;
+    const left=h.left_out&&typeof h.left_out==="object"?Object.entries(h.left_out).filter(([,c])=>Number(c)>0):[];
+    const parts=left.map(([k,c])=>`${esc(String(Number(c)))} ${esc(HOST_CLOCK_LEFT_OUT[k]||String(k))}`).join(", ");
+    return seen>0
+      ? `<span class="muted">${staleWord}not measured today: ${seen} fill${seen===1?"":"s"}, none usable${parts?` (${parts})`:""}</span>${asOf}`
+      : `<span class="muted">${staleWord}not measured today (no fill with a send time)</span>${asOf}`;
+  }
+  const word={ok:"ok",suspect:"suspect",fast:"FAST",slow:"SLOW"}[h.state];
+  if(!word) return `<span class="muted">unreadable state ${esc(String(h.state))}</span>`;
+  const colour=({ok:stale?"#ff9d3d":"#5fd97a",suspect:"#ff9d3d",fast:"#ff6b6b",slow:"#ff6b6b"})[h.state];
+  const tail=h.state==="ok"?"":noteHtml;
+  return `<span style="color:${colour}">${staleWord}${word}: ${span} (${fills})${tail}</span>${failed}${asOf}`;
+}
+
 function renderResilience(rs){
   const el=$("resilience"); if(!el) return;
   if(!rs){el.innerHTML='<dt>state</dt><dd class="muted">unknown</dd>';return}
@@ -2578,6 +2614,7 @@ function renderResilience(rs){
     ["data dir", owner(rs.data_dir_owner)],
     ["mirror", mirrorCell(rs.mirror)],
     ["learning archive", archiveCell(rs.learning_archive)],
+    ["host clock", hostClockCell(rs.host_clock)],
   ].map(([k,v])=>`<dt>${k}</dt><dd>${v}</dd>`).join("");
   const r=$("restarts");
   r.innerHTML=(rs.recent||[]).length
