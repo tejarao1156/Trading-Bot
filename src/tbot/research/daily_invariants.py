@@ -309,9 +309,13 @@ def judge_held_lot_bids(held: er.HeldLotCycles, *, cycle_seconds: float = DEFAUL
         return _result("INV-01", STATUS_BROKEN, total, len(broken_runs), lines,
                        f"INV-01 BROKEN ({_count(len(broken_runs), 'run')})", **detail)
     if not_fresh or missing:
-        head = (f"INV-01 WARN: {not_fresh} of {total} held-lot cycles ({_count(len(lots), 'lot')}, {span}) had no printed bid at most "
-                f"{FRESH_AGE_S:.0f} s old, in {_count(len(short_runs), 'run')} of 1 or 2 cycles (longest {longest}); no run of "
-                f"{STALE_RUN_CYCLES} or more." + hole + tail)
+        if not_fresh:
+            head = (f"INV-01 WARN: {not_fresh} of {total} held-lot cycles ({_count(len(lots), 'lot')}, {span}) had no printed bid at most "
+                    f"{FRESH_AGE_S:.0f} s old, in {_count(len(short_runs), 'run')} of 1 or 2 cycles (longest {longest}); no run of "
+                    f"{STALE_RUN_CYCLES} or more." + hole + tail)
+        else:
+            head = (f"INV-01 WARN: every one of the {total} held-lot cycles that has a row ({_count(len(lots), 'lot')}, {span}) had a "
+                    f"printed bid at most {FRESH_AGE_S:.0f} s old, but" + hole + tail)
         return _result("INV-01", STATUS_WARN, total, 0, [head], "INV-01 WARN", **detail)
     head = (f"INV-01 held: {total} of {total} held-lot cycles ({_count(len(lots), 'lot')}, {span}) had a printed bid at most "
             f"{FRESH_AGE_S:.0f} s old. Longest stale run: 0." + tail)

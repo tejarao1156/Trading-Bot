@@ -102,6 +102,7 @@ def test_a_gap_in_the_cycles_was_counted_as_fresh():
     result = judge(rows)
     assert result.status == di.STATUS_WARN, text(result)
     assert "3 cycles with no row" in text(result), text(result)
+    assert "every one of the 4 held-lot cycles that has a row" in text(result) and "0 of 4" not in text(result), text(result)
     assert result.detail["missing_cycles"] == 3
     # a gap of exactly 150 s is a late cycle, not a hole; 151 s is
     assert judge(run(OCC_A, at(11, 0), [5.0]) + run(OCC_A, at(11, 2, 30), [5.0])).status == di.STATUS_HELD
