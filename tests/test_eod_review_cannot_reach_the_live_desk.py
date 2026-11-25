@@ -18,8 +18,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "tbot"
 NEW_MODULE = "tbot.research.eod_review"
 REVIEW_MODULES = (NEW_MODULE, "tbot.research.eod_review_entry_rows", "tbot.research.eod_review_arm_rows",
-                  "tbot.research.daily_invariants")
-"""The review and the modules that hold its lines (L3-6, L3-7, 21 Nov 2026; the daily invariants, 25 Nov 2026). ``_under(name, prefix)`` is
+                  "tbot.research.host_clock_lines", "tbot.research.daily_invariants")
+"""The review and the modules that hold its lines (L3-6, L3-7, 21 Nov 2026; the host clock's and the daily invariants, 25 Nov 2026). ``_under(name, prefix)`` is
 ``name == prefix or name.startswith(prefix + ".")``, so a module called ``eod_review_entry_rows`` is NOT under
 ``tbot.research.eod_review``: each is named here, or the guard would not cover it."""
 
