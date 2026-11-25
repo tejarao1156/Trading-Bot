@@ -315,7 +315,7 @@ def test_a_stream_said_nothing_of_the_entries_struck_on_a_stale_quote():
 def test_the_partial_label_hid_the_trend_hold_and_the_strategys_own_exit():
     """The shared ladder replayed here has no give-back, chart-trend or trail rung, AND no trend hold: the engine passes the
     trend to `should_exit`, so a lot the trend favours is held from 1 h up to the 4 h ceiling where the replay always sells at
-    1 h (110 of 1,357 shared-ladder rows end on the time rung). A `macd_rsi` row also runs the shared $12 / 4% tier, not the
+    1 h (110 of 1,351 shared-ladder rows end on the time rung). A `macd_rsi` row also runs the shared $12 / 4% tier, not the
     strategy's own $30 target (`Engine._rules_for_position`) or its indicator exit. The labels and the summaries say both."""
     drive = row(table=SH, entry=1.00, pid=3)
     macd = row(table=SH, signal="macd_rsi", risk_allowed=True, entry=1.00, pid=4, occ="TSLA261218C00410000")

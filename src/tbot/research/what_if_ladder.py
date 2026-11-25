@@ -46,7 +46,7 @@ different holes.
 **The shared ladder is PARTIAL, and a ``macd_rsi`` row is not its own strategy's exit.** Every row that is not ``long_term`` runs
 :func:`tbot.risk.exits.should_exit` as :data:`SHARED_LADDER_OMISSIONS` say: no give-back, chart-trend or trail rung, and NO TREND
 HOLD (the engine hands ``should_exit`` the underlying's trend, so a lot the trend favours is held from 1 h up to the 4 h ceiling;
-this replay sells at 1 h: 110 of 1,357 shared-ladder rows ended on the time rung). A ``macd_rsi`` row also runs the shared
+this replay sells at 1 h: 110 of 1,351 shared-ladder rows ended on the time rung). A ``macd_rsi`` row also runs the shared
 $12 / 4% tier and not the strategy's own $30 target (``Engine._rules_for_position``) or its indicator exit
 (:data:`MACD_RSI_OMISSIONS`). ``complete_ladder`` is False for all of them, no real shadow lot exists to check them against, and
 the grade is a direction, not a number. **Not claimed:** any edge; that the replay is the truth for a lot (a hindsight model on
