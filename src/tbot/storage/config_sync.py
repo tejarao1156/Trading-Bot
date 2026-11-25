@@ -85,6 +85,8 @@ from tbot.config import (
     env_set_keys,
     load_config,
     local_database_path,
+    operator_set_notes,
+    operator_set_rows,
     standing_rollback_rows,
 )
 from tbot.learning import change_ledger_door
@@ -377,6 +379,16 @@ def describe(drifted: Mapping[str, tuple[Any, Any]], *,
                 f"({ack.kind}, {ack.state}, proposed for {ack.proposed_day or 'an unknown day'}; "
                 f"`<data_dir>/change_ledger.jsonl`). Nothing to clear. To go back, set the old value on purpose "
                 f"({SET_REMEDY} {key}=<old>, from the ledger row's rollback text) or clear it by name: {remedy_for(key)}")
+        elif key in kept and key in operator_set_rows({key: row}):
+            # OPERATOR-SET-ROWS (24 Nov 2026): a row the operator set by hand, at the listed value. Neither a rollback
+            # nor a shadow row, so neither generic sentence fits; and it must never carry a command that deletes it
+            # (no "--apply", no "Clear it with": the 267 lines of 24 Nov told the reader to undo his trial).
+            out.append(
+                f"{key}: the settings table says {row!r} and the built-in configuration says "
+                f"{built_in!r}; this is the operator's own setting, {operator_set_rows({key: row})[key]}. "
+                f"Nothing to clear. To go back on purpose: {SET_REMEDY} {key}={_show(built_in)} (for a "
+                f"strategy's tuned setting this also starts a new learning window; deleting the row does "
+                f"not, and the next start would seed the built-in value back without a word).")
         elif key in kept and key in OLD_KEY_ROLLBACKS:
             # DRIVE-TRIGGER and FRIDAY-MODE: an OLD key. A row at the old value is the documented
             # rollback AND what every table seeded before the change holds, and a value cannot say
@@ -520,6 +532,10 @@ def apply_overlay(config: Mapping[str, Any], overlay: Mapping[str, Any], *,
             if key in ledgered:             # the ledger covers this value: no advice to edit the code list
                 continue
             if _first_time(("note", key, repr(usable[key]))):
+                log.info("%s", note)
+        # OPERATOR-SET-ROWS (24 Nov 2026): the same for a listed row he has since moved to another value.
+        for key, note in sorted(operator_set_notes(usable).items()):
+            if _first_time(("operator-note", key, repr(usable[key]))):
                 log.info("%s", note)
         merged.update(usable)
         offered = set(usable)
@@ -982,6 +998,11 @@ def _notes(new: Mapping[str, Any], standing: Mapping[str, Any]) -> list[str]:
     if exposed:
         notes.append(f"  note: a bare --apply deletes the row for {', '.join(exposed)} because it "
                      f"differs from the built-in value. Name the rows you mean to clear.")
+    # OPERATOR-SET-ROWS (24 Nov 2026): a key on the operator's list set to another value is off the list: say so, so the
+    # list is edited in the same change.
+    for key, sentence in sorted(operator_set_notes(table).items()):
+        if key in new:
+            notes.append(f"  note: {sentence}.")
     # `apply_overlay` drops a row for a key the host's environment sets. This process can see
     # only its own environment and .env, so it can name a variable it sees and no more.
     pinned = env_set_keys()
@@ -1403,7 +1424,10 @@ def main(argv: list[str] | None = None, *, table: Any = None,
     # whose value shadow auto-promotion's own record holds is not ambiguous: the record says who.
     ambiguous = sorted(k for k in kept
                        if k in OLD_KEY_ROLLBACKS and k in disagreeing and k not in promoted)
-    plain = sorted(k for k in kept if k not in OLD_KEY_ROLLBACKS and k not in promoted and k not in ledgered)
+    # OPERATOR-SET-ROWS: the operator's own rows are kept, said apart, and never called a rollback row.
+    operator = frozenset(operator_set_rows(rows))
+    plain = sorted(k for k in kept if k not in OLD_KEY_ROLLBACKS and k not in promoted and k not in ledgered
+                   and k not in operator)
     # The date the ambiguous rows' values date from: one date when they share it (the sentence the
     # drive-trigger rows always had), both when a Friday row stands beside a drive-trigger one.
     since = " and ".join(sorted({OLD_KEY_SINCE[k] for k in ambiguous},
@@ -1412,7 +1436,9 @@ def main(argv: list[str] | None = None, *, table: Any = None,
         print("the settings table agrees with the built-in configuration"
               + (f", except the documented rollback rows, which stand: "
                  f"{', '.join(plain)}" if plain else "")
-              + (f"{';' if plain else ','} except the rows shadow auto-promotion wrote, which "
+              + (f"{';' if plain else ','} except the operator's own settings, which stand: "
+                 f"{', '.join(sorted(operator))}" if operator else "")
+              + (f"{';' if plain or operator else ','} except the rows shadow auto-promotion wrote, which "
                  f"stand: {', '.join(sorted(promoted))}" if promoted else "")
               + (f"; except the rows the daily rule review wrote (the change ledger), which stand: "
                  f"{', '.join(sorted(ledgered))}" if ledgered else ""))
@@ -1439,6 +1465,10 @@ def main(argv: list[str] | None = None, *, table: Any = None,
     if ambiguous and not args.keys:
         print(f"not cleared, on purpose: {', '.join(ambiguous)} (the value from before {since}; "
               f"kept in case it is the rollback). To clear: {remedy_for(*ambiguous)}")
+    kept_operator = sorted(k for k in operator if k not in set(wanted))
+    if kept_operator:
+        print(f"not cleared, on purpose: {', '.join(kept_operator)} (the operator's own setting; see the line above "
+              f"for each).")
     kept_promoted = sorted(k for k in promoted if k not in set(wanted))
     if kept_promoted:
         print(f"not cleared, on purpose: {', '.join(kept_promoted)} (written by shadow "

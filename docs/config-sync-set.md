@@ -142,6 +142,7 @@ that row at the next boot, so the tool refuses it now.
 | `note: ... refuses the row at the next start` | The row breaks an order with a partner key. A `TBOT_*` variable that this shell sets moves the partner, or a prod profile does. The loader refuses the row on a host with that environment. |
 | `note: a bare --apply deletes the row for ...` | The row differs from the built-in value and is not a documented rollback row. Name rows when you clear them. |
 | `note: KEY is a strategy setting and is being set by hand: the rule loop holds no approved promotion ...` or `... could not confirm an approved promotion ...` | The key starts with `long_term_` or is one of the four `<strategy>_mode` keys, and the rule loop's database (`<data_dir>/rule_loop.sqlite3`) does not show an approved promotion for this key and value. The dashboard's Apply refuses such a change (LEARNING-LOOP T3.6); this command does not check the loop and the row is still written. "Holds no approved promotion" is a definite answer: no file, no row, not approved, another value, or an incomplete run. "Could not confirm" means the tool could not tell: the file is locked, cannot be read, or has a schema version the tool does not read. The tool reads the file read-only and never creates the database file (on a write-ahead-log file SQLite may create `-shm` and `-wal` beside it). A failure in this check adds `could not read the rule loop's database` and never stops the write. |
+| `note: operator-set row KEY is now VALUE, not the listed VALUE ...` | The key is on `tbot.config.OPERATOR_SET_ROWS` (the operator's own rows), and you set it to another value. The row is now off the list, so a bare `--apply` deletes it and the log warns about it. Edit the list in the same change. |
 | `dry run: nothing was written` | `--dry-run`. |
 | `wrote N settings row(s) ...` then `takes effect at the next start` | Done. |
 | `the write did not complete (CLASS) ...` | The transaction failed. See below. |
@@ -163,6 +164,15 @@ opening_drive_first_entry_min: 1.0 (built-in default, no row) -> 50.0
 The "bare --apply" note uses the same rule as a bare `--apply`. It looks at the whole table and at
 this shell's environment. A rollback row is kept while its master switch is off, by a row or by a
 variable. The tool does not say a kept row will go.
+
+A bare `--apply` keeps three other kinds of row: the ten shadow rows of `ACKNOWLEDGED_SHADOW_ROWS`, the rows
+that shadow auto-promotion or the daily rule review wrote, and (since 24 Nov 2026, OPERATOR-SET-ROWS) the
+operator's own rows of `tbot.config.OPERATOR_SET_ROWS`. The third kind is a row he set by hand on purpose, at
+exactly the listed value and type. Today it holds one row: `long_term_stop_fraction` 0.15, the stop trial of
+24 Nov 2026. The tool says such a row is his own setting and gives the way back (`--set KEY=VALUE`). It never
+prints a command that deletes it. A row at another value is not kept. Naming the key (`--apply KEY`) still
+clears it, on purpose. When you `--set` a new trial row, add it to the list in the same change, with his words
+and the time.
 
 When the write does not complete, the tool cannot tell where it stopped. A failure before the commit
 keeps no row. A failure at the commit can leave every row written: the server commits, and the reply

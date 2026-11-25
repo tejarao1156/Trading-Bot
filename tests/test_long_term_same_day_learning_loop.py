@@ -24,7 +24,7 @@ from tbot.storage.config_table import NEVER_SHARED
 from tests._rule_loop_support import frozen_for_tests, real_dead_families, trial_rows
 
 SAME_DAY = {"long_term_same_day_only": True, **trial_rows()}
-"""The paper default and the stop trial of 24 Nov 2026 (``PAPER_TRIAL_ROWS``): the control seed is the strategy as the freeze
+"""The paper default and the stop trial of 24 Nov 2026 (``tbot.config.OPERATOR_SET_ROWS``): the control seed is the strategy as the freeze
 runs it, stop included. The loop's own tests freeze the rollback row (``tests/_rule_loop_support``); the live seeds are held
 against this one."""
 

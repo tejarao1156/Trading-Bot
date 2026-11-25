@@ -20,7 +20,7 @@ from tbot.shadow_learning.rules.research import gates, loop_db, stage_engine
 from tests._rule_loop_support import frozen_for_tests, real_dead_families, trial_rows
 
 SAME_DAY = {"long_term_same_day_only": True, **trial_rows()}
-"""The paper default and the stop trial of 24 Nov 2026 (``PAPER_TRIAL_ROWS``). The loop's own tests freeze the rollback row
+"""The paper default and the stop trial of 24 Nov 2026 (``tbot.config.OPERATOR_SET_ROWS``). The loop's own tests freeze the rollback row
 (``tests/_rule_loop_support``); the live seeds are held against this one."""
 
 SEED_DIR = pathlib.Path(__file__).resolve().parents[1] / "rules" / "seed"
