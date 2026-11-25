@@ -409,9 +409,10 @@ def stage_stop_label(world: World, now: dt.datetime) -> Cell:
 
 
 def stage_floor_label(world: World, now: dt.datetime) -> Cell:
-    """S6: the profit floor. A tick at 11:00 sees a fresh printed bid of +10% (the floor arms); the tick under test sees
-    the bid back at the price paid. Before the flatten window the floor sells it; from the window on the same-day
-    sale (rung 6) comes first and keeps the label ``long_term_session_end``."""
+    """S6: the profit floor. A tick at 11:00 sees a fresh printed bid of +10% (the floor arms); the tick under test sees a
+    bid at the price paid, which is at or under the floor level whatever the level is (``long_term_profit_floor_level``: 0.0
+    as built in, 0.05 with the settings row of 25 Nov 2026). Before the flatten window the floor sells it; from the window on
+    the same-day sale (rung 6) comes first and keeps the label ``long_term_session_end``."""
     day = now.astimezone(ET).date()
     scene = build_engine(world, now, lot=True, strategy=None, lot_bid=UPSIDE_BID, scratch_name="s6")
     tick(scene, at(day, *PRIME_AT))
@@ -757,7 +758,7 @@ STAGES: tuple[Stage, ...] = (
     Stage("S3", "long_term entry", stage_long_term_entry, expect_long_term_entry),
     Stage("S4", "long_term exit, flat price", stage_long_term_exit, expect_long_term_exit),
     Stage("S5", "long_term stop label (-20%)", stage_stop_label, expect_stop_label),
-    Stage("S6", "profit floor label (armed +10%, bid back at cost)", stage_floor_label, expect_floor_label),
+    Stage("S6", "profit floor label (armed +10%, bid at the price paid: at or under the floor level)", stage_floor_label, expect_floor_label),
     Stage("S7", "profit floor pause (sale at 12:20, new contract)", stage_floor_pause, expect_floor_pause),
     Stage("S7p", "profit floor pause reading (trading minutes)", stage_floor_pause_reading, expect_floor_pause_reading),
     Stage("S8", "stop-count gate: pause (stop at 12:20, new contract)", stage_stop_gate, expect_stop_gate),

@@ -148,8 +148,9 @@ GATE_TABLES: Mapping[str, tuple[GateNote, ...]] = {
            "paper_friction_budget_enabled false and long_term_mode act (as the live engine, "
            "PAPER-LOSS-HALTS-OFF); enforced in every other case, and for every other base"),
         _g("profit floor and its pause", "dropped",
-           "the live strategy sells a lot armed at +10% when a fresh printed bid returns to the price paid, and "
-           "makes no new entry for 15 trading minutes after such a sale; the replay has no floor memory "
+           "the live strategy sells a lot armed at +10% at the first later fresh printed bid at or under its price paid "
+           "plus long_term_profit_floor_level (the built-in level 0.0 is the price paid itself; a settings row can set "
+           "it higher), and makes no new entry for 15 trading minutes after such a sale; the replay has no floor memory "
            "(the profile's flag is off), so neither happens"),
         _g("entry read and re-send", "dropped",
            "the live bot reads one fresh price before a long_term buy and re-sends once after a cancel; the "

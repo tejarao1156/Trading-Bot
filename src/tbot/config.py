@@ -4607,11 +4607,13 @@ _DECIDED_24_NOV_0305 = (
 _DECIDED_25_NOV_1419 = (
     "set by the operator's yes of Wed 25 Nov 2026, 14:19:41 ET, on his words: \"Okay, can you add to the evening build? And can you "
     "start working on it? So just like before you start, you have to do research, make sure you're 100% sure.\" (read as his yes "
-    "to this one row: the reply before it said that the +5% level changes paper trading and needs his yes; CLAUDE.md "
-    "LONG-TERM-PROFIT-FLOOR, the amendment of 25 Nov 2026); the profit floor then sells an armed lot at a fresh printed bid at or "
-    "below +5% of its price paid, where the built-in level 0.0 is the price paid itself (evidence: hindsight on 29 real lots of 19 "
-    "to 25 Nov, +$120 on 3 lots, far below the 30-window floor: section 3 of the research brief of 25 Nov 2026); he can set it back "
-    "to 0.0 at any time")
+    "to this one row, a reading and not his sentence about the key: the bot's reply of 14:13:05 ET said that the +5% level changes "
+    "paper trading and needs his yes; his message came after a second reply, 14:14:33 ET, about a dip right after a buy, and it "
+    "also asks to add that dip research to the evening build; the bot said at 14:21:45 ET that it read his Okay as the yes for this "
+    "row, and that one no from him drops it before the merge; CLAUDE.md LONG-TERM-PROFIT-FLOOR, the amendment of 25 Nov 2026); "
+    "the profit floor then sells an armed lot at a fresh printed bid at or below its price paid plus 5%, where the built-in level 0.0 "
+    "is the price paid itself (evidence: hindsight on 29 real lots of 19 to 25 Nov, +$120 on 3 lots, far below the 30-window "
+    "floor: section 3 of the research brief of 25 Nov 2026); he can set it back to 0.0 at any time")
 
 OPERATOR_SET_ROWS: dict[str, tuple[Any, str]] = {
     "long_term_stop_fraction": (0.15, _DECIDED_24_NOV_0305),
