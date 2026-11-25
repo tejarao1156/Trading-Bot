@@ -1424,10 +1424,12 @@ def main(argv: list[str] | None = None, *, table: Any = None,
     # whose value shadow auto-promotion's own record holds is not ambiguous: the record says who.
     ambiguous = sorted(k for k in kept
                        if k in OLD_KEY_ROLLBACKS and k in disagreeing and k not in promoted)
-    # OPERATOR-SET-ROWS: the operator's own rows are kept, said apart, and never called a rollback row.
-    operator = frozenset(operator_set_rows(rows))
+    # OPERATOR-SET-ROWS: the operator's own rows are kept, said apart, and never called a rollback row. They are SAID to stand
+    # only when the row disagrees with the configuration (the environment can set the key to the row's own value).
+    operator_listed = frozenset(operator_set_rows(rows))
+    operator = frozenset(k for k in operator_listed if k in disagreeing)
     plain = sorted(k for k in kept if k not in OLD_KEY_ROLLBACKS and k not in promoted and k not in ledgered
-                   and k not in operator)
+                   and k not in operator_listed)
     # The date the ambiguous rows' values date from: one date when they share it (the sentence the
     # drive-trigger rows always had), both when a Friday row stands beside a drive-trigger one.
     since = " and ".join(sorted({OLD_KEY_SINCE[k] for k in ambiguous},
