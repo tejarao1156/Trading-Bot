@@ -2071,6 +2071,13 @@ Each entry states its item's own order on the join head. **The join fixes** (eac
   **Paper only:** `long_term` is pinned off on a prod profile (`LONG_TERM_PINNED`). **Rollback needs no deploy:** one row to SET,
   `long_term_stop_fraction` 0.2 (`config_sync --set long_term_stop_fraction=0.2`), then a restart (or the next 06:00 restart).
   The decision to keep or revert is his, after the Fri 27 Nov 13:00 ET close. The text above stays as the record of 27 Oct.
+  *Amended 24 Nov 2026 (OPERATOR-SET-ROWS; the entry of that name at the end of the entries of this section).* The "Side effects"
+  sentence above ("a row that differs from the built-in default and is not on an acknowledged list makes `apply_overlay` log a WARNING
+  on each settings refresh (every cycle); a bare `config_sync --apply` would delete the row (never run it this week; name rows to
+  clear)") holds only for a row at another value. The row at exactly 0.15 is on `tbot.config.OPERATOR_SET_ROWS`: it is said once per
+  boot at INFO as his own setting, a bare `--apply` leaves it, and the way back is `config_sync --set long_term_stop_fraction=0.2`.
+  Naming the rows to clear stays the standing practice, and until the merge that carries the list is on disk nothing protects the
+  row. The text above stays as the record of 24 Nov.
   *Amended 24 Nov 2026 (wave 5, LONG-TERM-PROFIT-FLOOR, paper account only; the entry "A profit floor for `long_term`" below in this section).* `long_term_exits.decide` has one more rung (7a, after the same-day sale and before the final hold): a lot whose fresh printed bid reached +10% of its price paid is sold at the first later fresh printed bid at or under its price paid (`long_term_profit_floor`), and no new `long_term` entry is made for 15 trading minutes after such a sale. The target, the stop, the event flatten, the max hold and the same-day sale keep their labels. The text above stays as the record of 27 Oct.
   *Cap revert, 2026-10-27 (CAP-REVERT), supersedes FRIDAY-MODE's one-trade-a-day cap:* the
   operator's own words, 27 Oct 2026, superseding his 19 Oct ask: "if you make $10 trades per
@@ -4440,6 +4447,122 @@ Each entry states its item's own order on the join head. **The join fixes** (eac
   `test_a_fault_pricing_the_trend_shadow_skipped_a_real_exit`, `test_a_dead_table_was_hidden_behind_a_transient_fault_of_the_same_class`, `test_a_repeated_fault_was_never_logged_again_after_the_first_line`, `test_a_message_that_changed_every_cycle_grew_the_fault_table_without_bound`, `test_the_not_priced_note_after_the_latch_read_as_if_the_latch_had_failed`.
 
   **What the verifier found, and the join (wave 5, 24 Nov 2026).** The independent verifier's report reads VERIFIED WITH NOTES, no defect in the code: a differential through the real `Engine.tick` and the real recorders (3 lots open together, a re-buy of one contract, a restart) gives byte-identical decisions on `c349e90f` and the head, and the shadow tables differ as designed; three test gaps change no decision. It merged with no conflict. **Rollback at the join**, applied to a clean copy of the join head `09eead9b`: `git revert --no-commit -m 1 010fed13 41586b9a` (join fix W5-E first): clean. A branch order in the text above is the branch's own; on the join head use this one. On a later head the wave-5 CLAUDE.md commit goes first (its subject starts `CLAUDE.md (wave 5)`).
+
+- **The operator's own settings rows stand through a bare `config_sync --apply`, and the log no longer tells a reader to delete
+  them (OPERATOR-SET-ROWS, 24 Nov 2026); a kept-set and a text; not locked to paper in code.** One list, `OPERATOR_SET_ROWS` in
+  `src/tbot/config.py`, holds the stop trial of LONG-TERM-STOP-15 (`long_term_stop_fraction` 0.15). It adds no setting, no
+  `DEFAULTS` key, no pin and no schema, places no order and moves no frozen rule hash. It amends LONG-TERM-STOP-15 (the dated pointer
+  there) and stands beside S-C11 (`ACKNOWLEDGED_SHADOW_ROWS`, section 5, which it copies in shape and does not touch). Group G2 (box
+  14 of `docs/PLAN-2026-11-24-NIGHT-BUILD.md`, box #95 of `docs/research/fixes-to-be-done-2026-11-24.md`), built on 24 Nov 2026 on its
+  own branch `ll/p25-protect-row` from `20529576` (the live `base_tsla`, wave 5 live), after a research brief that ends
+  `confident: yes` (`docs/audit/research/protect-operator-set-rows-2026-11-24.md`, local only: `docs/audit/` is git-ignored, and by
+  Working practice a brief is deleted once its task has merged).
+
+  **The operator's words (Eastern time, copied from the session transcript on 24 Nov 2026).** 03:04:26 ET: "Maybe let's have the
+  stop loss of 15%, not 20%." and, in the same message, "I'm good with what all you suggested." (the words LONG-TERM-STOP-15 already
+  quotes; the row was written at 03:05:51 ET). 22:17:29 ET, the night's order: "If not, can you do a deep research on this?", which
+  goes on to ask for a build file of the night's boxes ordered by importance and for the most important fixes by morning. **Readings,
+  said plainly.** (1) He named no list, no code and no row of this build. Box 14 and its text ("Protect the 0.15 stop row from a bare
+  `config_sync --apply`") are the bot's table text. (2) "Keep the row he set until he decides" is the bot's reading of the trial: he
+  set it for a week and decides after the close of Fri 27 Nov 2026 (13:00 ET). (3) His 22:17:29 ET order is read as covering box 14.
+  (4) The brief's open questions were answered with the coordinator's DEFAULTS, not with words of his: the list holds on every profile
+  (not "refuse a key a prod pin names", the wording of the box), and the INFO line carries the review date. A paper settings row is
+  not changed: the list only keeps what he already set.
+
+  **What was wrong.** (1) A bare `config_sync --apply` deleted the row. The tool clears every row that differs from the built-in
+  value except the rows it knows to be deliberate, and this row was on no list. The brief ran the real `main` against a fake table:
+  exit 0, `deleted ['long_term_stop_fraction']`. The builder's first test reproduces it on `20529576` (it failed before the code:
+  27 of the 29 new tests failed on that commit; the two that passed guard what must not change, a named clear and `DEFAULTS`). The
+  live settings cache (188 rows, read only) holds 11 rows that differ from `DEFAULTS` (brief, probe 3): the ten acknowledged shadow
+  rows are kept and the stop row was the only one a bare `--apply` would have deleted. (2) The log told the reader to delete it. The
+  settings read wrote one WARNING for the row on every read, ending "Clear it with: python -m tbot.storage.config_sync --apply
+  long_term_stop_fraction": 267 lines on 24 Nov 2026, from 06:02:58 to 15:28:59 ET (`grep -c` of `logs/tbot.err.log`, re-counted
+  by the builder). A person or an agent who followed the line removed his trial. After a deletion nothing changes until the next
+  restart, when `ConfigTable.seed` writes 0.2 back (an absent key is re-seeded from `DEFAULTS`) and the bot runs the 20% stop with no
+  word and no parameter-version bump (inferred from the code, not run). Same class of defect as SHADOW-AUTO-PROMOTE-STALE (10 Nov
+  2026) and S-C11 (20 Nov 2026).
+
+  **What changes.** (1) `src/tbot/config.py`: `OPERATOR_SET_ROWS: dict[str, tuple[Any, str]]` (`{key: (value, reason)}`, the shape of
+  `ACKNOWLEDGED_SHADOW_ROWS`; the reason holds the date and time, his words, the trial and the review date), `operator_set_rows(rows)`
+  (`{key: reason}` for a row at exactly the listed value, of exactly its type: a `15`, `"0.15"`, `True` or `0.1500001` is not the
+  entry) and `operator_set_notes(rows)` (one sentence for a listed key whose row is at another value), and one line in
+  `standing_rollback_rows`. (2) `src/tbot/storage/config_sync.py`, which imports the two functions and names no settings key:
+  `describe` has a branch for a kept row on the list ("the settings table says 0.15 and the built-in configuration says 0.2; this is
+  the operator's own setting, <reason>. Nothing to clear. To go back on purpose: `--set long_term_stop_fraction=0.2`"; it keeps the
+  phrase "the settings table says", which the page's quiet read filters on, and holds neither `--apply` nor "Clear it with");
+  `apply_overlay` therefore says the row once per process at INFO, not on every read, and names a list that went stale once per
+  value at INFO (a row at another value is warned about as before); `main` leaves the row out of "the documented rollback rows, which
+  stand" (it is not one), says "except the operator's own settings, which stand: long_term_stop_fraction", prints "not cleared, on
+  purpose" in an `--apply` run that clears something else, and exits 0 on a dry run where only that row differs (it exited 1);
+  `_notes` prints the stale-list sentence for a `--set` of a listed key to another value and no "a bare --apply deletes" note for a
+  `--set` of the listed value. (3) `tests/_rule_loop_support.py` held a second copy of the row (`PAPER_TRIAL_ROWS`); `trial_rows()`
+  now reads the list, as `acknowledged_rows()` reads `ACKNOWLEDGED_SHADOW_ROWS`. (4) `docs/config-sync-set.md`: one paragraph and one
+  table row.
+
+  **What does not change.** `DEFAULTS["long_term_stop_fraction"]` stays 0.20 and `BOUNDS` is untouched, so no rule freeze moves: the
+  freeze reads `DEFAULTS`, the settings rows and the profile pins, never this list (`test_the_protected_row_moved_a_rule_freeze_hash`
+  builds it with the list as shipped and with the list emptied, and checks that `frozen.py` imports none of it). Naming the key
+  (`config_sync --apply long_term_stop_fraction`) still clears the row: that is the operator going back on purpose. The trial, the 15%
+  stop, the +15% target, the `long_term@base` seed, `long_term_exits.decide`, every setting, every order site, the shared Postgres and
+  the settings table are not touched. A row at any other value, or of another type, is treated exactly as before.
+
+  **Not locked to paper in code, said plainly.** The list is a module constant with no setting, no `TBOT_*` variable and no pin, and it
+  is profile-blind on purpose, like the ten shadow rows: on a prod profile the same row is said to be deliberate and a bare `--apply`
+  leaves it, so a prod-host command cannot delete the paper host's row from the shared table. It changes no value. `long_term` is
+  pinned off on a prod profile (`LONG_TERM_PINNED`) and `long_term_stop_fraction` is in no pin, ceiling or floor. A build-time guard
+  (`test_the_operator_list_kept_a_prod_pinned_key_without_saying_so`) fails if a key that a prod pin, floor or ceiling names is listed
+  with a reason that does not say "prod profile": the box asked for the opposite rule (refuse a pinned key); this build takes the
+  coordinator's default, and the answer for today is the same either way.
+
+  **The rule for the future.** Every trial row he sets goes on this list in the same change as the `--set`, with his words and the
+  time. Nothing enforces it (the same limit as `ACKNOWLEDGED_SHADOW_ROWS`): if the row is moved and the list is not, the row is
+  warned about as stale again and the bot says once at INFO that the list went stale (and `--set` says it too).
+  **What each decision of Fri 27 Nov 2026 does with the list.** Keep: one change that moves 0.15 into `DEFAULTS` and deletes the
+  entry. The freeze then moves (the pin step for the opening-drive arms and the long-term arms), and `tests/test_long_term_config.py`
+  and `tests/test_strategy_rulebooks.py` change. `test_a_listed_row_equal_to_its_default_stayed_listed` fails the day `DEFAULTS` equals
+  the entry, so the entry cannot outlive that change. Revert: `config_sync --set long_term_stop_fraction=0.2` (a parameter-version
+  bump), delete the entry, and re-base the `long_term@base` control seed before the next registration (`tests/_rule_loop_support.py`
+  says so). The entry never expires by date.
+
+  **Not claimed.** That the trial is a good idea (LONG-TERM-STOP-15 holds the evidence and says it is insufficient). That the list
+  stops a `--set` of the key, a named clear, a hand SQL delete or the restart of an old checkout: each still undoes the 15%, on purpose
+  or not. That the shared Postgres holds the same row as the local cache (neither the brief nor the builder read it). That the list
+  stays in step with the row. That the log is quiet before the bot restarts: the command line is protected from the moment the code is
+  on disk, and the log goes quiet after the next restart (the 06:00 ET restart loads whatever is on disk). Observed and NOT changed:
+  `main` still prints the ten acknowledged shadow rows under "the documented rollback rows, which stand" (the wrong words for them; the
+  strings are pinned by older tests), and the settings read writes a second WARNING of 267 lines on 24 Nov 2026, `settings row for
+  'llm_enabled' ignored: the environment sets it explicitly on this host`.
+
+  **Rollback.** No settings row can exist for this (a switch that removes the protection of a settings row would be circular). Delete
+  the entry from `OPERATOR_SET_ROWS` (the row is then warned about as before), or revert the commits, newest first: the commit that
+  adds this entry and its test (text only: find it with `git log --oneline -- tests/test_operator_set_rows_claude_md_entry.py`),
+  then `b4e33a1c d6186896 c601e854 818f10a9` (tried on a clean clone of the branch head on 24 Nov 2026: clean, and the
+  tree equals `20529576`). This group sits on top of wave 5: to take wave 5 out, revert this group first, then apply the wave-5 order of the
+  paragraph at the top of this file from `20529576` (its list is `git rev-list --first-parent 55bfcecc..20529576`). **Deployment.**
+  `config.py` and `config_sync.py` are bot-loaded. The protection of a bare `--apply` starts when the merge is on disk; the log goes
+  quiet at the next restart of the bot, while flat, outside 09:30 to 16:00 ET and outside 05:45 to 06:15 ET (or the 06:00 ET restart).
+  Nothing to clear: the row stays. Until the merge, never run a bare `--apply`; name every row to clear. **Live check after the
+  restart:** (1) the boot log holds one INFO line that starts `long_term_stop_fraction: the settings table says 0.15`, holds "Nothing
+  to clear" and ends with the `--set` way back. (2) `grep -c "WARNING long_term_stop_fraction" logs/tbot.err.log` stops growing.
+  (3) `python -m tbot.storage.config_sync` (a dry run; it writes nothing) prints the same line, then "the settings table agrees with
+  the built-in configuration, except the documented rollback rows, which stand: <the ten shadow rows>; except the operator's own
+  settings, which stand: long_term_stop_fraction", and exits 0.
+
+  Files: `src/tbot/config.py`, `src/tbot/storage/config_sync.py`, `tests/_rule_loop_support.py`, `docs/config-sync-set.md`. Tests:
+  `tests/test_operator_set_rows.py`, `tests/test_operator_set_rows_claude_md_entry.py`; three docstrings of older tests name the list
+  now (`tests/test_rule_control_seeds_follow_the_shadow_rows.py`, `tests/test_rule_seed_notes.py`,
+  `tests/test_long_term_same_day_learning_loop.py`). Tests named after the mistake: `test_a_bare_apply_deleted_the_operators_stop_row`,
+  `test_a_bare_apply_cleared_the_stop_row_beside_a_stale_one`, `test_naming_the_stop_row_still_cleared_it`,
+  `test_the_sync_tool_printed_a_remedy_that_deletes_the_stop_row`,
+  `test_the_operators_row_was_called_a_rollback_row_beside_the_ten_shadow_rows`,
+  `test_the_log_printed_a_remedy_that_deletes_a_deliberate_row`, `test_the_operators_row_warned_on_every_gate_read`,
+  `test_the_operator_row_was_named_every_cycle`, `test_the_page_read_logged_the_operators_row`,
+  `test_the_stop_row_at_another_value_was_also_protected`, `test_a_value_of_another_type_was_kept_as_the_operators`,
+  `test_the_listed_value_is_kept_and_says_why`, `test_a_set_of_a_listed_key_to_another_value_said_nothing`, `test_the_operators_list_changed_the_defaults`,
+  `test_the_protected_row_moved_a_rule_freeze_hash`, `test_a_listed_row_equal_to_its_default_stayed_listed`,
+  `test_the_operator_list_kept_a_prod_pinned_key_without_saying_so`, `test_the_operator_list_and_another_list_named_one_key`,
+  `test_the_rule_loop_support_kept_a_second_copy_of_the_trial_row`, `test_an_unreadable_list_stopped_the_bare_apply`,
+  `test_a_quotation_of_his_in_the_list_is_not_in_the_transcript`.
 
 - **Account state is recomputed for every candidate, never once per tick.** Cash
   and the day's friction move as orders fill. A single snapshot let six orders
