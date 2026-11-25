@@ -5,23 +5,13 @@ deleted, row numbers unchanged. Older open rows are carried in `docs/PLAN-2026-1
 recorded with your words in `docs/BUILD-STATUS.md`.
 
 <!-- LIVE-STATUS:START -->
-**Last ping:** 2026-11-24 06:45:33 ET · **Live bot:** up (PID 26452), last cycle 28s ago · **Laptop:** on power, 100% · **Load:** 1.7 · **Test processes:** 0 · **Free disk:** 46 GB · **Free swap:** 1.3 GB
+**Last ping:** 2026-11-24 10:19:33 ET · **Live bot:** up (PID 73928), last cycle 33s ago · **Laptop:** on power, 100% · **Load:** 2.6 · **Test processes:** 0 · **Free disk:** 44 GB · **Free swap:** 1.6 GB
 
-**Plan: 98% complete, ETA 09:15 ET** (% and ETA are estimates: time used against each step's planned time; a running step shows at most 95% until it is done)
+**Plan: 100% complete, ETA 10:19 ET** (% and ETA are estimates: time used against each step's planned time; a running step shows at most 95% until it is done)
 
 | # | Step | Status | % complete | ETA (ET) | Agent activity | Note |
 |---|---|---|---|---|---|---|
-| | **RUNNING (9)** | | | | | |
-| 233 | Build F5 long_term entry record (ll/p24-entry-record; app.py as a hunk) | running | 95% | 07:00 | — | fix round done 72b618b5 (lock bounded to 0.2 s; 11/11 new mutants); verifier running |
-| 234 | Build F16 SPY/QQQ record-only bars lane (ll/p24-market-bars; app.py as a hunk) | running | 95% | 07:00 | — | fix round done edff6510 (68/68 mutants; 8,355 passed); verifier running |
-| 236 | Build F8 opening-drive test variants record while refused (ll/p24-drive-arms-refused) | running | 95% | 07:00 | — | review MERGE AFTER FIXES (0 blocking; arm rows must not count as the drive's practice trade); fix round running |
-| 237 | Build F10 signal-desk reading fates (ll/p24-desk-fates) | running | 95% | 07:00 | — | fix round done b9ffcb36 (35/35 mutants); verifier running |
-| 238 | Build the long_term profit floor (ll/p24-profit-floor) | running | 95% | 07:00 | — | fix round done 75d7d21c: same-contract hold + 15-trading-minute pause after a floor sale (churn sim 5 -> 4 entries, none within 15 min); 17/17 mutants; verifier running (critical path) |
-| 240 | Build vocabulary 4 rule features: 15- and 30-minute returns, overnight gap (ll/p24-vocab4; not loaded by the bot); IV percentile dropped (too little history) | running | 95% | 07:00 | — | fix round done 020b873e; joint verifier with registration prep running |
-| 241 | Prepare registration: seeds re-based on the 15% control, @stop20, @one_lot, the long_term pre-registration, the pin-step script, the LaunchAgent commands (ll/p24-reg-prep) | running | 95% | 07:00 | — | fix round done 132a7177 (all review items; 10/10 mutants); verifier after vocabulary 4's fix (one verifier for both) |
-| 242 | Build F11 401 text, F15 header chip, F13 desk plain and mirror apart, F12 fair-price benchmark, F14 15%-vs-20% daily table (ll/p24-texts-review) | running | 95% | 07:00 | — | built 6d7417fe (152 new tests); in review |
-| 231 | long_term profit floor (paper; your words about 03:15 ET): once a lot's fresh bid reaches +10%, sell if it falls back to the price paid (defaults +10% / break-even; your word to change). Brief + replay on all lots now; then tests, build, review, verifier, full suite; live only when every gate passes (target: before 09:15 today; else after the 16:05 close, live Wed open) | running | 58% | 09:15 | — | build done; review running (re-buy churn first); then fix, verifier, join, full suite, restart 08:30-09:15 |
-| | **NEXT IN LINE: waits for you (29)** | | | | | |
+| | **NEXT IN LINE: waits for you (35)** | | | | | |
 | 23 | Your actions: section C of this file (.env line, nightly loop, ledger backup job, alerts, startup jobs) | your action | — | — | — | I give the exact commands |
 | 24 | Your action: rows 42 (uninstall ngrok, cloudflared) and 43 (disable the Antigravity extension) | your action | — | — | — |  |
 | 60 | Your action: read the 2027 CPI and jobs-report dates on bls.gov in a browser (the site refuses automated reading); before Fri 4 Dec (the jobs-report calendar ends at 08:30 ET that day; CPI on 10 Dec) | your action | — | — | — |  |
@@ -42,16 +32,22 @@ recorded with your words in `docs/BUILD-STATUS.md`.
 | 219 | Chain read wall, step 2 (lines 53-56: the background read with a 25 s wait): NOT built. The first measured session exists (23 Nov: 563 timing lines, 0 late wakes). Next: read those lines, then a research brief; your word before the build | to do | — | — | — |  |
 | 220 | Shadow tab groups G2 and G3 (approved 22 Nov; queued after wave 4): NOT STARTED. G1 (Lab: S8, S9, N4) is live since 23 Nov 06:37 | approved, not started | — | — | — |  |
 | 221 | Schema v24 to the shared Postgres (your 22 Nov 14:15:00 words, read as yes): NOT built; the code still holds it back (HELD_BACK_FROM_SHARED_DATABASE). It is one bot-loaded change plus a restart while flat; row 195 (host and size) still needs your answer | approved, not started | — | — | — |  |
-| 223 | Check the 06:00 restart: the bot boots with long_term_stop_fraction 0.15, 0 Traceback, 0 ERROR, flat, Webull armed | scheduled | — | — | — |  |
 | 224 | Item 2: install the nightly learning loop (your action: two commands I give you) | your action | — | — | — |  |
-| 225 | Item 3: register 9 controls and 6 arms (opening_drive ADX 20 + fade v2; long_term @stop20, @one_lot, @floor_ride, @dte21) under one freeze, AFTER the go-live restart (the floor's new settings change the freeze); macd_rsi default-lines arms dropped (six settings, not one field) | scheduled | — | — | — |  |
+| 225 | Item 3: register 9 controls and the arms: the pin step on the live freeze right before, then register (your terminal step by the prep's design); first counted session Wed 25 Nov | tonight, your terminal | — | — | — |  |
 | 226 | Item 4: the daily review each evening (you say 'run the checks'; it proposes, you approve the day's list) | your word | — | — | — |  |
-| 228 | Wave 5 build, review, verifier, full suite (items 5-16); no building 09:30-16:00; go-live Wed 25 Nov before 09:15 ET with one restart while flat (outside 05:45-06:15) | scheduled | — | — | — |  |
 | 229 | Item 17: long_term trades all year through the R17 windows (approved 22 Nov): not started; must be live before Tue 29 Dec; your word on when | your word | — | — | — |  |
 | 230 | Your actions: set the Mac's clock to automatic (it was 7.9 s fast); plug in the laptop (on battery) | your action | — | — | — |  |
+| 231 | long_term profit floor (paper; your words about 03:15 ET): once a lot's fresh bid reaches +10%, sell if it falls back to the price paid (defaults +10% / break-even; your word to change). Brief + replay on all lots now; then tests, build, review, verifier, full suite; live only when every gate passes (target: before 09:15 today; else after the 16:05 close, live Wed open) | done (verified, joined) | — | — | — | build done; review running (re-buy churn first); then fix, verifier, join, full suite, restart 08:30-09:15 |
+| 233 | Build F5 long_term entry record (ll/p24-entry-record; app.py as a hunk) | done (verified, joined) | — | — | — | fix round done 72b618b5 (lock bounded to 0.2 s; 11/11 new mutants); verifier running |
+| 234 | Build F16 SPY/QQQ record-only bars lane (ll/p24-market-bars; app.py as a hunk) | done (verified, joined) | — | — | — | fix round done edff6510 (68/68 mutants; 8,355 passed); verifier running |
+| 236 | Build F8 opening-drive test variants record while refused (ll/p24-drive-arms-refused) | done (verified, joined) | — | — | — | review MERGE AFTER FIXES (0 blocking; arm rows must not count as the drive's practice trade); fix round running |
+| 237 | Build F10 signal-desk reading fates (ll/p24-desk-fates) | done (verified, joined) | — | — | — | fix round done b9ffcb36 (35/35 mutants); verifier running |
+| 238 | Build the long_term profit floor (ll/p24-profit-floor) | done (verified, joined) | — | — | — | fix round done 75d7d21c: same-contract hold + 15-trading-minute pause after a floor sale (churn sim 5 -> 4 entries, none within 15 min); 17/17 mutants; verifier running (critical path) |
 | 239 | F9 macd_rsi priced what-if rows: brief says confident NO (the budget stopped only 2 of 22 signals; the cost gate stopped 8). Your choice: lift the cost gate and the rich-expiry skip too for the what-if row only (variant B, shadow only), or build nothing | waits for you | — | — | — |  |
-| 243 | Join branch ll/p24-w5-join from 55bfcecc (docs commit); merge each verified branch one at a time; CLAUDE.md entries; full suite on the join head (start by about 07:00 ET) | scheduled | — | — | — |  |
-| | **DONE (155): listed in `docs/PLAN-2026-11-20-EVENING-BUILD-DONE.md`** | | | | | |
+| 240 | Build vocabulary 4 rule features: 15- and 30-minute returns, overnight gap (ll/p24-vocab4; not loaded by the bot); IV percentile dropped (too little history) | done (verified, joined) | — | — | — | fix round done 020b873e; joint verifier with registration prep running |
+| 241 | Prepare registration: seeds re-based on the 15% control, @stop20, @one_lot, the long_term pre-registration, the pin-step script, the LaunchAgent commands (ll/p24-reg-prep) | done (verified, joined) | — | — | — | fix round done 132a7177 (all review items; 10/10 mutants); verifier after vocabulary 4's fix (one verifier for both) |
+| 242 | Build F11 401 text, F15 header chip, F13 desk plain and mirror apart, F12 fair-price benchmark, F14 15%-vs-20% daily table (ll/p24-texts-review) | done (verified, joined) | — | — | — | built 6d7417fe (152 new tests); in review |
+| | **DONE (158): listed in `docs/PLAN-2026-11-20-EVENING-BUILD-DONE.md`** | | | | | |
 <!-- LIVE-STATUS:END -->
 
 ## A. Answered 19:54:12 ET: "Whatever I told you, yes" = my advice on every line below (47 not now; 52-56 yes; 58-65 defaults)
@@ -191,6 +187,17 @@ Rule and strategy tests (shadow first, one change each against the current rule;
 | `macd_rsi` | the default lines (30/70) against the lenient rows | Since the 18 Nov loosening 3 of 11 signals were right, against 8 of 12 before | Registration |
 | `signal_desk` | plain and mirror judged apart | The mean-reversion signal measured below chance | Item 13 |
 | all | chain-derived direction (IV skew, ATM IV change, GEX), pre-registered | A new data tier, not a dead family | About 9 more sessions of data |
+
+## A8. Hourly reviews of the board, Tue 24 Nov 2026 (read-only; times read from the clock)
+
+| # | Time (ET) | Board | Red rows new or changed | Diagnosis | Action |
+|---|---|---|---|---|---|
+| HR1 | 10:15 | updated 10:11 (4 min old); 7 red, 90 green, 25 orange; loops up (PIDs 17867, 17868) | **V20-no-etf (new):** "SPY/QQQ bars written after the 21:33 go-live" | False red. The files are the wave-5 market lane (item 16, F16), by design: its first request at 09:31 backfilled 20 and 23 Nov (390 bars each, a full session) and today's files grow each minute. SPY and QQQ: 47 of 47 asked cycles answered, no problem, no 429. The watcher still asks TSLA only (its boot line; no other SPY or QQQ line in the log) | re-point the check to the watcher after 16:05 (board tool, not the bot) |
+| HR1 | 10:15 | | **V19-data, J37 (known, evidence changed):** the only failure now is the warm-priority age (median p90 366 s, line 300 s) | Data, reported (S2 of the Monday plan: above 300 s is reported, not a defect). The rest is better than any day this month: 39 of 39 minutes usable, 0 rate-limit lines, 0 breaker pauses. **R4b, R4d, J15 are green** (yesterday 67% usable, pauses in 25% of minutes) | none |
+| HR1 | 10:15 | | **V19-boot, J49 (known, evidence changed):** "base_tsla is now 20529576, not the boot commit" | Not a defect. 680af31e..20529576 changes 5 docs files and nothing the bot loads. The row is still pinned to the 20 Nov go-live; the 07:02:44 boot was checked by hand (0 Traceback, 0 ERROR since) | re-point or retire after 16:05 |
+| HR1 | 10:15 | | Known, unchanged: V19-sidecar, J31 (pinned to the 19 Nov review; the sidecar is up, its board 3 s old, the 23 Nov review ok). **W5, J09 green** | stale date pin | after 16:05 |
+| HR1 | 10:15 | | Wave 5 live, read-only checks | Level L3 from 09:31 (L0 at 09:30 as on Mon). Entry record on both buys (09:34, 10:14) with gap -0.41%, IV rank 0.76 and 0.875 (24-25 sessions), the move needed. Desk fates 82 = 82 readings. Drive arms: 6 rows while the drive is refused. Post-mortem of the 10:07 sale `complete`, host lead -0.3 s and -1.5 s (sntp at about 10:19: +0.015 s, so the clock of row 230 is fixed). Profit floor shown on the open lot (arms at $9.85). 0 Traceback, 0 ERROR since 07:02 | none |
+| HR1 | 10:15 | | Paper-loss watch (row 38) | 10:07 the 15% stop sold the 18 Dec 415 call (bought 09:34 at $10.00) on a fresh bid of $8.20 (-18%): realised -$185.13. A 20% stop ($8.00) would still hold it. 10:14 an 18 Dec 350 put bought at $8.95 (bid $8.65 at 10:16). 2 buys, 1 lot open: under both lines | none |
 
 ## B. Held by you (nothing is done until you say)
 
