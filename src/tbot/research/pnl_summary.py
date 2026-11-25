@@ -41,6 +41,7 @@ __all__ = [
     "FLOOR",
     "INSUFFICIENT",
     "MEASURED",
+    "METHOD_SENTENCE",
     "METHOD_WORDS",
     "ONE_SESSION_WHY",
     "TOO_FEW_SESSIONS",
@@ -62,6 +63,10 @@ MEASURED = "measured"
 
 CONFIDENCE = 0.95
 METHOD_WORDS = "one-sided 95%, t"
+METHOD_SENTENCE = (f"{METHOD_WORDS}: mean - t(0.95; n - 1) x SE with SE = sd / sqrt(n), values counted as independent; "
+                   "by session: CR1 clustered SE and t with sessions - 1 df")
+"""The method in one sentence (155 characters). ``summary_json`` carries it as ``method``; a payload that serves many summaries (the
+all-trades view) serves it once and leaves it out of each block (the review of 25 Nov 2026: 150 copies were 10.5% of the payload)."""
 """The words every lower bound is written with."""
 
 TOO_FEW_SESSIONS = 10
@@ -288,5 +293,4 @@ def summary_json(s: PnlSummary) -> dict[str, Any]:
             "sessions": s.sessions, "se_sessions": _cent(s.se_sessions), "lower_sessions": _cent(s.lower_sessions),
             "df_sessions": s.df_sessions, "label": s.label, "floor": FLOOR, "se_why": s.se_why,
             "se_sessions_why": s.se_sessions_why,
-            "method": (f"{METHOD_WORDS}: mean - t(0.95; n - 1) x SE with SE = sd / sqrt(n), values counted as independent; "
-                       "by session: CR1 clustered SE and t with sessions - 1 df")}
+            "method": METHOD_SENTENCE}

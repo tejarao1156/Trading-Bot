@@ -180,3 +180,21 @@ def test_a_block_with_no_graded_row_served_a_summary_of_nothing_not_a_zero(ledge
     c = find(_build(path), DAY, "opening_drive", "what_if")["counts"]
     assert c["independent_net"] is None
     assert c["summary"]["n"] == 0 and c["summary"]["mean"] is None and c["summary"]["total"] is None, c["summary"]
+
+
+def test_the_method_sentence_was_repeated_in_every_summary(ledger):
+    """N6 of the review: the 155-character method sentence rode in every block's summary (150 copies at days=5, 10.5% of the payload).
+    It is served once, at the top (`summary_method`); a block's summary keeps every number and the reason, and no sentence."""
+    import json
+
+    _conn, path = ledger
+    closed = dt.datetime(2026, 11, 18, 13, 0, tzinfo=ET)
+    trips = [dataclasses.replace(trip(closed=closed + dt.timedelta(hours=i), exit_=5.0 + net / 100.0),
+                                 opened_at=closed + dt.timedelta(hours=i, minutes=-30), entry_fees=0.0, exit_fees=0.0)
+             for i, net in enumerate((40.0, -10.0, 25.0))]
+    payload = _build(path, trips)
+    assert payload["summary_method"] == ps.METHOD_SENTENCE
+    c = find(payload, DAY, "long_term", "paper")["counts"]
+    assert c["summary"]["n"] == 3 and c["lots_summary"]["n"] == 3 and "method" not in c["summary"] and "method" not in c["lots_summary"]
+    assert json.dumps(payload).count(ps.METHOD_SENTENCE) == 1, "the sentence is served once, not once a block"
+    assert ps.summary_json(ps.summarize([1.0, 2.0]))["method"] == ps.METHOD_SENTENCE, "the leaf's own JSON still carries it"

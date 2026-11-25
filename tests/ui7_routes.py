@@ -11,6 +11,7 @@ shape they serve it -- and the file says so, here and in the tests that use it.
 """
 from __future__ import annotations
 
+from tbot.research.pnl_summary import METHOD_SENTENCE
 from tests import rule_loop_support as RL
 from tests.ev2_support import event_study_missing
 from tests.ui2b_support import cost_alt_missing, exit_arms_off, switches_payload
@@ -339,7 +340,9 @@ def _at_summary(n: int, net, unit: str) -> dict:
     from tbot.research.pnl_summary import summarize, summary_json
 
     values = [net / n] * n if n and net is not None else []
-    return summary_json(summarize(values, session_keys=["2026-11-18"] * len(values), unit=unit))
+    out = summary_json(summarize(values, session_keys=["2026-11-18"] * len(values), unit=unit))
+    out.pop("method", None)                     # served once at the top of the payload (`summary_method`), not in each block
+    return out
 
 
 def _at_counts(rows: int = 0, *, wins: int = 0, losses: int = 0, net=None, contracts: int = 0,
@@ -393,6 +396,7 @@ def all_trades_payload() -> dict:
         "available": True, "as_of": now_et(), "today": now_et()[:10], "floor": 30, "row_cap": 60,
         "kinds": ["paper", "shadow", "what_if", "blocked"],
         "pnl_basis": {"paper": "after fees, from the ledger"},
+        "summary_method": METHOD_SENTENCE,
         "days": [{"date": now_et()[:10], "is_today": True, "strategies": strategies,
                   "excluded_degraded": 0,
                   "ceilings": [{"label": "opening_drive confidence refusals",
