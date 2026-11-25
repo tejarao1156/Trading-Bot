@@ -438,7 +438,7 @@ def grade_row(pred: shadow_db.PredictionRow, observations: Sequence[Observation]
     1,400 rows and one bad row must not take the other 1,399 with it. The report lists every reason, so it is not silent."""
     try:
         return _grade_row(pred, observations, dials=dials, schedule=schedule)
-    except Exception as exc:                                    # noqa: BLE001 -- one row must not stop the run
+    except Exception as exc:                                    # one row must not stop the run
         log.warning("what-if re-grade: row %s of %s raised %s", pred.id, pred.table, type(exc).__name__, exc_info=True)
         return _unknown(pred, f"the replay raised {type(exc).__name__}: {exc}")
 
