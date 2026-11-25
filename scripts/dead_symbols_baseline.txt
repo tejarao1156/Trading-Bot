@@ -204,6 +204,12 @@ tbot.research.backtest:Backtester
 tbot.research.backtest:LookAheadError
 tbot.research.backtest:OpenPosition
 tbot.research.backtest:Signal
+tbot.research.decision_rows:Decision  # pending G-S1B: S1a of plan row 31 (25 Nov 2026). The review's day-file section (rows, decisions, windows, per stream) is the one caller; this line goes when that call lands. A pure reader that nothing loads yet
+tbot.research.decision_rows:DriveRule  # pending G-S1B: S1a of plan row 31 (25 Nov 2026). The review's day-file section (rows, decisions, windows, per stream) is the one caller; this line goes when that call lands. A pure reader that nothing loads yet
+tbot.research.decision_rows:MixedStreams  # pending G-S1B: S1a of plan row 31 (25 Nov 2026). The review's day-file section (rows, decisions, windows, per stream) is the one caller; this line goes when that call lands. A pure reader that nothing loads yet
+tbot.research.decision_rows:drive_decisions  # pending G-S1B: S1a of plan row 31 (25 Nov 2026). The review's day-file section (rows, decisions, windows, per stream) is the one caller; this line goes when that call lands. A pure reader that nothing loads yet
+tbot.research.decision_rows:macd_rsi_decisions  # pending G-S1B: S1a of plan row 31 (25 Nov 2026). The review's day-file section (rows, decisions, windows, per stream) is the one caller; this line goes when that call lands. A pure reader that nothing loads yet
+tbot.research.decision_rows:three_counts  # pending G-S1B: S1a of plan row 31 (25 Nov 2026). The review's day-file section (rows, decisions, windows, per stream) is the one caller; this line goes when that call lands. A pure reader that nothing loads yet
 tbot.research.intraday_exit_replay:BreakEvenFloor
 tbot.research.intraday_exit_replay:ExitLadder
 tbot.research.intraday_exit_replay:LadderStep
