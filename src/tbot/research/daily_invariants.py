@@ -83,6 +83,9 @@ LINE_PREFIXES = tuple(f"{status}:" for status in (STATUS_HELD, STATUS_WARN, STAT
 
 FRESH_AGE_S = er.FRESH_QUOTE_AGE_S
 """The exits' own bound on a bid they sell off (``ExitRules.trail_max_quote_age_s``), the review's constant: one number, compared by a test."""
+STOP_REASON = "long_term_stop"
+"""The ``meta.reason`` the engine writes on a stop sale's order (``str(LongTermExitReason.STOP)``). A test compares it with the engine's own
+enum and with the line of ``engine.py`` that writes it: a rename there must fail here, not turn INV-03 into "no cases" every day."""
 STALE_RUN_CYCLES = 3
 """A run of this many cycles in a row without a fresh bid is BROKEN (the register's "after 3 cycles")."""
 GAP_CYCLES = 2.5
@@ -438,7 +441,7 @@ def load_stop_orders(conn: sqlite3.Connection, day: dt.date) -> list[StopOrder]:
         except (TypeError, ValueError):
             continue
         meta = payload.get("meta") if isinstance(payload, dict) else None
-        if isinstance(meta, dict) and meta.get("exit") and meta.get("reason") == "long_term_stop":
+        if isinstance(meta, dict) and meta.get("exit") and meta.get("reason") == STOP_REASON:
             stops[order_id] = (payload, meta)
     wanted = [oid for oid in stops if first_at.get(oid) is not None and first_at[oid].astimezone(ET).date() == day]
     fills: dict[str, list[sqlite3.Row]] = {}
@@ -622,7 +625,7 @@ def judge_stop_sales(orders: Sequence[StopOrder], *, day: dt.date, cycle_seconds
     covers = "Covers stops that were sent: a stop that was never sent (no fresh bid) is INV-01's."
     if not sales:
         return _result("INV-03", STATUS_NO_CASES, 0, 0,
-                       [f"INV-03 no cases: no stop sale (reason long_term_stop) was sent on this day. {covers}"], "INV-03 no cases",
+                       [f"INV-03 no cases: no stop sale (reason {STOP_REASON}) was sent on this day. {covers}"], "INV-03 no cases",
                        max_cycles_late=None)
     late_by = [s.cycles_late for s in sales if s.cycles_late is not None]
     unfilled = [s for s in sales if s.filled is None]

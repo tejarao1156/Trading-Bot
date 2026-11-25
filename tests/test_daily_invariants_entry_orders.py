@@ -336,3 +336,30 @@ def test_a_required_key_was_renamed_in_the_writer_and_the_check_went_on():
     record_source = (ROOT / "src" / "tbot" / "paper_trading" / "compute" / "long_term_entry_record.py").read_text(encoding="utf-8")
     assert 'TAPE_FIELDS = ("open_px"' in record_source
     assert di.FIELD_NAMES == ("why", "quote_stamp", "entry_record", "open_px")
+
+
+def test_an_entry_order_at_nine_in_the_evening_was_dated_by_its_utc_day(tmp_path):
+    """Review C16: 21:00 ET is 02:00 UTC of the next day. The order belongs to the Eastern date it was sent on."""
+    ledger = seed(make_ledger(tmp_path / "e.sqlite3"), lambda c: entry_order(c, when=at(21, 0), long_term=good_long_term()))
+    ro = er.open_readonly(ledger)
+    try:
+        today = di.load_entry_orders_raw(ro, DAY)
+        tomorrow = di.load_entry_orders_raw(ro, DAY + dt.timedelta(days=1))
+    finally:
+        ro.close()
+    assert len(today.orders) == 1 and len(tomorrow.orders) == 0, (len(today.orders), len(tomorrow.orders))
+
+
+def test_an_order_sent_at_the_exact_live_from_instant_escaped_the_check():
+    """Review C20: a field is required from its live-from instant INCLUDED, and not from a microsecond earlier."""
+    instant = di.LIVE_FROM["entry_record"]
+    on_it = judge([eo(instant, entry_record=...)])
+    assert on_it.status == di.STATUS_BROKEN and "entry_record is absent" in text(on_it), text(on_it)
+    before = judge([eo(instant - dt.timedelta(microseconds=1), entry_record=...)])
+    assert before.status == di.STATUS_HELD, text(before)
+
+
+def test_an_entry_record_with_a_whole_group_missing_passed_the_check():
+    """Review C22: a record that lacks a whole group (here the IV group) is a failure, named."""
+    result = judge([eo(at(10, 0), entry_record=record(iv=...))])
+    assert result.status == di.STATUS_BROKEN and "group iv is missing" in text(result), text(result)

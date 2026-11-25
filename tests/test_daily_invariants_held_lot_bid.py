@@ -17,7 +17,7 @@ import pytest
 
 from tbot.research import daily_invariants as di
 from tbot.research import eod_review as er
-from tests._daily_invariants_support import DAY, OCC_A, OCC_B, at, cycles, lot, stop_order
+from tests._daily_invariants_support import DAY, OCC_A, OCC_B, at, cycles, lot, snap, stop_order
 from tests.eod_review_fixture import make_ledger, seed
 
 SETTINGS = {"cycle_seconds": 60}
@@ -88,6 +88,9 @@ def test_a_missing_bid_or_age_was_counted_as_a_fresh_bid():
     assert judge(run(OCC_A, at(11, 0), [5.0, 5.0, 5.0], bid=None)).status == di.STATUS_BROKEN
     assert judge(run(OCC_A, at(11, 0), [5.0, 5.0, 5.0], bid=0.0)).status == di.STATUS_BROKEN
     assert judge(run(OCC_A, at(11, 0), [math.nan, math.inf, 5.0], bid=8.0)).status == di.STATUS_WARN, "a non-finite age is not fresh"
+    assert judge(run(OCC_A, at(11, 0), [math.nan] * 3, bid=8.0)).status == di.STATUS_BROKEN, "three NaN ages in a row are three stale cycles"
+    assert judge(run(OCC_A, at(11, 0), [math.inf] * 3, bid=8.0)).status == di.STATUS_BROKEN
+    assert judge(run(OCC_A, at(11, 0), [5.0] * 3, bid=math.nan)).status == di.STATUS_BROKEN, "a NaN bid is not a bid"
 
 
 def test_a_negative_quote_age_was_counted_as_fresh():
@@ -472,6 +475,60 @@ def test_a_lot_reopened_the_same_day_was_blended_with_its_first_run(tmp_path):
     finally:
         ro.close()
     assert judge(held.rows).status == di.STATUS_WARN, "2 stale cycles of one lot and 1 of the next are not a run of 3"
+
+
+def _held(tmp_path, fill, *, name="h"):
+    ledger = seed(make_ledger(tmp_path / f"{name}.sqlite3"), fill)
+    ro = er.open_readonly(ledger)
+    try:
+        return er.load_held_lot_cycles(ro, DAY)
+    finally:
+        ro.close()
+
+
+def test_two_lots_of_one_contract_close_together_were_one_run(tmp_path):
+    """Review A17 (the verifier): the lots of the test above are three hours apart, so the rule for a hole hid the merge. Here the second lot of
+    the contract is bought half a minute after the first one's last row: by the contract the rows are one unbroken line of 4 stale cycles
+    (BROKEN), by the lot (its key is its ``opened_at``) they are two runs of 2 (a WARN)."""
+    first, second = at(10, 0), at(10, 2, 30)
+
+    def fill(c):
+        lot(c, OCC_A, first)
+        lot(c, OCC_A, second)
+        cycles(c, OCC_A, first, at(10, 1), [40.0, 40.0])      # 10:01 and 10:02: the first lot
+        cycles(c, OCC_A, second, at(10, 3), [40.0, 40.0])     # 10:03 and 10:04: the second lot
+    held = _held(tmp_path, fill)
+    result = judge(held.rows)
+    assert held.unmatched == 0 and result.detail["lots"] == 2, result.detail
+    assert result.status == di.STATUS_WARN and result.detail["runs"] == 0 and result.detail["warn_runs"] == 2, text(result)
+
+
+def test_a_row_of_another_lot_of_the_same_contract_was_matched_by_the_contract_alone(tmp_path):
+    """Review L10: a row is matched to a lot by the contract AND the instant of the entry fill. A row whose key no entry fill names (another
+    strategy's lot, a stale key) is left out and counted even when another lot of the same contract exists."""
+    def fill(c):
+        lot(c, OCC_A, at(10, 0))
+        snap(c, OCC_A, at(10, 0), at(10, 1))                  # the lot's own row
+        snap(c, OCC_A, at(11, 0), at(11, 1))                  # a row of a lot no entry fill names
+    held = _held(tmp_path, fill)
+    assert len(held.rows) == 1 and held.unmatched == 1, (len(held.rows), held.unmatched)
+
+
+def test_a_null_age_or_a_null_bid_was_read_as_zero_by_the_loader(tmp_path):
+    """Review L11 and L12: a NULL in the table is unknown, never 0.0. Through the loader: a bid with no age, an age with no bid and neither
+    are three stale cycles in a row (BROKEN), and only the row with neither is "no bid and no age at all" (17 Nov: 10 such rows)."""
+    opened = at(10, 0)
+
+    def fill(c):
+        lot(c, OCC_A, opened)
+        snap(c, OCC_A, opened, at(10, 1), bid=8.0, age=None)
+        snap(c, OCC_A, opened, at(10, 2), bid=None, age=5.0)
+        snap(c, OCC_A, opened, at(10, 3), bid=None, age=None)
+    held = _held(tmp_path, fill)
+    assert [(r.bid, r.quote_age_s) for r in held.rows] == [(8.0, None), (None, 5.0), (None, None)]
+    result = judge(held.rows)
+    assert result.status == di.STATUS_BROKEN and result.detail["not_fresh"] == 3, text(result)
+    assert result.detail["unknown_rows"] == 1 and "1 of them with no bid and no age at all" in text(result), text(result)
 
 
 def test_the_cycle_length_was_a_constant_where_the_settings_hold_it():

@@ -215,3 +215,18 @@ def test_the_script_docstring_said_it_prints_the_path_and_nothing_else():
     doc = SCRIPT.read_text(encoding="utf-8").split('"""')[1]
     assert "summary line" in doc and "invariants" in doc and "LAST, the path" in doc, doc
     assert "It prints the path." not in doc
+
+
+def test_a_failing_section_text_took_the_report_down(tmp_path, capsys, monkeypatch):
+    """Review (the verifier's limit 5): the calls that word the section, ``render_lines`` and ``summary_line``, were outside the guard. A fault
+    in them is "not checked" in the report and in the summary; the report is written, the exit code is 0 and the path is still the last line."""
+    def boom(*_a, **_k):
+        raise RuntimeError("the wording failed")
+    monkeypatch.setattr(di, "render_lines", boom)
+    rc, printed, report, _data, out = _run(tmp_path, _clean_day, capsys)
+    assert rc == 0 and "## 1b. Invariants" in report, report[:400]
+    section = report[report.index("## 1b."):report.index("## 2.")]
+    for code in ("INV-01", "INV-03", "INV-04"):
+        assert f"- {code} not checked: the section could not be built (RuntimeError)" in section, section
+    assert "invariants: INV-01 not checked, INV-03 not checked, INV-04 not checked" in printed, printed
+    assert printed[-1] == str(out / "2026-11-24.md")

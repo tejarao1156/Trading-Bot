@@ -96,6 +96,18 @@ def _write_atomic(path: Path, text: str) -> None:
             tmp.unlink()
 
 
+def _unbuilt_invariants(exc: BaseException) -> tuple[tuple[str, ...], str]:
+    """The lines and the summary of section 1b when it could not be built: three "not checked" lines, never a missing section, and a fault
+    in the code that words them is caught too (the report is written and the command exits 0 either way)."""
+    try:
+        results = daily_invariants.unbuilt_results(exc)
+        return tuple(daily_invariants.render_lines(results)), daily_invariants.summary_line(results)
+    except Exception:
+        why = f"the section could not be built ({type(exc).__name__})"
+        return (tuple(f"{code} not checked: {why}." for code in ("INV-01", "INV-03", "INV-04")),
+                "invariants: INV-01 not checked, INV-03 not checked, INV-04 not checked")
+
+
 def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -> int:
     parser = argparse.ArgumentParser(description="End-of-day review: read-only, one file written.")
     parser.add_argument("--date", help="Eastern session date, YYYY-MM-DD (default: the last closed session)")
@@ -198,9 +210,11 @@ def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -
         # code stays 0.
         try:
             invariant_results = daily_invariants.day_results(conn, day, settings)
+            invariant_lines = tuple(daily_invariants.render_lines(invariant_results))
+            invariant_summary = daily_invariants.summary_line(invariant_results)
         except Exception as exc:                            # one section must not take the report down
-            invariant_results = daily_invariants.unbuilt_results(exc)
-        review = dataclasses.replace(review, invariants=tuple(daily_invariants.render_lines(invariant_results)))
+            invariant_lines, invariant_summary = _unbuilt_invariants(exc)
+        review = dataclasses.replace(review, invariants=invariant_lines)
     finally:
         conn.close()
 
@@ -210,7 +224,7 @@ def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -
     except OSError as exc:
         print(f"ERROR: the report could not be written: {exc}")
         return EXIT_ERROR
-    print(daily_invariants.summary_line(invariant_results))
+    print(invariant_summary)
     print(target)
     return EXIT_OK
 

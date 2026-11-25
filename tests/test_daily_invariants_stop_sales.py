@@ -396,3 +396,54 @@ def test_the_pairing_of_a_cycle_did_not_depend_on_the_order_of_its_events():
         orders = [dataclasses.replace(o, event_id=n) for n, o in enumerate(orders, 1)]
         return sorted((s.first.order_id, s.cycles_late, s.guessed, len(s.orders)) for s in di.pair_stop_sales(orders, 60.0))
     assert sale_shapes((0, 1)) == sale_shapes((1, 0)) == [("a1", 2, False, 3), ("b1", 0, False, 1)]
+
+
+def test_orders_29_and_31_seconds_apart_were_one_cycle_and_two(tmp_path):
+    """Review B6: orders closer than half a cycle are one cycle (an in-cycle retry), farther apart they are two."""
+    def pair(gap):
+        def fill(c):
+            stop_order(c, when=at(10, 0), event="cancelled", with_fill=False, paid=8.0)
+            stop_order(c, when=at(10, 0) + dt.timedelta(seconds=gap), paid=8.0, fill_delay_s=5.0)
+        return inv03(tmp_path, fill, name=f"gap{gap}")
+    inside = pair(29)
+    assert inside.status == di.STATUS_HELD and inside.detail["own_cycle"] == 1, text(inside)
+    outside = pair(31)
+    assert outside.status == di.STATUS_WARN and "1 cycle late" in text(outside), text(outside)
+
+
+def test_a_stop_four_cycles_after_an_unfilled_one_was_one_stop_with_no_price_paid_to_tie_them(tmp_path):
+    """Review B7: with no price paid in the text a later order belongs to the chain of an unfilled one for 3.5 cycles and no longer: 3 cycles
+    later it is the same stop (3 cycles late, BROKEN), 4 cycles later it is another."""
+    def pair(minutes):
+        def fill(c):
+            stop_order(c, when=at(10, 0), event="cancelled", with_fill=False)
+            stop_order(c, when=at(10, minutes), fill_delay_s=5.0)
+        return inv03(tmp_path, fill, name=f"m{minutes}")
+    joined = pair(3)
+    assert joined.checked == 1 and joined.status == di.STATUS_BROKEN and "3 cycles late" in text(joined), text(joined)
+    split = pair(4)
+    assert split.checked == 2 and split.detail["unfilled"] == 1 and split.detail["own_cycle"] == 1, text(split)
+
+
+def test_a_rejected_stop_order_was_counted_as_filled(tmp_path):
+    """Review B15: only an order that ended "filled" ends a stop sale; a rejected one is an order that did not fill."""
+    result = inv03(tmp_path, lambda c: stop_order(c, when=at(10, 0), event="rejected", with_fill=False, paid=8.0))
+    assert result.status == di.STATUS_BROKEN and result.detail["unfilled"] == 1 and "never filled" in text(result), text(result)
+
+    def retried(c):                                       # a rejected order leaves the chain open for the next cycle's order
+        stop_order(c, when=at(10, 0), event="rejected", with_fill=False, paid=8.0)
+        stop_order(c, when=at(10, 1), paid=8.0, fill_delay_s=5.0)
+    after = inv03(tmp_path, retried, name="retried")
+    assert after.checked == 1 and after.status == di.STATUS_WARN and "1 cycle late" in text(after), text(after)
+
+
+def test_the_reason_the_check_looks_for_was_not_the_one_the_engine_writes():
+    """Review W1: a rename of the stop's reason in the engine would make INV-03 say "no cases" every day. The reason the check reads is the
+    engine's own enum value, and the engine writes the order's reason from it."""
+    import pathlib
+
+    from tbot.paper_trading.risk.long_term_exits import LongTermExitReason
+
+    assert di.STOP_REASON == str(LongTermExitReason.STOP) == "long_term_stop"
+    engine = (pathlib.Path(di.__file__).resolve().parents[1] / "engine.py").read_text(encoding="utf-8")
+    assert '"reason": str(decision.reason)' in engine, "the engine no longer writes the order's reason from the decision's reason"
