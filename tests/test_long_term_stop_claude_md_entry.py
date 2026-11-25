@@ -210,7 +210,7 @@ def test_the_entry_said_the_seed_read_a_bad_row_or_an_evening_wrongly():
                    "**The code is fixed, not only the test:**", "Mutant M09", "Mutant M24"):
         assert needle in ENTRY, needle
     app = (ROOT / "src" / "tbot" / "app.py").read_text()
-    seed = app[app.index("def _seed_long_term_stops"):app.index("def _seed_todays_spend")]
+    seed = app[app.index("def _seed_stop_sales"):app.index("def _seed_todays_spend")]
     assert "except Exception as row_exc:" in seed and "today = market_date(now)" in seed
 
 

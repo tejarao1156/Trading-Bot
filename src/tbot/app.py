@@ -9956,7 +9956,7 @@ def _seed_profit_cooloff(engine, conn, *, now: dt.datetime) -> None:
                     "starts empty", type(exc).__name__)
 
 
-def _seed_long_term_stops(engine, conn, *, now: dt.datetime) -> None:
+def _seed_stop_sales(engine, conn, *, now: dt.datetime) -> None:
     """Give the engine back its memory of the ``long_term_stop`` sales of this Eastern day (LONG-TERM-STOP-COUNT, 24 Nov 2026).
 
     The engine keeps them in memory, so a restart after the third stop would reopen the day, and a restart inside a pause would end it.
@@ -13950,7 +13950,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     _seed_profit_cooloff(engine, conn, now=dt.datetime.now(dt.UTC))
     # LONG-TERM-STOP-COUNT: a restart remembers today's stops (its own call, its own try: a failure of the floor's seed above cannot
     # hide it, and the reverse). Never raises.
-    _seed_long_term_stops(engine, conn, now=dt.datetime.now(dt.UTC))
+    _seed_stop_sales(engine, conn, now=dt.datetime.now(dt.UTC))
     dashboard.portfolio = engine.portfolio
     # `DashboardState.exit_rules`'s own docstring has named this exact line,
     # next to this exact assignment, since the field was added -- and it was
