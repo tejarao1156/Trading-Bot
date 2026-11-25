@@ -15,7 +15,7 @@ the decision count says what the strategy would have done. This module counts th
 returns, and it returns values. It opens no file and no database, writes no row, no file and no setting, prints nothing, and nothing
 calls it yet (the review step that will is S1b). The drive's rule is COPIED, not imported: `tbot.shadow_learning.compute.
 opening_drive` imports `tbot.risk`, which the review modules may not reach. A parity test runs the REAL `OpeningDriveLog` beside the
-copy over random sequences and under six sets of settings, and a second test runs the real `read_drive` to pin the four numbers it
+copy over random sequences and under seven sets of settings, and a second test runs the real `read_drive` to pin the four numbers it
 hands the log; the setting names and the boundary slack are pinned to the drive's own.
 
 **The drive's rule, as replayed** (per Eastern day, in time order). The first row of a day is a fire: nothing has fired, so nothing
@@ -32,7 +32,8 @@ is exactly the window sweep (a row starts at or after the previous kept row ends
 `windows_decision_rows` in :func:`three_counts` is that count.
 
 **What a figure is, said plainly.** HINDSIGHT, an estimate and a LOWER BOUND. The replay uses today's settings for every session
-(they have held since 13 Oct, but the record does not store them per row). It sees only fires that left a row: a fire with no
+(CLAUDE.md puts the last change of these six on 27 Oct 2026, CAP-REVERT, which this module did not re-check against the settings
+history; the record does not store them per row). It sees only fires that left a row: a fire with no
 contract or no price left none, so zero rows is not a measured zero. It treats every what-if fire as filled, where the real log
 records only fills. A row stored before the drive kept its sentence has no chart verdict and gets the strict change. Every figure
 carries the settings it was made at.
@@ -330,7 +331,8 @@ def three_counts(rows: Iterable[PredictionRow], decisions: Iterable[Decision], *
     ``windows_all_rows`` is the independent windows over the GRADED rows and ``windows_decision_rows`` over the graded decision
     rows, both through the review's own total-order sweep (the figure ``StreamStats.independent_n`` prints). ``rule`` is the drive's
     limits, printed with the figure (a drive figure with none says the settings are not stated). ``unit`` defaults to the unit of
-    the decisions. ``lower_bound`` is always true: a decision that left no row is invisible here, so a zero is not a measured zero."""
+    the decisions. A row the sweep cannot place (no aware start or end) is left out of the windows and counted in ``unplaced_rows``.
+    ``lower_bound`` is always true: a decision that left no row is invisible here, so a zero is not a measured zero."""
     # Imported here: the review (S1b) may import this module at the top of ITS file, and a module-level import the other way round
     # would be a cycle. Both are the review's own functions: the sweep is its total-order one, never the shared sweep.
     from tbot.research.eod_review import independent_rows_in_total_order, is_graded

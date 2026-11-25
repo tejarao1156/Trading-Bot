@@ -268,7 +268,7 @@ PARITY_CONFIGS = {
 
 def test_the_replayed_drive_rule_disagreed_with_the_real_drive_log():
     """The copy of the re-fire rule drifted from `OpeningDriveLog.blocked` (the real class on an in-memory log): random sequences
-    of fires, signed moves, moves that jump across the open, an unknown move, a chart that agrees or not, under six settings. Every
+    of fires, signed moves, moves that jump across the open, an unknown move, a chart that agrees or not, under seven settings. Every
     branch of the real rule is exercised (cap, gap, move change, no move), and the replay picks the same fires."""
     seen: Counter = Counter()
     chart_mattered = 0
