@@ -1,0 +1,581 @@
+"""LONG-TERM-SESSION-END-STALE (24 Nov 2026): a due ``long_term`` lot with no fresh printed bid is offered for sale off the
+last known bid, in the last ten minutes before the close, instead of being carried overnight.
+
+Brief ``docs/audit/research/long-term-session-end-stale-bid-2026-11-24.md`` (local only). What is built: a rung INSIDE the due
+branch of ``long_term_exits.decide`` (the branch that today returns a HOLD "no fresh printed bid ... held, and asked again every
+cycle"), reached only when the caller passes ``stale_sale_before_end_min`` (default ``None`` = off, so the replays, the nightly
+loop, the parameter-candidate test and the manual-verdict line are unchanged). It is a must-fill reason
+(``long_term_session_end_stale``), it goes through the SAME ``_run_exits`` loop and the SAME order path as every other exit (no
+new order site), and the engine passes the keyword only while ``long_term_session_end_stale_ok`` is exactly True and the profile
+is exactly paper.
+
+**The exception, said plainly:** CLAUDE.md says ``long_term`` sells only off a fresh printed bid. This rung strikes a LIMIT from
+an old print, because the alternative is a lot carried overnight against the operator's same-day rule. The fill price stays the
+venue's. Every test is named after the mistake it prevents. Nothing here claims an edge.
+"""
+from __future__ import annotations
+
+import ast
+import datetime as dt
+import logging
+import math
+import pathlib
+
+import pytest
+
+from tbot.broker.base import OrderStatus, PlacedOrder
+from tbot.broker.simulator import SimulatedBroker
+from tbot.engine import Engine
+from tbot.market_calendar import ET, session_for
+from tbot.paper_trading.risk import long_term_exits as lte
+from tbot.paper_trading.storage.long_term_log import LongTermLog
+from tbot.risk.exits import (
+    LONG_TERM_SESSION_END_STALE,
+    MUST_FILL_REASONS,
+    ExitReason,
+    ExitRules,
+    exit_concession_ticks,
+    exit_limit,
+)
+from tbot.risk.portfolio import Portfolio
+from tests.test_long_term_exit_isolation import bought, engine_for, snapshot_of
+from tests.test_long_term_same_day import CFG_ON, EXPIRY, OCC, PAID, at, call, profile
+from tests.test_risk_rules import quote
+
+SRC = pathlib.Path(__file__).resolve().parents[1] / "src" / "tbot"
+KEY = "long_term_session_end_stale_ok"
+LEAD = lte.STALE_SALE_LEAD_MIN
+HALF_DAY = dt.date(2026, 11, 27)             # the day after Thanksgiving: a 13:00 close
+OLD = 1800.0                                 # seconds: a print from 15:20 seen at 15:50
+
+
+def stale_call(**kw):
+    """``decide`` on the same lot as ``call`` (bought $10.00, same-day rule ON, 20-minute window) with the stale window ON and an
+    OLD print: the bid is $10.00 and its age is 30 minutes, unless ``kw`` says otherwise."""
+    base = dict(sellable=PAID, printed_bid=PAID, mark=PAID, quote_age_s=OLD, stale_sale_before_end_min=LEAD)
+    base.update(kw)
+    return call(**base)
+
+
+def _same_without_the_keyword(**kw):
+    base = dict(sellable=PAID, printed_bid=PAID, mark=PAID, quote_age_s=OLD)
+    base.update(kw)
+    return call(**base)
+
+
+# ================================================================== the engine, a blind afternoon (the 24 Nov reproduction)
+class Spy(SimulatedBroker):
+    """The simulated venue that remembers every order it was offered."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.sent: list = []
+
+    def submit(self, intent, key):
+        self.sent.append(intent)
+        return super().submit(intent, key)
+
+    @property
+    def sells(self):
+        return [i for i in self.sent if i.meta.get("exit")]
+
+
+class Declining(Spy):
+    """A venue that declines every sell: the order comes back terminal, CANCELLED, with no fill. ``resting`` is what
+    ``resting_sell_on_contract`` answers (False: nothing rests, so an in-cycle retry may go)."""
+
+    def __init__(self, *a, resting=False, **kw):
+        super().__init__(*a, **kw)
+        self._resting = resting
+
+    def resting_sell_on_contract(self, occ):
+        return self._resting
+
+    def submit(self, intent, key):
+        self.sent.append(intent)
+        n = len(self.sent)
+        return PlacedOrder(order_id=f"declined-{n}", idempotency_key=key, status=OrderStatus.CANCELLED, intent=intent,
+                           submitted_at=intent.submitted_at, venue=self.venue, fills=[])
+
+
+def blind_engine(now, *, quoted_at=None, bid=10.00, mark=None, config_extra=None, broker=None, opened=None,
+                 rules=None, expiry=EXPIRY):
+    """A held ``long_term`` lot bought at $10.00 at 10:00, and a cycle in which the chain read gave nothing: the app's history
+    layer hands back the last print (default 15:20). The lot is therefore due from 15:40 and has no fresh price."""
+    quoted_at = at(15, 20) if quoted_at is None else quoted_at
+    q = quote(occ_symbol=OCC, expiry=expiry, strike=400.0, bid=bid, ask=bid + 0.10, last=bid + 0.05, delta=0.35,
+              open_interest=500, quoted_at=quoted_at)
+    pf = Portfolio(starting_cash=5000.0)
+    opened = at(10, 0) if opened is None else opened
+    bought(pf, OCC, PAID, opened)
+    lt = LongTermLog(path=None)
+    lt.note_entry(opened.astimezone(ET).date(), occ=OCC, filled_at=opened, side="call", qty=1)
+    extra = {} if broker is None else {"broker": broker}
+    eng = engine_for(pf, snapshot_of(q, at=quoted_at), now=now, config={**CFG_ON, **(config_extra or {})},
+                     marks=lambda: {OCC: bid + 0.05 if mark is None else mark},
+                     exit_rules=ExitRules(first_concession_ticks=3) if rules is None else rules,
+                     fetch_chain=lambda _n: None, held_quotes=lambda occs: {OCC: q},
+                     long_term_lot=lambda pos: lt.lot_side(pos) is not None, **extra)
+    return eng, pf, q
+
+
+def _reason(eng: Engine) -> str:
+    return eng.last_exit_look.get(OCC, (None, None))[0]
+
+
+# ============================================================= 1. the mistake: a due lot passed the bell
+@pytest.mark.parametrize("hh,mm", [(15, 50), (15, 55), (15, 59)])
+def test_a_due_lot_with_no_fresh_bid_was_carried_overnight(hh, mm):
+    """The 24 Nov reproduction through the real ``Engine.tick``: no chain this cycle, the last print 15:20, the lot due from
+    15:40. Before this rung every cycle from 15:40 to 15:59 held the lot ("asked again every cycle") and it was carried past the
+    bell, against the operator's rule that a long_term lot is sold the day it is bought. From 15:50 it is offered for sale."""
+    now = at(hh, mm)
+    broker = Spy(clock=now)
+    eng, pf, q = blind_engine(now, broker=broker)
+    eng.tick(now)
+    assert _reason(eng) == LONG_TERM_SESSION_END_STALE, eng.last_exit_look
+    assert len(broker.sells) == 1, broker.sent
+    order = broker.sells[0]
+    assert order.meta["reason"] == LONG_TERM_SESSION_END_STALE
+    assert order.meta["concession_ticks"] == 6, "a must-fill offer: twice the 3 ticks"
+    assert order.meta["printed_bid"] == pytest.approx(10.00)
+    assert order.limit_price == pytest.approx(exit_limit(q, "immediate", sellable=10.00, unfilled=0, concession_ticks=6)), (
+        "the SAME limit function as every other exit: the old print less six ticks (9.70 on a 10.00 bid)")
+    assert order.limit_price < 10.00, "struck UNDER the old print, never at or above it"
+    assert not pf.open_positions, "the simulated venue fills a marketable sell at its own bid"
+
+
+def test_a_lot_with_a_stale_print_was_held_before_the_lead_through_the_engine():
+    """15:49 is outside the lead: the due lot is HELD with today's text (the 20-minute window is open, the lead is not)."""
+    now = at(15, 49)
+    broker = Spy(clock=now)
+    eng, pf, _ = blind_engine(now, broker=broker)
+    eng.tick(now)
+    assert _reason(eng) == str(ExitReason.HOLD) and not broker.sells and pf.open_positions
+    detail = eng.last_exit_look[OCC][1]
+    assert "same-day sale due" in detail and "no fresh printed bid" in detail, detail
+
+
+def test_the_close_sale_fired_with_a_fresh_bid_available():
+    """A fresh printed bid at 15:55 is sold by the NORMAL rung (``long_term_session_end``), never the stale one."""
+    now = at(15, 55)
+    broker = Spy(clock=now)
+    eng, pf, _ = blind_engine(now, quoted_at=at(15, 54, 50), broker=broker, config_extra={})
+    # this engine still has no chain this cycle, but the history layer's print is 10 s old: fresh
+    eng.tick(now)
+    assert _reason(eng) == "long_term_session_end", eng.last_exit_look
+    assert broker.sells[0].meta["reason"] == "long_term_session_end"
+    assert broker.sells[0].meta["concession_ticks"] == 6
+    # the decision level agrees, at every age up to the bound and for every minute of the lead
+    for age in (0.0, 5.0, 30.0):
+        for minute in (50, 55, 59):
+            d = stale_call(now=at(15, minute), quote_age_s=age)
+            assert d.reason is lte.LongTermExitReason.SESSION_END, (age, minute, d)
+
+
+def test_the_close_sale_fired_before_the_lead():
+    """15:49:59 holds with today's text byte for byte; 15:50:00 sells. The window itself (15:40) is not the lead."""
+    held = stale_call(now=at(15, 49, 59))
+    assert held.reason is ExitReason.HOLD and not held.should_close, held
+    assert held == _same_without_the_keyword(now=at(15, 49, 59)), "the HOLD is today's, byte for byte"
+    assert "same-day sale due" in held.detail and "no fresh printed bid" in held.detail
+    for hh, mm, ss in ((15, 40, 0), (15, 45, 0), (15, 49, 59), (12, 0, 0)):
+        assert stale_call(now=at(hh, mm, ss)).reason is ExitReason.HOLD, (hh, mm, ss)
+    sold = stale_call(now=at(15, 50, 0))
+    assert sold.reason is lte.LongTermExitReason.SESSION_END_STALE and sold.should_close, sold
+    assert sold.urgency == "immediate" and str(sold.reason) == "long_term_session_end_stale"
+    assert stale_call(now=at(15, 59, 59)).reason is lte.LongTermExitReason.SESSION_END_STALE
+    assert stale_call(now=at(16, 0, 1)).reason is ExitReason.HOLD, "past the bell nothing is due"
+
+
+def test_the_close_time_was_a_literal_not_the_calendars():
+    """Fri 27 Nov 2026 closes at 13:00: the lead starts at 12:50 and a literal 15:50 would have held the lot past a close that
+    already happened. The close comes from the exchange calendar, never from a typed time."""
+    session = session_for(HALF_DAY)
+    assert session is not None and session.close.astimezone(ET).hour == 13
+    opened = at(10, 0, day=HALF_DAY)
+    window = 20.0                            # the 12:40 flatten on this day
+    def at_day(h, m, s=0):
+        return at(h, m, s, day=HALF_DAY)
+    assert stale_call(now=at_day(12, 49, 59), opened_at=opened, close_before_end_min=window).reason is ExitReason.HOLD
+    assert stale_call(now=at_day(12, 50, 0), opened_at=opened,
+                      close_before_end_min=window).reason is lte.LongTermExitReason.SESSION_END_STALE
+    assert stale_call(now=at_day(15, 50, 0), opened_at=opened, close_before_end_min=window).reason is ExitReason.HOLD, (
+        "15:50 on a day that closed at 13:00 is past the close: not due, nothing to sell into")
+
+
+def test_the_close_sale_used_a_bid_from_yesterday():
+    """A print older than today's open, a pre-market print and a print of unknown age are not a price for today."""
+    open_ = session_for(dt.date(2026, 11, 18)).open
+    now = at(15, 55)
+    age_since_open = (now - open_).total_seconds()
+    assert stale_call(now=now, quote_age_s=age_since_open - 1.0).reason is lte.LongTermExitReason.SESSION_END_STALE
+    assert stale_call(now=now, quote_age_s=age_since_open).reason is lte.LongTermExitReason.SESSION_END_STALE, "AT the open"
+    assert stale_call(now=now, quote_age_s=age_since_open + 1.0).reason is ExitReason.HOLD, "a print from before the open"
+    assert stale_call(now=now, quote_age_s=age_since_open + 3600.0).reason is ExitReason.HOLD, "the pre-market"
+    assert stale_call(now=now, quote_age_s=86400.0 + 3600.0).reason is ExitReason.HOLD, "yesterday"
+    for age in (None, math.nan, math.inf, -5.0):
+        assert stale_call(now=now, quote_age_s=age).reason is ExitReason.HOLD, f"age {age!r} is not a known age"
+
+
+@pytest.mark.parametrize("field", ["sellable", "printed_bid"])
+@pytest.mark.parametrize("bad", [None, 0.0, -1.0, math.nan, math.inf, -math.inf, True])
+def test_the_close_sale_sold_off_a_zero_or_nan_bid(field, bad):
+    """A bid that is not a finite positive number is not a print: HOLD, with today's text."""
+    d = stale_call(now=at(15, 55), **{field: bad})
+    assert d.reason is ExitReason.HOLD and not d.should_close, (field, bad, d)
+    assert "same-day sale due" in d.detail
+
+
+def test_the_close_sale_priced_above_the_corrected_mark():
+    """The reference is the LOWER of the printed bid and the corrected bid, so a print that is too high never raises the
+    limit: the engine's order is struck from the lower, six ticks under."""
+    d = stale_call(now=at(15, 55), printed_bid=10.00, sellable=8.95)
+    assert d.reason is lte.LongTermExitReason.SESSION_END_STALE and "$8.95" in d.detail, d
+    d2 = stale_call(now=at(15, 55), printed_bid=8.95, sellable=10.00)
+    assert d2.reason is lte.LongTermExitReason.SESSION_END_STALE and "$8.95" in d2.detail, d2
+    now = at(15, 55)
+    broker = Spy(clock=now)
+    eng, _pf, q = blind_engine(now, bid=10.00, mark=9.00, broker=broker)       # mark 9.00 less the half spread: 8.95
+    eng.tick(now)
+    assert len(broker.sells) == 1, broker.sent
+    limit = broker.sells[0].limit_price
+    assert limit == pytest.approx(exit_limit(q, "immediate", sellable=8.95, unfilled=0, concession_ticks=6)), limit
+    assert limit < 8.95, "under the corrected bid, not under the print"
+
+
+def test_the_close_sale_skipped_the_stop_or_the_target():
+    """With the stale window ON, a FRESH bid at +15% is a TARGET and one at -20% is a STOP, each with its own label: the stale rung
+    is only the branch of a due lot that has no fresh bid, so it is after both."""
+    target = stale_call(now=at(15, 55), mark=11.50, sellable=11.50, printed_bid=11.50, quote_age_s=5.0)
+    assert target.reason is lte.LongTermExitReason.TARGET, target
+    stop = stale_call(now=at(15, 55), mark=8.00, sellable=8.00, printed_bid=8.00, quote_age_s=5.0)
+    assert stop.reason is lte.LongTermExitReason.STOP, stop
+    # an OLD print at +15% or -20% is not a target or a stop (both read a fresh bid only): the lot is sold as the stale sale
+    for price in (11.50, 8.00, 6.00, 14.00):
+        d = stale_call(now=at(15, 55), mark=price, sellable=price, printed_bid=price)
+        assert d.reason is lte.LongTermExitReason.SESSION_END_STALE, (price, d)
+        assert d.reason not in lte.COOLOFF_AFTER_PROFIT
+
+
+def test_the_close_sale_did_not_cover_the_event_flatten_or_the_max_hold_holds():
+    """KNOWN LIMIT, pinned so a later change is a decision: the event-flatten and max-hold rungs return their own HOLD on
+    "no fresh printed bid" BEFORE the same-day rung, so an earlier-day lot inside a Tesla event lead (or past 45 days) is still
+    held past the bell when it has no fresh bid. The brief's question 4: not built."""
+    yesterday = at(10, 0, day=dt.date(2026, 11, 17))
+    event = dt.date(2026, 11, 20)
+    flatten = stale_call(now=at(15, 55), opened_at=yesterday, next_event_date=event)
+    assert flatten.reason is ExitReason.HOLD and "event flatten due" in flatten.detail, flatten
+    old = at(10, 0, day=dt.date(2026, 9, 1))
+    held = stale_call(now=at(15, 55), opened_at=old)
+    assert held.reason is ExitReason.HOLD and "max-hold reached" in held.detail, held
+
+
+# ============================================================================== the switches, the replays, the callers
+def test_the_replay_ran_the_close_sale():
+    """``decide`` with no keyword (every caller but the engine: the nightly loop's replay, the intraday replay, the
+    parameter-candidate test, the manual-verdict line) never sells off an old print, whatever the clock says."""
+    for kw in ({}, {"stale_sale_before_end_min": None}):
+        base = dict(now=at(15, 55), entry_price=PAID, mark=PAID, sellable=PAID, opened_at=at(10, 0), expiry=EXPIRY,
+                    config={}, next_event_date=None, printed_bid=PAID, quote_age_s=OLD, profile=profile(),
+                    close_before_end_min=20.0)
+        d = lte.decide(**base, **kw)
+        assert d.reason is ExitReason.HOLD and "same-day sale due" in d.detail, d
+    tree_hits = []
+    for path in sorted(SRC.rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Call) and any(k.arg == "stale_sale_before_end_min" for k in node.keywords):
+                tree_hits.append((path.relative_to(SRC).as_posix(), node.lineno))
+    assert [p for p, _ in tree_hits] == ["engine.py"], (
+        f"only the live exit stage may pass the stale window; also passed in {tree_hits}")
+
+
+def test_the_manual_sale_verdict_line_and_the_candidate_test_never_passed_the_window():
+    """Exactly ONE call of ``long_term_exits.decide`` in the engine passes the keyword (the live exit stage); the manual-Sell
+    verdict line calls it without (it reports the fresh-only verdict, as before)."""
+    tree = ast.parse((SRC / "engine.py").read_text())
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+             and n.func.attr == "decide" and isinstance(n.func.value, ast.Name) and n.func.value.id == "long_term_exits"]
+    with_key = [c for c in calls if any(k.arg == "stale_sale_before_end_min" for k in c.keywords)]
+    assert len(calls) == 2 and len(with_key) == 1, (len(calls), len(with_key))
+    params = (SRC / "learning" / "parameter_candidates.py").read_text()
+    assert "stale_sale_before_end_min" not in params
+
+
+@pytest.mark.parametrize("extra", [
+    {KEY: False},                                        # the rollback row
+    {KEY: "true"}, {KEY: 1}, {KEY: None}, {KEY: "on"},   # not a boolean: unknown restrains
+    {"profile": "prod"}, {"profile": None}, {"profile": "Paper"}, {"profile": "paper "},      # not exactly paper
+    {"long_term_same_day_only": False},                  # no same-day rule, no due lot
+])
+def test_the_close_sale_fired_with_the_switch_off(extra):
+    """The engine passes the window only while the key is exactly True AND the profile is exactly ``paper``. Everything else
+    keeps today's HOLD (the lot is asked again every cycle)."""
+    now = at(15, 55)
+    broker = Spy(clock=now)
+    eng, pf, _ = blind_engine(now, broker=broker, config_extra=extra)
+    eng.tick(now)
+    assert not broker.sells and pf.open_positions, (extra, eng.last_exit_look)
+    assert _reason(eng) != LONG_TERM_SESSION_END_STALE, extra
+
+
+def test_the_prod_profile_ran_the_close_sale():
+    """A prod profile holds the key at False at every door, so ``load_config`` and ``enforce_profile`` never give the engine a
+    True, and an engine handed True by hand with the profile ``prod`` still refuses (the second lock)."""
+    from tbot.config import enforce_profile, load_config
+
+    assert load_config(env={"TBOT_PROFILE": "prod"})[KEY] is False
+    assert enforce_profile({**load_config(env={}), KEY: True}, {"TBOT_PROFILE": "prod"})[KEY] is False
+    now = at(15, 55)
+    broker = Spy(clock=now)
+    eng, pf, _ = blind_engine(now, broker=broker, config_extra={"profile": "prod", KEY: True})
+    assert eng._stale_sale_window_min() is None
+    eng.tick(now)
+    assert not broker.sells and pf.open_positions
+
+
+def test_the_paper_engine_asked_for_the_window_only_with_the_two_locks():
+    eng, _pf, _ = blind_engine(at(15, 55))
+    assert eng._stale_sale_window_min() == LEAD == 10.0
+    for extra in ({KEY: False}, {KEY: 1}, {"profile": "prod"}, {"profile": None}):
+        e, _p, _q = blind_engine(at(15, 55), config_extra=extra)
+        assert e._stale_sale_window_min() is None, extra
+    assert lte.stale_sale_before_end_min({KEY: True}) == LEAD
+    assert lte.stale_sale_before_end_min({}) is None, "a frozen configuration of an older freeze has no key"
+    assert lte.stale_sale_before_end_min(None) is None
+
+
+def test_a_caller_that_did_not_know_the_close_window_broke():
+    """The parameter-candidate call shape (no keyword) and an empty config give today's verdicts; a config with the key present
+    does not change what ``decide`` does by itself: the window is an argument, not a read of the config."""
+    kw = dict(now=at(15, 55), entry_price=PAID, mark=PAID, sellable=PAID, opened_at=at(10, 0), expiry=EXPIRY,
+              next_event_date=None, printed_bid=PAID, quote_age_s=OLD)
+    for cfg in ({}, {KEY: True}, {KEY: False}):
+        assert lte.decide(**kw, config=cfg, profile=profile(), close_before_end_min=20.0).reason is ExitReason.HOLD, cfg
+        assert lte.decide(**kw, config=cfg).reason is ExitReason.HOLD, cfg
+    for bad in (0.0, -10.0, math.nan, math.inf, True, "10", 0):
+        d = stale_call(now=at(15, 55), stale_sale_before_end_min=bad)
+        assert d.reason is ExitReason.HOLD, f"a window of {bad!r} is not a lead"
+
+
+# ================================================================================ the reason, in every reader of the string
+def test_the_close_sale_was_not_a_must_fill():
+    """A member of ``MUST_FILL_REASONS`` (its first offer is six ticks under at the shipped three), and the enum's value is the
+    constant ``tbot.risk.exits`` declares (the two cannot drift)."""
+    assert lte.LongTermExitReason.SESSION_END_STALE.value == LONG_TERM_SESSION_END_STALE == "long_term_session_end_stale"
+    assert lte.LongTermExitReason.SESSION_END_STALE in MUST_FILL_REASONS
+    assert exit_concession_ticks(lte.LongTermExitReason.SESSION_END_STALE, 3) == 6
+    assert exit_concession_ticks(lte.LongTermExitReason.SESSION_END_STALE, 3, attempt=1) == 12
+    assert LONG_TERM_SESSION_END_STALE.startswith("long_term_"), "the ledger views find an exit order by the prefix"
+    assert "long_term_session_end_stale" not in {r.value for r in ExitReason}, "never a member of the shared enum"
+
+
+def test_the_close_sale_reached_the_rebuy_sets():
+    """Neither a profit sale nor a loss sale by construction (it fires on the calendar): in no re-buy set."""
+    from tbot.engine import _ALL_COOLOFF_AFTER_PROFIT, _ALL_COOLOFF_NEEDS_A_GAIN, _ALL_GAIN_REASONS
+
+    r = lte.LongTermExitReason.SESSION_END_STALE
+    for s in (lte.COOLOFF_AFTER_PROFIT, lte.COOLOFF_NEEDS_A_GAIN, lte.REBUY_HOLD_ANY_RESULT, _ALL_COOLOFF_AFTER_PROFIT,
+              _ALL_COOLOFF_NEEDS_A_GAIN, _ALL_GAIN_REASONS):
+        assert r not in s, s
+
+
+def test_the_enumeration_of_long_term_exit_reasons_missed_the_stale_sale():
+    assert {x.name for x in lte.LongTermExitReason} == {
+        "TARGET", "STOP", "MAX_HOLD", "EVENT_FLATTEN", "SESSION_END", "PROFIT_FLOOR", "SESSION_END_STALE"}
+
+
+def test_the_close_sale_hid_the_blocked_opening():
+    """The page's alert "A HELD LOT CANNOT BE SOLD NOW" reads the text before the first " | " of a HOLD against four openings.
+    The stale decision is a sale, not a HOLD, and its detail carries none of the four phrases; every HOLD that stays is today's."""
+    sold = stale_call(now=at(15, 55))
+    assert sold.should_close
+    for phrase in ("no fresh printed bid", "same-day sale due", "event flatten due", "max-hold reached"):
+        assert phrase not in sold.detail, (phrase, sold.detail)
+    assert "old print" in sold.detail
+    for kw in (dict(now=at(15, 49)), dict(now=at(15, 55), quote_age_s=86400.0 * 2), dict(now=at(15, 55), sellable=None)):
+        assert stale_call(**kw) == _same_without_the_keyword(**kw), kw
+
+
+def test_the_close_sale_said_nothing_about_the_age_or_the_gain():
+    """The detail names the old bid, how old it was and what the lot paid, and says the venue fills at its own bid."""
+    d = stale_call(now=at(15, 55), printed_bid=10.40, sellable=10.40, mark=10.40, quote_age_s=1800.0)
+    assert d.reason is lte.LongTermExitReason.SESSION_END_STALE
+    assert "$10.40" in d.detail and "1800 s ago" in d.detail and "+4.0%" in d.detail and "$10.00 paid" in d.detail, d.detail
+    assert "15:25" in d.detail, "the clock time of the print (Eastern)"
+    assert "venue fills at its own bid" in d.detail
+
+
+def test_the_close_sale_changed_a_decision_outside_its_window():
+    """A differential over times, lots, bids, ages and windows: with the keyword absent and with it present, every verdict
+    outside the lead and every verdict with a fresh bid is equal; the keyword only ever turns a due HOLD into the stale sale."""
+    times = [at(9, 31), at(12, 0), at(15, 39, 59), at(15, 40), at(15, 49, 59), at(15, 50), at(15, 55), at(15, 59, 59), at(16, 30),
+             at(9, 31, day=dt.date(2026, 11, 19)), at(12, 50, day=HALF_DAY), at(15, 50, day=HALF_DAY)]
+    opened = [at(10, 0), at(10, 0, day=dt.date(2026, 11, 17)), None]
+    bids = [None, 7.9, 8.0, 10.0, 11.5, 12.0, math.nan]
+    ages = [None, 0.0, 29.0, 31.0, 600.0, 1800.0, 90000.0]
+    flips = 0
+    for now in times:
+        for opened_at in opened:
+            for bid in bids:
+                for age in ages:
+                    for window in (None, 20.0):
+                        for event in (None, dt.date(2026, 11, 20)):
+                            kw = dict(now=now, entry_price=PAID, mark=PAID if bid is None else bid, sellable=bid,
+                                      opened_at=opened_at, expiry=EXPIRY, next_event_date=event, config={},
+                                      printed_bid=bid, quote_age_s=age, profile=profile(), close_before_end_min=window)
+                            a = lte.decide(**kw)
+                            b = lte.decide(**kw, stale_sale_before_end_min=LEAD)
+                            if (a.reason, a.urgency, a.detail) == (b.reason, b.urgency, b.detail):
+                                continue
+                            flips += 1
+                            assert a.reason is ExitReason.HOLD and "same-day sale due" in a.detail, (kw, a, b)
+                            assert b.reason is lte.LongTermExitReason.SESSION_END_STALE and b.should_close, (kw, a, b)
+                            minutes = (session_for(now.astimezone(ET).date()).close - now).total_seconds() / 60.0
+                            assert 0.0 <= minutes <= LEAD, (kw, minutes)
+                            assert age is not None and math.isfinite(age) and age > 30.0, (kw, "a fresh bid was available")
+    assert flips > 0, "the differential never reached the rung it is about"
+
+
+def test_a_fault_in_the_close_sale_skipped_the_stop(monkeypatch, caplog):
+    """The rung reads the calendar: a calendar that cannot answer holds the lot (today's text), never raises out of ``decide``,
+    and the target and the stop, decided first, keep their labels."""
+    def boom(_day):
+        raise RuntimeError("the calendar could not answer")
+
+    monkeypatch.setattr(lte, "session_for", boom)
+    with caplog.at_level(logging.ERROR):
+        held = stale_call(now=at(15, 55))
+        stop = stale_call(now=at(15, 55), mark=7.00, sellable=7.00, printed_bid=7.00, quote_age_s=5.0)
+        target = stale_call(now=at(15, 55), mark=12.00, sellable=12.00, printed_bid=12.00, quote_age_s=5.0)
+    assert held.reason is ExitReason.HOLD and "same-day rule could not be read" in held.detail, held
+    assert stop.reason is lte.LongTermExitReason.STOP and target.reason is lte.LongTermExitReason.TARGET
+
+
+def test_a_stale_sale_helper_that_raised_held_the_lot_with_todays_text(monkeypatch):
+    """A fault in the stale rung's OWN reading (after the same-day rule read fine) is a HOLD with today's text, logged, and
+    never an exception out of ``decide``. Two ways: the helper raises, and the calendar answers the same-day rule and then
+    fails inside the helper."""
+    expected = _same_without_the_keyword(now=at(15, 55))
+
+    def boom(*a, **k):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(lte, "_stale_close_sale", boom)
+    assert stale_call(now=at(15, 55)) == expected
+    monkeypatch.undo()
+    real = lte.session_for
+    calls = []
+
+    def second_call_fails(day):
+        calls.append(day)
+        if len(calls) >= 2:
+            raise RuntimeError("the calendar failed on its second read")
+        return real(day)
+
+    monkeypatch.setattr(lte, "session_for", second_call_fails)
+    got = stale_call(now=at(15, 55))
+    assert len(calls) >= 2, "the stale rung did not read the calendar a second time"
+    assert got.reason is ExitReason.HOLD and "same-day sale due" in got.detail, got
+
+
+# ======================================================================================== the order path, unchanged
+def test_the_close_sale_added_an_order_site():
+    """Money-path guard: ``broker.submit(`` appears 3 times and ``OrderIntent(`` 2 in the engine, 0 and 4 in the app, exactly
+    as on the wave-5 base (``20529576``). The stale sale is a reason on the SAME exit loop."""
+    engine = (SRC / "engine.py").read_text()
+    app = (SRC / "app.py").read_text()
+    assert (engine.count("broker.submit("), engine.count("OrderIntent(")) == (3, 2)
+    assert (app.count("broker.submit("), app.count("OrderIntent(")) == (0, 4)
+    for name in ("paper_trading/risk/long_term_exits.py", "risk/exits.py", "config.py"):
+        text = (SRC / name).read_text()
+        assert "broker.submit(" not in text and "OrderIntent(" not in text, name
+
+
+def test_two_orders_went_out_for_one_lot():
+    """A venue that declines: one live order at a time. Inside a cycle the retry is offered only after the first came back
+    terminal and nothing rests on the contract, and its limit is strictly lower; the next cycle's first offer is lower than the
+    last cycle's first (the ladder deepens). With a sell still resting there is no second offer at all."""
+    now = at(15, 50)
+    broker = Declining(clock=now)
+    eng, pf, _ = blind_engine(now, broker=broker, rules=ExitRules(first_concession_ticks=3, retry_max_in_cycle=1))
+    eng.tick(now)
+    first_cycle = [i.limit_price for i in broker.sells]
+    assert len(first_cycle) == 2 and first_cycle[1] < first_cycle[0], first_cycle
+    assert pf.open_positions, "declined: the lot is still held, and asked again next cycle"
+    eng.tick(at(15, 51))
+    second_cycle = [i.limit_price for i in broker.sells][2:]
+    assert len(second_cycle) == 2 and second_cycle[0] < first_cycle[0] and second_cycle[1] < second_cycle[0], (
+        first_cycle, second_cycle)
+    assert {i.meta["reason"] for i in broker.sells} == {LONG_TERM_SESSION_END_STALE}
+    keys = [i.meta.get("retry_in_cycle") for i in broker.sells]
+    assert keys == [None, 1, None, 1], keys
+    # a sell that still rests on the contract: exactly one offer, no second beside it
+    now = at(15, 50)
+    resting = Declining(clock=now, resting=True)
+    eng, pf, _ = blind_engine(now, broker=resting, rules=ExitRules(first_concession_ticks=3, retry_max_in_cycle=1))
+    eng.tick(now)
+    assert len(resting.sells) == 1, [i.limit_price for i in resting.sells]
+
+
+def test_a_restart_inside_the_close_window_lost_the_sale():
+    """The rung is stateless (a function of the clock, the lot and the quote): a NEW engine, built at 15:55 with the lot
+    rebuilt from the ledger and no memory of any earlier cycle (the first cycle after a restart), sells the lot."""
+    now = at(15, 55)
+    broker = Spy(clock=now)
+    eng, pf, _ = blind_engine(now, broker=broker)
+    assert eng._profit_floor_peaks == {} and eng._unfilled_exit_cycles == {}
+    eng.tick(now)
+    assert [i.meta["reason"] for i in broker.sells] == [LONG_TERM_SESSION_END_STALE]
+    assert not pf.open_positions
+
+
+def test_the_close_sale_was_logged_once_a_lot_and_day(caplog):
+    """One ERROR line the first time the rung fires for a lot on an Eastern day, and none for the next cycle's offers: the
+    operator reads one line, the order meta and the exit line carry every attempt."""
+    now = at(15, 50)
+    broker = Declining(clock=now)
+    eng, _pf, _ = blind_engine(now, broker=broker)
+    with caplog.at_level(logging.ERROR, logger="tbot.engine"):
+        eng.tick(now)
+        eng.tick(at(15, 51))
+        eng.tick(at(15, 52))
+    lines = [r.getMessage() for r in caplog.records if "OLD print" in r.getMessage()]
+    assert len(lines) == 1, lines
+    assert OCC in lines[0] and "$10.00" in lines[0] and "same day" in lines[0], lines[0]
+
+
+def test_the_close_sale_left_the_exit_look_of_a_lot_it_did_not_sell_alone():
+    """Outside the lead, with the switch on, the lot's exit look is today's text and the lot is still held."""
+    now = at(15, 45)
+    broker = Spy(clock=now)
+    eng, pf, _ = blind_engine(now, broker=broker)
+    eng.tick(now)
+    assert _reason(eng) == str(ExitReason.HOLD) and pf.open_positions and not broker.sells
+
+
+# ========================================================================================== the trade card and the page
+def test_the_trade_card_said_nothing_of_the_stale_sale():
+    """V3 ("sold by the same-day rule") must also read the new reason and say the sale was struck from an old print and how old,
+    from the order's own detail; it adds no new clause id."""
+    import dataclasses
+
+    from tests.test_review_trade_book import _path, _paths, book, clause_ids, post, trip
+
+    t = trip(entry=8.0, exit_=8.2, reason="long_term_session_end_stale")
+    card = book(trips=[t], posts=[post(move_usd=20.0)], paths=_paths(_path(low=7.9, high=8.4), t)).cards[0]
+    assert "V3" in clause_ids(card), card.went_text
+    assert "same-day rule" in card.went_text and "old print" in card.went_text, card.went_text
+    assert [c.cid for c in card.went].count("V3") == 1
+    detail = stale_call(now=at(15, 55)).detail
+    t2 = dataclasses.replace(t, why_sold={"reason": "long_term_session_end_stale", "detail": detail})
+    card2 = book(trips=[t2], posts=[post(move_usd=20.0)], paths=_paths(_path(low=7.9, high=8.4), t2)).cards[0]
+    assert "seen 1800 s before the sale" in card2.went_text, card2.went_text
+    plain = trip(entry=8.0, exit_=8.2, reason="long_term_session_end")
+    card3 = book(trips=[plain], posts=[post(move_usd=20.0)], paths=_paths(_path(low=7.9, high=8.4), plain)).cards[0]
+    assert "old print" not in card3.went_text, "the plain same-day sale is not called stale"
+
+
+def test_the_page_drew_the_raw_stale_reason_code():
+    html = (SRC / "web" / "static" / "index.html").read_text()
+    assert "long_term_session_end_stale:" in html, "EXIT_REASON_LABELS has no label for the stale same-day sale"
