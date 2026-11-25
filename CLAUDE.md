@@ -4492,12 +4492,13 @@ Each entry states its item's own order on the join head. **The join fixes** (eac
   phrase "the settings table says", which the page's quiet read filters on, and holds neither `--apply` nor "Clear it with");
   `apply_overlay` therefore says the row once per process at INFO, not on every read, and names a list that went stale once per
   value at INFO (a row at another value is warned about as before); `main` leaves the row out of "the documented rollback rows, which
-  stand" (it is not one), says "except the operator's own settings, which stand: long_term_stop_fraction", prints "not cleared, on
-  purpose" in an `--apply` run that clears something else, and exits 0 on a dry run where only that row differs (it exited 1);
+  stand" (it is not one), says "except the operator's own settings, which stand: long_term_stop_fraction" (only while the row differs from the
+  configuration: the environment can set the key to the row's own value), prints "not cleared, on purpose" in an `--apply` run that
+  clears something else, and exits 0 on a dry run where only that row differs (it exited 1);
   `_notes` prints the stale-list sentence for a `--set` of a listed key to another value and no "a bare --apply deletes" note for a
   `--set` of the listed value. (3) `tests/_rule_loop_support.py` held a second copy of the row (`PAPER_TRIAL_ROWS`); `trial_rows()`
   now reads the list, as `acknowledged_rows()` reads `ACKNOWLEDGED_SHADOW_ROWS`. (4) `docs/config-sync-set.md`: one paragraph and one
-  table row.
+  table row. (5) `rules/seed/NOTES.md` named `PAPER_TRIAL_ROWS` for the row; it names the list now.
 
   **What does not change.** `DEFAULTS["long_term_stop_fraction"]` stays 0.20 and `BOUNDS` is untouched, so no rule freeze moves: the
   freeze reads `DEFAULTS`, the settings rows and the profile pins, never this list (`test_the_protected_row_moved_a_rule_freeze_hash`
@@ -4522,7 +4523,10 @@ Each entry states its item's own order on the join head. **The join fixes** (eac
   and `tests/test_strategy_rulebooks.py` change. `test_a_listed_row_equal_to_its_default_stayed_listed` fails the day `DEFAULTS` equals
   the entry, so the entry cannot outlive that change. Revert: `config_sync --set long_term_stop_fraction=0.2` (a parameter-version
   bump), delete the entry, and re-base the `long_term@base` control seed before the next registration (`tests/_rule_loop_support.py`
-  says so). The entry never expires by date.
+  says so). **The protection does not expire on Fri 27 Nov 2026, and nothing nags after it.** The entry never expires by date: after the
+  review date the row stays protected, with only the once-per-boot INFO line, until he decides. The 267 WARNING lines a day were the only
+  nag, and they stop. Any outside count of "the settings table says" WARNING lines (a board, a digest, a grep) drops from 267 a day to 0
+  for this key.
 
   **Not claimed.** That the trial is a good idea (LONG-TERM-STOP-15 holds the evidence and says it is insufficient). That the list
   stops a `--set` of the key, a named clear, a hand SQL delete or the restart of an old checkout: each still undoes the 15%, on purpose
@@ -4533,11 +4537,25 @@ Each entry states its item's own order on the join head. **The join fixes** (eac
   strings are pinned by older tests), and the settings read writes a second WARNING of 267 lines on 24 Nov 2026, `settings row for
   'llm_enabled' ignored: the environment sets it explicitly on this host`.
 
-  **Rollback.** No settings row can exist for this (a switch that removes the protection of a settings row would be circular). Delete
-  the entry from `OPERATOR_SET_ROWS` (the row is then warned about as before), or revert the commits, newest first: the commit that
-  adds this entry and its test (text only: find it with `git log --oneline -- tests/test_operator_set_rows_claude_md_entry.py`),
-  then `b4e33a1c d6186896 c601e854 818f10a9` (tried on a clean clone of the branch head on 24 Nov 2026: clean, and the
-  tree equals `20529576`). This group sits on top of wave 5: to take wave 5 out, revert this group first, then apply the wave-5 order of the
+  **Fix round 1 (24 Nov 2026, after the adversarial review: MERGE AFTER FIXES, no blocking defect).** Three mutants survived the first 39
+  tests and are now killed, each by a named test: a list kept only on a paper profile
+  (`test_a_bare_apply_on_a_prod_profile_deleted_the_operators_row`, which also holds that the prod pin of `long_term_enabled` still wins),
+  the stale-list note logged on every gate read, about 1,400 a day (`test_the_stale_list_note_was_logged_on_every_gate_read`), and the
+  note printed for every `--set` of any key (`test_a_set_of_another_key_printed_the_operator_list_note`). `main` said "the operator's own
+  settings, which stand" for a row equal to the configuration (the environment sets the key to 0.15); it says it only while the row
+  differs (`test_the_operators_clause_was_printed_for_a_row_equal_to_the_default`, which failed first). `rules/seed/NOTES.md` named the
+  deleted `PAPER_TRIAL_ROWS`. The two type cases that shared one pytest id have distinct ids.
+
+  **Rollback.** No settings row can exist for this (a switch that removes the protection of a settings row would be circular). **The
+  clean rollback is the commit revert**, newest first: the commit that adds the text of fix round 1 (text only: the newest commit of `git
+  log --oneline -- tests/test_operator_set_rows_claude_md_entry.py`), then `9d1e232c 71bc1883 dab5eb03 b4e33a1c d6186896 c601e854
+  818f10a9` (`dab5eb03` is the commit of the first text of this entry; tried on a clean clone of the branch head on 24 Nov 2026, with
+  `GIT_CEILING_DIRECTORIES` set: clean, and the tree equals `20529576`). **Do not delete the entry from
+  `OPERATOR_SET_ROWS` on its own.** The row is then warned about as before (267 lines a day) and a bare `--apply` deletes it again, and
+  tests fail: `trial_rows()` in `tests/_rule_loop_support.py` reads the production list and the `long_term@base` control seed needs the
+  row (the builder emptied the list and ran the 13 test files that name it or `trial_rows()`: 40 failed, 19 of them in the new test
+  file). An entry removed on purpose after the decision of Fri 27 Nov goes with the seed re-base, and with the `DEFAULTS` move if he
+  keeps the 15%, in the same change. This group sits on top of wave 5: to take wave 5 out, revert this group first, then apply the wave-5 order of the
   paragraph at the top of this file from `20529576` (its list is `git rev-list --first-parent 55bfcecc..20529576`). **Deployment.**
   `config.py` and `config_sync.py` are bot-loaded. The protection of a bare `--apply` starts when the merge is on disk; the log goes
   quiet at the next restart of the bot, while flat, outside 09:30 to 16:00 ET and outside 05:45 to 06:15 ET (or the 06:00 ET restart).
@@ -4548,7 +4566,8 @@ Each entry states its item's own order on the join head. **The join fixes** (eac
   the built-in configuration, except the documented rollback rows, which stand: <the ten shadow rows>; except the operator's own
   settings, which stand: long_term_stop_fraction", and exits 0.
 
-  Files: `src/tbot/config.py`, `src/tbot/storage/config_sync.py`, `tests/_rule_loop_support.py`, `docs/config-sync-set.md`. Tests:
+  Files: `src/tbot/config.py`, `src/tbot/storage/config_sync.py`, `tests/_rule_loop_support.py`, `docs/config-sync-set.md`,
+  `rules/seed/NOTES.md`. Tests:
   `tests/test_operator_set_rows.py`, `tests/test_operator_set_rows_claude_md_entry.py`; three docstrings of older tests name the list
   now (`tests/test_rule_control_seeds_follow_the_shadow_rows.py`, `tests/test_rule_seed_notes.py`,
   `tests/test_long_term_same_day_learning_loop.py`). Tests named after the mistake: `test_a_bare_apply_deleted_the_operators_stop_row`,
@@ -4562,7 +4581,9 @@ Each entry states its item's own order on the join head. **The join fixes** (eac
   `test_the_protected_row_moved_a_rule_freeze_hash`, `test_a_listed_row_equal_to_its_default_stayed_listed`,
   `test_the_operator_list_kept_a_prod_pinned_key_without_saying_so`, `test_the_operator_list_and_another_list_named_one_key`,
   `test_the_rule_loop_support_kept_a_second_copy_of_the_trial_row`, `test_an_unreadable_list_stopped_the_bare_apply`,
-  `test_a_quotation_of_his_in_the_list_is_not_in_the_transcript`.
+  `test_a_quotation_of_his_in_the_list_is_not_in_the_transcript`, and of fix round 1
+  `test_a_bare_apply_on_a_prod_profile_deleted_the_operators_row`, `test_the_stale_list_note_was_logged_on_every_gate_read`,
+  `test_a_set_of_another_key_printed_the_operator_list_note` and `test_the_operators_clause_was_printed_for_a_row_equal_to_the_default`.
 
 - **Account state is recomputed for every candidate, never once per tick.** Cash
   and the day's friction move as orders fill. A single snapshot let six orders

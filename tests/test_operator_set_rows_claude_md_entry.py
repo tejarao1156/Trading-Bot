@@ -23,10 +23,10 @@ import tbot.config as cfg
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
 BASE = "20529576"
-"""The live ``base_tsla`` this build started from (wave 5 live). The four code commits of the entry revert to exactly this tree."""
-CODE_HEAD = "b4e33a1c"
-"""The newest code commit: the head the entry's revert order was written for and tried on. The entry's own commit (text and this test)
-comes after it and is not in the order."""
+"""The live ``base_tsla`` this build started from (wave 5 live). The seven commits of the order revert to exactly this tree."""
+CODE_HEAD = "9d1e232c"
+"""The newest commit of the order: the head the entry's revert order was written for and tried on. The commit of fix round 1's text (and
+this test) comes after it and is not in the order; the first text of the entry (``dab5eb03``) is in it."""
 START = "- **The operator's own settings rows stand through a bare `config_sync --apply`"
 END = "- **Account state is recomputed for every candidate, never once per tick.**"
 POINTER = "*Amended 24 Nov 2026 (OPERATOR-SET-ROWS;"
@@ -98,6 +98,24 @@ def test_the_entry_hid_what_each_decision_of_friday_does():
         assert words in ENTRY, words
 
 
+def test_the_entry_called_deleting_the_entry_a_rollback():
+    """Deleting the entry on its own is not a rollback: the row is warned about again, a bare --apply deletes it, and the rule-loop
+    tests that read ``trial_rows()`` fail. The entry says the clean rollback is the commit revert and what an on-purpose removal needs."""
+    assert "The clean rollback is the commit revert" in ENTRY
+    assert "Do not delete the entry from `OPERATOR_SET_ROWS` on its own" in ENTRY
+    assert "`trial_rows()` in `tests/_rule_loop_support.py` reads the production list" in ENTRY
+    assert "goes with the seed re-base" in ENTRY
+    assert "Delete the entry from `OPERATOR_SET_ROWS` (the row is then warned about as before)" not in ENTRY
+
+
+def test_the_entry_said_the_protection_ends_on_friday():
+    """It does not: after the review date the row stays protected until he decides, and the 267 daily lines stop."""
+    assert "The protection does not expire on Fri 27 Nov 2026, and nothing nags after it" in ENTRY
+    assert "with only the once-per-boot INFO line, until he decides" in ENTRY
+    assert "drops from 267 a day to 0 for this key" in ENTRY
+    assert "`rules/seed/NOTES.md`" in ENTRY
+
+
 def test_the_entry_named_a_test_the_file_does_not_define():
     """Every test the entry lists is defined, and every test of the new file is listed."""
     named = set(re.findall(r"`(test_[a-z0-9_]+)`", ENTRY))
@@ -153,12 +171,12 @@ def test_the_commits_named_in_the_entry_exist():
 
 
 def test_the_stated_revert_order_did_not_apply(tmp_path):
-    """The four code commits revert, newest first, with no conflict, in a throwaway clone at ``CODE_HEAD``, and the tree is exactly the
+    """The seven commits revert, newest first (the first text of the entry among them), with no conflict, in a throwaway clone at ``CODE_HEAD``, and the tree is exactly the
     live base ``20529576`` afterwards. The order in the entry is the one tried."""
-    found = re.search(r"newest first: .*? then `((?:[0-9a-f]{8} ?)+)` \(tried on", ENTRY)
-    assert found, "the entry states no order of four commits"
+    found = re.search(r"newest first: .*? then `((?:[0-9a-f]{8} ?)+)` \(`dab5eb03` is the commit of the first text", ENTRY)
+    assert found, "the entry states no order of seven commits"
     shas = found.group(1).split()
-    assert shas == ["b4e33a1c", "d6186896", "c601e854", "818f10a9"], shas
+    assert shas == ["9d1e232c", "71bc1883", "dab5eb03", "b4e33a1c", "d6186896", "c601e854", "818f10a9"], shas
     if not (ROOT / ".git").exists():
         pytest.skip("not a git checkout (no .git)")
     for sha in (BASE, CODE_HEAD, *shas):
