@@ -1,0 +1,645 @@
+#!/usr/bin/env python
+"""The half-day rehearsal: every stage of a 13:00 early close, on the real ``Engine.tick``, before the day.
+
+READ-ONLY and PAPER-ONLY. It places no order at any venue and imports nothing that could: the engine is built with the
+in-process simulator as its only broker (``dry_run=False`` so that a SALE is shown; a sale here is a row in a Python list).
+It does not import ``tbot.broker.webull``, reads no ``.env`` and no credential, makes no network call, reads the live
+settings cache only as a COPY made into ``--out``, and writes only under ``--out``, which is refused inside this repository
+and inside the live data directory. ``tests/test_rehearse_half_day_script.py`` proves each of those by AST.
+
+Why it exists: 2026 has two 13:00 closes, Fri 27 Nov and Thu 24 Dec. Every gate that decides on the close reads the exchange
+calendar, and the code was read for that (``docs/audit/research/friday-half-day-2026-11-27-rehearsal-2026-11-24.md``), but a
+reading is not a run. This tool runs it: the real engine, a synthetic day, a fake clock, one lot and one candidate, at the clocks
+that matter (12:28 to 13:05, then 16:00 and 16:30, and a closed Thursday).
+
+**The commands** (from a colon-free export of the commit that goes live; the main checkout's path has a colon)::
+
+    python scripts/rehearse_half_day.py check --date 2026-11-27                      # about 2 s: the pure readers only
+    python scripts/rehearse_half_day.py run   --date 2026-11-27 --edges --out "$HOME/tbot-wt/half-day-out"   # about 20 s
+
+``check`` reads the calendar and asks every reader what it says at each clock; ``run`` does that and then builds the real
+engine for every (stage, clock) and prints what the engine DID. Every expected value is computed from the calendar's close
+(``session_for(date).close``), never typed: the flatten window, the cycle and the long-term buffer are subtracted from it.
+A reader that answers with a 16:00-based time differs from its expectation and is named.
+
+**Exit codes.** 0 every row as expected; 1 a row differs from its expectation (the rows are named); 2 usage; 3 the date is not an
+early close, or an input is missing (the settings cache for ``run``). A stage that this build does not have (the stop-count gate
+and the close sale off an old print are branches of 24 Nov) prints ``ABSENT`` and is not a failure. ``--strict`` makes a known,
+unfixed defect (D1: three Lab books) a failure too.
+
+**Known, unfixed defects are printed, not hidden.** ``D1``: the Lab's three ``K1230`` books are scheduled 180 minutes after the
+open; on a 13:00 close that is 12:30, ten minutes before the flatten, so each is a ten-minute trade labelled one hour. Record
+only. It is to be fixed before Thu 24 Dec 2026.
+
+**The four things.** Writer: this tool, per run, into ``--out``. Reader: the operator, by eye and by exit code. Across a restart:
+nothing is held; every figure is recomputed. Venue: none.
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import contextlib
+import dataclasses
+import datetime as dt
+import json
+import logging
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+ROOT = SCRIPTS_DIR.parent
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(SCRIPTS_DIR))
+
+from rehearsal import half_day_world as W  # noqa: E402
+
+import tbot  # noqa: E402
+from tbot.market_calendar import ET, regular_session_seconds, session_for  # noqa: E402
+
+EXIT_DIFFERENT = 1
+EXIT_USAGE = 2
+EXIT_MISSING = 3
+
+DEFAULT_TIMES = ("12:28", "12:29", "12:39", "12:40", "12:50", "12:59", "13:00", "13:05", "16:00", "16:30")
+EDGE_TIMES = ("12:28:59", "12:38:59", "12:49:59")
+THURSDAY_TIMES = ("09:31", "12:00", "12:40", "15:45", "16:30")
+
+LIVE_CACHE = Path.home() / ".trading-bot" / "config_cache.json"
+LIVE_DATA_DIR = Path.home() / ".trading-bot"
+
+
+class MissingInput(Exception):
+    """An input the run cannot go on without is absent or unreadable. Never an empty run."""
+
+
+# ----------------------------------------------------------------------------- the command line
+def check_out_dir(out, *, data_dir) -> Path:
+    """``out`` resolved, or ValueError: never inside this repository, and never inside the live data directory."""
+    out = Path(out).expanduser().resolve()
+    root = ROOT.resolve()
+    if out == root or root in out.parents:
+        raise ValueError(f"--out {out} is inside the repository checkout; results never go there")
+    data = Path(data_dir).expanduser().resolve()
+    if out == data or data in out.parents:
+        raise ValueError(f"--out {out} is inside the live data directory {data}; use another folder")
+    return out
+
+
+def _date(text: str) -> dt.date:
+    try:
+        return dt.date.fromisoformat(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a date (YYYY-MM-DD)") from exc
+
+
+def parse_clock(day: dt.date, text: str) -> dt.datetime:
+    """``HH:MM`` or ``HH:MM:SS`` on ``day``, Eastern, aware."""
+    parts = text.split(":")
+    try:
+        nums = [int(p) for p in parts]
+        if len(nums) not in (2, 3) or not all(len(p) == 2 for p in parts):
+            raise ValueError
+        return dt.datetime(day.year, day.month, day.day, *nums, tzinfo=ET)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a clock (HH:MM or HH:MM:SS)") from exc
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--date", type=_date, default=dt.date(2026, 11, 27),
+                        help="the early-close day to rehearse (default 2026-11-27; 2026-12-24 is the other 13:00 close of 2026)")
+    common.add_argument("--times", default=",".join(DEFAULT_TIMES), metavar="HH:MM[:SS],...",
+                        help="the clocks, Eastern (default " + ",".join(DEFAULT_TIMES) + ")")
+    common.add_argument("--edges", action="store_true", help="also the second before each boundary (12:28:59, 12:38:59 and 12:49:59)")
+    common.add_argument("--out", type=Path, default=None, metavar="DIR",
+                        help="the folder this tool writes into (default a new folder under the system temp dir); refused inside "
+                             "the repository and inside ~/.trading-bot")
+    common.add_argument("--json", type=Path, default=None, metavar="NAME",
+                        help="write the result as JSON to <out>/NAME (a plain file name)")
+    common.add_argument("--strict", action="store_true", help="a known unfixed defect (D1) is also a failure")
+    common.add_argument("--verbose", action="store_true", help="print every distinct log line at WARNING or above, not the first eight")
+    parser = argparse.ArgumentParser(prog="rehearse_half_day.py", description=__doc__.split("\n\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("check", parents=[common], help="the pure readers at every clock (no engine, about 2 s)")
+    run = sub.add_parser("run", parents=[common], help="the real engine at every clock, and the pure readers")
+    run.add_argument("--config-cache", type=Path, default=LIVE_CACHE, metavar="FILE",
+                     help="the settings cache to compose the configuration from, copied into --out first "
+                          "(default ~/.trading-bot/config_cache.json)")
+    run.add_argument("--float", type=float, default=W.FLOAT_IN_FORCE, dest="float_cash", metavar="DOLLARS",
+                     help="the float of the synthetic book (default the float in force, 2000)")
+    run.add_argument("--no-thursday", action="store_true", help="leave out the closed Thursday (S17)")
+    return parser
+
+
+def parse_args(argv=None, *, data_dir=LIVE_DATA_DIR) -> argparse.Namespace:
+    parser = build_parser()
+    ns = parser.parse_args(argv)
+    ns.times = [t for t in (p.strip() for p in str(ns.times).split(",")) if t]
+    if ns.edges:
+        ns.times = [*ns.times, *EDGE_TIMES]
+    try:
+        parsed = {parse_clock(ns.date, t): t for t in ns.times}
+    except argparse.ArgumentTypeError as exc:
+        parser.error(str(exc))
+    ns.clocks = sorted(parsed)
+    ns.times = [parsed[c] for c in ns.clocks]
+    if ns.json is not None and (ns.json.name != str(ns.json) or str(ns.json) in ("", ".", "..")):
+        parser.error("--json takes a plain file name; it is written inside --out")
+    try:
+        ns.out = check_out_dir(ns.out if ns.out is not None else Path(tempfile.gettempdir()) / "tbot-half-day-rehearsal",
+                               data_dir=data_dir)
+    except ValueError as exc:
+        parser.error(str(exc))
+    return ns
+
+
+# ----------------------------------------------------------------------------- the readers (pure)
+@dataclasses.dataclass(frozen=True)
+class Reader:
+    """One thing that decides on the close: what it says at a clock, and what the calendar says it should."""
+
+    id: str
+    name: str
+    ask: object        # (world, now) -> a printable, comparable value
+    expect: object     # (world, edges, now) -> the same kind of value
+
+
+def _yn(b: bool) -> str:
+    return "yes" if b else "no"
+
+
+def _rules_at(now: dt.datetime, world: W.World):
+    from tbot.risk.exits import ExitRules, event_aware_rules
+
+    return event_aware_rules(now, ExitRules(cycle_seconds=float(world.cfg["cycle_seconds"])))
+
+
+def _ask_too_late(world, now):
+    from tbot.risk.exits import too_late_to_open
+
+    return _yn(too_late_to_open(now, _rules_at(now, world)))
+
+
+def _ask_lt_cutoff(world, now):
+    from tbot.paper_trading.risk import long_term_exits as lte
+
+    return _yn(lte.too_late_for_a_long_term_entry(now, _rules_at(now, world), world.cfg))
+
+
+def _ask_sale_due(world, now):
+    from tbot.paper_trading.compute.long_term import profile_from_config
+    from tbot.paper_trading.risk import long_term_exits as lte
+
+    opened = W.at(world.day, *W.OPENED_AT)
+    return _yn(lte._same_day_due(profile_from_config(world.cfg), now, opened, _rules_at(now, world).close_before_end_min) is not None)
+
+
+def _ask_in_session(_world, now):
+    from tbot.app import _in_session
+
+    return _yn(_in_session(now))
+
+
+def _ask_watch_note(_world, now):
+    from tbot.app import _watch_exchange_note
+
+    return _yn(_watch_exchange_note(now) is None)
+
+
+def _ask_lane(_world, now):
+    from tbot.data.market_lane import MarketLane
+
+    return _yn(MarketLane.in_window(now))
+
+
+def _ask_phase(_world, now):
+    from tbot.data.session_phase import session_phase
+
+    return str(session_phase(now))
+
+
+def _ask_bar(_world, now):
+    from tbot.data.bars import Bar
+
+    return _yn(Bar(now - dt.timedelta(minutes=1), 1.0, 1.0, 1.0, 1.0, 1.0).is_regular_session)
+
+
+def _ask_eod_refusal(_world, now):
+    from tbot.research import eod_review
+
+    return _yn(eod_review.refusal(now) is not None)
+
+
+def _ask_postmortem_over(world, now):
+    from tbot.storage.postmortem import _session_over
+
+    return _yn(_session_over(world.day, now))
+
+
+def _ask_big_moves(world, now):
+    from tbot.research.big_moves import _closed_sessions
+
+    prev = world.day - dt.timedelta(days=1)
+    while session_for(prev) is None:
+        prev -= dt.timedelta(days=1)
+    return ",".join(str(d) for d in _closed_sessions(prev, now) if d == world.day) or "none"
+
+
+def _ask_watcher(world, now):
+    import logging
+    import tempfile as _tf
+
+    from tbot.shadow_learning.research.macd_rsi_watcher import MacdRsiWatcher
+
+    class _NoRequests:
+        def __init__(self) -> None:
+            self.calls: list = []
+
+        def shadow_bars_fetch(self, *args, **kwargs):
+            self.calls.append((args, kwargs))
+            return None
+
+    previous = logging.root.manager.disable
+    logging.disable(logging.CRITICAL)
+    try:
+        with _tf.TemporaryDirectory(prefix="watcher-") as folder:
+            watcher = MacdRsiWatcher(quotes=_NoRequests(), data_dir=folder, config=world.cfg, env={}, bars_deadline_s=None)
+            summary = watcher.run_cycle(now)
+    finally:
+        logging.disable(previous)
+    return "runs" if summary.get("ran") else "stopped"
+
+
+def _ask_chain_due(world, now):
+    scene = W.build_engine(world, now, lot=False, strategy=None, scratch_name="chain-due")
+    last = W.at(world.day, 12, 59, 8)
+    scene.engine._last_chain_at = last
+    session = session_for(world.day)
+    market_open = session is not None and session.open <= now < session.close
+    return _yn(scene.engine._chain_due(now, market_open=market_open))
+
+
+def _ask_sidecar(world, now):
+    from tbot.llm.shadow import DAILY_REVIEW_DELAY_AFTER_CLOSE
+
+    session = session_for(world.day)
+    return f"{(session.close + DAILY_REVIEW_DELAY_AFTER_CLOSE).astimezone(ET):%H:%M}"
+
+
+def _ask_rule_review(world, _now):
+    from tbot.research.rule_review import minimum_run_time
+
+    return f"{minimum_run_time(world.day):%H:%M}"
+
+
+def _ask_archive_set(_world, _now):
+    from tbot.ops import state_archive
+
+    return f"{state_archive.DAILY_SET_FROM_ET:%H:%M}"
+
+
+def _ask_rule_loop(_world, _now):
+    from tbot.shadow_learning.rules.research import nightly
+
+    return f"{nightly.START_FROM:%H:%M}"
+
+
+def _pin(delta: dt.timedelta, e: W.Edges) -> str:
+    return f"{(e.close + delta).astimezone(ET):%H:%M}"
+
+
+def readers() -> tuple[Reader, ...]:
+    """The pure readers, each with the value the calendar says it must give. Constants come from the owning module only where the
+    code's own delay is the thing being added to the close (a margin, a lead); the CLOSE always comes from the calendar."""
+    from tbot.data import market_lane
+    from tbot.llm.shadow import DAILY_REVIEW_DELAY_AFTER_CLOSE
+    from tbot.research import eod_review
+    from tbot.storage import postmortem
+
+    lane_after = dt.timedelta(seconds=float(market_lane._LATE_AFTER_CLOSE_S))
+    margin = dt.timedelta(seconds=float(postmortem.SESSION_OVER_MARGIN_CYCLES) * 60.0)
+    watcher_after = dt.timedelta(minutes=10)
+
+    def in_session(e, n):
+        return e.open <= n < e.close
+
+    return (
+        Reader("R1", "too_late_to_open (no new position, any proposer)", _ask_too_late,
+               lambda w, e, n: _yn(e.window_from <= n <= e.close)),
+        Reader("R2", "long_term entry cutoff", _ask_lt_cutoff, lambda w, e, n: _yn(e.buffer_from <= n <= e.close)),
+        Reader("R3", "long_term same-day sale due", _ask_sale_due, lambda w, e, n: _yn(e.sale_from <= n <= e.close)),
+        Reader("R4", "exchange in session (held read, Sell lane)", _ask_in_session, lambda w, e, n: _yn(in_session(e, n))),
+        Reader("R5", "watch reads the exchange as open", _ask_watch_note, lambda w, e, n: _yn(in_session(e, n))),
+        Reader("R6", "market lane window", _ask_lane, lambda w, e, n: _yn(e.open <= n < e.close + lane_after)),
+        Reader("R7", "session phase", _ask_phase,
+               lambda w, e, n: "session" if in_session(e, n) else ("post" if e.close <= n < e.close + dt.timedelta(hours=4) else "-")),
+        Reader("R8", "bar opening one minute earlier is regular session", _ask_bar,
+               lambda w, e, n: _yn(in_session(e, n - dt.timedelta(minutes=1)))),
+        Reader("R9", "end-of-day review refused", _ask_eod_refusal,
+               lambda w, e, n: _yn(dt.time(9, 20) <= n.time() and n < e.close + eod_review.GUARD_AFTER_CLOSE)),
+        Reader("R10", "post-mortem session over", _ask_postmortem_over, lambda w, e, n: _yn(n >= e.close + margin)),
+        Reader("R11", "big moves: the day is a closed session", _ask_big_moves,
+               lambda w, e, n: str(w.day) if n >= e.close else "none"),
+        Reader("R12", "MACD/RSI watcher runs", _ask_watcher,
+               lambda w, e, n: "runs" if dt.time(8, 0) <= n.time() and n < e.close + watcher_after else "stopped"),
+        Reader("R13", "chain read due (last read 12:59:08)", _ask_chain_due,
+               lambda w, e, n: _yn(in_session(e, n) or (n - W.at(w.day, 12, 59, 8)).total_seconds() >= 900.0)),
+        Reader("R14", "sidecar daily review due (HH:MM, a time not a yes)", _ask_sidecar,
+               lambda w, e, n: f"{(e.close + DAILY_REVIEW_DELAY_AFTER_CLOSE).astimezone(ET):%H:%M}"),
+        Reader("R15", "rule review earliest run", _ask_rule_review, lambda w, e, n: _pin(dt.timedelta(minutes=30), e)),
+    )
+
+
+FIXED_CLOCKS = (
+    ("F1", "learning archive daily set from", _ask_archive_set, "fixed 16:30, not the calendar (a pin on today's clock; later than needed, not wrong)"),
+    ("F2", "rule loop nightly start from", _ask_rule_loop, "fixed 16:20, not the calendar (late only)"),
+)
+
+
+# ----------------------------------------------------------------------------- the calendar rows (S1)
+def calendar_rows(world: W.World) -> list[dict]:
+    """S1: the day's own session, and the flatten window the engine reads for it."""
+    from tbot.risk.exits import ExitRules
+
+    s = world.session
+    e = W.edges_of(world)
+    rows = []
+
+    def row(name, actual, expected):
+        rows.append({"stage": "S1", "name": name, "actual": actual, "expected": expected, "ok": actual == expected})
+
+    row("close (ET)", f"{s.close.astimezone(ET):%H:%M}", f"{e.close:%H:%M}")
+    row("early close", _yn(s.is_early_close), "yes")
+    row("session seconds", f"{regular_session_seconds(world.day):.0f}", f"{(e.close - e.open).total_seconds():.0f}")
+    row("flatten window (min)", f"{_rules_at(W.at(world.day, 12, 0), world).close_before_end_min:g}", f"{ExitRules().close_before_end_min:g}")
+    return rows
+
+
+# ----------------------------------------------------------------------------- the lab (S16, known defect D1)
+def lab_rows(world: W.World) -> list[dict]:
+    """S16: each scheduled Lab book and the minutes it can really be held before the flatten on this day. A book held for LESS
+    THAN HALF of what it declares is the known defect D1 (record only; to be fixed before 24 Dec); a book held for less than it
+    declares but for at least half of it is only trimmed. Both are printed; only D1 fails a ``--strict`` run."""
+    from tbot.shadow_learning.research.lab import SCHEDULED_BOOKS
+
+    e = W.edges_of(world)
+    out = []
+    for book in SCHEDULED_BOOKS:
+        window = book.schedule.window(world.day) if book.schedule is not None else None
+        declared = float(book.max_hold_hours) * 60.0
+        if window is None:
+            out.append({"stage": "S16", "book": book.book_id, "window": "none", "declared_min": declared, "possible_min": None,
+                        "cut": False, "trimmed": False})
+            continue
+        start = window[0].astimezone(ET)
+        possible = max(0.0, min(declared, (e.sale_from - start).total_seconds() / 60.0))
+        short = possible + 1e-9 < declared
+        out.append({"stage": "S16", "book": book.book_id, "window": f"{start:%H:%M}", "declared_min": declared,
+                    "possible_min": round(possible, 1), "cut": short and possible < declared / 2.0,
+                    "trimmed": short and possible >= declared / 2.0})
+    return out
+
+
+# ----------------------------------------------------------------------------- running
+@dataclasses.dataclass
+class Result:
+    day: dt.date
+    clocks: list[str]
+    reader_rows: list[dict]
+    stage_rows: list[dict]
+    calendar: list[dict]
+    fixed: list[dict]
+    lab: list[dict]
+    thursday: list[dict]
+
+    @property
+    def failures(self) -> list[dict]:
+        bad = [r for r in self.calendar if not r["ok"]]
+        bad += [r for r in self.reader_rows if not r["ok"]]
+        bad += [r for r in self.stage_rows if not r["ok"]]
+        bad += [r for r in self.thursday if not r["ok"]]
+        return bad
+
+    @property
+    def known_defects(self) -> list[dict]:
+        return [r for r in self.lab if r["cut"]]
+
+    def as_json(self) -> dict:
+        return {"day": str(self.day), "clocks": self.clocks, "calendar": self.calendar, "readers": self.reader_rows,
+                "stages": self.stage_rows, "fixed_clocks": self.fixed, "lab": self.lab, "thursday": self.thursday,
+                "failures": [f"{r.get('stage', r.get('id'))} {r.get('name', '')} at {r.get('clock', '')}" for r in self.failures],
+                "known_defects": [r["book"] for r in self.known_defects]}
+
+
+def _label(now: dt.datetime) -> str:
+    return f"{now:%H:%M:%S}" if now.second else f"{now:%H:%M}"
+
+
+def run_readers(world: W.World, clocks: list[dt.datetime]) -> list[dict]:
+    e = W.edges_of(world)
+    rows = []
+    for reader in readers():
+        for now in clocks:
+            expected = reader.expect(world, e, now)
+            try:
+                actual = reader.ask(world, now)
+            except Exception as exc:       # a reader that raises is a result, not a crash of the tool
+                actual = f"RAISED {type(exc).__name__}: {exc}"[:80]
+            ok = expected == "-" or actual == expected
+            rows.append({"id": reader.id, "name": reader.name, "clock": _label(now), "actual": actual, "expected": expected, "ok": ok})
+    return rows
+
+
+def run_stages(world: W.World, clocks: list[dt.datetime]) -> list[dict]:
+    rows = []
+    for stage in W.STAGES:
+        for now in clocks:
+            expected = stage.expect(world, now)
+            try:
+                cell = stage.run(world, now)
+            except Exception as exc:
+                cell = W.Cell("RAISED", f"{type(exc).__name__}: {exc}"[:110])
+            ok = cell.code == expected or (expected == "N/A" and cell.code == "N/A")
+            rows.append({"stage": stage.id, "name": stage.name, "clock": _label(now), "actual": cell.code, "expected": expected,
+                         "text": cell.text, "ok": ok})
+    return rows
+
+
+def run_thursday(world_thu: W.World, clocks: list[dt.datetime]) -> list[dict]:
+    rows = []
+    for now in clocks:
+        try:
+            cell = W.stage_thursday(world_thu, now)
+        except Exception as exc:
+            cell = W.Cell("RAISED", f"{type(exc).__name__}: {exc}"[:110])
+        rows.append({"stage": "S17", "name": "closed Thursday: a lot left over, a candidate", "clock": _label(now),
+                     "actual": cell.code, "expected": W.CODES_CLOSED, "text": cell.text, "ok": cell.code == W.CODES_CLOSED})
+    return rows
+
+
+def execute(ns: argparse.Namespace) -> tuple[Result | None, int]:
+    """Run what ``ns`` asks. Returns the result and an exit code (the code is 0 or 3 here; the caller judges the rows)."""
+    session = session_for(ns.date)
+    if session is None:
+        print(f"rehearse_half_day: {ns.date} is not a trading day; there is no session to rehearse", file=sys.stderr)
+        return None, EXIT_MISSING
+    if not session.is_early_close:
+        print(f"rehearse_half_day: {ns.date} closes at {session.close.astimezone(ET):%H:%M} ET, not early; this tool rehearses a "
+              f"13:00 close (Fri 2026-11-27 and Thu 2026-12-24)", file=sys.stderr)
+        return None, EXIT_MISSING
+    ns.out.mkdir(parents=True, exist_ok=True)
+    if ns.command == "run":
+        cache = Path(ns.config_cache).expanduser()
+        if not cache.is_file() or cache.stat().st_size == 0:
+            print(f"rehearse_half_day: the settings cache {cache} is missing or empty; the run would not be the configuration "
+                  f"that is live (pass --config-cache)", file=sys.stderr)
+            return None, EXIT_MISSING
+        copy = ns.out / "config_cache.copy.json"
+        shutil.copyfile(cache, copy)
+    else:
+        copy = ns.out / "config_cache.copy.json"
+        if not copy.exists():
+            copy.write_text("{}")             # check builds no engine of its own; the shipped defaults are enough for a reader
+    float_cash = getattr(ns, "float_cash", W.FLOAT_IN_FORCE)
+    world = W.make_world(ns.date, copy, ns.out / "scratch_state", float_cash=float_cash)
+    labels = [_label(c) for c in ns.clocks]
+    calendar = calendar_rows(world)
+    reader_rows = run_readers(world, ns.clocks)
+    fixed = [{"id": i, "name": n, "actual": a(world, None), "note": note} for i, n, a, note in FIXED_CLOCKS]
+    lab = lab_rows(world)
+    stage_rows: list[dict] = []
+    thursday: list[dict] = []
+    if ns.command == "run":
+        stage_rows = run_stages(world, ns.clocks)
+        if not getattr(ns, "no_thursday", False):
+            thu = dt.date(2026, 11, 26) if ns.date == dt.date(2026, 11, 27) else _previous_closed_day(ns.date)
+            world_thu = W.make_world(thu, copy, ns.out / "scratch_state_thu", float_cash=float_cash)
+            thursday = run_thursday(world_thu, [parse_clock(thu, t) for t in THURSDAY_TIMES])
+    return Result(ns.date, labels, reader_rows, stage_rows, calendar, fixed, lab, thursday), 0
+
+
+def _previous_closed_day(day: dt.date) -> dt.date:
+    d = day - dt.timedelta(days=1)
+    while session_for(d) is not None:
+        d -= dt.timedelta(days=1)
+    return d
+
+
+# ----------------------------------------------------------------------------- printing
+def _matrix(title: str, rows: list[dict], key: str, clocks: list[str]) -> list[str]:
+    ids = []
+    for r in rows:
+        if (r[key], r["name"]) not in ids:
+            ids.append((r[key], r["name"]))
+    if not ids:
+        return []
+    cells = {(r[key], r["clock"]): (r["actual"] if r["ok"] else f"{r['actual']}*") for r in rows}
+    width = max([len(c) for c in clocks] + [len(v) for v in cells.values()]) + 1
+    lines = [title, "  " + " " * 52 + "".join(c.ljust(width) for c in clocks)]
+    for rid, name in ids:
+        lines.append(f"  {rid:<4} {name[:47]:<47}  " + "".join(cells.get((rid, c), "").ljust(width) for c in clocks))
+    return lines
+
+
+def render(result: Result, *, command: str, strict: bool) -> str:
+    out = [f"Half-day rehearsal {result.day:%a %d %b %Y}, command {command}; tbot at {tbot.__file__}", ""]
+    out.append("S1 calendar")
+    for r in result.calendar:
+        out.append(f"  {r['name']:<24} {r['actual']:<10} expected {r['expected']:<10} {'ok' if r['ok'] else 'DIFFERS'}")
+    out.append("")
+    out.extend(_matrix("Pure readers (a * marks a cell that differs from the calendar's expectation)", result.reader_rows, "id", result.clocks))
+    if result.stage_rows:
+        out.append("")
+        out.extend(_matrix("Engine stages: what the real Engine.tick did (a * marks a cell that differs)", result.stage_rows, "stage", result.clocks))
+    if result.thursday:
+        out.append("")
+        out.append("S17 closed Thursday (the real engine, a lot left over from Wednesday, a long_term candidate)")
+        for r in result.thursday:
+            out.append(f"  {r['clock']:<6} {r['actual']:<8} {'ok' if r['ok'] else 'DIFFERS'}  {r['text']}")
+    out.append("")
+    out.append("Fixed clocks (not the calendar; printed, not judged)")
+    for r in result.fixed:
+        out.append(f"  {r['id']} {r['name']:<34} {r['actual']}  ({r['note']})")
+    cut = result.known_defects
+    trimmed = [r for r in result.lab if r["trimmed"]]
+    out.append("")
+    out.append(f"S16 Lab scheduled books on this day: {len(result.lab)}; held under half of what they declare: {len(cut)} "
+               f"(KNOWN D1, record only, to be fixed before 24 Dec); trimmed by the flatten: {len(trimmed)}")
+    for r in cut + trimmed:
+        out.append(f"  {r['book']:<22} window opens {r['window']}, declared {r['declared_min']:.0f} min, can be held {r['possible_min']:.0f} min"
+                   f"{'  (D1)' if r['cut'] else '  (trimmed)'}")
+    bad = result.failures
+    out.append("")
+    for r in bad:
+        label = r.get("clock", "")
+        out.append(f"DIFFERS {r.get('stage', r.get('id'))} {r.get('name', '')} at {label}: got {r.get('actual')!r}, expected {r.get('expected')!r}"
+                   + (f"  [{r['text']}]" if r.get("text") else ""))
+    verdict = "FAIL" if bad or (strict and cut) else "PASS"
+    out.append(f"{verdict}: {len(bad)} row(s) differ from the calendar's expectation; {len(cut)} known defect row(s)")
+    return "\n".join(out)
+
+
+class _Capture(logging.Handler):
+    """Collects what the engine and its neighbours log, so the table is not buried in it and nothing is lost."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.WARNING)
+        self.counts: collections.Counter = collections.Counter()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        with contextlib.suppress(Exception):          # a logging handler must never raise into the run
+            self.counts[(record.levelname, record.getMessage()[:160])] += 1
+
+
+@contextlib.contextmanager
+def capture_logs():
+    """Attach one handler to the root logger for the run; nothing is printed by the logging module's last-resort handler."""
+    handler = _Capture()
+    root = logging.getLogger()
+    before_level = root.level
+    root.addHandler(handler)
+    root.setLevel(logging.INFO)
+    for noisy in ("httpx", "httpcore", "urllib3"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+    try:
+        yield handler
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(before_level)
+
+
+def render_logs(handler: _Capture, *, verbose: bool) -> str:
+    total = sum(handler.counts.values())
+    if not total:
+        return "Log lines at WARNING or above during the run: none"
+    items = handler.counts.most_common()
+    shown = items if verbose else items[:8]
+    lines = [f"Log lines at WARNING or above during the run: {total} ({len(items)} distinct" + ("" if verbose or len(items) <= 8 else "; --verbose shows all") + ")"]
+    lines += [f"  {n:>4}x {level:<8} {message}" for (level, message), n in shown]
+    return "\n".join(lines)
+
+
+def main(argv=None) -> int:
+    ns = parse_args(argv)
+    with capture_logs() as handler:
+        try:
+            result, code = execute(ns)
+        except MissingInput as exc:
+            print(f"rehearse_half_day: {exc}", file=sys.stderr)
+            return EXIT_MISSING
+    if result is None:
+        return code
+    print(render(result, command=ns.command, strict=ns.strict))
+    print(render_logs(handler, verbose=ns.verbose))
+    if ns.json is not None:
+        (ns.out / ns.json).write_text(json.dumps(result.as_json(), indent=1, default=str))
+        print("wrote", ns.out / ns.json)
+    if result.failures or (ns.strict and result.known_defects):
+        return EXIT_DIFFERENT
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
