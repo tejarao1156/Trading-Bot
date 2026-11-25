@@ -14,8 +14,8 @@ that matter (12:28 to 13:05, then 16:00 and 16:30, and a closed Thursday).
 
 **The commands** (from a colon-free export of the commit that goes live; the main checkout's path has a colon)::
 
-    python scripts/rehearse_half_day.py check --date 2026-11-27                      # about 2 s: the pure readers only
-    python scripts/rehearse_half_day.py run   --date 2026-11-27 --edges --out "$HOME/tbot-wt/half-day-out"   # about 20 s
+    python scripts/rehearse_half_day.py check --date 2026-11-27                      # about 4 s: the pure readers only
+    python scripts/rehearse_half_day.py run   --date 2026-11-27 --edges --out "$HOME/tbot-wt/half-day-out"   # about 5 s
 
 ``check`` reads the calendar and asks every reader what it says at each clock; ``run`` does that and then builds the real
 engine for every (stage, clock) and prints what the engine DID. Every expected value is computed from the calendar's close
@@ -111,7 +111,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="the clocks, Eastern (default " + ",".join(DEFAULT_TIMES) + ")")
     common.add_argument("--edges", action="store_true", help="also the second before each boundary (12:28:59, 12:38:59 and 12:49:59)")
     common.add_argument("--out", type=Path, default=None, metavar="DIR",
-                        help="the folder this tool writes into (default a new folder under the system temp dir); refused inside "
+                        help="the folder this tool writes into (default <system temp dir>/tbot-half-day-rehearsal); refused inside "
                              "the repository and inside ~/.trading-bot")
     common.add_argument("--json", type=Path, default=None, metavar="NAME",
                         help="write the result as JSON to <out>/NAME (a plain file name)")
@@ -123,8 +123,8 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--verbose", action="store_true", help="print every distinct log line at WARNING or above, not the first eight")
     parser = argparse.ArgumentParser(prog="rehearse_half_day.py", description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("check", parents=[common], help="the pure readers at every clock (no engine, about 2 s)")
-    run = sub.add_parser("run", parents=[common], help="the real engine at every clock, and the pure readers")
+    sub.add_parser("check", parents=[common], help="the pure readers at every clock (about 4 s)")
+    run = sub.add_parser("run", parents=[common], help="the real engine at every clock, the once-a-day passes, and the pure readers (about 5 s)")
     run.add_argument("--float", type=float, default=W.FLOAT_IN_FORCE, dest="float_cash", metavar="DOLLARS",
                      help="the float of the synthetic book (default the float in force, 2000)")
     run.add_argument("--no-closed-day", action="store_true", dest="no_closed_day",
