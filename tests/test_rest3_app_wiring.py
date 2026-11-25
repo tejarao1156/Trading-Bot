@@ -1,6 +1,8 @@
 """REST3-1: eleven survivors, one file group (app.py, instance_lock.py,
-config.py, supervisor.py, llm/catalog.py, llm/router.py, data/bars.py,
-data/quote.py, ops/notify.py).
+config.py, supervisor.py, data/bars.py, data/quote.py, ops/notify.py).
+
+(The two model-catalogue survivors, llm-agents#3 and its B1, were removed on 25 Nov 2026 with the
+model layer: D12.)
 
 Every test below is named after the mistake it refuses to let back in. Four
 upstream/downstream facts per fix, named in the commit that pairs with this
@@ -21,9 +23,7 @@ from tbot.app import (
     _daily_closes_due,
     _desk_broker,
     _lock_dir_for,
-    _make_proposer,
     _port_free,
-    _refresh_agent_catalog,
     _serve,
     _spot_for_settle,
     _stale_daily_closes,
@@ -33,7 +33,6 @@ from tbot.app import (
 )
 from tbot.broker.base import Fill
 from tbot.data.chain import ChainSnapshot
-from tbot.llm.router import DEFAULT_MODELS, FreeFirstRouter
 from tbot.market_calendar import ET
 from tbot.ops.notify import Notifier, build_notifier, webhook_url
 from tbot.risk.portfolio import Portfolio
@@ -280,43 +279,6 @@ def test_data_dir_owner_reads_the_same_directory_the_lock_writer_locks(
     finally:
         if lock.lock is not None:
             lock.lock.release()
-
-
-# --------------------------------------------------------------------- llm-agents#3
-def test_the_router_kept_a_boot_time_copy_of_the_model_catalogue():
-    """`FreeFirstRouter` was handed `list(catalog.models)` once, at boot, in
-    `_build_agents` -- a copy nothing ever reassigned, however long the
-    process ran past `refresh_interval_s` or however the roster changed."""
-    class FakeCatalog:
-        def __init__(self, models):
-            self.models = list(models)
-            self._refreshed_to: list | None = None
-
-        def refresh(self, now, *, force=False):
-            if self._refreshed_to is not None:
-                self.models = list(self._refreshed_to)
-                return True
-            return False
-
-    boot_models = list(DEFAULT_MODELS[:2])
-    catalog = FakeCatalog(boot_models)
-    router = FreeFirstRouter(ledger=object(), models=list(catalog.models))
-    panel = types.SimpleNamespace(catalog=catalog, router=router)
-
-    # OpenRouter drops a model after boot.
-    catalog._refreshed_to = list(DEFAULT_MODELS[:1])
-    _refresh_agent_catalog(panel, dt.datetime.now(UTC))
-    assert router.models == list(DEFAULT_MODELS[:1]), (
-        "the router kept routing to a model the catalogue no longer lists")
-
-
-def test_refresh_agent_catalog_is_a_no_op_with_no_panel_fields():
-    """Never raises when `panel.catalog`/`panel.router` are absent -- the
-    agent layer being off (`llm_enabled: false`, no API key) is a supported
-    configuration, not an error."""
-    _refresh_agent_catalog(types.SimpleNamespace(catalog=None, router=None),
-                           dt.datetime.now(UTC))
-    _refresh_agent_catalog(object(), dt.datetime.now(UTC))
 
 
 # ------------------------------------------------------------------------ critic#2
@@ -788,171 +750,6 @@ def test_desk_broker_never_raises_when_no_notifier_is_given():
     halted = _desk_broker(pf, corrected_marks=lambda: {})
     assert isinstance(halted, StrandedBookBroker), (
         "test setup: expected the boot-halt broker over a stranded book")
-
-
-# =====================================================================
-# fix-REST3-1-verify-r2 (round 1, against 61c107a): two blocking items.
-#
-# B1: `_refresh_agent_catalog` (llm-agents#3) added a network call inside the
-# trading loop that repeats every cycle while it fails -- the same shape this
-# fix group closed for stockanalysis.com under critic#3, just left open for
-# OpenRouter's own catalogue. Closed below in `ModelCatalog.due`/`refresh`
-# (`CATALOG_RETRY_BACKOFF_S`, mirroring `DAILY_CLOSES_RETRY_BACKOFF_S`).
-#
-# B2: five of the eleven survivors' regression tests only exercised a pure
-# helper and kept passing when the REAL call site was put back to the
-# original defect (app-3#14, critic#3's app.py leg, critic#4, llm-agents#3,
-# prior-only#16). llm-agents#3 and prior-only#16 keep a separate real-call-
-# site test below, alongside the pre-existing helper-level test named in its
-# comment. fix-REST3-1-verify-r3 flagged the other three (app-3#14, critic#3's
-# app.py leg, critic#4) as still decorative even with a separate companion in
-# place -- the ORIGINAL, named-after-the-survivor test still passed with the
-# real defect reinstated -- so those three now carry the real-call-site
-# assertions inline, in the original test named in each survivor's own
-# section above, and the once-separate companion was folded in rather than
-# kept as a second, redundant test.
-# =====================================================================
-
-
-# ------------------------------------------------------------- llm-agents#3, B1
-# Writer: `ModelCatalog.refresh`, called from `_refresh_agent_catalog` inside
-#         the proposer, on every `Engine.tick` (every ~60s cycle). Reader:
-#         `ModelCatalog.due` on the very next call, which now also consults
-#         `last_failure_at`. Across a restart: in-memory only, resets to
-#         "never attempted" -- one dial is the right first move, matching
-#         every other breaker in this file. Venue: none, OpenRouter only.
-def test_a_failed_catalog_refresh_retried_every_cycle():
-    """`fetched_at` is set only on a SUCCESSFUL refresh, so a failure fell
-    through `due()`'s "not fetched recently" check every single cycle --
-    `_refresh_agent_catalog` runs inside the proposer, on every `Engine.tick`
-    -- paying `fetch_free_models`'s full `timeout_s` (10s httpx) inside the
-    60s cycle budget for as long as OpenRouter stayed unreachable. Measured
-    in review-REST3-1 round 2: 10 network attempts in 10 cycles 60s apart."""
-    from tbot.llm import catalog as catalog_mod
-    from tbot.llm.catalog import ModelCatalog
-
-    now = dt.datetime(2026, 9, 27, 15, 0, tzinfo=UTC)
-    calls = 0
-
-    def failing_fetch(*, api_key, timeout_s):
-        nonlocal calls
-        calls += 1
-        return None
-
-    cat = ModelCatalog(api_key="k")
-    _orig = catalog_mod.fetch_free_models
-    catalog_mod.fetch_free_models = failing_fetch
-    try:
-        cat.refresh(now)
-        assert calls == 1
-        # One minute later -- the next cycle. Must back off, not retry.
-        cat.refresh(now + dt.timedelta(seconds=60))
-        assert calls == 1, (
-            "a failed catalogue refresh was retried on the very next cycle, "
-            "with no backoff")
-        # The backoff window has elapsed: due again.
-        cat.refresh(now + dt.timedelta(seconds=catalog_mod.CATALOG_RETRY_BACKOFF_S
-                                       + 1))
-        assert calls == 2
-    finally:
-        catalog_mod.fetch_free_models = _orig
-
-
-def test_catalog_refresh_still_retries_promptly_after_a_real_recovery():
-    """Requirement zero, the other direction: a guard that can refuse a
-    legitimate refresh must be proven not to. A failure followed by the
-    backoff window elapsing must fetch again -- the backoff is a delay, not
-    a permanent latch."""
-    from tbot.llm import catalog as catalog_mod
-    from tbot.llm.catalog import ModelCatalog
-    from tbot.llm.router import DEFAULT_MODELS as _DM
-
-    now = dt.datetime(2026, 9, 27, 15, 0, tzinfo=UTC)
-    results = [None, list(_DM[:1])]
-
-    def flaky_fetch(*, api_key, timeout_s):
-        return results.pop(0)
-
-    cat = ModelCatalog(api_key="k", seed=list(_DM[:1]))
-    _orig = catalog_mod.fetch_free_models
-    catalog_mod.fetch_free_models = flaky_fetch
-    try:
-        assert cat.refresh(now) is False        # fails
-        assert cat.fetched_at is None
-        later = now + dt.timedelta(seconds=catalog_mod.CATALOG_RETRY_BACKOFF_S
-                                   + 1)
-        cat.refresh(later)                       # backoff elapsed: retried
-        assert cat.fetched_at == later, (
-            "the backoff blocked a refresh attempt made well after its own "
-            "window had elapsed")
-    finally:
-        catalog_mod.fetch_free_models = _orig
-
-
-def test_a_failed_catalog_refresh_retried_every_cycle_at_the_proposer_call_site():
-    """B2: the pre-existing
-    `test_the_router_kept_a_boot_time_copy_of_the_model_catalogue` calls
-    `_refresh_agent_catalog` directly with a hand-rolled `FakeCatalog`, so it
-    proves nothing about the REAL `ModelCatalog`'s backoff, and nothing about
-    whether the proposer's real call site (`_make_proposer`'s `propose`,
-    `app.py` ~4034) is what invokes it every tick. This drives both for
-    real: a real `ModelCatalog` behind a real `AgentPanel`, refreshed only by
-    calling the actual `propose()` closure returned by `_make_proposer`, the
-    same object `Engine.tick` calls every cycle. Reverting either
-    `ModelCatalog`'s backoff (B1) or the proposer's unconditional call to
-    `_refresh_agent_catalog` (this survivor's original wiring gap) fails
-    this test; the pure-helper test above only catches the first."""
-    from tbot.agents.panel import AgentPanel
-    from tbot.config import load_config
-    from tbot.engine import CycleResult
-    from tbot.llm import catalog as catalog_mod
-    from tbot.llm.catalog import ModelCatalog
-    from tbot.ops.health import Level
-    from tbot.web.api import DashboardState
-    from tests.test_entry_selection import DAY, SPOT, _book, _cluster
-
-    calls = 0
-
-    def failing_fetch(*, api_key, timeout_s):
-        nonlocal calls
-        calls += 1
-        return None
-
-    _orig = catalog_mod.fetch_free_models
-    catalog_mod.fetch_free_models = failing_fetch
-    try:
-        catalog = ModelCatalog(api_key="k", models=list(DEFAULT_MODELS[:1]))
-        router = FreeFirstRouter(ledger=object(), models=list(catalog.models))
-        panel = AgentPanel(router=router,
-                           call=lambda *a, **k: (None, "", True),
-                           catalog=catalog)
-
-        cfg = load_config(env={}) | {"signal_desk_enabled": False}
-        state = DashboardState(config=cfg)
-        state.agents = panel
-        proposer = _make_proposer(cfg, state)
-
-        front = DAY + dt.timedelta(days=8)
-        back = DAY + dt.timedelta(days=15)
-        book = _book((front, 0.45), (back, 0.45), buy=[])   # empty funnel is fine
-        ts = dt.datetime(2026, 9, 27, 15, 50, tzinfo=ET)
-
-        def tick(at):
-            snap = ChainSnapshot(source="cboe_delayed", snapshot_ts=at,
-                                 ingest_ts=at, spot=SPOT, quotes=book,
-                                 publisher_stamped=True)
-            result = CycleResult(at=at, level=Level.L4_FULL, market_open=True)
-            proposer(snap, [_cluster()], result)
-
-        tick(ts)
-        assert calls == 1, (
-            "the proposer's call site never reached ModelCatalog.refresh")
-        tick(ts + dt.timedelta(seconds=60))     # the very next cycle
-        assert calls == 1, (
-            "a failed catalogue refresh was retried on the next cycle through "
-            "the real proposer call site, not just in the isolated helper")
-    finally:
-        catalog_mod.fetch_free_models = _orig
 
 
 # ------------------------------------------------------------- prior-only#16, B2

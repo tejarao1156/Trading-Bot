@@ -57,12 +57,13 @@ def _r22(intent, rights, **config):
 
 
 # ---------------------------------------------------------------------------- the rule itself
-def test_r22_is_in_the_live_rule_list_after_r21_and_before_r19():
+def test_r22_is_in_the_live_rule_list_right_after_r21():
     names = [f.__name__ for f in RULES]
     assert "r22_long_term_one_side" in names, "R22 is declared but never evaluated"
     assert names.index("r22_long_term_one_side") == names.index(
         "r21_long_term_capital_envelope") + 1
-    assert names.index("r22_long_term_one_side") < names.index("r19_the_model_may_only_lower")
+    # R19 (the model's lower-only rule) was removed on 25 Nov 2026 (D12); R22 is now the last rule.
+    assert names.index("r22_long_term_one_side") == len(names) - 1
 
 
 @pytest.mark.parametrize("held, cand", [("C", "P"), ("P", "C")])

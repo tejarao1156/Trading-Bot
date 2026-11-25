@@ -100,17 +100,6 @@ def test_the_lab_table_drew_a_server_string_unescaped(tmp_path):
         assert not raw(html), f"{field} reached the Lab table as a tag"
 
 
-def test_a_model_proposed_book_id_reached_the_lab_as_markup():
-    """The premise first: a model-proposed id with markup in it is ACCEPTED by `validate_proposal` as a `BookSpec`.
-    Nothing checks the id as text, so the page is the only place it can be made safe (CLAUDE.md section 3)."""
-    from tbot.shadow_learning.learning.model_proposed_books import BookProposal, validate_proposal
-    spec = validate_proposal(BookProposal(
-        book_id=H + "id", name=H + "name", dte_min=2, dte_max=10, max_cost_per_contract=500.0, max_hold_hours=1.0,
-        target_fraction=0.3, signal="conviction", gates="explore", hypothesis=H))
-    assert not hasattr(spec, "reason"), f"the premise failed: the proposal was rejected ({spec})"
-    assert spec.book_id.startswith(H) and spec.origin == "model"
-
-
 def test_a_book_id_was_drawn_as_markup_in_the_lab_row(tmp_path):
     """D12 (25 Nov 2026): a model-proposed book can no longer reach the Lab (the origin tag and the module went
     with the model layer), but a book id is still server text and goes through ``esc()``."""

@@ -218,7 +218,7 @@ def test_the_eight_registered_rules_still_load_with_the_same_hash():
     for path in files:
         raw = sc.parse_rule_text(path.read_text(encoding="utf-8"))
         values = raw["frozen_config"]["values"]
-        assert RETIRED_KEYS <= set(values), f"{path.name}: the premise is wrong"
+        assert set(values) >= RETIRED_KEYS, f"{path.name}: the premise is wrong"
         FrozenConfig.from_record(raw["frozen_config"])
         rule = sc.validate_rule(raw, registered=True)
         assert isinstance(rule, sc.Rule), (path.name, getattr(rule, "reasons", rule))

@@ -163,7 +163,7 @@ def test_a_sign_typo_on_a_drive_limit_loosened_it_to_the_paper_default():
 
 
 def test_a_sign_typo_outside_the_risk_engine_loosened_a_ceiling_to_the_paper_default():
-    """Five ceilings the risk engine never reads, traced against their real callers.
+    """Three ceilings the risk engine never reads, traced against their real callers.
 
     Blind-run W4, survivor B1 (found in review of this fix group's first
     version): these were still taking the looser default on a negative --
@@ -172,17 +172,17 @@ def test_a_sign_typo_outside_the_risk_engine_loosened_a_ceiling_to_the_paper_def
     the risk engine's own rules. Each is tested here against its real consumer,
     not a reimplementation of it: `compute.contracts.week_table` and
     `storage.option_book.band_rows` for the two DTE ceilings,
-    `llm.router.FreeFirstRouter` for the spend ceiling, `agents.panel.AgentPanel`
-    for the call cap, and `data.databento.DatabentoClient` for the data budget.
+    and `data.databento.DatabentoClient` for the data budget.
+
+    Removed on 25 Nov 2026 (D12): the model layer's spend ceiling and call cap
+    (`llm.router.FreeFirstRouter`, `agents.panel.AgentPanel`) went with the layer; their
+    two keys stay as retired names that nothing reads.
     """
     import datetime as dt
 
-    from tbot.agents.panel import AgentPanel
     from tbot.compute.contracts import week_table
     from tbot.data.chain import ChainSnapshot, OptionQuote
     from tbot.data.databento import BudgetExceeded, DatabentoClient
-    from tbot.llm.quota import ProviderQuota, QuotaLedger
-    from tbot.llm.router import FreeFirstRouter, ModelSpec
     from tbot.storage.db import connect, migrate
     from tbot.storage.option_book import band_rows
 
@@ -216,36 +216,6 @@ def test_a_sign_typo_outside_the_risk_engine_loosened_a_ceiling_to_the_paper_def
     assert typo == -1, f"TBOT_OPTION_BOOK_MAX_DTE=-1 loaded as {typo!r}"
     assert not band_rows(snap, asof, max_dte=typo), (
         "a negative option_book_max_dte let a 15-day contract into the record")
-
-    # ------------------------------------------------ TBOT_LLM_SPEND_CEILING_USD
-    ledger = QuotaLedger(":memory:", quotas={
-        "prov": ProviderQuota("prov", requests_per_minute=100, requests_per_day=100)})
-    try:
-        paid = ModelSpec("paid-model", "prov", free=False)
-        now = dt.datetime(2026, 9, 3, 14, 0, tzinfo=dt.UTC)
-        clean = load_config({"TBOT_LLM_SPEND_CEILING_USD": "5"})["llm_spend_ceiling_usd"]
-        r = FreeFirstRouter(ledger=ledger, models=[paid], allow_paid=True,
-                            spend_ceiling_usd=clean)
-        assert r.candidates(now), "fixture never affords the paid model at all"
-        typo = load_config(
-            {"TBOT_LLM_SPEND_CEILING_USD": "-1"})["llm_spend_ceiling_usd"]
-        assert typo == -1.0, f"TBOT_LLM_SPEND_CEILING_USD=-1 loaded as {typo!r}"
-        r = FreeFirstRouter(ledger=ledger, models=[paid], allow_paid=True,
-                            spend_ceiling_usd=typo)
-        assert not r.candidates(now), (
-            "a negative spend ceiling let the paid model through")
-    finally:
-        ledger.close()
-
-    # -------------------------------------------------- TBOT_LLM_DAILY_CALL_CAP
-    now = dt.datetime(2026, 9, 3, 14, 0, tzinfo=dt.UTC)
-    clean = load_config({"TBOT_LLM_DAILY_CALL_CAP": "45"})["llm_daily_call_cap"]
-    assert AgentPanel(max_calls_per_day=clean)._budget_ok(now), (
-        "fixture never has budget at all")
-    typo = load_config({"TBOT_LLM_DAILY_CALL_CAP": "-1"})["llm_daily_call_cap"]
-    assert typo == -1, f"TBOT_LLM_DAILY_CALL_CAP=-1 loaded as {typo!r}"
-    assert not AgentPanel(max_calls_per_day=typo)._budget_ok(now), (
-        "a negative call cap allowed a call on the first one of the day")
 
     # -------------------------------------------------- TBOT_DATABENTO_BUDGET_USD
     conn = connect(":memory:")

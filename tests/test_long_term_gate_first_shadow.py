@@ -254,11 +254,10 @@ def test_the_gate_first_alternatives_were_judged_on_another_account_than_the_liv
     assert all(s[2] == OPEN for s in seen)
 
 
-def test_the_gate_first_shadow_called_the_jev_hook_for_a_long_term_alternative(tmp_path):
-    """R19 is the one rule with I/O. For a non-`opening_drive` strategy it answers NOT_APPLICABLE before any
-    file is read, so evaluating alternatives writes no hook row and no latch."""
-    cfg = {**_cfg(), GF: True, "profile": "paper", "llm_jev_lower_enabled": True,
-           "data_dir": str(tmp_path)}
+def test_the_gate_first_shadow_wrote_a_file_for_a_long_term_alternative(tmp_path):
+    """Evaluating alternatives writes no file under the data folder. (R19, the one rule that once had I/O, was
+    removed on 25 Nov 2026 (D12); the test stays, because the property is the walk's, not the rule's.)"""
+    cfg = {**_cfg(), GF: True, "profile": "paper", "data_dir": str(tmp_path)}
     _, result = _tick(alts=[_alt(0)], cfg=cfg)
     assert result.long_term_gate_first.first_allowed_occ == "TSLA260925C00500000"
     assert not list(tmp_path.iterdir()), [p.name for p in tmp_path.iterdir()]

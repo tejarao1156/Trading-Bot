@@ -23,7 +23,6 @@ import pytest
 from _entry_order_support import record_entry_order
 
 from tbot.learning import tier_promotion
-from tbot.llm import daily_review_inputs, jev_trade_inputs, param_council_inputs
 from tbot.storage import shadow as shadow_db
 from tbot.storage.db import connect, migrate
 
@@ -95,83 +94,6 @@ def test_the_promotion_gate_and_the_tuner_read_long_term_from_its_own_table(ledg
     assert [r.occ_symbol for r in od] == ["TSLA261106C00435000"]
 
 
-def test_jev_reads_long_term_candidates_from_its_own_table(ledger):
-    conn, path = ledger
-    _seed(conn)
-    assert jev_trade_inputs.LONG_TERM_TABLE == shadow_db.LONG_TERM_PREDICTION_TABLE
-    out = jev_trade_inputs.JevTradeDoor(path).candidates(as_of=OPENED + dt.timedelta(days=1))
-    assert not isinstance(out, jev_trade_inputs.Unreadable), out
-    assert sorted((r.strategy, r.occ_symbol) for r in out) == [
-        ("long_term", "TSLA261204C00420000"), ("long_term", "TSLA261204C00425000"),
-        ("long_term", "TSLA261204C00430000"), ("opening_drive", "TSLA261106C00435000")]
-
-
-def test_jev_still_reads_a_ledger_that_has_no_long_term_table_yet(tmp_path):
-    """A store opened before the migration ran: the shadow table is read as before, and the
-    missing long_term table is not an error."""
-    import sqlite3
-
-    path = tmp_path / "old.sqlite3"
-    c = sqlite3.connect(path)
-    c.execute("CREATE TABLE shadow_prediction (cycle_at TEXT, rank INTEGER, occ_symbol TEXT, "
-              "right TEXT, dte INTEGER, signal TEXT, confidence REAL, strike REAL, spot REAL)")
-    c.execute("INSERT INTO shadow_prediction VALUES (?,?,?,?,?,?,?,?,?)",
-              (OPENED.isoformat(), 1, "TSLA261106C00435000", "C", 2, "opening_drive", 0.5,
-               435.0, 433.0))
-    c.commit()
-    c.close()
-    out = jev_trade_inputs.JevTradeDoor(path).candidates(as_of=OPENED + dt.timedelta(days=1))
-    assert [r.strategy for r in out] == ["opening_drive"]
-
-
-def test_the_daily_review_reads_long_terms_funnel_and_fires_from_its_own_table(ledger):
-    conn, path = ledger
-    _seed(conn)
-    assert (daily_review_inputs.FUNNEL_SIGNAL_TABLES["long_term"]
-            == shadow_db.LONG_TERM_PREDICTION_TABLE)
-    for strategy in ("opening_drive", "macd_rsi"):
-        assert (daily_review_inputs.FUNNEL_SIGNAL_TABLES[strategy]
-                == shadow_db.SHADOW_PREDICTION_TABLE)
-    door = daily_review_inputs.ReviewInputsDoor(path)
-    funnel = door.funnel(DAY, "long_term")
-    assert (funnel.candidates_seen, funnel.risk_passed, funnel.top_refusing_rule) == (3, 2, "R6")
-    fires = door.shadow_fires(DAY, "long_term")
-    assert sorted(f.occ_symbol for f in fires) == [
-        "TSLA261204C00420000", "TSLA261204C00425000", "TSLA261204C00430000"]
-    od = door.funnel(DAY, "opening_drive")
-    assert (od.candidates_seen, od.risk_passed) == (1, 1)
-
-
-def test_the_parameter_council_counts_long_terms_days_from_its_own_table(ledger):
-    conn, path = ledger
-    _seed(conn)
-    assert param_council_inputs.LONG_TERM_SHADOW_TABLE == shadow_db.LONG_TERM_PREDICTION_TABLE
-    door = param_council_inputs.ProposalDoor(path)
-    rows = door._shadow_rows_by_strategy({"long_term", "opening_drive"})
-    assert len(rows["long_term"]) == 2          # resolved AND risk-allowed only
-    assert len(rows["opening_drive"]) == 1
-
-
-def test_the_parameter_council_says_unread_not_zero_without_the_long_term_table(tmp_path):
-    """A ledger not yet migrated has no `long_term_prediction`: `long_term` is ABSENT from the
-    answer (unknown), never an empty list (a measured zero), and the shadow strategies are
-    still read."""
-    import sqlite3
-
-    path = tmp_path / "old.sqlite3"
-    c = sqlite3.connect(path)
-    c.execute("CREATE TABLE shadow_prediction (signal TEXT, resolved INTEGER, "
-              "risk_allowed INTEGER, cycle_at TEXT, market_date TEXT)")
-    c.execute("INSERT INTO shadow_prediction VALUES ('opening_drive', 1, 1, ?, '2026-11-04')",
-              (OPENED.isoformat(),))
-    c.commit()
-    c.close()
-    rows = param_council_inputs.ProposalDoor(path)._shadow_rows_by_strategy(
-        {"long_term", "opening_drive"})
-    assert "long_term" not in rows
-    assert len(rows["opening_drive"]) == 1
-
-
 def test_the_all_trades_view_reads_long_term_from_its_own_table(ledger):
     """The all-trades view (item 17, 18 Nov 2026) reads `long_term`'s what-ifs from
     `long_term_prediction` and every other strategy from `shadow_prediction`. Pointed at the shared
@@ -233,7 +155,7 @@ TABLE_NAME = "long_term_prediction"
 TABLE_CONSTANTS = frozenset({"LONG_TERM_PREDICTION_TABLE", "LONG_TERM_SHADOW_TABLE",
                              "LONG_TERM_TABLE", "PREDICTION_TABLES"})
 """Every spelling of the table's name a module may import or define. A copy defined in a module that
-may not import the storage layer (``tbot.llm``) is found by its string, not its name."""
+may not import the storage layer is found by its string, not its name."""
 OUTCOME_ACCESSORS = frozenset({"strategy_outcomes_since_version", "compute_eligibility",
                                "demotion_verdict", "propose_nudge", "prediction_table_for",
                                "strategy_unfilled_what_if_since_version",
@@ -301,44 +223,17 @@ REVIEWED_READERS: dict[str, tuple[str, str, dict[str, int]]] = {
             "uses strategy_unfilled_what_if_since_version": 2,
         },
     ),
-    "src/tbot/learning/model_proposed_nudges.py": (
-        CUT,
-        "Checks a model's nudge against strategy_outcomes_since_version: the same cut. A model never "
-        "writes the number (CLAUDE.md section 3).",
-        {"uses strategy_outcomes_since_version": 3},
-    ),
     "src/tbot/web/api.py": (
         CUT,
         "Shows demotion_verdict and independent_n per strategy, the numbers the tuner reads, so the "
-        "panels follow the cut. Display only. It also calls compute_eligibility for opening_drive.",
-        {"uses compute_eligibility": 2, "uses demotion_verdict": 4},
+        "panels follow the cut. Display only. It also calls compute_eligibility for opening_drive. (D12, 25 Nov 2026: the model console's two uses of demotion_verdict went with it.)",
+        {"uses compute_eligibility": 2, "uses demotion_verdict": 2},
     ),
     "src/tbot/shadow_learning/learning/drive_earn_back.py": (
         OTHER,
         "Calls compute_eligibility for opening_drive only, so long_term rows are never asked for "
         "and 19 Nov 2026 does not matter to it.",
         {"uses compute_eligibility": 2},
-    ),
-    "src/tbot/llm/param_council_inputs.py": (
-        CUT_OWN,
-        "Counts the distinct days of long_term rows before a council proposal: only rows whose entry "
-        "order filled (LEARN-3), and only from the strategy's current parameter version on, read by "
-        "its own SQL because tbot.llm may not import the learner (L-5 (b); GR-5 row 6). Until the "
-        "go-live step writes the long_term version row, a day before 19 Nov 2026 and a day after it "
-        "count alike. Advisory input only: the council never gates a trade.",
-        {"names 'long_term_prediction' in code": 1, "uses LONG_TERM_SHADOW_TABLE": 3},
-    ),
-    "src/tbot/llm/daily_review_inputs.py": (
-        ONE_DAY,
-        "funnel, confidence_refusals and shadow_fires read one market_date. The break matters only "
-        "for a multi-day look-back, which must carry the 19 Nov 2026 date (GR-5 row 7; the DR-6a "
-        "look-back is not built).",
-        {"names 'long_term_prediction' in code": 1, "uses LONG_TERM_PREDICTION_TABLE": 2},
-    ),
-    "src/tbot/llm/jev_trade_inputs.py": (
-        NO_OUTCOME,
-        "Reads rank-1 candidate rows for the advisory panel: no risk_allowed and no outcome.",
-        {"names 'long_term_prediction' in code": 1, "uses LONG_TERM_TABLE": 3},
     ),
     "src/tbot/research/eod_review.py": (
         ONE_DAY,

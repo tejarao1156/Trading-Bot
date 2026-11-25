@@ -19,7 +19,6 @@ from tbot import config as config_module
 from tbot.learning import calibration
 from tbot.learning import tier_promotion as tp
 from tbot.learning.loop import LearningLoop
-from tbot.llm import daily_review_inputs
 
 SRC = pathlib.Path(__file__).resolve().parents[1] / "src" / "tbot"
 
@@ -29,11 +28,11 @@ def _flat(text: str) -> str:
 
 
 def test_the_utc_date_is_tomorrow_from_19_in_winter_not_20():
-    for source in (inspect.getsource(tp), inspect.getsource(daily_review_inputs)):
+    # D12 (25 Nov 2026): the second source, the model layer's `daily_review_inputs`, was removed.
+    for source in (inspect.getsource(tp),):
         flat = _flat(source)
         assert "from 20:00 Eastern" not in flat, "the summer figure is called the Eastern one"
     assert "19:00 EST" in _flat(inspect.getsource(tp.compute_eligibility))
-    assert "19:00 EST" in _flat(inspect.getsource(daily_review_inputs.ReviewInputsDoor._session_rows))
 
 
 def test_only_long_term_enabled_false_is_the_off_switch_among_the_four_rows():

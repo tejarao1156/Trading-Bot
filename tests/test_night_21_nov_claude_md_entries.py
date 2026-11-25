@@ -33,6 +33,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from tests._model_layer_removed import removed_path, removed_test
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
 ET = ZoneInfo("America/New_York")
@@ -189,7 +191,8 @@ def test_the_file_named_a_source_file_that_does_not_exist():
     named = _named(r"`(src/[A-Za-z0-9_./-]+\.(?:py|sql|html|json))`")
     assert len(named) >= 50, len(named)
     pending = (NEW_IN_G1 if not JOINED["G1"] else set()) | (NEW_IN_G2 if not JOINED["G2"] else set())
-    missing = sorted(p for p in named if not (ROOT / p).exists() and p not in pending)
+    # D12 (25 Nov 2026): the model layer's files were removed on purpose; older entries still name them.
+    missing = sorted(p for p in named if not (ROOT / p).exists() and p not in pending and not removed_path(p))
     assert not missing, f"CLAUDE.md names source files that are not on the tree: {missing}"
 
 
@@ -208,8 +211,7 @@ def test_the_moved_sources_were_still_named_at_their_old_place():
              "src/tbot/shadow_learning/learning/shadow_auto_promotion.py"),
             ("src/tbot/learning/" + "drive_earn_back.py",
              "src/tbot/shadow_learning/learning/drive_earn_back.py"),
-            ("src/tbot/learning/" + "model_proposed_books.py",
-             "src/tbot/shadow_learning/learning/model_proposed_books.py")):
+            ):   # the sixth, model_proposed_books.py, was removed on 25 Nov 2026 (D12) with the model layer
         assert f"`{old}`" not in CLAUDE, f"CLAUDE.md still names {old}"
         assert f"`{new}`" in CLAUDE, f"CLAUDE.md does not name {new}"
         assert (ROOT / new).exists(), new
@@ -353,8 +355,9 @@ def test_a_paraphrase_was_still_presented_as_his_override():
                   "sentence of his"):
         assert words in FULL_CONTEXT, words
     assert "an identical, dated 9 Nov 2026 override" not in FULL_CONTEXT
-    paraphrase = _source("src/tbot/llm/daily_review_discussion.py")
-    assert "stop bucketing" in paraphrase, "the paraphrase left the source: say so in the entry"
+    # D12 (25 Nov 2026): `daily_review_discussion.py` held the paraphrase and went with the model layer;
+    # the entry keeps the correction as the record.
+    assert removed_path("src/tbot/llm/daily_review_discussion.py")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -557,7 +560,8 @@ def test_a_night_entry_named_a_file_that_does_not_exist():
     assert len(named) >= 5, named
     pending = G2_NEW_FILES if not JOINED["G2"] else set()
     missing = sorted(p for p in named
-                     if not (ROOT / p).exists() and p not in pending and not p.startswith("docs/audit/"))
+                     if not (ROOT / p).exists() and p not in pending and not p.startswith("docs/audit/")
+                     and not removed_path(p))   # D12 (25 Nov 2026): removed with the model layer, on purpose
     assert not missing, f"the entries of the night name files that are not on the tree: {missing}"
 
 
@@ -567,7 +571,7 @@ def test_a_night_entry_named_a_test_that_does_not_exist():
     names = set(re.findall(r"`(test_[a-z0-9_]+)`", text))
     files = [ROOT / p for p in _named_paths(text) if p.startswith("tests/")]
     corpus = "\n".join(f.read_text() for f in files if f.exists())
-    missing = sorted(n for n in names if f"def {n}(" not in corpus)
+    missing = sorted(n for n in names if f"def {n}(" not in corpus and not removed_test(n))
     if all(JOINED.values()):
         assert not missing, f"the entries name tests that no named file defines: {missing}"
     else:
@@ -803,7 +807,6 @@ NIGHT["amend_same_day"] = _para("*Amended 21 Nov 2026 (the break list; LEARN-3 a
 def test_the_learn_entry_named_a_constant_or_a_field_the_code_does_not_have():
     from tbot import config as cfg
     from tbot.learning import calibration, tier_promotion
-    from tbot.llm import daily_review, daily_review_inputs
     from tbot.shadow_learning.rules import frozen
     from tbot.storage import config_sync
 
@@ -815,8 +818,7 @@ def test_the_learn_entry_named_a_constant_or_a_field_the_code_does_not_have():
     assert frozen.LIVE_ENTRY_MAX_AGE_S == 300.0
     assert calibration.MANUAL_EXIT_REASON == "operator_manual"
     assert len(cfg.ACKNOWLEDGED_SHADOW_ROWS) == 10
-    assert daily_review.MIN_PANEL_ANSWERED == 2
-    assert callable(daily_review_inputs.last_completed_session_day)
+    # D12 (25 Nov 2026): `daily_review.MIN_PANEL_ANSWERED` and `last_completed_session_day` went with the model layer.
     assert isinstance(config_sync._NAMED_ONCE, set)
     for words in ("(the same contract at the same instant, within 2 s; `fill` joined to `order_events`",
                   "**A break, and not a visible one:**",
@@ -904,7 +906,9 @@ def test_the_page_entry_said_a_control_was_added():
     """Section 7: the dashboard is read-only. The page added no control, and the entry says the
     locked list is the one it was."""
     page = _source("src/tbot/web/static/index.html")
-    assert page.count("method:") == 3 and page.count("<button") == 5
+    # D12 (25 Nov 2026): the page lost its two other write controls with the model layer (Run Council Now,
+    # Apply and Reject): one `method:` key is left (Sell) and two buttons.
+    assert page.count("method:") == 1 and page.count("<button") == 2
     from tbot.web import api
     assert api is not None
 

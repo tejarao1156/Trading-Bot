@@ -331,7 +331,7 @@ def test_the_lock_notices_a_second_fetch():
 def test_the_lock_notices_a_removed_post_coming_back():
     for url in ("/api/run_now_request", "/api/long_term/council_proposals/${key}/apply"):
         mutated = PAGE.replace("function lcActClick(){",
-                               'function lcActClick(){ fetch(`%s`,{method:"POST"}); ' % url, 1)
+                               'function lcActClick(){ fetch(`' + url + '`,{method:"POST"}); ', 1)
         assert mutated != PAGE
         assert violations(mutated), url
 

@@ -130,10 +130,7 @@ def test_the_dashboard_cannot_touch_a_protective_order():
     # 1. Every route is a GET. FastAPI attaches the verbs to the route itself,
     #    so this enumerates rather than greps: a POST added tomorrow fails here
     #    whatever it is named.
-    pinned_write_paths = {"/api/long_term/council_proposals/{key}/apply",
-                           "/api/long_term/council_proposals/{key}/dismiss",
-                           "/api/manual_close/{occ_symbol}/request",
-                           "/api/run_now_request"}
+    pinned_write_paths = {"/api/manual_close/{occ_symbol}/request"}   # D12 (25 Nov 2026): Sell is the one write route left
     mutating = []
     for route in app.routes:
         verbs = set(getattr(route, "methods", None) or ())
