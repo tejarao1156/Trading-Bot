@@ -7,8 +7,8 @@ what was asked. This module does that for the two new switches:
 
 * ``rule_loop_enabled`` -- the nightly learning loop (``scripts/rule_loop.py nightly``). ON on
   paper, pinned OFF on prod (``tbot.config.RULE_LOOP_PINNED``).
-* ``rule_promotion_gate_enabled`` -- the Apply gate. ON for every profile; paper may lift it;
-  prod is held ON (``tbot.config.RULE_PROMOTION_GATE_PINNED``).
+* ``rule_promotion_gate_enabled`` -- the Apply gate, RETIRED on 25 Nov 2026 (D12) with the Apply button
+  it gated. The line says so; the key stays because eight registered rules froze it.
 
 The report is a function of its arguments and the log. It reads no file and writes nothing. The
 key names come from ``tbot.config.RULE_LOOP_SWITCHES``; this file does not spell them a second
@@ -40,17 +40,10 @@ _LOOP_ON = ("ON. The nightly learning loop (`scripts/rule_loop.py nightly`, star
             f"{_LOOP_KEY} to false and restart")
 _LOOP_OFF = ("OFF. The nightly learning loop does nothing. A prod profile keeps this off. To "
              f"start it, set {_LOOP_KEY} to true and restart")
-_GATE_ON = ("ON. Apply of a long_term proposal on the dashboard is refused unless the rule "
-            "loop's database holds an approved promotion for that exact key and value. With "
-            "today's code none can match: Apply takes only long_term_stop_fraction, "
-            "long_term_take_profit_fraction and long_term_target_dte, and a rule's paper_setting "
-            "may hold only long_term_min_dte, long_term_max_dte or long_term_max_fires_per_day, "
-            "so Apply refuses every long_term proposal until one of those lists changes by a "
-            "reviewed code change. Dismiss is never gated. To lift the gate (paper only), set "
-            f"{_GATE_KEY} to false and restart")
-_GATE_OFF = ("OFF. Apply of a long_term proposal is NOT checked against the rule loop: a human "
-             "click alone writes the setting, as before 17 Nov 2026. A prod profile keeps the "
-             f"gate on. To restore it, set {_GATE_KEY} to true and restart")
+_GATE_RETIRED = ("RETIRED (D12, 25 Nov 2026). The dashboard's Apply and Reject buttons for long_term "
+                 "proposals were removed with the model layer, so nothing reads this switch and "
+                 "changing it does nothing. It stays in the settings only because all eight "
+                 "registered rules froze it. A prod profile still holds it ON")
 
 
 def _source(key: str, config: Mapping[str, Any], built_in: Mapping[str, Any],
@@ -88,7 +81,7 @@ def report_rule_loop_switches(config: Mapping[str, Any], built_in: Mapping[str, 
         lines = []
         for key, name, on_text, off_text in (
                 (_LOOP_KEY, "rule_loop", _LOOP_ON, _LOOP_OFF),
-                (_GATE_KEY, "rule_promotion_gate", _GATE_ON, _GATE_OFF)):
+                (_GATE_KEY, "rule_promotion_gate", _GATE_RETIRED, _GATE_RETIRED)):
             text = on_text if config.get(key) is True else off_text
             lines.append(f"{name} {text}. Values and sources: {key}={config.get(key)!r} "
                          f"[{sourced[key]}]")

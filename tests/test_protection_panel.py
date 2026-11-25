@@ -170,23 +170,19 @@ def test_the_dashboard_cannot_touch_a_protective_order():
     #    19) -- an object with nothing in it but `signal` has no verb and no
     #    body to change. Anything else in the init fails here.
     script = script_source()
-    # LLM-CONSOLE/RUN-COUNCIL-NOW pinned exactly three write-capable fetches (long_term
-    # apply/dismiss, manual_close request, run_now_request) elsewhere on the page --
-    # nowhere near this protection panel. They are excepted here by their own exact,
-    # pinned argument strings so a fourth mutating request anywhere, including in this
-    # panel, still fails below.
-    from tests.test_no_control_exists_anywhere_on_the_page import (
-        LC_FETCH_ARGS,
-        MC_FETCH_ARGS,
-        RUN_NOW_FETCH_ARGS,
-    )
-    pinned_fetch_args = {MC_FETCH_ARGS, LC_FETCH_ARGS, RUN_NOW_FETCH_ARGS}
+    # LLM-CONSOLE Feature 7b pinned exactly one write-capable fetch (the Sell button's manual_close
+    # request) elsewhere on the page -- nowhere near this protection panel (D12, 25 Nov 2026: the two
+    # others, Run Council Now and long_term Apply and Reject, went with the model layer). It is excepted
+    # here by its own exact, pinned argument string so a second mutating request anywhere, including in
+    # this panel, still fails below.
+    from tests.test_no_control_exists_anywhere_on_the_page import MC_FETCH_ARGS
+    pinned_fetch_args = {MC_FETCH_ARGS}
     residual = script
     for args in pinned_fetch_args:
         assert args in residual, f"the pinned write fetch {args!r} is missing"
         residual = residual.replace(args, "", 1)
     assert not re.search(r"method\s*:\s*['\"](POST|PUT|PATCH|DELETE)", residual, re.I), (
-        "the page issues a mutating request beyond the three pinned write routes")
+        "the page issues a mutating request beyond the one pinned write route")
     fetches = list(re.finditer(r"fetch\(([^)]*)\)", script))
     assert fetches, "the page has no fetch at all"
     for fetch in fetches:
@@ -198,7 +194,7 @@ def test_the_dashboard_cannot_touch_a_protective_order():
             f"sends GETs with no body and no verb")
     assert not re.search(r"\b(method|body|headers)\s*:", residual), (
         "a request init with a method, body or headers exists in the page beyond "
-        "the three pinned write routes")
+        "the one pinned write route")
 
     # 4. The panel's markup has no control in it. A disabled button is still a
     #    button one attribute away from working.

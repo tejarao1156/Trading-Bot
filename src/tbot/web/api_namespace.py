@@ -8,8 +8,8 @@ splits the API the same way. Every ``/api/<name>`` route ALSO answers at
 
 * ``/api/paper_trading/...`` -- the one strategy that places real paper orders;
 * ``/api/shadow_learning/...`` -- the strategies that are computed and graded only;
-* ``/api/data/...`` -- shared data, the real-order ledger, risk, health, the LLM review
-  layer and the cross-strategy summaries.
+* ``/api/data/...`` -- shared data, the real-order ledger, risk, health
+  and the cross-strategy summaries.
 
 The classification is the one in ``docs/audit/research/segregation-prep-H-2026-11-11.md``.
 The ledger routes (positions, trades, pnl, money_confidence) are common because the
@@ -54,7 +54,6 @@ API_NAMESPACE: dict[str, str] = {
     "/api/macd_rsi": SHADOW_LEARNING,
     "/api/watch_macd_rsi": SHADOW_LEARNING,
     "/api/lab": SHADOW_LEARNING,
-    "/api/model_proposed_books": SHADOW_LEARNING,
     "/api/shadow": SHADOW_LEARNING,
     "/api/shadow_pnl": SHADOW_LEARNING,
     "/api/shadow_auto_promotions": SHADOW_LEARNING,
@@ -97,11 +96,7 @@ API_NAMESPACE: dict[str, str] = {
     "/api/research_daily": DATA,
     "/api/cost_alternatives": DATA,
     "/api/event_study": DATA,
-    "/api/llm_council": DATA,
-    "/api/daily_review": DATA,
-    "/api/llm_console": DATA,
     "/api/switches": DATA,
-    "/api/router": DATA,
     "/api/features": DATA,
     "/api/strategy_status": DATA,
 }

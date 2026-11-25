@@ -269,17 +269,13 @@ def test_every_key_ui7_adds_has_a_reader_in_the_page():
     assert not unread, f"served and read by nothing that draws it: {unread}"
 
 
-def test_the_page_makes_forty_five_reads_per_refresh(tmp_path):
+def test_the_page_makes_fifty_reads_per_refresh(tmp_path):
     routes = {**load_pre_ui7_fixture(), "/api/shadow": {"available": True, "by_signal": []},
               "/api/shadow_pnl": {"available": True, "by_signal": []},
               "/api/strategy_boxes": {"available": True, "paper": {}, "shadow": {},
                                      "lab_books": {}},
               "/api/parameter_proposals": {"available": True, "proposals": {},
                                            "demotions": {}},
-              "/api/model_proposed_books": {"available": True, "proposals": {}},
-              "/api/llm_council": {"available": True, "entries": []},
-              "/api/daily_review": {"available": True, "days": [], "tokens": None},
-              "/api/llm_console": {"available": True, "strategies": {}, "gate": None},
               "/api/shadow_auto_promotions": {"available": True, "promotions": {}},
               "/api/drive_earn_back": {"available": True, "eligible": False}}
     fetches = run_page(f"""
@@ -326,14 +322,16 @@ __out=made;""", tmp_path=tmp_path)
     # one read as D.atr, drawn twice: long_term on Paper Trading, every other strategy on
     # Shadow/Learning -- hence 54 to 55 below).
     # Navigation adds none: every tab draws from these same reads.
-    assert sum(fetches.values()) == 55, sorted(fetches.items())
+    # D12 (25 Nov 2026): five reads went with the model layer (/api/model_proposed_books, /api/llm_council,
+    # /api/daily_review, /api/llm_console and /api/router), hence 55 to 50.
+    assert sum(fetches.values()) == 50, sorted(fetches.items())
     for path in ("/api/exit_arms", "/api/cost_alternatives", "/api/switches",
                  "/api/event_study", "/api/premarket", "/api/research_daily", "/api/macd_rsi",
                  "/api/watch_macd_rsi", "/api/long_term", "/api/strategy_status",
                  "/api/shadow_pnl", "/api/strategy_boxes",
-                 "/api/parameter_proposals", "/api/model_proposed_books",
-                 "/api/shadow_auto_promotions", "/api/llm_council", "/api/daily_review",
-                 "/api/drive_earn_back", "/api/llm_console", "/api/rule_loop"):
+                 "/api/parameter_proposals",
+                 "/api/shadow_auto_promotions",
+                 "/api/drive_earn_back", "/api/rule_loop"):
         assert fetches[path] == 1, path
     assert fetches["/api/intraday"] == 1
     assert fetches["/api/money_confidence"] == 1

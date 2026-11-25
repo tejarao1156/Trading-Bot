@@ -111,11 +111,12 @@ def test_a_model_proposed_book_id_reached_the_lab_as_markup():
     assert spec.book_id.startswith(H) and spec.origin == "model"
 
 
-def test_a_model_proposed_book_id_was_drawn_as_markup_in_the_lab_row(tmp_path):
-    html = _draw(tmp_path, f"renderLab({js(_lab_payload({'book': H + 'id', 'origin': 'model'}))}, null, "
+def test_a_book_id_was_drawn_as_markup_in_the_lab_row(tmp_path):
+    """D12 (25 Nov 2026): a model-proposed book can no longer reach the Lab (the origin tag and the module went
+    with the model layer), but a book id is still server text and goes through ``esc()``."""
+    html = _draw(tmp_path, f"renderLab({js(_lab_payload({'book': H + 'id'}))}, "
                            f"{{lab_books:{{}}}}); __out=__els['lab'].innerHTML;")
     assert not raw(html) and shown_as_text(html), html
-    assert "model</span>" in html, "the row must still say a model proposed it"
 
 
 # ========================================================================= the other sinks the hostile run found
@@ -179,8 +180,7 @@ def test_a_proposal_row_drew_a_setting_value_unescaped(tmp_path):
     out = _draw(tmp_path, f"""__out={{
       proposals: parameterProposalsHtml({js({"available": True, "proposals": [proposal]})}),
       promotions: shadowAutoPromotionsHtml({js({"available": True, "promotions": [promo]})}),
-      change: changeRowHtml({js(proposal)}),
-      council: lcProposalRowHtml({js({**proposal, "strategy": "macd_rsi"})})}};""")
+      change: changeRowHtml({js(proposal)})}};""")
     for where, html in out.items():
         assert not raw(html), f"{where}: a setting value reached the markup as a tag"
         assert shown_as_text(html), f"{where}: the value is not on the page as text"

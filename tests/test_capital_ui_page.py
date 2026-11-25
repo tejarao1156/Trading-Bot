@@ -589,20 +589,13 @@ def test_the_capital_rows_gave_the_page_a_control():
     assert violations(INDEX.read_text(encoding="utf-8")) == []
     source = script_source()
     assert "method: \"POST\"" not in source
-    from tests.test_no_control_exists_anywhere_on_the_page import (
-        LC_FETCH_ARGS,
-        MC_FETCH_ARGS,
-        RUN_NOW_FETCH_ARGS,
-    )
-    # A count-and-membership check, not a single regex spanning all three: run_now's own
-    # fetch args (RUN-NOW-TRIGGER-PER-STRATEGY, 16 Nov 2026) are now a template literal with
-    # a NESTED backtick template inside its own `${...}` (the optional `?strategy=` suffix),
-    # which a single `` `[^`]*` `` -shaped regex cannot span correctly alongside the other
-    # two plain (non-nested) template literals.
-    assert source.count('{method:"POST"}') == 3, (
-        "a new POST call appeared beyond the three pinned write routes: no capital-ledger "
+    from tests.test_no_control_exists_anywhere_on_the_page import MC_FETCH_ARGS
+
+    # D12 (25 Nov 2026): the model layer's two other write fetches (Run Council Now, long_term Apply and
+    # Reject) went with it; the Sell button's POST is the one pinned write fetch left.
+    assert source.count('{method:"POST"}') == 1, (
+        "a new POST call appeared beyond the one pinned write route: no capital-ledger "
         "control was added")
-    for pinned in (RUN_NOW_FETCH_ARGS, MC_FETCH_ARGS, LC_FETCH_ARGS):
-        assert pinned in source, f"a pinned write route's own fetch args moved or changed: {pinned}"
+    assert MC_FETCH_ARGS in source, f"the pinned write route's own fetch args moved or changed: {MC_FETCH_ARGS}"
     assert "capital_event" not in source and "/api/capital" not in source
     assert "tbot" + ".capital" not in source

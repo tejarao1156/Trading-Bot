@@ -7,7 +7,7 @@ Chromium. The guards that existed ran ONE way: every row in the list exists on t
 the page paints and the list never names could go blank for good and nothing would say so,
 which is CLAUDE.md section 7 ("a dashboard that looks fine while a feed is dead is worse than
 one that is obviously broken") with no reader. Six painted ids were in that state
-(``fcastnote``, ``n2t``, ``signals``, ``precedent``, ``router``, ``freshness``), and two whole
+(``fcastnote``, ``n2t``, ``signals``, ``precedent``, ``router`` (removed 25 Nov 2026, D12), ``freshness``), and two whole
 sections painted by direct assignment (the strategy grading table and the readiness verdict)
 were not named at all.
 
@@ -43,7 +43,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 INDEX = ROOT / "src" / "tbot" / "web" / "static" / "index.html"
 VERIFY_UI = ROOT / "scripts" / "verify_ui.py"
-TABS = ("paper", "shadow", "llm-council", "data")
+TABS = ("paper", "shadow", "data")
 SCRIPT_RE = re.compile(r"<script[^>]*>(.*?)</script>", re.S)
 
 # Painted through the page's own helpers and deliberately NOT a row, with the reason. Every
@@ -299,8 +299,9 @@ def test_the_panel_guard_found_the_page_it_was_meant_to_scan():
     assert len(written_into(page, script)) >= 130
     # the three of the original six still drawn (fcastnote/n2t/precedent are cut, see above),
     # and the two sections painted by other means
-    for eid in ("signals", "router", "freshness", "learnpaths", "readysummary"):
+    for eid in ("signals", "freshness", "learnpaths", "readysummary"):
         assert eid in rows, f"#{eid} is no longer a row"
+    assert "router" not in rows, "#router (the model layer's panel) was removed on 25 Nov 2026 (D12)"
     for eid in ("fcastnote", "n2t", "precedent"):
         assert eid not in rows, f"#{eid}'s panel is cut; it should not be a row any more"
 
@@ -353,7 +354,7 @@ def test_the_guard_reports_a_section_painted_by_direct_assignment():
 
 def test_the_guard_reports_a_row_that_was_deleted():
     page, script, rows = _real()
-    for gone in ("signals", "router", "freshness", "exitarms", "premarket"):
+    for gone in ("signals", "freshness", "exitarms", "premarket"):
         fewer = {k: v for k, v in rows.items() if k != gone}
         assert any(f"#{gone} " in f for f in ids_without_a_row(page, script, fewer, EXCUSED)), gone
     # the two sections painted by other means are found by the section rule alone
@@ -403,7 +404,6 @@ def test_the_guard_reports_a_row_on_an_element_nobody_visits():
 # painted into a row this guard can drive in a real browser.
 NEW_ROWS_BY_ENDPOINT = {
     "/api/signals": ["signals"],
-    "/api/router": ["router"],
     "/api/freshness": ["freshness"],
     "/api/learning": ["learnpaths", "readysummary"],
     # STRATEGY-SPACE's own row (/api/strategies, the sp-* ids) removed 12 Nov 2026 along with

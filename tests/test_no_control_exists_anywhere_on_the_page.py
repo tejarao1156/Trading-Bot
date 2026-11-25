@@ -33,42 +33,17 @@ from tests.test_dashboard_render import INDEX, SCRIPT_RE, strip_comments
 
 FORBIDDEN_TAGS = ("<button", "<form", "<input", "<select", "<textarea")
 
-# LLM-CONSOLE Features 7 and 7b (14 Nov 2026): the first three real controls this page has
-# ever had -- long_term's own Apply/Reject, and the Sell button -- each pinned to this EXACT
-# markup, built only inside lcProposalRowHtml/manualCloseButtonHtml, never in static markup.
-# A widening of this lock, not a removal of it: every OTHER forbidden tag, every other
-# `<button>` occurrence, and every other way to act on the page stay fully banned, proven by
-# the mutation tests below exactly as the UI-3 widening (navigation) was proven.
+# LLM-CONSOLE Feature 7b (14 Nov 2026): the first real control this page ever had, the Sell button,
+# pinned to this EXACT markup, built only inside manualCloseButtonHtml, never in static markup. A
+# widening of this lock, not a removal of it: every OTHER forbidden tag, every other `<button>`
+# occurrence, and every other way to act on the page stay fully banned, proven by the mutation tests
+# below exactly as the UI-3 widening (navigation) was proven.
 #
-# RUN-COUNCIL-NOW (15 Nov 2026): a FOURTH control, the SAME widening pattern again --
-# "Run Council Now", built only inside lcRunNowButtonHtml, never in static markup, pinned
-# byte-for-byte exactly like the first three. Not per-row like the other three (it has no
-# `data-key` driven by server data -- `data-key="run_now"` is a hardcoded literal, reusing
-# lcActClick's existing key-based status-span lookup for its own dedicated span rather than
-# adding a special case).
-LC_APPLY_BUTTON = '<button class="lc-act" data-action="apply" data-key="${k}">Apply</button>'
-LC_DISMISS_BUTTON = '<button class="lc-act" data-action="dismiss" data-key="${k}">Reject</button>'
+# D12 (25 Nov 2026): the model layer's other three controls (long_term's Apply and Reject, and
+# Run Council Now) went with that layer, so Sell is the ONE control left and the ONE fetch beyond the
+# page's own original GET. The handler `lcActClick` and its wiring `lcWireButtons` keep their old
+# names: they served Sell from the start.
 MC_SELL_BUTTON = '<button class="lc-act" data-action="sell" data-key="${s}">Sell</button>'
-# RUN-NOW-TRIGGER-PER-STRATEGY (16 Nov 2026): the single "Run Council Now" button above is
-# now ONE parameterised template (``lcRunNowButtonHtml(strategy,label)``), called once for
-# the original global button and once per strategy for the two new sections ("Paper
-# Trading"/"Shadow Trading") -- still ONE literal `<button>` occurrence in the SOURCE text
-# (the thing this lock counts), exactly like `LC_APPLY_BUTTON`/`LC_DISMISS_BUTTON` are
-# already one template reused per proposal row.
-LC_RUN_COUNCIL_BUTTON = (
-    '<button class="lc-act" data-action="run_now" data-key="${key}"${attr}>'
-    '${buttonText}</button>')
-# The three fetches this feature may make beyond the page's own original GET: a POST to
-# run_now_request (no interpolation -- a single, global action, not per-row), a POST to the
-# manual-close route (key an OCC symbol already shown on the position row the button sits
-# on), and a POST to the long_term council-proposal route (key/verb both this page's own
-# data -- `key` one of long_term's whitelisted settings keys, `verb` the clicked button's own
-# hardcoded "apply"/"dismiss" attribute, never free text) -- nothing else. Source order:
-# lcActClick's own ternary checks run_now first, then sell, then the long_term branch.
-RUN_NOW_FETCH_ARGS = (
-    '`/api/run_now_request${scopedStrategy?`?strategy=${scopedStrategy}`:""}`,'
-    '{method:"POST"}')
-LC_FETCH_ARGS = '`/api/long_term/council_proposals/${key}/${verb}`,{method:"POST"}'
 MC_FETCH_ARGS = '`/api/manual_close/${key}/request`,{method:"POST"}'
 
 
@@ -80,9 +55,10 @@ def _split(html: str) -> tuple[str, str]:
     return markup, strip_comments("\n".join(scripts))
 
 
-TAB_NAMES = ("paper", "shadow", "llm-council", "data")
+TAB_NAMES = ("paper", "shadow", "data")
 # UI-8 step 1 (2026-11-05): twelve tabs down to two; 8 Nov 2026 added two more, deliberately,
-# on top of that cut (LLM Council, Data) -- not a regrowth of the twelve it removed.
+# on top of that cut (LLM Council, Data) -- not a regrowth of the twelve it removed. D12 (25 Nov
+# 2026): the LLM Council tab went with the model layer; three tabs are left.
 
 
 def _nav_violations(tag: str, attrs: str, template: bool = False) -> list[str]:
@@ -112,16 +88,14 @@ def violations(html: str) -> list[str]:
     whole = markup + "\n" + script
     found: list[str] = []
     low = whole.lower()
-    # `<button` is narrowly allowed, exactly four times: long_term's own Apply/Reject, the
-    # Sell button, and (RUN-COUNCIL-NOW) Run Council Now -- script-built only, never in
-    # static markup, and never a fifth one.
+    # `<button` is narrowly allowed, exactly once: the Sell button -- script-built only, never in
+    # static markup, and never a second one.
     button_count = low.count("<button")
     if "<button" in markup.lower():
         found.append("<button appears in static markup, never allowed there")
-    elif button_count != 4:
-        found.append(f"<button appears {button_count} time(s) in the page (exactly 4 allowed)")
-    elif (script.count(LC_APPLY_BUTTON) != 1 or script.count(LC_DISMISS_BUTTON) != 1
-          or script.count(MC_SELL_BUTTON) != 1 or script.count(LC_RUN_COUNCIL_BUTTON) != 1):
+    elif button_count != 1:
+        found.append(f"<button appears {button_count} time(s) in the page (exactly 1 allowed)")
+    elif script.count(MC_SELL_BUTTON) != 1:
         found.append("a <button> exists that is not exactly the pinned lc-act markup")
     for tag in FORBIDDEN_TAGS[1:]:
         if tag in low:
@@ -169,23 +143,22 @@ def violations(html: str) -> list[str]:
                          script):
         found.append(f"createElement({m.group(1)})")
     # `fetch` is the page's only network call: the original plain GET, plus (LLM-CONSOLE
-    # Features 7/7b, and RUN-COUNCIL-NOW) exactly the three pinned POSTs -- never a fifth,
-    # and never any of these four changed. Source order, not sorted: `lcActClick`'s own
-    # ternary checks run_now first, then the manual-close branch, then the long_term one.
+    # Feature 7b) exactly the one pinned POST, the Sell button's -- never a second, and never
+    # that one changed.
     fetches = re.findall(r"\bfetch\(([^)]*)\)", script)
-    if fetches != ["p,{signal}", RUN_NOW_FETCH_ARGS, MC_FETCH_ARGS, LC_FETCH_ARGS]:
-        found.append(f"fetch calls are not exactly the four allowed: {fetches}")
+    if fetches != ["p,{signal}", MC_FETCH_ARGS]:
+        found.append(f"fetch calls are not exactly the two allowed: {fetches}")
     for key in ("body", "headers"):
         if re.search(rf"[{{,]\s*{key}\s*:", script):
             found.append(f"an object key named {key}: in the script")
-    # `method:` is allowed exactly three times, and only as the three pinned POSTs above.
+    # `method:` is allowed exactly once, and only as the pinned POST above.
     method_matches = re.findall(r"[{,]\s*method\s*:", script)
-    if len(method_matches) > 3:
-        found.append(f"method: appears {len(method_matches)} times (at most 3 allowed)")
+    if len(method_matches) > 1:
+        found.append(f"method: appears {len(method_matches)} times (at most 1 allowed)")
     elif method_matches and script.count('{method:"POST"}') != len(method_matches):
         found.append("a method: key is not the pinned {method:\"POST\"}")
     # Exactly TWO `.on<event>=` assignments: the original click-to-expand in renderTrades,
-    # and (LLM-CONSOLE Feature 7) the lc-act wiring inside lcWireButtons.
+    # and (LLM-CONSOLE Feature 7) the lc-act wiring inside lcWireButtons (the Sell button's).
     handlers = [m for m in re.finditer(r"\.(on[a-z]+)\s*=(?!=)", script)]
     if len(handlers) != 2:
         found.append(f"{len(handlers)} .on<event>= assignments (exactly two allowed)")
@@ -220,9 +193,9 @@ def violations(html: str) -> list[str]:
             else:
                 act_body = act.group(1)
                 act_fetches = re.findall(r"\bfetch\(([^)]*)\)", act_body)
-                if act_fetches != [RUN_NOW_FETCH_ARGS, MC_FETCH_ARGS, LC_FETCH_ARGS]:
+                if act_fetches != [MC_FETCH_ARGS]:
                     found.append(
-                        f"lcActClick's own fetches are not exactly the three pinned ones: "
+                        f"lcActClick's own fetches are not exactly the one pinned one: "
                         f"{act_fetches}")
                 assigned2 = set(re.findall(r"\.(\w+)\s*=(?!=)", act_body))
                 if not assigned2 <= {"disabled", "textContent"}:
@@ -313,28 +286,31 @@ def test_the_tabs_are_navigation_links_and_nothing_acts():
     assert violations(PAGE) == []
 
 
-# ---- LLM-CONSOLE Feature 7: the lock widened by exactly two controls, nothing else -------
-def test_the_lock_notices_a_fifth_button():
-    """RUN-COUNCIL-NOW: the real page now has 4 pinned buttons, not 3 -- a 5th must still
-    be caught, exactly as a 4th was before this widening."""
-    mutated = PAGE.replace(LC_APPLY_BUTTON, LC_APPLY_BUTTON + "<button>extra</button>", 1)
+# ---- LLM-CONSOLE Feature 7b: the lock widened by exactly one control, nothing else -------
+def test_the_lock_notices_a_second_button():
+    """D12: the real page has ONE pinned button, the Sell button -- a second must be caught."""
+    mutated = PAGE.replace(MC_SELL_BUTTON, MC_SELL_BUTTON + "<button>extra</button>", 1)
     assert mutated != PAGE
-    assert any("4 allowed" in v or "not exactly the pinned" in v for v in violations(mutated))
+    assert any("1 allowed" in v or "not exactly the pinned" in v for v in violations(mutated))
+
+
+def test_the_lock_notices_a_removed_control_coming_back():
+    """The three buttons of the removed model tab (Apply, Reject, Run Council Now) must stay out,
+    each in the exact markup it had."""
+    for action in ("apply", "dismiss", "run_now"):
+        back = f'<button class="lc-act" data-action="{action}" data-key="${{k}}">x</button>'
+        mutated = PAGE.replace(MC_SELL_BUTTON, MC_SELL_BUTTON + back, 1)
+        assert mutated != PAGE
+        assert any("1 allowed" in v or "not exactly the pinned" in v
+                   for v in violations(mutated)), action
 
 
 def test_the_lock_notices_a_button_moved_into_static_markup():
     mutated = PAGE.replace('<div class="cap" id="pairasof">',
                            '<div class="cap" id="pairasof"><button class="lc-act" '
-                           'data-action="apply" data-key="x">Apply</button>', 1)
+                           'data-action="sell" data-key="x">Sell</button>', 1)
     assert mutated != PAGE
     assert any("static markup" in v for v in violations(mutated))
-
-
-def test_the_lock_notices_a_changed_lc_act_button():
-    mutated = PAGE.replace(LC_DISMISS_BUTTON,
-                           LC_DISMISS_BUTTON.replace("Reject", "Reject now"), 1)
-    assert mutated != PAGE
-    assert any("not exactly the pinned" in v for v in violations(mutated))
 
 
 def test_the_lock_notices_a_changed_sell_button():
@@ -343,25 +319,21 @@ def test_the_lock_notices_a_changed_sell_button():
     assert any("not exactly the pinned" in v for v in violations(mutated))
 
 
-def test_the_lock_notices_a_changed_run_council_now_button():
-    """The label is now `${label}` (RUN-NOW-TRIGGER-PER-STRATEGY), so there is no English
-    word left in the pinned template to mutate -- mutate the action verb instead, the same
-    proof `LC_APPLY_BUTTON`'s own sibling check would use."""
-    mutated = PAGE.replace(LC_RUN_COUNCIL_BUTTON,
-                           LC_RUN_COUNCIL_BUTTON.replace('data-action="run_now"',
-                                                         'data-action="run_soon"'), 1)
-    assert mutated != PAGE
-    assert any("not exactly the pinned" in v for v in violations(mutated))
-
-
-def test_the_lock_notices_a_fifth_fetch():
-    """RUN-COUNCIL-NOW: the real page now has 4 pinned fetches, not 3 -- a 5th must still
-    be caught, exactly as a 4th was before this widening."""
+def test_the_lock_notices_a_second_fetch():
+    """D12: the real page has 2 fetches (the plain GET and the Sell POST) -- a third must be caught."""
     mutated = PAGE.replace("function lcActClick(){",
                            'function lcActClick(){ fetch("/api/x"); ', 1)
     assert mutated != PAGE
-    assert any("not exactly the four allowed" in v
-              or "not exactly the three pinned ones" in v for v in violations(mutated))
+    assert any("not exactly the two allowed" in v
+              or "not exactly the one pinned one" in v for v in violations(mutated))
+
+
+def test_the_lock_notices_a_removed_post_coming_back():
+    for url in ("/api/run_now_request", "/api/long_term/council_proposals/${key}/apply"):
+        mutated = PAGE.replace("function lcActClick(){",
+                               'function lcActClick(){ fetch(`%s`,{method:"POST"}); ' % url, 1)
+        assert mutated != PAGE
+        assert violations(mutated), url
 
 
 def test_the_lock_notices_the_post_turned_into_a_get_elsewhere():
@@ -420,30 +392,12 @@ def test_the_lock_notices_lc_act_click_assigning_something_else():
     assert any("lcActClick assigns" in v for v in violations(mutated))
 
 
-def test_the_lock_notices_lc_act_click_fetching_a_different_path():
-    mutated = PAGE.replace(
-        '`/api/long_term/council_proposals/${key}/${verb}`,{method:"POST"}',
-        '`/api/long_term/council_proposals/${key}/${verb}2`,{method:"POST"}', 1)
-    assert mutated != PAGE
-    assert any("lcActClick's own fetches are not exactly the three pinned ones" in v
-              for v in violations(mutated))
-
-
 def test_the_lock_notices_lc_act_click_fetching_a_different_manual_close_path():
     mutated = PAGE.replace(
         '`/api/manual_close/${key}/request`,{method:"POST"}',
         '`/api/manual_close/${key}/request2`,{method:"POST"}', 1)
     assert mutated != PAGE
-    assert any("lcActClick's own fetches are not exactly the three pinned ones" in v
-              for v in violations(mutated))
-
-
-def test_the_lock_notices_lc_act_click_fetching_a_different_run_now_path():
-    mutated = PAGE.replace(
-        RUN_NOW_FETCH_ARGS,
-        RUN_NOW_FETCH_ARGS.replace("run_now_request", "run_now_request2"), 1)
-    assert mutated != PAGE
-    assert any("lcActClick's own fetches are not exactly the three pinned ones" in v
+    assert any("lcActClick's own fetches are not exactly the one pinned one" in v
               for v in violations(mutated))
 
 

@@ -16,7 +16,7 @@ from tests.ui7_support import now_et
 
 sync_api = pytest.importorskip("playwright.sync_api")
 
-TABS = ("paper", "shadow", "llm-council", "data")
+TABS = ("paper", "shadow", "data")
 SIZES = [(1440, 900), (390, 844)]
 
 

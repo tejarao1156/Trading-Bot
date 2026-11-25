@@ -1415,17 +1415,15 @@ WRITE_METHODS = frozenset({"post", "put", "patch", "delete"})
 # path; it is listed here so it is treated as one.
 MUTATING = WRITE_METHODS | frozenset({"websocket"})
 
-# LLM-CONSOLE Features 7 and 7b (14 Nov 2026), plus RUN-NOW-TRIGGER (15 Nov 2026): the
-# dashboard's deliberate, operator-authorized write routes -- CLAUDE.md section 7's own
-# override, never a general loosening of this check. Pinned by exact (method, path) pair, the
-# same discipline ``tests/test_no_control_exists_anywhere_on_the_page.py`` already holds the
-# page's own markup/JS to for these same actions; a FIFTH write route anywhere, or any of
-# these four under a different path or method, is still caught.
+# LLM-CONSOLE Feature 7b (14 Nov 2026): the dashboard's one deliberate, operator-authorized write
+# route, the Sell button's -- CLAUDE.md section 7's own override, never a general loosening of
+# this check. Pinned by exact (method, path) pair, the same discipline
+# ``tests/test_no_control_exists_anywhere_on_the_page.py`` already holds the page's own markup/JS
+# to for this action; a SECOND write route anywhere, or this one under a different path or
+# method, is still caught. (The long_term Apply and Reject routes and the Run Council Now route
+# stood here until the model layer was removed on 25 Nov 2026, D12.)
 WRITE_ROUTES_EXCEPTED: frozenset[tuple[str, str]] = frozenset({
-    ("post", "/api/long_term/council_proposals/{key}/apply"),
-    ("post", "/api/long_term/council_proposals/{key}/dismiss"),
     ("post", "/api/manual_close/{occ_symbol}/request"),
-    ("post", "/api/run_now_request"),
 })
 
 # Registrations that put a handler on the app without a method-named decorator.
@@ -2013,8 +2011,7 @@ def build_checks(reach: Reachability, config: dict[str, Setting]) -> list[Check]
     builder.raw("Dashboard read-only (no order path)", "behaviour",
                 lambda: read_only(graph))
 
-    # -- models, docs ------------------------------------------------------
-    wired("Free models only / no paid", f"{PACKAGE}.llm.router:FreeFirstRouter")
+    # -- docs ---------------------------------------------------------------
     file_exists("CLAUDE.md rules file", "CLAUDE.md")
     file_exists("PRD: decision loop", "docs/PRD-decision-loop.md")
     file_exists("PRD: potential buys", "docs/PRD-potential-buys.md")

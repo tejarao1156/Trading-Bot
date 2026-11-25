@@ -45,7 +45,7 @@ from tests.test_dashboard_render import fetched_paths, script_code
 PAPER = {"/api/long_term"}
 SHADOW = {
     "/api/drive_earn_back", "/api/opening_drive", "/api/macd_rsi", "/api/watch_macd_rsi",
-    "/api/lab", "/api/model_proposed_books", "/api/shadow",
+    "/api/lab", "/api/shadow",
     "/api/shadow_pnl", "/api/shadow_auto_promotions", "/api/exit_arms",
     "/api/strategy_boxes", "/api/signals", "/api/rule_loop",
 }
@@ -63,15 +63,15 @@ PAGE_QUERIES = {
 NOT_NAMESPACED = {"/", "/openapi.json", "/api/docs", "/docs/oauth2-redirect", "/redoc",
                   "/static"}
 
-#: LLM-CONSOLE Features 7 and 7b (14 Nov 2026) plus RUN-NOW-TRIGGER (15 Nov 2026): this
-#: dashboard's POST routes, user-triggered actions rather than data the page reads on load --
+#: LLM-CONSOLE Feature 7b (14 Nov 2026) (D12, 25 Nov 2026: the Apply, Reject and Run Council Now routes went
+#: with the model layer, so only the Sell route is left): this
+#: dashboard's POST route, user-triggered actions rather than data the page reads on load --
 #: never part of the GET-based old-path/namespaced-path aliasing this whole file guards
 #: (`_old_paths` already excludes non-GET routes for the same reason). Pinned by its own
 #: fetched prefix (the longest literal text `fetched_paths()` can ever capture from a dynamic
 #: template-literal URL, or the exact static path when the route has no dynamic segment), the
 #: same "pinned by name" convention every other set in this file already uses.
-ACTION_ROUTE_PREFIXES = {"/api/long_term/council_proposals/", "/api/manual_close/",
-                         "/api/run_now_request"}
+ACTION_ROUTE_PREFIXES = {"/api/manual_close/"}
 
 NAMESPACED = re.compile(r"^/api/(?:" + "|".join(BUCKETS) + r")/")
 

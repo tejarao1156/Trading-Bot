@@ -476,29 +476,6 @@ def test_the_registry_reported_the_strategy_lab_as_planned_while_it_served_books
         "the evidence is asserted rather than counted off the running lab"
 
 
-def test_the_registry_reported_the_llm_layer_as_uncalled_while_build_agents_ran_it(
-        client, state):
-    """"zero call sites" was false: ``_build_agents`` constructs the router.
-
-    ``app._build_agents`` builds ``FreeFirstRouter`` and the panel, and
-    ``app.build`` calls it, so the claim that nothing calls either was a
-    statement about an older commit. Whether the layer is *running* is a
-    separate question -- it is off without a key -- and the two must not be
-    collapsed, because "not switched on today" is not "not built".
-    """
-    rows = {f["name"]: f for f in client.get("/api/features").json()["features"]}
-    for name in ("LLM rotation", "LLM agent panel"):
-        assert rows[name]["state"] == "OFF", \
-            f"{name} with no panel attached should read OFF, not BUILDING"
-        assert "zero call sites" not in rows[name]["evidence"]
-
-    state.agents = object()
-    rows = {f["name"]: f for f in client.get("/api/features").json()["features"]}
-    for name in ("LLM rotation", "LLM agent panel"):
-        assert rows[name]["state"] == "LIVE", \
-            f"{name} is attached to the dashboard and still reads as unwired"
-
-
 def test_no_feature_row_claims_a_module_is_absent_that_imports(client):
     """The drift guard. A row may not assert an absence that is checkable.
 
@@ -511,8 +488,6 @@ def test_no_feature_row_claims_a_module_is_absent_that_imports(client):
     from tbot.web.api import FEATURES
 
     known = {"strategy lab": "tbot.shadow_learning.research.lab",
-             "LLM rotation": "tbot.llm.router",
-             "LLM agent panel": "tbot.agents.panel",
              "refusal log": "tbot.storage.trades"}
     # Both the served payload and the table it is built from. Reality overrides
     # a hand-written row on the way out, so checking only the response would let
@@ -530,51 +505,6 @@ def test_no_feature_row_claims_a_module_is_absent_that_imports(client):
             f"{name} is reported PLANNED while {module} imports"
         assert not (exists and "no module" in evidence), \
             f"{name} claims {module} is absent and it is not"
-
-
-# ------------------------------------------------------------ orphan surface
-def test_the_router_endpoint_was_a_stub_with_no_writer_and_now_reads_the_panel(
-        client, state):
-    """A permanent stub with no writer is dead surface, not a feature.
-
-    ``DashboardState.router_status`` was assigned by nothing in ``src`` or
-    ``tests``, so ``/api/router`` answered ``{"available": false}`` on every
-    request the process ever served -- verified against the live bot on
-    2026-09-09 -- and no page fetched it. One route away, ``AgentPanel.status``
-    said in its own docstring that "the dashboard renders this dict" and had no
-    production caller. The two defects cancel: the stub now serves the reading
-    that had no reader.
-    """
-    assert not hasattr(DashboardState(), "router_status"), \
-        "the field with no writer is still there"
-
-    off = client.get("/api/router").json()
-    assert off["available"] is False
-    assert "off in this process" in off["note"], \
-        "a switched-off layer must say so rather than looking like a failure"
-
-    class _Panel:
-        def status(self, now):
-            assert now.tzinfo is not None, "a naive timestamp is an error"
-            return {"enabled": True, "calls_today": 4, "call_cap": 40,
-                    "prompt_refusals": 1}
-
-    state.agents = _Panel()
-    live = client.get("/api/router").json()
-    assert live["available"] is True
-    assert live["calls_today"] == 4 and live["prompt_refusals"] == 1
-
-
-def test_an_agent_panel_that_raises_does_not_take_the_page_down(client, state):
-    """A failing stage is recorded, never raised."""
-    class _Broken:
-        def status(self, now):
-            raise RuntimeError("router exploded")
-
-    state.agents = _Broken()
-    body = client.get("/api/router").json()
-    assert body["available"] is False
-    assert "RuntimeError" in body["note"]
 
 
 # -------------------------------------------------------------- refusal log

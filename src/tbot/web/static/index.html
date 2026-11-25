@@ -49,7 +49,7 @@
   .pane{display:none;grid-template-columns:repeat(12,minmax(0,1fr));gap:12px;padding:12px 18px 40px}
   body:not([data-tab]) #pane-paper,
   body[data-tab="paper"] #pane-paper,body[data-tab="shadow"] #pane-shadow,
-  body[data-tab="llm-council"] #pane-llm-council,body[data-tab="data"] #pane-data{display:grid}
+  body[data-tab="data"] #pane-data{display:grid}
   .pane .mcwrap{padding:0}
   /* UI-8 step 1: the same grid context .pane gives its own direct children, for the nested
      <section>/.s6/.s12 elements inside the trust strip's collapsed <details> -- `grid-column`
@@ -470,7 +470,6 @@
   <nav class="tabs" id="tabs" aria-label="Sections">
     <a class="tab" data-tab="paper" href="#paper">Paper Trading</a>
     <a class="tab" data-tab="shadow" href="#shadow">Shadow / Learning</a>
-    <a class="tab" data-tab="llm-council" href="#llm-council">LLM Council</a>
     <a class="tab" data-tab="data" href="#data">Data</a>
   </nav>
 <main class="content">
@@ -754,12 +753,6 @@
     <table><tbody id="health"></tbody></table>
   </section>
 
-  <section>
-    <h2>Model layer <span class="tag" id="t-router"></span></h2>
-    <dl class="kv" id="router"></dl>
-    <div class="muted" style="font-size:10px;margin-top:6px" id="routernote"></div>
-  </section>
-
   <!-- UI-2b. Every on/off switch, generated from the configuration this process runs
        with (GET /api/switches), so it cannot go stale the way a typed list did. It
        shows the .env line that would change a switch; it changes nothing.
@@ -945,7 +938,6 @@
         <tbody id="lab"></tbody></table>
     </div>
     <div class="muted" style="font-size:10px;margin-top:6px" id="labgate"></div>
-    <div class="muted" style="font-size:10px;margin-top:4px" id="rejectedbooks"></div>
   </section>
 
   <section class="s8">
@@ -1032,97 +1024,6 @@
     <div class="muted" style="font-size:10px;margin-top:6px" id="stratfeatures-note"></div>
   </section>
 
-  </div>
-
-  <!-- LLM Council: the nightly parameter-tuning panel review (/api/llm_council), read only.
-       A second, independent opinion on the parameter tuner's own proposals -- it recommends
-       and applies nothing; CLAUDE.md section 5 (TRADE-LEARNING-LOOP) keeps every nudge at
-       propose-never-apply, and this panel's own verdict changes no setting either. -->
-  <div class="pane" id="pane-llm-council" data-pane="llm-council" role="region" aria-label="LLM Council">
-  <div class="cap warn" id="tab-age-llm-council" hidden></div>
-  <section class="s12">
-    <h2>LLM Council <span class="tag">parameter-tuning review, advisory only</span></h2>
-    <div id="lc-run-now" style="margin-bottom:8px"></div>
-    <div style="display:flex;gap:16px;flex-wrap:wrap;margin-bottom:10px">
-      <div style="flex:1;min-width:220px">
-        <div style="font-weight:600;font-size:11px;margin-bottom:4px">Paper Trading</div>
-        <div id="lc-run-now-long_term"></div>
-      </div>
-      <div style="flex:1;min-width:220px">
-        <div style="font-weight:600;font-size:11px;margin-bottom:4px">Shadow Trading</div>
-        <div id="lc-run-now-opening_drive" style="margin-bottom:4px"></div>
-        <div id="lc-run-now-macd_rsi" style="margin-bottom:4px"></div>
-        <div id="lc-run-now-signal_desk"></div>
-      </div>
-    </div>
-    <div class="cap" id="llm-note">No reading yet</div>
-    <div class="muted" style="font-size:10.5px;margin:2px 0 10px" id="llm-asof"></div>
-    <div class="muted" style="font-size:10px;margin-bottom:8px">Every review's id is in the
-      Review column, in <code>monospace</code>, for your browser's own Find (Ctrl/Cmd-F) --
-      this page has no search field of its own.</div>
-    <div class="scroll" style="max-height:640px">
-      <table><thead><tr><th>Review</th><th>Strategy / setting</th><th>Change</th>
-        <th>LLM Council decision</th><th>Reviewed</th></tr></thead>
-        <tbody id="llm-rows"></tbody></table>
-    </div>
-    <div class="muted" style="font-size:10px;margin-top:6px">Mostly read-only (CLAUDE.md
-      section 7) -- "Run Council Now" above, and the Apply/Reject/Sell buttons elsewhere on
-      this page, are this dashboard's only narrow exceptions to that rule. Nothing else here
-      can change a live setting.</div>
-  </section>
-
-  <!-- Daily review (/api/daily_review), read only. Once a trading day, after that day's own
-       close, for each real strategy (opening_drive, macd_rsi, long_term): a
-       redacted summary of that day and a small free-model panel's closed read on it. Logged
-       only -- nothing here is applied to any setting. A small panel, not a new tab, per the
-       operator's own 9 Nov 2026 instruction to keep this visible without a whole page. -->
-  <section class="s12">
-    <h2>Daily review <span class="tag">end-of-session, per strategy, advisory only</span></h2>
-    <div class="cap" id="dr-note">No reading yet</div>
-    <div class="muted" style="font-size:10.5px;margin:2px 0 10px" id="dr-asof"></div>
-    <div class="muted" style="font-size:10.5px;margin-bottom:8px" id="dr-tokens"></div>
-    <div class="scroll" style="max-height:420px">
-      <table><thead><tr><th>Day</th><th>Strategy</th><th>Trades</th>
-        <th>Trades reasonable?</th><th>Entry too strict?</th></tr></thead>
-        <tbody id="dr-rows"></tbody></table>
-    </div>
-    <div class="muted" style="font-size:10px;margin-top:6px">Read-only. Every verdict shown is
-      the panel's own; nothing here decided what the strategies above actually traded.</div>
-  </section>
-
-  <!-- LLM Console (LLM-CONSOLE, 13 Nov 2026), read only. The daily review + discussion boards,
-       the tuner's live proposals/demotion verdict, and shadow auto-promotion's history, merged
-       per strategy, per day -- /api/llm_console. First cut: a flat table, grouped by strategy;
-       the per-strategy/per-day stepper redesign is a later, separate change. -->
-  <section class="s12">
-    <h2>LLM Console <span class="tag">per-strategy, per-day merge, advisory only</span></h2>
-    <div class="cap" id="lc-note">No reading yet</div>
-    <div class="muted" style="font-size:10.5px;margin:2px 0 10px" id="lc-gate"></div>
-    <div class="scroll" style="max-height:480px">
-      <table><thead><tr><th>Day</th><th>Strategy</th><th>Status</th><th>Trades</th>
-        <th>Review verdict</th><th>Parameters applied</th></tr></thead>
-        <tbody id="lc-rows"></tbody></table>
-    </div>
-    <div class="muted" style="font-size:10px;margin-top:6px">Read-only. "Status" for today
-      reflects the real review gate (retrying/failed/done); every other day shown already has
-      a board entry, so it reads as done. Nothing here applies a proposal.</div>
-  </section>
-
-  <!-- LLM Console history (LLM-CONSOLE-HISTORY, 15 Nov 2026), read only. Neither gate file
-       ever kept more than "today"'s own state -- this is tbot.llm.console_history's durable
-       per-day log, reduced over the last N trading days by /api/llm_console's own "history"
-       field. Reuses the SAME fetch that already populates the rest of this tab -- no new
-       network call, no new control. -->
-  <section class="s12">
-    <h2>LLM Console history <span class="tag">per-day track record, last 2 weeks</span></h2>
-    <div class="muted" style="font-size:10px;margin:2px 0 8px">A real trading day with
-      nothing recorded shows "No data" -- never confused with "Done". A weekend/holiday is
-      simply not shown.</div>
-    <div class="scroll" style="max-height:360px">
-      <table><thead><tr><th>Day</th><th>Daily review</th><th>Council</th></tr></thead>
-        <tbody id="lc-history-rows"></tbody></table>
-    </div>
-  </section>
   </div>
 
   <!-- Data: the GEX totals, the per-contract option-flow detail and (8 Nov 2026) the
@@ -2401,74 +2302,6 @@ function renderPrecedent(d){
       +`<td>${mv}</td><td>${up}</td>`
       +`<td style="font-size:10.5px">${read}</td></tr>`;
   }).join("") || '<tr><td colspan="5" class="empty">no classes</td></tr>';
-}
-
-// The model layer's own state. /api/router used to serve `state.router_status`,
-// which nothing ever wrote, so it said `{"available": false}` to every request
-// the process ever received — while `AgentPanel.status` sat one route away with
-// a docstring saying "the dashboard renders this dict" and no caller anywhere.
-// Off is not broken: without a key the deterministic path decides, which is the
-// designed floor, and the panel says which of the two it is looking at.
-// The Jev sidecar's board, as the trading path reads it. Read-only: the page asks
-// nothing and arms nothing. Stale is drawn as stale: the age is the SIDECAR's own
-// last write, so a dead sidecar is an old number in the warning colour, never a
-// healthy-looking row.
-function jevRows(j){
-  if(!j) return "";
-  const rows=[];
-  if(!j.available){
-    rows.push(["jev sidecar",`<span class="muted">${esc(j.note||"no board")}</span>`]);
-  }else{
-    const age=Number(j.board_age_s);
-    const stale=!(age>=0)||age>300;
-    const sc=esc(j.state||"?")+(j.sidecar_reason?" · "+esc(j.sidecar_reason):"");
-    rows.push(["jev sidecar",stale
-      ?`<span style="color:#ff9d3d">STALE · ${isFinite(age)?Math.round(age/60)+" min":"age unknown"} old · ${sc}</span>`
-      :`<span style="color:#5fd97a">${sc}</span> <span class="muted">${Math.round(age)}s old</span>`]);
-    const c=j.counts||{}, r=j.record||{};
-    rows.push(["jev views",`${c.ANSWERED??"—"} answered · ${c.MISSED??"—"} missed today · `
-      +esc(r.text||"insufficient (n=0 of 30)")]);
-  }
-  rows.push(["jev may refuse",j.lower_enabled
-    ?'<span style="color:#ff9d3d">ON (host switch)</span>':'<span class="muted">off</span>']);
-  rows.push(["jev may raise",'<span class="muted">not built</span>']);
-  const h=j.hook_today||{};
-  const keys=Object.keys(h).sort();
-  rows.push(["hook today",keys.length?keys.map(k=>`${esc(k)} ${Number(h[k])}`).join(" · ")
-    :'<span class="muted">none</span>']);
-  if(j.latched_today) rows.push(["latch",'<span style="color:#ff9d3d">a fire was refused; the drive is latched for today</span>']);
-  return rows.map(([k,v])=>`<dt>${k}</dt><dd>${v}</dd>`).join("");
-}
-
-function renderRouter(d){
-  const el=$("router"); if(!el) return;
-  const jev=jevRows(d&&d.jev);
-  if(!d||!d.available){
-    // A layer whose gate denies every call says so, in words, not as "off".
-    const denied=!!(d&&d.why);
-    el.innerHTML='<dt class="empty" style="grid-column:1/-1">'
-      +(denied?"denied by the L1 gate · never sends":"off")+'</dt>'+jev;
-    $("t-router").textContent=denied?"denied":"off";
-    $("routernote").textContent=(d&&(d.why||d.note))||"no reading yet";
-    return;
-  }
-  const r=d.router||{}, cat=d.catalog||{};
-  $("t-router").textContent=d.enabled?"live":"idle";
-  el.innerHTML=[
-    ["enabled", d.enabled?'<span style="color:#5fd97a">yes</span>'
-                         :'<span class="muted">no</span>'],
-    ["calls today", `${d.calls_today??"—"} of ${d.call_cap??"—"}`],
-    ["budget", d.budget_s==null?"—":d.budget_s+"s per cycle"],
-    // Counted, not swallowed. A prompt refused for carrying account state is a
-    // caller defect, and it must not look like an ordinary degradation.
-    ["prompt refusals", d.prompt_refusals??0],
-    ["models", cat.count==null?"—":`${cat.count}${cat.live?" live":" seed only"}`],
-    ["spend", r.spend_usd==null?"—":"$"+Number(r.spend_usd).toFixed(4)],
-  ].map(([k,v])=>`<dt>${k}</dt><dd>${v}</dd>`).join("")+jev;
-  $("routernote").textContent=
-    "Read-only. No model output is ever treated as a measurement, and the "
-    +"trading loop never waits on one: with the quota spent the deterministic "
-    +"path decides at a lower confidence ceiling.";
 }
 
 // Who owns the data directory. Two bots on one directory both replay the
@@ -5662,8 +5495,8 @@ const FEATURE_LABELS=[["od_move","move"],["od_rsi","RSI"],["od_macd_hist","MACD 
 // CAPTURE, 13 Nov 2026): opening_drive's `od_why` (DriveReading.why, which long_term's readout
 // also carries, out of its own order's why_bought['drive']), macd_rsi's `mr_reason`
 // (Decision.reason), and signal_desk's own `why`. It is the richest field
-// captured, so it leads the disclosure as its own labelled line, the LLM Council tab's `llmSub`
-// layout, and is not one more " · " item. Server-authored text: every value goes through esc().
+// captured, so it leads the disclosure as its own labelled line,
+// and is not one more " · " item. Server-authored text: every value goes through esc().
 const FEATURE_WHY_LABELS=[["od_why","why"],["mr_reason","reason"],["why","why"]];
 // signal_desk's ConfidenceReading lists, served already decoded from their stored JSON text
 // (load_signal_desk_decision_features); an empty list draws nothing.
@@ -5953,13 +5786,7 @@ function strategyBoxHtml(name,box,pp,atr){
   const main=`<div style="font-weight:600">${esc(name)} ${tierTag} `
     +`<span class="muted" style="font-size:10px">last own trade `
     +`${box.last_trade_at?etStamp(box.last_trade_at):"none yet"}</span> `
-    // Links to the LLM Console (LLM-CONSOLE, 13 Nov 2026) -- the one shape
-    // `test_no_control_exists_anywhere_on_the_page.py` allows for an anchor outside the main
-    // nav, already used elsewhere on this page (the news-cluster/chart "see X" links a few
-    // thousand lines below): `data-tab` + a matching `href`, never a bare anchor. Lands on
-    // the LLM Council tab's console table, not yet scrolled to this one strategy's own row --
-    // that needs the per-strategy grouping Feature 6 builds.
-    +`<a data-tab="llm-council" href="#llm-council" style="font-size:10px;color:var(--accent)">LLM Console →</a></div>`
+    +`</div>`
     +trendLineHtml(box.trend)
     +(box.tier==="paper"?"":whatIfTodayHtml(name,atr,box))
     +(box.features_note?`<div class="muted" style="font-size:9.5px">${esc(box.features_note)}</div>`:"")
@@ -6765,18 +6592,6 @@ function ctxCaption(id, ct, extra){
   el.textContent=text; el.className=cls;
 }
 
-// Rejected model-proposed books, with their stated reason (audit 2026-11-07 section
-// 3.7): `proposal_rows` already returns these, nothing read them anywhere before this.
-// Empty today -- no sidecar credential has ever proposed one -- which is the correct,
-// current state, not a bug.
-function rejectedBooksHtml(mpb){
-  const rows=(mpb&&mpb.proposals)||[];
-  const rejected=rows.filter(r=>r.status==="rejected");
-  if(!rejected.length) return "";
-  return "Rejected model-proposed books: "+rejected.map(r=>
-    `${esc(r.book_id)} (${esc(r.rejection_reason||"no reason stored")})`).join("; ");
-}
-
 // A Strategy Lab book's own trade history, as a <details> disclosure inside
 // its leaderboard row -- the exact native expand/collapse convention this
 // page already uses (#trust-detail, the per-trade "params" readout) -- in
@@ -6797,7 +6612,7 @@ function labBookDetailHtml(box){
     +`<div style="margin-top:4px"><b>All trades (last 30 days)</b> ${tradeListHtml(all)}</div>`
     +`</details>`;
 }
-function renderLab(d,mpb,sbx){
+function renderLab(d,sbx){
   const tb=$("lab"); if(!tb) return;
   const labBooks=(sbx&&sbx.lab_books)||{};
   const books=(d&&d.books)||null;
@@ -6805,8 +6620,6 @@ function renderLab(d,mpb,sbx){
     tb.innerHTML='<tr><td colspan="8" class="empty">the lab is not running</td></tr>';
     $("t-lab").textContent=""; $("labnote").textContent=""; return;
   }
-  const rb=$("rejectedbooks");
-  if(rb) rb.textContent=rejectedBooksHtml(mpb);
   const traded=books.filter(b=>b.trades>0).length;
   // `d.cycles` is now the whole run, recovered from the journal's heartbeat,
   // not this process's counter. It read "2 cycles" on a session that had run
@@ -6855,12 +6668,7 @@ function renderLab(d,mpb,sbx){
       ? `<span class="muted" title="acts at ${esc(b.act_threshold)}; `
         +`${esc(b.cleared_live_bar||0)} of ${esc(b.trades)} trades also cleared the live `
         +`bar">explore ${esc(b.act_threshold)}</span>` : "";
-    // CLAUDE.md section 3 singles out a model-proposed book for extra
-    // scrutiny, so it is marked on the one leaderboard that watches it
-    // (audit 2026-11-07 section 3.8) -- every book today is "hand".
-    const origin=b.origin==="model"
-      ? '<span style="color:var(--warn)" title="proposed by a model, validated through tbot.shadow_learning.learning.model_proposed_books">model</span>' : "";
-    return `<tr><td>${esc(b.book)}${bar?" "+bar:""}${origin?" "+origin:""}`
+    return `<tr><td>${esc(b.book)}${bar?" "+bar:""}`
       +labBookDetailHtml(labBooks[b.book])+`</td><td class="muted">${sig}</td>`
       +`<td>${esc(b.trades)}</td>`
       +`<td style="color:${col}">${net>0?"+":""}${money(net)}</td>`
@@ -7595,7 +7403,7 @@ function renderForecast(fc){
 // `window.location`: the fake DOM the node tests run in). A page that cannot
 // tell draws EVERY pane, which is also the safe answer.
 // ============================================================================
-const TABS=["paper","shadow","llm-council","data"];
+const TABS=["paper","shadow","data"];
 const TAB_KEY="tbot.tab";
 let currentTab=null;
 let lastD=null;           // the reads of the last refresh, redrawn when a tab opens
@@ -7647,7 +7455,7 @@ function tabAgesMs(nowMs){
   return out;
 }
 function tabAgeBanners(D){
-  for(const tab of ["shadow","llm-council"]){
+  for(const tab of ["shadow"]){
     const el=$("tab-age-"+tab); if(!el) continue;
     const age=D&&D.tabAgeMs?D.tabAgeMs[tab]:null;
     if(currentTab===tab&&age!=null&&age>2*REFRESH_EVERY_MS){
@@ -9014,328 +8822,26 @@ function renderMacdWatch(mr,sym){
     +`<div class="cap">${esc((p.evidence||{}).line||"")} ${esc((p.evidence||{}).doc||"")}</div>`;
 }
 
-// ---- LLM Council: the nightly parameter-tuning panel review (/api/llm_council). ----
-// Read only, like everything on this page: the verdict shown is the panel's own, and
-// nothing here can change a setting -- the proposer it reviews only ever proposes
-// (CLAUDE.md section 5, TRADE-LEARNING-LOOP).
-let llmCouncilData=null;
-function llmBadgeClass(v){
-  return v==="NO_OBJECTION"?"up":v==="OBJECTS"?"down":"muted";
-}
-function llmBadgeText(v){
-  return v==="NO_OBJECTION"?"No objection":v==="OBJECTS"?"Objects"
-    :v==="INSUFFICIENT_PANEL"?"Insufficient panel":(v==null?"unknown":String(v));
-}
-function llmRowHtml(e){
-  const dir=e.direction==="up"?"▲":e.direction==="down"?"▼":e.direction==="unchanged"?"→":"";
-  const pctTxt=e.pct_of_range==null?"":" ("+(e.pct_of_range>0?"+":"")+e.pct_of_range.toFixed(1)+"% of range)";
-  const cur=e.current_value==null?"—":String(e.current_value);
-  const prop=e.proposed_value==null?"—":String(e.proposed_value);
-  const answers=(e.all_answers&&e.all_answers.length)?e.all_answers
-    :(e.objections&&e.objections.length)?e.objections:[];
-  // Named `answersHtml`, not `detail`: every piece inside it already went through
-  // `esc()`, and the test that enforces that (every server-authored field name
-  // reaching innerHTML unescaped) matches by FIELD NAME -- `detail` is itself one
-  // of the names it watches for elsewhere on the page, which this would collide
-  // with on a false positive were it reused here.
-  // Five questions per model: question 1 (verdict/category/severity/reason) drives the
-  // row's own LLM Council decision badge above and is shown the same way it always was;
-  // questions 2-5 (evidence/overfit/conflict/magnitude, each a choice + confidence +
-  // reason) are purely informational -- CLAUDE.md section 3 -- and are shown beneath it,
-  // never folded into the badge.
-  const llmSub=(label,choice,confidence,reason)=>!choice?"":`<div style="margin-top:3px">`
-      +`<span class="muted">${esc(label)}:</span> ${esc(choice)}`
-      +(confidence?` <span class="muted">(${esc(confidence)} confidence)</span>`:"")
-      +(reason?`<div class="muted" style="font-size:10px">${esc(reason)}</div>`:"")+`</div>`;
-  const answersHtml=answers.length
-    ?answers.map(a=>`<div style="padding:6px 0;border-top:1px solid var(--line)">`
-        +`<b>${esc(a.model_id||"unknown model")}</b> `
-        +`<span class="${llmBadgeClass(a.verdict)}">${esc(llmBadgeText(a.verdict))}</span>`
-        +(a.category?` <span class="muted">${esc(a.category)}</span>`:"")
-        +(a.severity?` <span class="muted">· ${esc(a.severity)}</span>`:"")
-        +`<div>${esc(a.reason||"")}</div>`
-        +llmSub("Evidence strength",a.evidence_strength,a.evidence_confidence,a.evidence_reason)
-        +llmSub("Overfitting risk",a.overfit_risk,a.overfit_confidence,a.overfit_reason)
-        +llmSub("Conflict check",a.conflict_check,a.conflict_confidence,a.conflict_reason)
-        +llmSub("Magnitude vs. evidence",a.magnitude_check,a.magnitude_confidence,a.magnitude_reason)
-        +`</div>`).join("")
-    :'<div class="muted">no per-model answers recorded on the board</div>';
-  return `<tr class="llmrow">`
-    +`<td><code>${esc(e.review_id)}</code></td>`
-    +`<td>${esc(e.strategy||"—")}<div class="muted" style="font-size:10px">${esc(e.key||"")}</div></td>`
-    +`<td>${esc(cur)} → ${esc(prop)} ${dir}<div class="muted" style="font-size:10px">${esc(pctTxt)}</div></td>`
-    +`<td><span class="${llmBadgeClass(e.verdict)}"><b>${esc(llmBadgeText(e.verdict))}</b></span>`
-      +`<div class="muted" style="font-size:10px">${Number(e.panel_answered||0)}/${Number(e.panel_asked||0)} answered</div></td>`
-    +`<td class="muted" style="font-size:10px">${e.reviewed_at?esc(etStamp(e.reviewed_at)):"—"}</td></tr>`
-    // A native <details> disclosure, not a click listener: CLAUDE.md section 7 allows at most
-    // one scripted `.on<event>=` on the whole page (renderTrades' own), so every model's
-    // individual answer expands with zero JavaScript, the same pattern the Strategies tab's
-    // own collapsed drill-down already uses.
-    +`<tr class="llmdetail"><td colspan="5"><details><summary>every model's own answer`
-    +`</summary>${answersHtml}</details></td></tr>`;
-}
-function drawLlmRows(){
-  const tb=$("llm-rows"); if(!tb) return;
-  const d=llmCouncilData;
-  const entries=(d&&d.available&&Array.isArray(d.entries))?d.entries:[];
-  tb.innerHTML = entries.length
-    ? entries.map(e=>llmRowHtml(e)).join("")
-    : '<tr><td colspan="5" class="empty">no reviews on the board</td></tr>';
-}
-function lcRunNowButtonHtml(strategy,buttonText){
-  const key = strategy ? ("run_now-"+strategy) : "run_now";
-  const attr = strategy ? ` data-strategy="${strategy}"` : "";
-  return `<button class="lc-act" data-action="run_now" data-key="${key}"${attr}>${buttonText}</button>`
-    +` <span class="muted" id="lc-status-${key}"></span>`;
-}
-const LC_PER_STRATEGY_BUTTONS = [
-  ["long_term","Run Council Now"],
-  ["opening_drive","Run Council Now"],
-  ["macd_rsi","Run Council Now"],
-  ["signal_desk","Run Council Now"],
-];
-function renderLlmCouncil(d){
-  llmCouncilData=d;
-  const note=$("llm-note"), asof=$("llm-asof");
-  const runNow=$("lc-run-now");
-  if(runNow) runNow.innerHTML = lcRunNowButtonHtml(null,"Run Council Now (all strategies)");
-  LC_PER_STRATEGY_BUTTONS.forEach(function(pair){
-    const el=$("lc-run-now-"+pair[0]);
-    if(el) el.innerHTML = lcRunNowButtonHtml(pair[0],pair[1]);
-  });
-  if(note){
-    note.textContent = !d ? "/api/llm_council did not answer — nothing here is current."
-      : !d.available ? ("Could not be read — "+(d.note||"no reason was given")+".")
-      : "Parameter-tuning proposals, reviewed by an OpenRouter model panel. The panel "
-        +"itself recommends and applies nothing -- but \"Run Council Now\" above can "
-        +"trigger a real auto-apply for shadow strategies on its next cycle; long_term's "
-        +"own proposals still need a human's own Apply/Reject click either way.";
-    note.className = "cap"+((!d||!d.available)?" warn":"");
-  }
-  if(asof) asof.textContent = (d&&d.available&&d.written_at)
-    ? ("board written "+etStamp(d.written_at)+" ("+ago(d.written_age_s)+" ago)")
-    : "";
-  drawLlmRows();
-  lcWireButtons();
-}
-
-// ---- Daily review: the once-a-day, end-of-session per-strategy read-back
-// (/api/daily_review). Read only: the verdict shown is a small free-model panel's
-// own closed read on that day's own redacted summary, and nothing here can change
-// a setting or what the strategies above actually traded (CLAUDE.md section 3).
-let dailyReviewData=null;
-function drBadgeClass(v){
-  return (v==="NO_OBJECTION"||v==="no")?"up":(v==="OBJECTS"||v==="yes")?"down":"muted";
-}
-function drBadgeText(v){
-  if(v==null) return "not asked";
-  if(v==="NO_OBJECTION") return "No objection";
-  if(v==="OBJECTS") return "Objects";
-  if(v==="INSUFFICIENT_PANEL") return "Insufficient panel";
-  if(v==="yes") return "Yes, too strict";
-  if(v==="no") return "No";
-  if(v==="unclear") return "Unclear";
-  return String(v);
-}
-function drQuestionHtml(q){
-  if(!q||!q.asked) return '<span class="muted">not asked</span>';
-  return `<span class="${drBadgeClass(q.verdict)}"><b>${esc(drBadgeText(q.verdict))}</b></span>`
-    +`<div class="muted" style="font-size:10px">${Number(q.panel_answered||0)}/${Number(q.panel_asked||0)} answered</div>`;
-}
-// Each model's own answer to one question (DAILY-REVIEW-MODEL-ANSWERS, 13 Nov 2026): the
-// backend has always computed `all_answers`; this is the first reader that shows it, reusing
-// `llmRowHtml`'s own per-model disclosure fragment shape (model id, verdict badge, category/
-// severity when the question carries them, the reason) rather than inventing a second one.
-function drAnswerHtml(a){
-  return `<div style="padding:4px 0;border-top:1px solid var(--line)">`
-    +`<b>${esc(a.model_id||"unknown model")}</b> `
-    +`<span class="${drBadgeClass(a.verdict)}">${esc(drBadgeText(a.verdict))}</span>`
-    +(a.category?` <span class="muted">${esc(a.category)}</span>`:"")
-    +(a.severity?` <span class="muted">· ${esc(a.severity)}</span>`:"")
-    +(a.reason?`<div class="muted" style="font-size:10px">${esc(a.reason)}</div>`:"")
-    +`</div>`;
-}
-function drQuestionAnswersHtml(label,q){
-  if(!q||!q.asked||!Array.isArray(q.all_answers)||!q.all_answers.length) return "";
-  return `<div style="margin-top:4px"><b>${esc(label)}</b>`
-    +q.all_answers.map(drAnswerHtml).join("")+`</div>`;
-}
-function drRowHtml(dayIso,s){
-  // Named `answersHtml`, not `detail`: see llmRowHtml's own comment just above it on this
-  // same page -- `detail` is itself one of the names the escaping scanner watches for
-  // elsewhere, and every piece inside this fragment is already escaped internally.
-  const answersHtml = drQuestionAnswersHtml("Trades reasonable?", s.trades_question)
-    + drQuestionAnswersHtml("Entry too strict?", s.funnel_question);
-  // A native <details> disclosure, not a click listener -- the same CLAUDE.md section 7
-  // reasoning llmRowHtml's own detail row is built on.
-  return `<tr><td class="muted" style="font-size:10px">${esc(dayIso)}</td>`
-    +`<td>${esc(s.strategy||"—")}</td>`
-    +`<td>${s.trades_today==null?"—":Number(s.trades_today)}</td>`
-    +`<td>${drQuestionHtml(s.trades_question)}</td>`
-    +`<td>${drQuestionHtml(s.funnel_question)}</td></tr>`
-    +`<tr class="llmdetail"><td colspan="5"><details><summary>every model's own answer`
-    +`</summary>${answersHtml||'<div class="muted">no per-model answers recorded</div>'}</details></td></tr>`;
-}
-function drawDrRows(){
-  const tb=$("dr-rows"); if(!tb) return;
-  const d=dailyReviewData;
-  const days=(d&&d.available&&Array.isArray(d.days))?d.days:[];
-  const rows=[];
-  days.slice().reverse().forEach(day=>{
-    (Array.isArray(day.strategies)?day.strategies:[]).forEach(
-      s=>rows.push(drRowHtml(day.market_date,s)));
-  });
-  tb.innerHTML = rows.length ? rows.join("")
-    : '<tr><td colspan="5" class="empty">no reviews on the board</td></tr>';
-}
-function renderDailyReview(d){
-  dailyReviewData=d;
-  const note=$("dr-note"), asof=$("dr-asof"), tokens=$("dr-tokens");
-  if(note){
-    note.textContent = !d ? "/api/daily_review did not answer — nothing here is current."
-      : !d.available ? ("Could not be read — "+(d.note||"no reason was given")+".")
-      : "Once-a-day, end-of-session review of each strategy's own trades and funnel. "
-        +"Advisory only: it recommends and applies nothing.";
-    note.className = "cap"+((!d||!d.available)?" warn":"");
-  }
-  if(asof) asof.textContent = (d&&d.available&&d.written_at)
-    ? ("board written "+etStamp(d.written_at)+" ("+ago(d.written_age_s)+" ago)")
-    : "";
-  if(tokens){
-    const t=(d&&d.available&&d.tokens)?d.tokens:null;
-    tokens.textContent = !t ? "" : "Tokens — today: "
-      +(t.today_input_tokens==null?"—":Number(t.today_input_tokens))+" in / "
-      +(t.today_output_tokens==null?"—":Number(t.today_output_tokens))+" out; trailing 7 days: "
-      +Number(t.trailing_7_day_input_tokens||0)+" in / "
-      +Number(t.trailing_7_day_output_tokens||0)+" out.";
-  }
-  drawDrRows();
-}
-
-// ---- LLM Console: the per-strategy, per-day merge of the review, discussion and tuning
-// boards (/api/llm_console). Read only -- a first cut, flat table; the per-strategy stepper
-// redesign is a later, separate change (CLAUDE.md section 7: no new control of any kind).
-let llmConsoleData=null;
-function lcStepBadge(step){
-  if(step==="done") return '<span class="up"><b>Done</b></span>';
-  if(step==="failed_out") return '<span class="down"><b>Failed (retries exhausted)</b></span>';
-  if(step==="retrying") return '<span class="warn"><b>Retrying</b></span>';
-  if(step==="pending") return '<span class="muted">Pending</span>';
-  if(step==="before_close") return '<span class="muted">Before close</span>';
-  return '<span class="muted">—</span>';
-}
-function lcPromotionsText(promos){
-  if(!Array.isArray(promos)||!promos.length) return "none";
-  return promos.map(p=>esc(p.key||"?")+": "+Number(p.old_value)+" → "+Number(p.new_value))
-    .join("; ");
-}
-// UI-N17 (20 Nov 2026): the board stores a model's raw reply when it does not parse, and the console drew
-// it as the discussion: {"": "Discussion of ...", "": "Summary of Findings"}, {}, {"": {"": ""}}. A reply
-// that is empty, or looks like JSON but is an empty object, has an empty key, holds only empty values or
-// does not parse, is "did not parse". Prose is never judged.
-function replyUnparsed(text){
-  const t=String(text==null?"":text).trim();
-  if(!t) return true;
-  if(t[0]!=="{") return false;
-  let o; try{ o=JSON.parse(t); }catch(e){ return true; }
-  if(o==null||typeof o!=="object"||Array.isArray(o)) return false;
-  const keys=Object.keys(o);
-  if(!keys.length||keys.includes("")) return true;
-  return Object.values(o).every(v=>v===""||v==null||(typeof v==="object"&&replyUnparsed(JSON.stringify(v))));
-}
-function lcDayRowHtml(strategy,day,isToday,gate){
-  const trades = day.trades_today==null ? "—" : Number(day.trades_today);
-  const reviewVerdict = day.review ? drQuestionHtml(day.review.trades_question)
-    : '<span class="muted">not reviewed</span>';
-  const disc = day.discussion;
-  const replies = (disc&&Array.isArray(disc.replies)) ? disc.replies : [];
-  const priorNote = disc&&disc.prior_note ? disc.prior_note : null;
-  const status = isToday ? lcStepBadge(gate&&gate.step)
-    : (day.review||day.discussion ? '<span class="up">Done</span>' : '<span class="muted">—</span>');
-  const detailBits=[];
-  if(priorNote) detailBits.push('<div class="muted" style="font-size:10px">continuing from a '
-    +'prior day\'s note: &ldquo;'+esc(priorNote)+'&rdquo;</div>');
-  detailBits.push(replies.length
-    ? replies.map(r=>replyUnparsed(r.text)
-        ? `<div class="muted"><b>${esc(r.model_id||"?")}</b>: <span title="${esc(String(r.text||"").slice(0,300))}">reply did not parse (the model's raw reply is kept on the board)</span></div>`
-        : `<div><b>${esc(r.model_id||"?")}</b>: ${esc(r.text||"")}</div>`).join("")
-    : '<div class="muted">no discussion recorded</div>');
-  return `<tr><td class="muted" style="font-size:10px">${esc(day.market_date||"—")}</td>`
-    +`<td>${esc(strategy)}</td>`
-    +`<td>${status}</td>`
-    +`<td>${trades}</td>`
-    +`<td>${reviewVerdict}</td>`
-    +`<td class="muted" style="font-size:10px">${lcPromotionsText(day.auto_promotions)}</td></tr>`
-    +`<tr class="llmdetail"><td colspan="6"><details><summary>discussion</summary>`
-    +detailBits.join("")+`</details></td></tr>`;
-}
-// LLM-CONSOLE Feature 7 (14 Nov 2026): long_term's own council-reviewed proposals, with a
-// real Apply/Reject -- the first controls this page has ever had (CLAUDE.md section 7's own
-// read-only rule, narrowly and deliberately carved for exactly these two actions on exactly
-// long_term's own whitelisted settings keys; see docs/LLM-CONSOLE-PLAN-2026-11-13.md). The
-// button renders ONLY for a strategy==="long_term" proposal that is still status==="proposed"
-// AND carries a real council_verdict -- a proposal with no council reasoning on record shows
-// no button at all (the display-time gate the backend's own docstring describes). Every
-// other strategy's proposal, and any long_term proposal without a council verdict yet,
-// renders as plain text with no control.
-function lcProposalRowHtml(p){
-  const change = `${esc(p.key)}: ${p.current_value==null?"—":esc(p.current_value)} → `
-    +`<b>${p.proposed_value==null?"—":esc(p.proposed_value)}</b>`;
-  const verdictTxt = p.council_verdict ? esc(p.council_verdict) : null;
-  if(p.strategy!=="long_term" || p.status!=="proposed" || !verdictTxt){
-    return `<div class="muted" style="font-size:10.5px">${change}`
-      +(verdictTxt?` (council: ${verdictTxt})`:"")+`</div>`;
-  }
-  const k = esc(p.key);
-  return `<div style="font-size:10.5px;margin:2px 0">${change} `
-    +`<span class="muted">(council: ${verdictTxt})</span> `
-    +`<button class="lc-act" data-action="apply" data-key="${k}">Apply</button> `
-    +`<button class="lc-act" data-action="dismiss" data-key="${k}">Reject</button> `
-    +`<span class="muted" id="lc-status-${k}"></span></div>`;
-}
-// The ONE handler every lc-act button shares, assigned by NAME (never an inline function) so
-// the static source carries exactly one `.onclick=` for this feature, whatever the proposal
-// count. `this` is the clicked button (the browser's own binding for a plain .onclick
-// function); it reads its own data-* attributes, makes the ONE pinned POST this page is
-// allowed, and writes only `disabled`/`textContent` -- never navigates, never a second
-// transport, never a different endpoint.
 async function lcActClick(){
-  // Named `verb`, not `action`: `action` is itself one of the field names
-  // `test_no_server_authored_string_reaches_innerhtml_unescaped` watches for (the LLM
-  // council's own `action` field elsewhere on this page), and this scanner matches by bare
-  // name, not by data flow -- this value is never server data, it is this page's own
-  // hardcoded "apply"/"dismiss"/"sell" button attribute, but the name alone would still
-  // trip it.
+  // The Sell button's click handler, and the only button this page has (LLM-CONSOLE Feature 7b,
+  // 14 Nov 2026). The handler, its wiring and the class `lc-act` were shared with three buttons of
+  // the model layer's own tab; those went with that layer on 25 Nov 2026 (D12), and a button
+  // that carries any other action word does nothing here.
   const key=this.getAttribute("data-key"), verb=this.getAttribute("data-action");
-  const scopedStrategy=this.getAttribute("data-strategy");
+  if(verb!=="sell") return;
   const status=$("lc-status-"+key);
   this.disabled=true;
   try{
-    // Three pinned targets, nothing else: "Run Council Now" (RUN-COUNCIL-NOW), long_term's
-    // own Apply/Reject (LLM-CONSOLE Feature 7) and (Feature 7b) the Sell button, sharing this
-    // one handler by `data-action` rather than adding a fourth static .onclick= assignment.
-    // RUN-NOW-TRIGGER-PER-STRATEGY (16 Nov 2026): `data-strategy`, when the clicked button
-    // carries one, scopes the click to that one strategy via a QUERY parameter on the SAME
-    // URL -- never a request body, which this page's own lock categorically forbids for any
-    // fetch, with no exception mechanism; its absence (the original, global button) sends
-    // no query string at all, today's original unscoped behaviour.
-    const r = verb==="run_now"
-      ? await fetch(`/api/run_now_request${scopedStrategy?`?strategy=${scopedStrategy}`:""}`,{method:"POST"})
-      : verb==="sell"
-      ? await fetch(`/api/manual_close/${key}/request`,{method:"POST"})
-      : await fetch(`/api/long_term/council_proposals/${key}/${verb}`,{method:"POST"});
+    const r = await fetch(`/api/manual_close/${key}/request`,{method:"POST"});
     const body=await r.json();
     // N16: the Sell reply says which lane the request took (`fast_lane`); see sellReplyWords.
-    if(verb==="sell") rememberSellLane(key,body);
-    const said = (body&&body.resolved)
-      ? (verb==="apply"?"Applied.":verb==="dismiss"?"Rejected."
-        :verb==="run_now"?"Requested — will run on the next cycle.":sellReplyWords(body))
-      : ((body&&body.note)||"refused");
+    rememberSellLane(key,body);
+    const said = (body&&body.resolved) ? sellReplyWords(body) : ((body&&body.note)||"refused");
     if(status) status.textContent = said;
-    if(verb==="sell"&&!(body&&body.resolved)) rememberSellReply(key,said);
+    if(!(body&&body.resolved)) rememberSellReply(key,said);
   }catch(e){
     if(status) status.textContent="request failed";
-    if(verb==="sell") rememberSellReply(key,"request failed");
+    rememberSellReply(key,"request failed");
   }
 }
 function lcWireButtons(){
@@ -9345,72 +8851,6 @@ function lcWireButtons(){
   if(typeof document.querySelectorAll!=="function") return;
   document.querySelectorAll("button.lc-act").forEach(function(b){ b.onclick=lcActClick; });
 }
-function drawLcRows(){
-  const tb=$("lc-rows"); if(!tb) return;
-  const d=llmConsoleData;
-  const rows=[];
-  if(d&&d.available&&d.strategies){
-    const today=d.gate?d.gate.market_date:null;
-    Object.keys(d.strategies).forEach(strategy=>{
-      const s=d.strategies[strategy]||{};
-      const days=Array.isArray(s.days)?s.days:[];
-      const proposals=Array.isArray(s.proposals)?s.proposals:[];
-      if(proposals.length){
-        rows.push(`<tr><td colspan="6">${proposals.map(lcProposalRowHtml).join("")}</td></tr>`);
-      }
-      if(!days.length){
-        rows.push(`<tr><td colspan="6" class="muted" style="font-size:10px">`
-          +`${esc(strategy)}: no review or discussion recorded yet</td></tr>`);
-        return;
-      }
-      days.forEach(day=>rows.push(lcDayRowHtml(strategy,day,day.market_date===today,d.gate)));
-    });
-  }
-  tb.innerHTML = rows.length ? rows.join("")
-    : '<tr><td colspan="6" class="empty">no console data</td></tr>';
-  lcWireButtons();
-}
-// ---- LLM Console history (LLM-CONSOLE-HISTORY, 15 Nov 2026): the per-day track record
-// neither gate file ever kept on its own. Reads d.history, already sitting in the SAME
-// payload drawLcRows() above reads from -- no new fetch, no new control.
-function lcHistoryBadge(status){
-  if(status==="ok") return '<span class="up">Done</span>';
-  if(status==="failed") return '<span class="down">Failed</span>';
-  return '<span class="muted">No data</span>';
-}
-// P-12 (UI-N16): a day the gate's log never recorded but a board holds rows for is "Done (from the board)": the same
-// fact the Daily review and Console tables show, said with where it came from.
-function lcHistoryRowHtml(day){
-  const origin=fromBoard=>fromBoard===true?' <span class="muted" style="font-size:10px">(from the board)</span>':"";
-  return `<tr><td>${esc(day.market_date)}</td>`
-    +`<td>${lcHistoryBadge(day.daily_review_status)}${origin(day.daily_review_from_board)}</td>`
-    +`<td>${lcHistoryBadge(day.council_status)}${origin(day.council_from_board)}</td></tr>`;
-}
-function drawLcHistoryRows(){
-  const tb=$("lc-history-rows"); if(!tb) return;
-  const d=llmConsoleData;
-  const days=(d&&d.available&&Array.isArray(d.history))?d.history:[];
-  tb.innerHTML = days.length ? days.map(lcHistoryRowHtml).join("")
-    : '<tr><td colspan="3" class="empty">no history recorded yet</td></tr>';
-}
-function renderLlmConsole(d){
-  llmConsoleData=d;
-  const note=$("lc-note"), gate=$("lc-gate");
-  if(note){
-    note.textContent = !d ? "/api/llm_console did not answer — nothing here is current."
-      : !d.available ? ("Could not be read — "+(d.note||"no reason was given")+".")
-      : "Per-strategy, per-day merge of the review, discussion and tuning boards above. "
-        +"Advisory only: it recommends and applies nothing.";
-    note.className = "cap"+((!d||!d.available)?" warn":"");
-  }
-  if(gate) gate.textContent = (d&&d.available&&d.gate)
-    ? ("today's review ("+d.gate.market_date+"): "+String(d.gate.step)
-       +(d.gate.last_error?(" — "+d.gate.last_error):""))
-    : "";
-  drawLcRows();
-  drawLcHistoryRows();
-}
-
 // ---- Data: the GEX totals, the per-contract option-flow detail and (8 Nov 2026) the
 // strike-by-strike chain table /api/market already serves but no panel drew. All three
 // reuse the SAME /api/market read (the `mk` passed in here) -- no second fetch.
@@ -9579,8 +9019,8 @@ async function refresh(){
   // Every endpoint the API serves is fetched by exactly one panel.
   // tests/test_dashboard_render.py enumerates the routes so a new one cannot
   // quietly join the ones that were served and read by nothing.
-  const [sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs,pm,spnl]=await Promise.all([getOn("shadow","signals",()=>get("/api/shadow_learning/signals")),
-    get("/api/data/precedent"),get("/api/data/refusals"),get("/api/data/router"),
+  const [sg,pr,rf,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs,pm,spnl]=await Promise.all([getOn("shadow","signals",()=>get("/api/shadow_learning/signals")),
+    get("/api/data/precedent"),get("/api/data/refusals"),
     get("/api/shadow_learning/opening_drive"),get("/api/data/drawdown"),
     get("/api/data/protection"),get("/api/data/forecast"),get("/api/data/news_to_trade"),
     getOn("shadow","shadow",()=>get("/api/shadow_learning/shadow")),get("/api/data/money_confidence"),get("/api/data/intraday"),
@@ -9592,7 +9032,7 @@ async function refresh(){
   // opening a tab redraws from THIS, and the header's clock and the charts'
   // "read at" are this instant, never the instant of the redraw.
   const D={st,acct,pos,hp,mk,cy,nw,ct,cf,lr,rg,pt,fr,bl,rs,wl,ft,lb,pl,tr,qt,wb,
-    sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs,pm,spnl,at:Date.now()};
+    sg,pr,rf,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs,pm,spnl,at:Date.now()};
   D.rd=rd;
   D.mr=mr;
   // The learning loop's nightly report and the automatic-pause state (LEARNING-LOOP T3.5): one
@@ -9621,19 +9061,6 @@ async function refresh(){
   // opening_drive earn-back readiness (DRIVE-EARN-BACK, 11 Nov 2026), drawn only on the
   // Shadow/Learning pane, beside the shadow auto-promotion audit trail it sits next to.
   D.deb=await getOn("shadow","drive_earn_back",()=>get("/api/shadow_learning/drive_earn_back"));
-  // Model-proposed Strategy Lab books, active and rejected alike (audit
-  // 2026-11-07 section 3.7), drawn only on the Shadow/Learning pane beside
-  // the lab table.
-  D.mpb=await getOn("shadow","model_proposed_books",()=>get("/api/shadow_learning/model_proposed_books"));
-  // The LLM Council tab: the nightly parameter-council review, drawn only on that tab.
-  D.llm=await getOn("llm-council","llm_council",()=>get("/api/data/llm_council"));
-  // The daily review's own small panel on the same tab: the once-a-day,
-  // end-of-session per-strategy read-back (/api/daily_review).
-  D.drv=await getOn("llm-council","daily_review",()=>get("/api/data/daily_review"));
-  // The LLM Console (LLM-CONSOLE, 13 Nov 2026): the per-strategy, per-day merge of the two
-  // boards above plus the tuner's proposals/demotion verdict and auto-promotion history,
-  // drawn only on the same LLM Council tab, beside the two panels it merges.
-  D.lc=await getOn("llm-council","llm_console",()=>get("/api/data/llm_console"));
   D.tabAgeMs=tabAgesMs(startedMs);
   lastD=D;
   paint(D);
@@ -9643,7 +9070,7 @@ async function refresh(){
 // `want`), and once more from these same reads when it is opened.
 function paint(D){
   const {st,acct,pos,hp,mk,cy,nw,ct,cf,lr,rg,pt,fr,bl,rs,wl,ft,lb,pl,tr,qt,wb,
-    sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs,pm,spnl}=D;
+    sg,pr,rf,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs,pm,spnl}=D;
   const dr=(tab,id,fn,kind)=>{ if(want(tab)) draw(id,fn,kind); };
   draw("gstrip",()=>renderGlobalStrip(D));
   draw("tab-age-shadow",()=>tabAgeBanners(D));
@@ -9694,10 +9121,7 @@ function paint(D){
   dr("paper","macdrsi-rows",()=>renderMacdRsiRows(D.mr),"row");
   dr("paper","features",()=>renderFeatures(ft),"row");
   dr("shadow","stratfeatures",()=>renderStrategyStatus(D.ss),"row");
-  dr("shadow","lab",()=>renderLab(lb,D.mpb,D.sbx),"row"); draw("days",()=>renderPnl(pl),"row");
-  dr("llm-council","llm-rows",()=>renderLlmCouncil(D.llm),"row");
-  dr("llm-council","dr-rows",()=>renderDailyReview(D.drv),"row");
-  dr("llm-council","lc-rows",()=>renderLlmConsole(D.lc),"row");
+  dr("shadow","lab",()=>renderLab(lb,D.sbx),"row"); draw("days",()=>renderPnl(pl),"row");
   dr("data","data-gex",()=>renderDataTab(mk));
   dr("paper","trades",()=>renderTrades(tr,pl),"row");
   dr("paper","positions",()=>renderPositions(pos,acct,mk,fr,st,cy),"row");
@@ -9710,7 +9134,7 @@ function paint(D){
   dr("shadow","premarket",()=>renderPremarket(pm));
   dr("shadow","mw-body-tsla",()=>renderMacdWatch(D.mw,"TSLA"));
   dr("paper","switches",()=>renderSwitches(sw),"row");
-  dr("paper","router",()=>renderRouter(rt)); draw("c-drive",()=>renderDrive(od));
+  draw("c-drive",()=>renderDrive(od));
   dr("paper","freshness",()=>renderFreshness(fr)); dr("paper","webullpos",()=>renderWebull(wb),"row");
   // Header chips that do not depend on the status read.
   draw("c-open",()=>renderOpenChip(acct));

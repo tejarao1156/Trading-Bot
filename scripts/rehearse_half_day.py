@@ -10,7 +10,7 @@ What it does read, said exactly. (1) The live settings cache, only as a COPY mad
 ``~/.trading-bot/tbot.sqlite3``, READ-ONLY (``mode=ro`` and ``PRAGMA query_only``: ``config_sync.read_auto_promotions``, reached
 through ``rehearsal.rehearse_config.live_config``), only to name the rows that shadow auto-promotion wrote; nothing is written there.
 (3) ``rehearse_config.py`` (shared with ``rehearse_open.py``) imports ``tbot.app`` for one constant, and that loads
-``tbot.broker.webull``, ``tbot.llm.*`` and ``tbot.storage.postgres`` as MODULES: nothing is built, connected or written from them.
+``tbot.broker.webull`` and ``tbot.storage.postgres`` as MODULES: nothing is built, connected or written from them.
 It writes only under ``--out``, which is refused inside this repository and inside the live data directory.
 
 Why it exists: 2026 has two 13:00 closes, Fri 27 Nov and Thu 24 Dec. Every gate that decides on the close reads the exchange
@@ -57,7 +57,6 @@ nothing is held; every figure is recomputed. Venue: none.
 from __future__ import annotations
 
 import argparse
-import ast
 import collections
 import contextlib
 import dataclasses
@@ -307,28 +306,6 @@ def _ask_chain_due(world, now):
     return _yn(scene.engine._chain_due(now, market_open=market_open))
 
 
-def sidecar_delay_after_close() -> dt.timedelta | None:
-    """The model sidecar's wait after the close, READ FROM ITS SOURCE and not imported: the model layer is imported only by the modules
-    ``tests/test_model_layer_import_boundary.py`` names, and this tool is not one of them. ``None`` when the source no longer has the
-    assignment in the shape ``DAILY_REVIEW_DELAY_AFTER_CLOSE = dt.timedelta(minutes=N)``."""
-    path = Path(tbot.__file__).resolve().parent / "llm" / "shadow.py"
-    try:
-        for node in ast.walk(ast.parse(path.read_text())):
-            if (isinstance(node, ast.Assign) and any(isinstance(x, ast.Name) and x.id == "DAILY_REVIEW_DELAY_AFTER_CLOSE" for x in node.targets)
-                    and isinstance(node.value, ast.Call) and not node.value.args):
-                return dt.timedelta(**{k.arg: ast.literal_eval(k.value) for k in node.value.keywords})
-    except (OSError, SyntaxError, ValueError, TypeError):
-        return None
-    return None
-
-
-def _ask_sidecar(world, _now):
-    delay = sidecar_delay_after_close()
-    if delay is None:
-        return "unreadable (the source of the sidecar's delay changed shape)"
-    return f"{(session_for(world.day).close + delay).astimezone(ET):%H:%M} (close + {delay.total_seconds() / 60:g} min)"
-
-
 def _ask_rule_review(world, _now):
     from tbot.research.rule_review import minimum_run_time
 
@@ -397,7 +374,6 @@ def readers() -> tuple[Reader, ...]:
 FIXED_CLOCKS = (
     ("F1", "learning archive daily set from", _ask_archive_set, "fixed 16:30, not the calendar (a pin on today's clock; later than needed, not wrong)"),
     ("F2", "rule loop nightly start from", _ask_rule_loop, "fixed 16:20, not the calendar (late only)"),
-    ("F3", "sidecar daily review due", _ask_sidecar, "the calendar's close plus a delay read from the sidecar's source; the sidecar is not imported here"),
 )
 
 

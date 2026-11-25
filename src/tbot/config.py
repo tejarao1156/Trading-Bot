@@ -2494,21 +2494,18 @@ DEFAULTS: dict[str, Any] = {
     "source_alpaca_enabled": True,
     "source_x_syndication_enabled": True,
     "source_google_news_enabled": False,  # off by default: robots.txt disallows
-    # --- models ---
+    # --- models: RETIRED (D12, 25 Nov 2026) ---
+    # The model layer (the in-bot agent panel, the sidecar, rule R19, the LLM Council tab) was removed
+    # on 25 Nov 2026. These five keys stay, at their old values, and NOTHING reads them: all eight
+    # registered rule files froze them (with `run_now_trigger_enabled` below) and `FrozenConfig`
+    # raises for a stored key `DEFAULTS` no longer has, so deleting them would make every registered
+    # rule unreadable and move the freeze hash behind the registration pins. The other twenty `llm_*`
+    # keys (all in `NEVER_SHARED`, so never frozen) are gone. `tests/test_the_model_layer_is_gone.py`
+    # pins that exactly these six keys are left and that no module reads one.
     "llm_enabled": True,
     "llm_daily_call_cap": 45,
     "llm_spend_ceiling_usd": 5.0,
-    # Ten seconds, measured rather than chosen. Against OpenRouter's whole free
-    # roster on 2026-09-08, the four models that returned a usable verdict
-    # answered in 1.9s, 3.5s, 5.6s and 6.7s. The two that answered outside that
-    # window took 60s and 167s -- inside a loop with a 60-second budget and a
-    # 30-second cycle deadline, so waiting longer does not buy an answer, it
-    # buys a missed cycle. The previous 25 could put four attempts at 100s
-    # inside that 60s loop.
     "llm_timeout_s": 10,
-    # The wall clock for all model work in one cycle, across every attempt. A
-    # per-request timeout bounds one request; this bounds the stage, which is
-    # the thing the trading loop actually has to fit inside.
     "llm_cycle_budget_s": 15.0,
     # --- host sleep (OPS-D1) ---
     # How many seconds of wall clock the monotonic clock may fail to see inside
@@ -2537,59 +2534,6 @@ DEFAULTS: dict[str, Any] = {
     "cadence_late_factor": 1.5,
     "cadence_act_factor": 2.0,
     "cadence_asleep_s": 180.0,
-    # --- the gated shadow model layer ---
-    # Every key below is read by `tbot.llm.budget.LlmSettings.from_config` and by
-    # nothing else, is a HOST decision (all are in `NEVER_SHARED`: a settings row
-    # can never arm or raise model spend), and has a NEW name on purpose.
-    # `llm_enabled` above is True in the live cache and keeps its meaning for the
-    # old in-bot layer only; a feature gated on it would have switched on at merge.
-    #
-    # The layer RECORDS and GRADES a model's reading beside the bot. It never
-    # changes what the bot buys, sells or sizes, and a failure of it can never stop
-    # a cycle, so it ships ON. It is inert until the sidecar's own key exists and
-    # its job is installed. One-line rollback: TBOT_LLM_SHADOW_ENABLED=false, or
-    # `touch ~/.trading-bot/llm.off` (stops the next call with no restart).
-    #
-    # There is NO key for the hours rule: a switch that disables the operator's
-    # constraint is a hole. Relaxing it is a code change through the gate.
-    "llm_shadow_enabled": True,
-    "llm_window_start_et": "04:00",
-    "llm_preopen_enabled": True,
-    "llm_mimo_enabled": True,
-    "llm_jev_enabled": True,
-    # The decision hook (rule R19), both HOST-ONLY (`NEVER_SHARED`) and both off.
-    # `lower`: a fresh Jev answer about the fire, from the board file the sidecar
-    # writes, may REFUSE one opening-drive entry; it can never make one, and it
-    # never waits. Arming is `TBOT_LLM_JEV_LOWER_ENABLED=true` in `.env`, then a
-    # restart while flat; rollback is the line removed. `raise` is NOT IMPLEMENTED:
-    # nothing reads it, `tbot.risk.jev_hook.jev_raise` raises NotImplementedError, and
-    # a model may make the bot do less, never more.
-    "llm_jev_lower_enabled": False,
-    "llm_jev_raise_enabled": False,
-    # How old a board entry may be, in minutes, and still count. Older is "no view"
-    # and a MISSED row, never a refusal. 1..120; anything else reads as 20.
-    "llm_jev_board_max_age_min": 20.0,
-    # Which OpenRouter path the decision model uses. The alpha path was never
-    # called and is never a fallback; it is selectable here and nowhere else.
-    "llm_decision_path": "v1_systemone",
-    # Ceilings. Calls and tokens apply PER MODEL; dollars are COMBINED across both,
-    # so asking both models the same subject never trips a ceiling sized for one.
-    # 0 means OFF ("budget 0"), never "no limit"; a negative refuses everything.
-    "llm_day_ceiling_usd": 0.10,
-    "llm_day_ceiling_tokens": 60000,
-    "llm_day_ceiling_calls": 40,
-    "llm_month_ceiling_usd": 2.50,
-    # Per-use caps per model, before scaling by the session's use window.
-    "llm_cap_news": 24,
-    "llm_cap_drive": 8,
-    "llm_cap_canary": 2,
-    "llm_news_per_hour_cap": 6,
-    # How long before the close the news and drive windows end. Must stay at or
-    # above the flatten (close_before_end_min + pre_release_extra_flatten_min).
-    "llm_window_end_margin_min": 30.0,
-    "llm_call_timeout_s": 30.0,
-    # An outer bound on a chat reply. Each use also carries its own, smaller cap.
-    "llm_max_completion_tokens": 64,
     # --- shadow auto-promotion (SHADOW-AUTO-PROMOTE, 9 Nov 2026) --- CLAUDE.md section 5.
     # The operator, asked whether shadow auto-promotion should wait for the originally-
     # designed 20-trade floor or react faster: "we can do the end of the day for shadow for
@@ -2652,16 +2596,11 @@ DEFAULTS: dict[str, Any] = {
     # not clear: `rule_loop_enabled` false, then the next evening's run does nothing.
     # **Not claimed: any edge.**
     "rule_loop_enabled": True,
-    # `rule_promotion_gate_enabled`: Apply of a `long_term` proposal needs an approved promotion
-    # row in the loop's database (T3.6, decision P5, covered by his "Accept all recommended" of 17
-    # Nov 2026). With today's code no approved promotion can match an Apply key, so Apply refuses
-    # every `long_term` proposal (review finding F1; decision P27, decided 17 Nov 2026: keep as
-    # built). ON for every profile.
-    # Off only removes a restriction: Apply then works as it did before
-    # 17 Nov 2026, so paper may lift it, and `RULE_PROMOTION_GATE_PINNED` holds a prod profile
-    # ON (a prod profile refuses Apply anyway). Rollback needs no deploy and is one row to SET,
-    # not clear: `rule_promotion_gate_enabled` false, then a restart. Read at each Apply, from
-    # the configuration the dashboard holds, so a restart is what makes a new row take effect.
+    # `rule_promotion_gate_enabled`: RETIRED on 25 Nov 2026 (D12). It gated the dashboard's Apply of a
+    # `long_term` proposal (T3.6, decision P5), and the Apply and Reject buttons were removed with the
+    # model layer, so NOTHING reads it. The key stays, at its old value, because all eight registered rule
+    # files froze it (`FrozenConfig` raises for a stored key `DEFAULTS` no longer has); its prod pin and
+    # rollback row stay with it, inert. The history is in CLAUDE.md section 5 (LEARNING-LOOP) and section 7.
     "rule_promotion_gate_enabled": True,
     # --- opening_drive earn-back (DRIVE-EARN-BACK, 11 Nov 2026) --- CLAUDE.md section 5.
     # `opening_drive` has been locked out of real trading since 29 Oct 2026 (32% win rate).
@@ -4247,15 +4186,6 @@ _CEILINGS = frozenset({
     "option_book_max_dte",
     "llm_spend_ceiling_usd",
     "llm_daily_call_cap",
-    "llm_day_ceiling_usd",
-    "llm_day_ceiling_tokens",
-    "llm_day_ceiling_calls",
-    "llm_month_ceiling_usd",
-    "llm_cap_news",
-    "llm_cap_drive",
-    "llm_cap_canary",
-    "llm_news_per_hour_cap",
-    "llm_max_completion_tokens",
     "databento_budget_usd",
 })
 """Limits where a larger number is looser, and a negative one refuses everything.
@@ -4282,10 +4212,10 @@ as $100). Each reader traced the same way: ``compute.contracts.week_table`` and
 the candidate scan at ``app.py`` read ``0 <= dte <= max_dte``, always False for
 a negative ceiling; R4 reads ``single_leg_delta_max`` as the top of
 ``lo <= abs(delta) <= hi``, and every delta is ``>= 0``; ``storage.option_book``
-reads ``option_book_max_dte`` the same way as ``max_dte``; ``llm.router``
-refuses a paid model at ``spend_today >= spend_ceiling_usd``, true at once for
-any non-positive ceiling; ``agents.panel`` allows a call at
-``calls_today < max_calls_per_day``, false at once if that is not positive;
+reads ``option_book_max_dte`` the same way as ``max_dte``; the model layer's router
+once refused a paid model at ``spend_today >= spend_ceiling_usd`` and its panel
+allowed a call at ``calls_today < max_calls_per_day`` (that layer was removed on
+25 Nov 2026, D12; the two keys stay in this list, inert);
 ``data.databento`` refuses a request at ``already + reserved > budget_usd``,
 true for any request once the budget itself is negative.
 
