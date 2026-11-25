@@ -171,7 +171,6 @@ from tbot.research.metrics import TradeResult, compute_metrics
 from tbot.research.strategy import Verdict, eliminate
 from tbot.storage.config_table import BOUNDS
 from tbot.storage.db import write_lock
-from tbot.storage.run_now_request import latest_request_id, strategy_for_request
 from tbot.storage.shadow import PredictionRow, load_decision_features
 from tbot.storage.signal_desk_features import load_signal_desk_decision_features
 
@@ -889,24 +888,6 @@ def _configured_data_dir(config: dict) -> str | os.PathLike[str] | None:
     return None
 
 
-def last_consumed_run_now_id(data_dir: str | Path) -> int | None:
-    """The highest ``run_now_request.id`` this gate has already acted on, or ``None``
-    (RUN-NOW-TRIGGER, 15 Nov 2026) -- read from the same nightly-state file
-    ``last_nightly_run_date`` reads, fail-open on anything unreadable for the identical
-    reason that function already states: a duplicate run here is harmless."""
-    path = _nightly_state_path(data_dir)
-    if not path.exists():
-        return None
-    try:
-        raw = json.loads(path.read_text())
-        value = raw.get("last_run_now_request_id")
-        return None if value is None else int(value)
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        log.warning("parameter-tuner nightly state at %s unreadable (%s); "
-                   "treating no run-now request as consumed", path, exc)
-        return None
-
-
 def last_nightly_run_date(data_dir: str | Path) -> dt.date | None:
     """The trading date the nightly pass last completed on, or ``None``.
 
@@ -931,39 +912,22 @@ def last_nightly_run_date(data_dir: str | Path) -> dt.date | None:
         return None
 
 
-def _mark_nightly_run(data_dir: str | Path, day: dt.date | None, *,
-                      run_now_request_id: int | None = None) -> None:
+def _mark_nightly_run(data_dir: str | Path, day: dt.date) -> None:
     """Atomic write: a temp file in the same directory, then a rename (the same
     durability `opening_drive`'s own `FiredLog.save` and the other nightly runner's
     own digest writer both use).
 
-    ``run_now_request_id`` (RUN-NOW-TRIGGER, 15 Nov 2026) is the id the bypass path in
-    :func:`maybe_run_nightly` just consumed, or ``None`` on an ordinary nightly run. A
-    ``None`` here does NOT reset the stored cursor to ``None`` -- the EXISTING cursor is
-    read and carried forward, so an ordinary pass immediately after a bypassed one cannot
-    un-consume the id the bypass just recorded (which would otherwise let a stale,
-    already-acted-on request be treated as pending again the next time this file is read).
-
-    ``day`` ``None`` (G11, 17 Nov 2026) means "do not stamp a day": the stored
-    ``last_run_date`` is carried forward as it was, and only the cursor moves. A bypass pass
-    that runs BEFORE that session's close passes ``None``, so the after-close pass, the one
-    that sees the whole session, still runs the same day. Stamping today there made that
-    pass read as already done (found live on 16 Nov 2026: a click at 10:57 ET).
+    D12 (25 Nov 2026): the on-demand trigger that once moved a consumed request id
+    through this file (RUN-NOW-TRIGGER, 15 Nov 2026) is gone, so the file holds the day
+    and nothing else. A state file written earlier may still carry a
+    ``last_run_now_request_id``; nothing reads it and the next write drops it.
     """
     path = _nightly_state_path(data_dir)
-    if run_now_request_id is None:
-        run_now_request_id = last_consumed_run_now_id(data_dir)
-    if day is None:
-        kept = last_nightly_run_date(data_dir)
-        stamped = None if kept is None else kept.isoformat()
-    else:
-        stamped = day.isoformat()
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
     try:
         with os.fdopen(fd, "w") as fh:
-            json.dump({"last_run_date": stamped,
-                      "last_run_now_request_id": run_now_request_id}, fh)
+            json.dump({"last_run_date": day.isoformat()}, fh)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
@@ -974,8 +938,7 @@ def _mark_nightly_run(data_dir: str | Path, day: dt.date | None, *,
 
 
 def run_nightly_proposals(conn: sqlite3.Connection, config: dict, *,
-                          now: dt.datetime,
-                          strategy: str | None = None) -> list[Proposal | Insufficient]:
+                          now: dt.datetime) -> list[Proposal | Insufficient]:
     """Call :func:`propose_nudge` then :func:`record_proposal` for every whitelisted
     ``(strategy, key)`` pair in :data:`TUNABLE_KEYS`, unconditionally.
 
@@ -985,18 +948,9 @@ def run_nightly_proposals(conn: sqlite3.Connection, config: dict, *,
     once-a-day gate. A key whose value is missing or not a number is recorded as
     :class:`Insufficient` with that reason, the same as any other refusal this module
     makes -- never skipped silently.
-
-    ``strategy`` (RUN-NOW-TRIGGER-PER-STRATEGY, 16 Nov 2026), when given, narrows the loop
-    to just that one strategy's own keys -- the scoped on-demand click's own effect, never
-    the ordinary nightly pass's, which always passes ``None`` here and covers every
-    strategy exactly as before this parameter existed. An unknown strategy name iterates
-    zero keys (an empty list, never an error) -- the API route is what validates the name
-    is real; this function trusts its caller the same way it always has.
     """
     outcomes: list[Proposal | Insufficient] = []
-    items = TUNABLE_KEYS.items() if strategy is None else (
-        (s, keys) for s, keys in TUNABLE_KEYS.items() if s == strategy)
-    for strategy_name, keys in items:
+    for strategy_name, keys in TUNABLE_KEYS.items():
         for key in keys:
             raw = config.get(key)
             try:
@@ -1023,19 +977,9 @@ def maybe_run_nightly(conn: sqlite3.Connection, config: dict, *,
     tick, do nothing most of them," not a second scheduler this bot would need to keep
     alive across a restart.
 
-    **On-demand bypass (RUN-NOW-TRIGGER, 15 Nov 2026).** A pending, not-yet-consumed
-    ``run_now_request`` lets this gate's "wait for the close" and "already ran today"
-    checks be bypassed for exactly one pass -- it never bypasses "is this a trading day
-    at all" (a click on a weekend simply stays pending until the next real trading day),
-    and it never touches :func:`propose_nudge`'s own 20-trade floor, which this function
-    calls exactly the same way either way. ``config["run_now_trigger_enabled"]`` (default
-    ``True``) is the kill switch; a prod profile pins this to ``False`` elsewhere.
-
-    **A bypass before the close does not use up the day (G11, 17 Nov 2026).** It records the
-    consumed request id and leaves ``last_run_date`` as it was, so the ordinary after-close
-    pass, the one that sees the whole session's outcomes, still runs that day. Only an
-    unscoped bypass at or after the close, and every ordinary pass, stamp the date as today:
-    a bypass that named one strategy never does, because it covered that strategy only.
+    D12 (25 Nov 2026): the on-demand "Run Council Now" bypass this gate once had (RUN-NOW-TRIGGER,
+    15 Nov 2026) is gone with the model layer; the pass runs once a day after the close, as it
+    did before that trigger existed.
     """
     if now.tzinfo is None:
         raise ValueError("maybe_run_nightly: now must be timezone-aware")
@@ -1046,23 +990,10 @@ def maybe_run_nightly(conn: sqlite3.Connection, config: dict, *,
     data_dir = _configured_data_dir(config)
     if data_dir is None:
         return None
-    pending_id = (latest_request_id(conn)
-                 if config.get("run_now_trigger_enabled", True) else None)
-    run_now_pending = (pending_id is not None
-                       and pending_id != last_consumed_run_now_id(data_dir))
-    if not run_now_pending:
-        if now < session.close:
-            return None
-        if last_nightly_run_date(data_dir) == local.date():
-            return None
-    scope = strategy_for_request(conn, pending_id) if run_now_pending else None
-    outcomes = run_nightly_proposals(conn, config, now=now, strategy=scope)
-    # G11 (17 Nov 2026): a bypass pass before this session's close records the consumed id
-    # but does NOT stamp the day, so the after-close pass still runs. A pass that NAMED one
-    # strategy never stamps the day either, even after the close (G11 review F1): it covered
-    # one strategy only, and the bot's first cycle after the close can come after the click
-    # (or the bot was down at the close). An ordinary pass, and an unscoped bypass at or after
-    # the close, cover every strategy, so they stamp today.
-    stamp = None if (now < session.close or scope is not None) else local.date()
-    _mark_nightly_run(data_dir, stamp, run_now_request_id=pending_id)
+    if now < session.close:
+        return None
+    if last_nightly_run_date(data_dir) == local.date():
+        return None
+    outcomes = run_nightly_proposals(conn, config, now=now)
+    _mark_nightly_run(data_dir, local.date())
     return outcomes

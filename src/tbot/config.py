@@ -115,8 +115,6 @@ __all__ = [
     "RULE_LOOP_SWITCHES",
     "RULE_PROMOTION_GATE_PINNED",
     "RULE_PROMOTION_GATE_ROLLBACK",
-    "RUN_NOW_TRIGGER_PINNED",
-    "RUN_NOW_TRIGGER_ROLLBACK",
     "SHADOW_ARMS_ROLLBACK",
     "SHADOW_AUTO_PROMOTION_PINNED",
     "SHADOW_AUTO_PROMOTION_ROLLBACK",
@@ -2619,15 +2617,10 @@ DEFAULTS: dict[str, Any] = {
     # no deploy and is one row to SET, not clear: `shadow_auto_promotion_enabled` false, then
     # a restart.
     "shadow_auto_promotion_enabled": True,
-    # --- on-demand run-now trigger (RUN-NOW-TRIGGER, 15 Nov 2026) --- CLAUDE.md section 5.
-    # One operator click asks the council/tuner/shadow-auto-promotion pipeline to run on its
-    # next cycle instead of waiting for the once-a-trading-day cadence -- an explicit,
-    # dated override of SHADOW-AUTO-PROMOTE's own "never real-time, never per-trade" scope,
-    # for this one trigger alone. **Paper only, and enforced**: `RUN_NOW_TRIGGER_PINNED`
-    # holds a prod profile (or any real-money venue's credentials) at OFF, whatever a row or
-    # a line says. The key is NEW, so no stale settings row can outrank it. Rollback needs
-    # no deploy and is one row to SET, not clear: `run_now_trigger_enabled` false, then a
-    # restart.
+    # --- RETIRED (D12, 25 Nov 2026): the on-demand run-now trigger (RUN-NOW-TRIGGER, 15 Nov 2026) is gone. ---
+    # The key stays, at its old value, and NOTHING reads it: all eight registered rule files froze it
+    # (with the five retired `llm_*` keys above) and `FrozenConfig` raises for a stored key that
+    # `DEFAULTS` no longer has. `tests/test_the_model_layer_is_gone.py` pins both halves.
     "run_now_trigger_enabled": True,
     # --- the learning archive (LEARNING-ARCHIVE, 22 Nov 2026) --- CLAUDE.md section 6. A folder inside the data folder with a
     # NEW locked version of `lessons.json` at every save and of the other state files every cycle (`tbot.ops.state_archive`).
@@ -3818,34 +3811,10 @@ applies it after the environment AND after the settings table, judged with ``is 
 ``0`` or a string does not slip by.
 """
 
-RUN_NOW_TRIGGER_PINNED: dict[str, Any] = {"run_now_trigger_enabled": False}
-"""Keys a PROD profile runs at exactly this value, whatever any source says
-(RUN-NOW-TRIGGER, 15 Nov 2026).
-
-The on-demand trigger lets the council/tuner/shadow-auto-promotion pipeline run mid-day
-instead of waiting for its once-a-trading-day cadence -- an explicit override of
-SHADOW-AUTO-PROMOTE's own "never real-time, never per-trade" scope, the paper account's own
-decision. A prod profile, or any real-money venue's credentials, runs it OFF at every door,
-the same pattern :data:`SHADOW_AUTO_PROMOTION_PINNED` already uses. A separate dict from
-:data:`PROD_PINNED` for the same reason that one is. :func:`enforce_profile` applies it after
-the environment AND after the settings table, judged with ``is not`` so a ``0`` or a string
-does not slip by. The sidecar's own ``_ask_council`` cannot repeat this check itself (it may
-not import `tbot.config`) -- its safety rests on the write side already being paper-pinned
-here, plus CLAUDE.md section 3's older guarantee that the council can never write a settings
-row or an order on any profile.
-"""
-
-RUN_NOW_TRIGGER_ROLLBACK: dict[str, Any] = {"run_now_trigger_enabled": False}
-"""The one row that turns the on-demand trigger back off (RUN-NOW-TRIGGER): the switch
-false. A row to **keep**, not to clear, for the same reason :data:`SHADOW_AUTO_PROMOTION_ROLLBACK`'s
-is: the built-in default (``True``) IS the paper decision, so deleting the ``False`` row
-re-seeds ``True`` and silently undoes the rollback. :func:`standing_rollback_rows` names it
-so :mod:`tbot.storage.config_sync` leaves it."""
-
 LEARNING_ARCHIVE_ROLLBACK: dict[str, Any] = {"learning_archive_enabled": False}
 """The one row that turns the learning archive off (LEARNING-ARCHIVE, 22 Nov 2026): the switch false.
 
-A row to **keep**, not to clear, for the reason :data:`RUN_NOW_TRIGGER_ROLLBACK`'s is: the built-in default (``True``) IS the
+A row to **keep**, not to clear, for the reason :data:`SHADOW_AUTO_PROMOTION_ROLLBACK`'s is: the built-in default (``True``) IS the
 decision, so deleting the ``False`` row re-seeds ``True`` and silently undoes the rollback. The key is NEW, so no old default can
 have seeded a stale ``False``. :func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync` leaves it. The switch
 stops FUTURE captures and restores only: the archive folder, its versions and their flags stay as they are (clear the flags
@@ -3868,7 +3837,7 @@ does not slip by.
 RULE_LOOP_ROLLBACK: dict[str, Any] = {"rule_loop_enabled": False}
 """The one row that turns the nightly loop back off (LEARNING-LOOP T3.4): the switch false.
 
-A row to **keep**, not to clear, for the reason :data:`RUN_NOW_TRIGGER_ROLLBACK`'s is: the
+A row to **keep**, not to clear, for the reason :data:`SHADOW_AUTO_PROMOTION_ROLLBACK`'s is: the
 built-in default (``True``) IS the paper decision, so deleting the ``False`` row re-seeds
 ``True`` and silently undoes the rollback. The key is NEW, so no old default can have seeded a
 stale ``False``. :func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync`
@@ -4790,11 +4759,6 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # default (True) under the operator's rollback. A bool only, judged with `is`.
     kept |= frozenset(k for k, v in SHADOW_AUTO_PROMOTION_ROLLBACK.items()
                       if k in rows and rows[k] is v)
-    # RUN-NOW-TRIGGER (15 Nov 2026): the way back is one row (the switch false), the same
-    # reasoning as SHADOW-AUTO-PROMOTE's own -- a NEW key, no stale seeded copy, a bare
-    # `--apply` would delete it and re-seed the paper default (True) under the rollback.
-    kept |= frozenset(k for k, v in RUN_NOW_TRIGGER_ROLLBACK.items()
-                      if k in rows and rows[k] is v)
     # LEARNING-LOOP (17 Nov 2026): the way back is one row per switch (the nightly loop off; the
     # Apply gate lifted), both NEW keys with no stale seeded copy. A bare `--apply` would delete
     # either and re-seed the paper default (True) under the rollback. A bool only, judged with `is`.
@@ -5329,15 +5293,6 @@ def enforce_profile(cfg: dict[str, Any],
                 log.warning(
                     "prod: %s=%r would let opening_drive trade below its own earned "
                     "confidence; using %r. Paper only", key, cfg[key], pinned)
-                cfg[key] = pinned
-        # RUN-NOW-TRIGGER (15 Nov 2026): an on-demand trigger that can run the council/tuner/
-        # shadow-auto-promotion pipeline mid-day is the paper account's own decision. A prod
-        # profile (or any real-money venue's credentials) runs it OFF at every door.
-        for key, pinned in RUN_NOW_TRIGGER_PINNED.items():
-            if key in cfg and cfg[key] is not pinned:
-                log.warning(
-                    "prod: %s=%r is the paper account's on-demand run-now trigger; using "
-                    "%r. Mid-day pipeline runs happen on paper only", key, cfg[key], pinned)
                 cfg[key] = pinned
         # LEARNING-LOOP (17 Nov 2026): the nightly loop is the paper account's own research tool.
         # A prod profile (or any real-money venue's credentials) runs it OFF at every door.
