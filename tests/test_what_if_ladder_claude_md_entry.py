@@ -1,6 +1,6 @@
 """The CLAUDE.md entry of the what-if re-grade (WHATIF-REGRADE, 25 Nov 2026), held to his words, to the tree and to git.
 
-The entry is "The what-if re-grade: each graded what-if row replayed through its own strategy's exit", in section 5. These tests
+The entry is "The what-if re-grade: each graded what-if row replayed through the live exit of its strategy where one can be replayed", in section 5. These tests
 read text. They keep an edit from turning a quotation into a paraphrase and tie every claim about a constant, a file, a test and a
 rollback to the tree.
 
@@ -31,7 +31,7 @@ from tests.test_night_21_nov_claude_md_entries import _found_in_transcript, _tra
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
-LEAD = "- **The what-if re-grade: each graded what-if row replayed through its own strategy's exit on the recorded book"
+LEAD = "- **The what-if re-grade: each graded what-if row replayed through the live exit of its strategy where one can be replayed"
 BASE_HEAD = "20529576"
 """The head the entry's order was written for: the live branch of 24 Nov 2026 (the wave-5 go-live record). `src` and `scripts` equal it
 after the order."""
@@ -115,13 +115,15 @@ def test_the_entry_named_a_constant_or_a_function_the_code_does_not_have():
     for module, names in ((wl, ("GRADER_VERSION", "CONTROL_VERSION", "HOLE_S", "FILL_LAG_S", "ENTRY_SKIP_S", "SAME_DAY_REGIME_START",
                                 "GRADER_DIALS_BY_DATE", "SETTINGS_ROWS_OVER_DEFAULTS", "grade_row", "dials_at", "dials_drift",
                                 "load_observations", "flat_net", "ladder_windows", "one_hour_windows", "real_lots", "match_lots",
-                                "fidelity", "summarise_streams")),
-                          (store, ("open_store", "write_grades", "read_grades", "FILE_NAME"))):
+                                "fidelity", "summarise_streams", "ENTRY_QUOTE_WINDOW_S", "SHARED_LADDER_OMISSIONS",
+                                "MACD_RSI_OMISSIONS", "filled_entry_keys")),
+                          (store, ("open_store", "write_grades", "read_grades", "FILE_NAME", "SCHEMA_VERSION"))):
         for name in names:
             assert re.search(rf"`(?:[A-Za-z_]+\.)*{re.escape(name)}(?:\.[A-Za-z_]+)?`", entry), f"the entry does not name {name}"
             assert hasattr(module, name), f"the code has no {name}"
-    assert (wl.GRADER_VERSION, wl.CONTROL_VERSION, wl.HOLE_S, wl.FILL_LAG_S, wl.ENTRY_SKIP_S) == ("wl1", "wl0", 300.0, 120.0, 10.0)
-    for text in ("300 s", "120 s", "10 s", "`wl1`", "`wl0`", "06:18:23 ET", "06:03:58 ET", "07:03:24 ET"):
+    assert (wl.GRADER_VERSION, wl.CONTROL_VERSION, wl.HOLE_S, wl.FILL_LAG_S, wl.ENTRY_SKIP_S) == ("wl2", "wl0", 300.0, 120.0, 10.0)
+    assert (wl.ENTRY_QUOTE_WINDOW_S, store.SCHEMA_VERSION) == (30.0, "2")
+    for text in ("300 s", "120 s", "10 s", "30 s before it to 10 s after it", "`wl2`", "`wl0`", "06:18:23 ET", "06:03:58 ET", "07:03:24 ET"):
         assert text in entry, text
     assert wl.SAME_DAY_REGIME_START.strftime("%H:%M:%S") == "06:18:23"
     assert [r.effective_from.strftime("%d %b %H:%M:%S") for r in wl.GRADER_DIALS_BY_DATE[wl.LONG_TERM_LADDER]] == [
@@ -205,3 +207,16 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
     if pure:                                    # this branch alone: the whole of `src` and `scripts` is the live head's again
         for tree in ("src", "scripts"):
             assert _git(clone, "diff", "--quiet", BASE_HEAD, "--", tree).returncode == 0, f"{tree} differs from {BASE_HEAD}"
+
+
+# ---------------------------------------------------------------------------------------- the fix round (25 Nov 2026)
+def test_the_entry_dropped_a_finding_of_the_review_or_the_verifier():
+    """The fix round's findings stay in the entry: the selection effect with its figures, the create-only report, the omissions of
+    the shared ladder, the lazy import, the notes, and the slip of the one-hour sum. A later edit that shortens the entry fails here."""
+    entry = _entry()
+    for text in ("25 of the 26", "+$3,901.42", "+$372.62", "-$104.23", "-$285.28", "filter on a filled entry", "LEARN-3",
+                 "24 of the 51", "create-only", "`wl0` -$327.42", "no trend hold", "$30 target", "indicator exit", "sums of overlapping rows",
+                 "is true of the import only", "`frame.attrs[\"skipped_files\"]`", "no code version", "M03, M04 and M34",
+                 "true of a `long_term` row only", "VERIFIED WITH NOTES", "MERGE AFTER FIXES"):
+        assert text in entry, f"the entry no longer says {text!r}"
+    assert "writes only a file it creates, and only when asked: `--out` is refused" in entry, "the sentence the verifier found false is back"
