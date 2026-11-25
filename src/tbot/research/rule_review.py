@@ -49,6 +49,7 @@ from typing import Any
 from tbot.learning.change_ledger_door import LedgerRow
 from tbot.market_calendar import ET, Session, is_trading_day, session_for
 from tbot.research import eod_review as er
+from tbot.research import pnl_summary as pnl
 from tbot.research import practice_splits as ps
 from tbot.research.promotion_freeze import Freeze
 from tbot.storage.shadow import ARM_SIGNALS, RICH_LIFTED_SIGNAL
@@ -379,6 +380,12 @@ class DayMoney:
     what_if_raw_n: int | None = None
     what_if_raw_net: float | None = None
     mirror_wins: int = 0
+    own_values: tuple[float, ...] | None = None
+    """The dollars of each of the session's own independent windows (MONEY-FIGURES, 25 Nov 2026), so a standard error can be printed
+    beside their sum. ``None`` = not recorded (a record built by hand or by an older caller): unknown, never an empty tuple.
+    Display only: nothing decides from it."""
+    what_if_values: tuple[float, ...] | None = None
+    """The same for the what-if windows."""
 
     @property
     def n(self) -> int:
@@ -503,7 +510,8 @@ def day_money(rows_of_day: Sequence[Any], strategy: str, day: dt.date, windows: 
     return DayMoney(strategy, day, own_n, own_wins, own_net, wi_n, wi_wins, wi_net, mirror_n, mirror_net,
                     own_old_n + wi_old_n, own_old_rows + wi_old_rows, experiments,
                     len(own), round(sum(r.pnl_dollars or 0.0 for r in own), 2),
-                    len(what_if), round(sum(r.pnl_dollars or 0.0 for r in what_if), 2), mirror_wins)
+                    len(what_if), round(sum(r.pnl_dollars or 0.0 for r in what_if), 2), mirror_wins,
+                    er._independent_values(own), er._independent_values(what_if))
 
 
 def window_practice(history: Sequence[Any], days: Sequence[dt.date], windows: Sequence[Any] = ()
@@ -611,10 +619,24 @@ class MoneySample:
     mirror_net: float = 0.0
     asked: int = 0
     mirror_wins: int = 0
+    own_values: tuple[tuple[dt.date, float], ...] | None = None
+    """``(session, dollars)`` of each own independent window of the clean sessions (MONEY-FIGURES, 25 Nov 2026), for the SE.
+    ``None`` = a session that holds windows did not record its values: unknown, never a smaller sample. ``BasisFigure`` does NOT
+    carry them: ``money_event_detail`` writes it into the change ledger."""
+    what_if_values: tuple[tuple[dt.date, float], ...] | None = None
 
     @property
     def known(self) -> bool:
         return self.basis != "unknown"
+
+    def summary(self, basis: str | None = None) -> pnl.PnlSummary | None:
+        """The standard-error summary of ``basis`` (default: the chosen one), clustered on the session, or ``None`` when the values
+        were not recorded or the sample is unknown. Display only."""
+        which = basis or self.basis
+        values = self.own_values if which == "own" else (self.what_if_values if which == "what-if" else None)
+        if not self.known or values is None:
+            return None
+        return pnl.summarize([v for _, v in values], session_keys=[d for d, _ in values], unit="window")
 
     @property
     def chosen(self) -> BasisFigure:
@@ -635,6 +657,22 @@ class MoneySample:
     @property
     def per_trade(self) -> float | None:
         return self.chosen.per_trade
+
+
+def _pooled_values(days: Sequence[DayMoney], basis: str) -> tuple[tuple[dt.date, float], ...] | None:
+    """``(session, dollars)`` of every independent window of one basis over the clean sessions, or ``None`` when a session that holds
+    windows did not record them (or recorded a different number than it counted): unknown, never a smaller sample."""
+    out: list[tuple[dt.date, float]] = []
+    for m in days:
+        values, count = (m.own_values, m.own_n) if basis == "own" else (m.what_if_values, m.what_if_n)
+        if values is None:
+            if count:
+                return None
+            continue
+        if len(values) != count:
+            return None
+        out.extend((m.day, v) for v in values)
+    return tuple(out)
 
 
 def window_money(practice: Mapping[tuple[str, dt.date], DayPractice], strategy: str, days: Iterable[dt.date], *,
@@ -675,7 +713,9 @@ def window_money(practice: Mapping[tuple[str, dt.date], DayPractice], strategy: 
     return MoneySample(strategy, basis, own, what_if, tuple(used), tuple(skipped),
                        sum(m.old_window_n for m in clean), sum(m.old_window_rows for m in clean), sum(m.experiment_rows for m in clean),
                        sum(m.mirror_n for m in clean), round(sum(m.mirror_net for m in clean), 2), len(asked),
-                       sum(m.mirror_wins for m in clean))
+                       sum(m.mirror_wins for m in clean),
+                       own_values=_pooled_values(clean, "own"),
+                       what_if_values=_pooled_values(clean, "what-if") if strategy in WHAT_IF_COUNTS_FOR else ())
 
 
 def money_noise(n: int, other: int | None = None) -> str:
@@ -701,13 +741,21 @@ def _left_out(sample: MoneySample) -> list[str]:
     return parts
 
 
-def _figure_text(word: str, fig: BasisFigure) -> str:
+def _se_clause(values: Sequence[tuple[dt.date, float]] | None) -> str:
+    """The SE of one basis (MONEY-FIGURES, 25 Nov 2026): the mean, the SE or why there is none (one session), the one-sided 95% t
+    bound and the session-clustered figures. ``None`` values were not recorded: said, never a guessed SE."""
+    if values is None:
+        return "SE not recorded (the windows' dollars were not kept for this record)"
+    return pnl.se_text(pnl.summarize([v for _, v in values], session_keys=[d for d, _ in values], unit="window"))
+
+
+def _figure_text(word: str, fig: BasisFigure, values: Sequence[tuple[dt.date, float]] | None = None) -> str:
     if fig.n == 0:
         return f"{word}: no independent trade"
     raw = (f"raw {fig.raw_n} row(s) summing {_dollars(fig.raw_net)}" if fig.raw_n is not None and fig.raw_net is not None
            else "raw rows not recorded")
     return (f"{word}: n={fig.n} independent, {fig.wins} wins, net {_dollars(fig.net)} before fees "
-            f"({_dollars(fig.net / fig.n)} a trade), {raw}, {er.noise_label(fig.n)}")
+            f"({_dollars(fig.net / fig.n)} a trade), {raw}, {er.noise_label(fig.n)}, {_se_clause(values)}")
 
 
 def money_text(sample: MoneySample) -> str:
@@ -720,9 +768,9 @@ def money_text(sample: MoneySample) -> str:
             return (f"no clean session among these {sample.asked} ({len(sample.skipped)} degraded session(s) skipped: "
                     f"{', '.join(d.isoformat() for d in sample.skipped)}): unknown, never read as zero")
         return "money not computed for these sessions (no money record): unknown, never read as zero"
-    parts = [_figure_text(_BASIS_WORDS["own"], sample.own)]
+    parts = [_figure_text(_BASIS_WORDS["own"], sample.own, sample.own_values)]
     if sample.strategy in WHAT_IF_COUNTS_FOR:
-        parts.append(_figure_text(_BASIS_WORDS["what-if"], sample.what_if))
+        parts.append(_figure_text(_BASIS_WORDS["what-if"], sample.what_if, sample.what_if_values))
         if sample.own.n > 0 and sample.what_if.n > 0:
             parts.append(f"a verdict reads the {sample.basis} basis; the two are never added")
     parts.append(f"the {len(sample.sessions)} clean session(s) of its last {sample.asked}")

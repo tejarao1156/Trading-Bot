@@ -73,6 +73,7 @@ from tbot.learning.shadow import (
 from tbot.learning.tier_promotion import STRATEGY_TAGS, strategy_group_of
 from tbot.market_calendar import ET, session_for
 from tbot.research.metrics import MIN_SAMPLE
+from tbot.research.pnl_summary import METHOD_SENTENCE, summarize, summary_json
 from tbot.storage.shadow import (
     ARM_SIGNALS,
     CONFIDENCE_REFUSAL_SIGNAL,
@@ -459,6 +460,14 @@ def _prediction_row(group: _Group, independent_ids: set[int], graded_ids: set[in
     }
 
 
+def _summary(s: Any) -> dict[str, Any]:
+    """`summary_json` without its `method` sentence: the same 155 characters in every block of the payload, served once at the top
+    (`summary_method`). A copy in each of 150 blocks was 10.5% of a five-day payload."""
+    out = summary_json(s)
+    out.pop("method", None)
+    return out
+
+
 def _counts(items: Sequence[_Item], *, excluded: int) -> tuple[dict[str, Any], set[int], set[int]]:
     """The block's counts, and the ids of the independent and of the graded rows.
 
@@ -471,6 +480,7 @@ def _counts(items: Sequence[_Item], *, excluded: int) -> tuple[dict[str, Any], s
     independent = independent_rows(graded)
     wins = sum(1 for r in independent if r.resolution == "WIN")
     pnl = [r.pnl_dollars for r in independent if r.pnl_dollars is not None]
+    priced = [r for r in independent if r.pnl_dollars is not None]
     enough = len(independent) >= FLOOR
     counts = {
         "rows": len(items), "graded": len(graded),
@@ -484,6 +494,10 @@ def _counts(items: Sequence[_Item], *, excluded: int) -> tuple[dict[str, Any], s
         "verdict": "measured" if enough else "insufficient",
         "win_rate": _round(wins / len(independent), 4) if enough else None,
         "floor": FLOOR, "excluded_degraded": excluded,
+        # MONEY-FIGURES (25 Nov 2026, INV-11): the net's n, mean, SE and one-sided 95% t bound, or the reason it has no SE. A
+        # block is one day's rows, so it is one session and has no SE of its own (the windows of a day are not independent).
+        "summary": _summary(summarize([r.pnl_dollars for r in priced], unit="window",
+                                      session_keys=[r.market_date for r in priced])),
     }
     return counts, {id(r) for r in independent}, {id(r) for r in graded}
 
@@ -548,6 +562,10 @@ def _paper_block(trips: Sequence[Any] | None, strategy: str, day: dt.date) -> di
         "verdict": "measured" if enough else "insufficient",
         "win_rate": _round(wins / len(kept), 4) if enough else None,
         "floor": FLOOR, "excluded_degraded": 0, "rows_collapsed": 0,
+        # MONEY-FIGURES (25 Nov 2026, INV-11): the windows' summary (beside `independent_net`) and the lots' (beside `lots_net`).
+        # One day's block is one session: no SE of its own, and the reason is served.
+        "summary": _summary(summarize([t.net for t in kept], session_keys=[t.closed_on for t in kept], unit="window")),
+        "lots_summary": _summary(summarize([t.net for t in real], session_keys=[t.closed_on for t in real], unit="lot")),
     }
     rows = []
     for t in real[:ROW_CAP]:
@@ -916,6 +934,7 @@ def assemble(facts: Facts, trips: Sequence[Any] | None, *, now: dt.datetime,
         "available": True, "as_of": now.astimezone(ET).isoformat(), "today": today.isoformat(),
         "days": days, "floor": FLOOR, "row_cap": ROW_CAP, "kinds": list(KINDS),
         "pnl_basis": dict(PNL_BASIS),
+        "summary_method": METHOD_SENTENCE,
         "degraded": {
             "ok": facts.windows.ok, "note": facts.windows.note,
             "excluded_rows": sum(d["excluded_degraded"] for d in days),

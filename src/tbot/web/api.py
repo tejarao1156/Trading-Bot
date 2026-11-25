@@ -101,6 +101,7 @@ from tbot.paper_trading.compute.long_term import (
     profile_from_config as long_term_profile_from_config,
 )
 from tbot.paper_trading.risk.long_term_exits import profit_floor_prices
+from tbot.research.pnl_summary import clustered_se
 from tbot.risk.cost_gate import cost_gate
 from tbot.risk.drawdown import CLEAR_COMMAND, float_state
 from tbot.risk.exits import (
@@ -7552,15 +7553,11 @@ def _clustered_se(by_session: Mapping[Any, Sequence[float]]) -> float | None:
     draws: the sum of each session's deviations is squared, not each lot's
     (CR1, with the ``G / (G - 1)`` small-sample factor). ``None`` below two
     sessions or two values -- an unknown, never a zero.
+
+    The formula lives in :func:`tbot.research.pnl_summary.clustered_se` since 25 Nov 2026
+    (MONEY-FIGURES): the page's money totals, the review and this report share ONE copy.
     """
-    groups = [list(v) for v in by_session.values() if len(v)]
-    g = len(groups)
-    n = sum(len(v) for v in groups)
-    if g < 2 or n < 2:
-        return None
-    mean = sum(sum(v) for v in groups) / n
-    spread = sum(sum(x - mean for x in v) ** 2 for v in groups)
-    return math.sqrt(spread * g / (g - 1)) / n
+    return clustered_se(by_session)
 
 
 def _read_exit_arm_facts(ro: sqlite3.Connection) -> dict[str, Any]:

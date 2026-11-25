@@ -1,0 +1,253 @@
+{
+ "_what": "The 39 closed long_term lots at the webull venue of the paper ledger, 4 to 24 Nov 2026 (after fees, read-only copy taken on 25 Nov 2026 about 01:55 ET with read_round_trips on a mode=ro connection). Used to pin the one method of tbot.research.pnl_summary: mean +20.0726, SE 28.5058, one-sided 95% t lower bound -27.9869 (38 df); the same-day era (opened from 19 Nov 2026) 25 lots, lower bound -54.8825 (24 df). Strategy parameter versions of long_term: v2 2026-11-19T11:18:23Z, v3 2026-11-22T14:12:02Z, v4 2026-11-24T08:05:54Z.",
+ "versions": [
+  {
+   "version": 2,
+   "started_at": "2026-11-19T11:18:23+00:00"
+  },
+  {
+   "version": 3,
+   "started_at": "2026-11-22T14:12:02+00:00"
+  },
+  {
+   "version": 4,
+   "started_at": "2026-11-24T08:05:54.065864+00:00"
+  }
+ ],
+ "lots": [
+  {
+   "net": 159.86,
+   "opened_at": "2026-11-04T16:59:52.136000+00:00",
+   "closed_at": "2026-11-04T17:42:58.162000+00:00",
+   "reason": "long_term_target"
+  },
+  {
+   "net": -185.13,
+   "opened_at": "2026-11-04T17:50:04.097000+00:00",
+   "closed_at": "2026-11-04T20:38:19.256000+00:00",
+   "reason": "long_term_stop"
+  },
+  {
+   "net": 124.86,
+   "opened_at": "2026-11-05T14:32:19.771000+00:00",
+   "closed_at": "2026-11-05T14:35:24.612000+00:00",
+   "reason": "long_term_target"
+  },
+  {
+   "net": 199.86,
+   "opened_at": "2026-11-05T14:39:19.118000+00:00",
+   "closed_at": "2026-11-05T14:44:23.796000+00:00",
+   "reason": "long_term_target"
+  },
+  {
+   "net": 164.86,
+   "opened_at": "2026-11-06T14:35:07.695000+00:00",
+   "closed_at": "2026-11-06T14:42:12.311000+00:00",
+   "reason": "long_term_target"
+  },
+  {
+   "net": 224.86,
+   "opened_at": "2026-11-06T17:13:42.945000+00:00",
+   "closed_at": "2026-11-09T14:35:01.584000+00:00",
+   "reason": "long_term_target"
+  },
+  {
+   "net": -195.13,
+   "opened_at": "2026-11-09T14:48:03.001000+00:00",
+   "closed_at": "2026-11-10T14:38:46.909000+00:00",
+   "reason": "long_term_stop"
+  },
+  {
+   "net": -165.13,
+   "opened_at": "2026-11-09T14:48:54.420000+00:00",
+   "closed_at": "2026-11-10T14:38:47.670000+00:00",
+   "reason": "long_term_stop"
+  },
+  {
+   "net": 394.86,
+   "opened_at": "2026-11-10T15:22:58.175000+00:00",
+   "closed_at": "2026-11-11T14:30:39.204000+00:00",
+   "reason": "long_term_target"
+  },
+  {
+   "net": 334.86,
+   "opened_at": "2026-11-12T15:44:08.196000+00:00",
+   "closed_at": "2026-11-12T20:41:30.295000+00:00",
+   "reason": "long_term_target"
+  },
+  {
+   "net": 224.87,
+   "opened_at": "2026-11-12T17:44:42.540000+00:00",
+   "closed_at": "2026-11-12T20:41:37.871000+00:00",
+   "reason": "long_term_target"
+  },
+  {
+   "net": 324.87,
+   "opened_at": "2026-11-12T16:04:12.776000+00:00",
+   "closed_at": "2026-11-12T20:59:24.209000+00:00",
+   "reason": "long_term_target"
+  },
+  {
+   "net": -290.13,
+   "opened_at": "2026-11-16T18:57:35.148000+00:00",
+   "closed_at": "2026-11-18T14:31:13.448000+00:00",
+   "reason": "long_term_stop"
+  },
+  {
+   "net": -250.13,
+   "opened_at": "2026-11-16T19:58:44.026000+00:00",
+   "closed_at": "2026-11-18T14:31:15.917000+00:00",
+   "reason": "long_term_stop"
+  },
+  {
+   "net": -190.13,
+   "opened_at": "2026-11-19T14:33:12.339000+00:00",
+   "closed_at": "2026-11-19T14:54:13.195000+00:00",
+   "reason": "long_term_stop"
+  },
+  {
+   "net": 99.86,
+   "opened_at": "2026-11-19T14:56:18.224000+00:00",
+   "closed_at": "2026-11-19T15:30:24.765000+00:00",
+   "reason": "operator_manual"
+  },
+  {
+   "net": -20.13,
+   "opened_at": "2026-11-19T15:46:26.185000+00:00",
+   "closed_at": "2026-11-19T16:00:28.060000+00:00",
+   "reason": "operator_manual"
+  },
+  {
+   "net": 144.87,
+   "opened_at": "2026-11-19T16:23:30.958000+00:00",
+   "closed_at": "2026-11-19T17:02:35.770000+00:00",
+   "reason": "operator_manual"
+  },
+  {
+   "net": -195.13,
+   "opened_at": "2026-11-19T17:18:44.797000+00:00",
+   "closed_at": "2026-11-19T17:26:38.262000+00:00",
+   "reason": "long_term_stop"
+  },
+  {
+   "net": 39.87,
+   "opened_at": "2026-11-19T18:02:44.673000+00:00",
+   "closed_at": "2026-11-19T20:41:08.734000+00:00",
+   "reason": "long_term_session_end"
+  },
+  {
+   "net": 22.88,
+   "opened_at": "2026-11-19T19:40:07.556000+00:00",
+   "closed_at": "2026-11-19T20:41:14.257000+00:00",
+   "reason": "long_term_session_end"
+  },
+  {
+   "net": 134.87,
+   "opened_at": "2026-11-20T14:51:35.494000+00:00",
+   "closed_at": "2026-11-20T15:24:46.150000+00:00",
+   "reason": "long_term_target"
+  },
+  {
+   "net": 134.87,
+   "opened_at": "2026-11-20T15:24:48.170000+00:00",
+   "closed_at": "2026-11-20T16:42:58.944000+00:00",
+   "reason": "long_term_target"
+  },
+  {
+   "net": 89.87,
+   "opened_at": "2026-11-20T16:29:02.185000+00:00",
+   "closed_at": "2026-11-20T17:03:01.506000+00:00",
+   "reason": "long_term_target"
+  },
+  {
+   "net": 59.86,
+   "opened_at": "2026-11-20T17:03:02.971000+00:00",
+   "closed_at": "2026-11-20T18:47:16.452000+00:00",
+   "reason": "operator_manual"
+  },
+  {
+   "net": 99.87,
+   "opened_at": "2026-11-20T18:57:21.563000+00:00",
+   "closed_at": "2026-11-20T19:35:29.308000+00:00",
+   "reason": "long_term_target"
+  },
+  {
+   "net": 49.87,
+   "opened_at": "2026-11-20T19:03:13.657000+00:00",
+   "closed_at": "2026-11-20T19:41:24.557000+00:00",
+   "reason": "operator_manual"
+  },
+  {
+   "net": 129.86,
+   "opened_at": "2026-11-20T19:46:28.627000+00:00",
+   "closed_at": "2026-11-20T20:36:31.833000+00:00",
+   "reason": "long_term_target"
+  },
+  {
+   "net": 69.87,
+   "opened_at": "2026-11-20T19:40:27.702000+00:00",
+   "closed_at": "2026-11-20T20:40:37.120000+00:00",
+   "reason": "long_term_session_end"
+  },
+  {
+   "net": -215.13,
+   "opened_at": "2026-11-23T14:38:08.997000+00:00",
+   "closed_at": "2026-11-23T14:52:11.832000+00:00",
+   "reason": "long_term_stop"
+  },
+  {
+   "net": -150.13,
+   "opened_at": "2026-11-23T15:04:15.803000+00:00",
+   "closed_at": "2026-11-23T17:49:43.590000+00:00",
+   "reason": "long_term_stop"
+  },
+  {
+   "net": -175.13,
+   "opened_at": "2026-11-23T15:11:10.427000+00:00",
+   "closed_at": "2026-11-23T18:36:45.334000+00:00",
+   "reason": "long_term_stop"
+  },
+  {
+   "net": 9.86,
+   "opened_at": "2026-11-23T18:38:49.638000+00:00",
+   "closed_at": "2026-11-23T20:40:12.182000+00:00",
+   "reason": "long_term_session_end"
+  },
+  {
+   "net": -185.13,
+   "opened_at": "2026-11-24T14:34:58.853000+00:00",
+   "closed_at": "2026-11-24T15:07:07.399000+00:00",
+   "reason": "long_term_stop"
+  },
+  {
+   "net": 149.86,
+   "opened_at": "2026-11-24T15:14:10.971000+00:00",
+   "closed_at": "2026-11-24T15:28:10.975000+00:00",
+   "reason": "long_term_target"
+  },
+  {
+   "net": -120.13,
+   "opened_at": "2026-11-24T16:37:31.053000+00:00",
+   "closed_at": "2026-11-24T17:12:27.699000+00:00",
+   "reason": "long_term_stop"
+  },
+  {
+   "net": -85.12,
+   "opened_at": "2026-11-24T15:28:15.241000+00:00",
+   "closed_at": "2026-11-24T17:40:36.805000+00:00",
+   "reason": "long_term_stop"
+  },
+  {
+   "net": -145.13,
+   "opened_at": "2026-11-24T17:45:38.314000+00:00",
+   "closed_at": "2026-11-24T20:02:53.418000+00:00",
+   "reason": "long_term_stop"
+  },
+  {
+   "net": -40.13,
+   "opened_at": "2026-11-24T20:21:53.620000+00:00",
+   "closed_at": "2026-11-24T20:41:09.610000+00:00",
+   "reason": "long_term_session_end"
+  }
+ ]
+}

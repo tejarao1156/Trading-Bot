@@ -213,8 +213,10 @@ def _extract(src: str, names: list[str]) -> str:
     return "\n".join(parts)
 
 
-PAGE_NAMES = ["ET_PARTS", "esc", "money", "pct", "n", "ago", "etStamp", "AT_KIND_ORDER", "atWord",
-              "atCountsLine", "atRowHtml", "atBlockHtml", "atCeilingHtml", "atStrategyHtml",
+# MONEY-FIGURES (25 Nov 2026): atCountsLine draws each block's SE (or why it has none) through sumWords, which calls signed, seWhyShort and the
+# constant SE_TOO_FEW_SESSIONS; the four are lifted with it.
+PAGE_NAMES = ["ET_PARTS", "esc", "money", "pct", "n", "ago", "etStamp", "AT_KIND_ORDER", "atWord", "signed", "seWhyShort",
+              "SE_TOO_FEW_SESSIONS", "sumWords", "atCountsLine", "atRowHtml", "atBlockHtml", "atCeilingHtml", "atStrategyHtml",
               "atDayHtml", "allTradesHtml"]
 
 

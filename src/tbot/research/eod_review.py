@@ -53,6 +53,7 @@ from typing import Any
 
 from tbot.learning.shadow import independent_rows, independent_windows, parse_no_row_line
 from tbot.market_calendar import ET, Session, is_trading_day, session_for
+from tbot.research import pnl_summary as pnl
 from tbot.storage.shadow import (
     ARM_SIGNALS,
     CONFIDENCE_REFUSAL_SIGNAL,
@@ -1107,6 +1108,19 @@ class StreamStats:
     last_at: dt.datetime | None
     refusing: Mapping[str, int]
     sole: Mapping[str, int]
+    summary: pnl.PnlSummary | None = None
+    """The independent windows' dollars summarised (MONEY-FIGURES, 25 Nov 2026): n, mean, and the SE or why there is none. A stream
+    is one day's rows, so it is one session and has no SE of its own (the windows of a day are not independent draws)."""
+
+    @property
+    def independent_se(self) -> float | None:
+        """The independent windows' SE, or ``None`` (a day's stream is one session: :attr:`summary` says why)."""
+        return None if self.summary is None else self.summary.se
+
+    @property
+    def independent_lower(self) -> float | None:
+        """The one-sided 95% t lower bound of the independent windows' mean, or ``None`` when there is no SE."""
+        return None if self.summary is None else self.summary.lower
 
     @property
     def sample_note(self) -> str:
@@ -1141,7 +1155,8 @@ def stream_stats(strategy: str, kind: str, label: str, rows: Sequence[Prediction
         raw_losses=sum(1 for r in graded if (r.pnl_dollars or 0.0) <= 0),
         excluded_degraded=excluded, first_at=times[0] if times else None,
         last_at=times[-1] if times else None,
-        refusing=any_blockers(sets), sole=sole_blockers(sets))
+        refusing=any_blockers(sets), sole=sole_blockers(sets),
+        summary=pnl.summarize([r.pnl_dollars for r in indep], session_keys=[r.market_date for r in indep], unit="window"))
 
 
 def group_streams(rows: Sequence[PredictionRow], windows: Sequence[Any] = ()) -> list[StreamStats]:
@@ -1829,6 +1844,13 @@ def _independent_net(rows: Sequence[PredictionRow]) -> tuple[int, int, float]:
             round(sum(r.pnl_dollars or 0.0 for r in indep), 2))
 
 
+def _independent_values(rows: Sequence[PredictionRow]) -> tuple[float, ...]:
+    """The dollars of each independent window of ``rows``, in the sweep's order: the values behind :func:`_independent_net`
+    (MONEY-FIGURES, 25 Nov 2026), so the daily rule review can print an SE beside the sum. Same rows, same sweep."""
+    indep = independent_rows_in_total_order([r for r in rows if is_graded(r)])
+    return tuple(float(r.pnl_dollars or 0.0) for r in indep)
+
+
 def strategy_samples(rows: Sequence[PredictionRow], day: dt.date, windows: Sequence[Any] = (),
                      bumps: Mapping[str, dt.datetime | None] | None = None) -> dict[str, DaySample]:
     """One :class:`DaySample` per shadow strategy from ``rows`` (every shadow prediction through ``day``).
@@ -2318,6 +2340,8 @@ def _lot_stats(label: str, lots: Sequence[Any], days: int | None = None) -> str:
         text += f"; average loss {_money(round(sum(losses) / len(losses), 2))}; no winner, so no break-even win rate"
     text += (f"; actual win rate {len(wins) / len(lots):.0%}; {windows} independent window{'' if windows == 1 else 's'} "
              f"({floor_word(windows, 1)})")
+    # MONEY-FIGURES (25 Nov 2026): the mean a lot with its SE and one-sided 95% t bound (by session when there are two), or why not.
+    text += "; " + pnl.se_text(pnl.summarize([t.net for t in lots], session_keys=[t.closed_on for t in lots], unit="lot"))
     return text + "."
 
 
@@ -2411,6 +2435,115 @@ def stop_hold_lines(trips: Sequence[Any] | None, rejections: Sequence[Rejection]
                        f"in that window was delayed or removed, so the day is not the strategy's own record there.")
     if len(out) == 1 and stops:
         out.append("  - Stop gate: no entry was refused by it.")
+    return out
+
+
+KILL3_MIN_LOTS = 60
+"""The operator's Kill 3 (``docs/research/fixes-to-be-done-2026-11-24.md`` #150): any live strategy whose after-cost P&L lower bound is
+under zero at n = 60 moves to shadow. His text names no unit: n is LOTS here, because the lots reach 60 first (the independent
+windows, which the evidence word is judged on, would take months). The line is a REPORT (MONEY-FIGURES, 25 Nov 2026): nothing reads
+it to stop, size, exit or switch anything."""
+
+
+def read_kill3_version(conn: sqlite3.Connection) -> tuple[int, dt.datetime | None] | None:
+    """``long_term``'s current ``(version, started_at)`` from ``strategy_parameter_version``, or ``None`` when the table cannot be
+    read. A failed read here never degrades the day: the Kill-3 line says the version could not be read."""
+    from tbot.learning.tier_promotion import current_parameter_version
+
+    try:
+        return current_parameter_version(conn, "long_term")
+    except sqlite3.Error:
+        return None
+
+
+def _kill3_bound(summary: pnl.PnlSummary) -> float | None:
+    """The bound Kill 3 reads: the LOWER of the per-lot bound and the session-clustered bound when both exist (the careful reading;
+    the line prints both). ``None`` when neither can be computed."""
+    bounds = [b for b in (summary.lower, summary.lower_sessions) if b is not None]
+    return min(bounds) if bounds else None
+
+
+def _kill3_row(label: str, lots: Sequence[Any], *, note: str = "") -> tuple[str, pnl.PnlSummary | None, int]:
+    """One sample's line: lots, sessions, the SE and bound (the leaf's one sentence), and the independent windows the evidence word
+    is judged on (the lots overlap, RD20-1)."""
+    if not lots:
+        return f"  - {label}: no lot yet.", None, 0
+    summary = pnl.summarize([t.net for t in lots], session_keys=[t.closed_on for t in lots], unit="lot")
+    windows = len(independent_windows(lots, opened=lambda t: t.opened_at, closed=lambda t: t.closed_at))
+    word = floor_word(windows, summary.sessions or 0)
+    text = pnl.summary_text(summary, fees="after fees", with_label=False)
+    sessions = summary.sessions or 0
+    return (f"  - {label}: {text}; {windows} independent window{'' if windows == 1 else 's'}: {windows} of {pnl.FLOOR} windows and "
+            f"{sessions} of {FLOOR_SESSIONS} sessions: {word}{note}."), summary, windows
+
+
+def kill3_lines(trips: Sequence[Any] | None, day: dt.date, *, version: tuple[int, dt.datetime | None] | None = None,
+                era_start: dt.date | None = None) -> list[str]:
+    """The Kill-3 line (MONEY-FIGURES, 25 Nov 2026): the after-fee lower bound of the paper ``long_term`` lots, for the same-day era
+    (lots opened from ``era_start``, 19 Nov 2026), for every lot, for the current parameter version and for the era without the
+    operator's Sells. Lots are those closed on the Webull venue, tagged ``long_term`` and closed on or before ``day``. Each sample
+    prints its lots, sessions, independent windows, net, mean, SE and one-sided 95% t bound (:mod:`tbot.research.pnl_summary`).
+
+    **A report.** It stops nothing, sets nothing, and neither the profit lock nor the money verdict reads it. Kill 3 "fires" on the
+    same-day era when it holds :data:`KILL3_MIN_LOTS` lots and the bound (the lower of the per-lot and the by-session bound) is under
+    zero; the line then says it needs his word. It names no setting for a paper strategy (``paper_lines`` says this review names none).
+    ``version`` is ``(number, started_at)`` of the current parameter version, or ``None`` when it could not be read."""
+    head = ("Kill 3 (the operator's rule, #150: a live strategy moves to shadow when its after-cost lower bound is under zero at "
+            f"n = {KILL3_MIN_LOTS}). A report: it stops nothing, sets nothing, and no rule of the review reads it")
+    if trips is None:
+        return [f"{head}: not read (no round trips were given)."]
+    if era_start is None:
+        # imported here: practice_splits imports this module
+        from tbot.research.practice_splits import LONG_TERM_BREAK as era_start
+    mine = sorted((t for t in trips if getattr(t, "venue", None) == "webull"
+                   and str((t.why_bought or {}).get("strategy") or "") == "long_term" and t.closed_on <= day),
+                  key=lambda t: t.closed_at)
+    if not mine:
+        return [f"{head}: no closed long_term lot."]
+    era = [t for t in mine if t.opened_at.astimezone(ET).date() >= era_start]
+    sells = [t for t in era if str((t.why_sold or {}).get("reason") or "") == OPERATOR_SELL_REASON]
+    sold_ids = {id(t) for t in sells}
+    out = [head + ":"]
+    era_row, era_summary, era_windows = _kill3_row(
+        f"Same-day era (lots opened from {era_start:%d %b %Y}: sold the day they are bought; a lot opened earlier was held overnight, "
+        "a different strategy)", era)
+    out.append(era_row)
+    first = min(t.opened_at.astimezone(ET).date() for t in mine)
+    out.append(_kill3_row(f"Every lot since {first:%d %b} (a different strategy before {era_start:%d %b})", mine)[0])
+    if version is None:
+        out.append("  - Parameter version (could not be read): no sample for it; the version row is left out, not guessed.")
+    elif version[1] is None:
+        out.append(_kill3_row(f"Parameter version {version[0]} (never bumped: every lot counts)", mine)[0])
+    else:
+        started = version[1].astimezone(ET)
+        out.append(_kill3_row(f"Parameter version {version[0]} (since {started:%d %b %H:%M} ET)",
+                              [t for t in mine if t.opened_at >= version[1]])[0])
+    out.append(_kill3_row("Same-day era without the operator's Sells", [t for t in era if id(t) not in sold_ids],
+                          note=f" ({len(sells)} operator Sell(s) left out)")[0])
+    if era_summary is None:
+        out.append("  - Kill 3 on the same-day era: no lot yet, so no bound.")
+    else:
+        bound = _kill3_bound(era_summary)
+        lots = era_summary.n
+        base = (f"  - Kill 3 on the same-day era (the sample the rule is read on; the bound is the lower of the per-lot bound and "
+                f"the by-session bound): n = {lots} of {KILL3_MIN_LOTS} lots: ")
+        if bound is None:
+            out.append(base + "no bound can be computed (fewer than 2 lots or sessions), so Kill 3 cannot be judged.")
+        elif lots < KILL3_MIN_LOTS:
+            out.append(base + f"Kill 3 has NOT fired (it needs {KILL3_MIN_LOTS} lots). The bound is "
+                       f"{'under' if bound < 0 else 'at or above'} zero.")
+        elif bound < 0:
+            out.append(base + "Kill 3 HAS FIRED (the bound is under zero at n >= "
+                       f"{KILL3_MIN_LOTS}). Moving long_term to shadow is a paper change: it needs your word.")
+        else:
+            out.append(base + "Kill 3 has NOT fired (the bound is at or above zero).")
+        works = bound is not None and bound > 0 and era_windows >= pnl.FLOOR
+        where = "unknown" if bound is None else ("above zero" if bound > 0 else "under zero" if bound < 0 else "at zero")
+        out.append(f"  - H4's \"working\" test (#105: {pnl.FLOOR} independent windows and a lower bound above zero; not adopted, his "
+                   f"word): same-day era, {era_windows} of {pnl.FLOOR} windows, bound {where}: "
+                   f"{'working' if works else 'not working'} by that test. A reading, not a finding.")
+    out.append("  - Moving long_term off paper trading is a paper change and needs your word. Not claimed: that a bound under zero "
+               "means a loss (it says the data cannot exclude a mean under zero); that 60 lots is the right n; any edge.")
     return out
 
 
@@ -2838,8 +2971,10 @@ def paper_lines(paper_closed: Sequence[Mapping[str, Any]], funnel: Funnel | None
                            f"({floor_word(len(kept), 1)}), net {_money(round(sum(kept_net), 2))} for the windows only")
             else:
                 windows = "no independent window could be read"
+            # MONEY-FIGURES (25 Nov 2026): the lots' mean and SE, or why a day has none (one session).
+            summary = pnl.summarize(net, session_keys=["the day"] * len(net), unit="lot")
             today = (f"{_lots(len(paper_closed))}, net {_money(round(sum(net), 2))} after fees for the lots; "
-                     f"{windows}")
+                     f"{windows}; {pnl.se_text(summary)}")
         if unknown:
             today += f" ({unknown} with no recorded net)"
     blockers = ""
@@ -2946,6 +3081,8 @@ class DayReview:
     """Break-even win rate and operator-Sell net, the day against every other day (GA-C22)."""
     stop_hold: Sequence[str] = ()
     """The day's stops and whether the stop gate cut the day short (LONG-TERM-STOP-COUNT)."""
+    kill3: Sequence[str] = ()
+    """The Kill-3 report: the after-fee lower bound of the paper long_term lots by sample (MONEY-FIGURES). Stops nothing."""
     day_rows: Sequence[PredictionRow] = ()
     """Every prediction row of the Eastern day, both tables, outside no window (the trade book of DR-LEARN reads them: the review
     already loaded them, so no second reader of the tables exists)."""
@@ -3561,6 +3698,7 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
         spreads=spread_lines(fill_spreads, day, long_term_order_ids(round_trips)),
         break_even=break_even_lines(round_trips, day),
         stop_hold=stop_hold_lines(round_trips, None if "rejection" in failed else rejections, day),
+        kill3=tuple(kill3_lines(round_trips, day, version=read_kill3_version(conn))),
         day_rows=tuple(rows), macd_bars=tuple(usable_bars))
 
 
@@ -3635,6 +3773,19 @@ def _tags(strategy: str) -> tuple[str, ...]:
 
 def _money(value: float | None) -> str:
     return "unknown" if value is None else f"{'-' if value < 0 else ''}${abs(value):,.2f}"
+
+
+def _se_cell(summary: pnl.PnlSummary | None) -> str:
+    """The SE beside a stream's net (MONEY-FIGURES): the mean of one window and the SE of that mean, or why a day's windows have
+    none. The net beside it is a sum, so the cell says which figure the SE belongs to. Never a bare net."""
+    if summary is None:
+        return "SE not computed"
+    if summary.n == 0:
+        return "no window"
+    mean = f"mean {_money(summary.mean)} a {summary.unit}"
+    if summary.se is None:
+        return f"{mean}, SE n/a: {(summary.se_why or '').split(':')[0]}"
+    return f"{mean}, SE {_money(summary.se)}"
 
 
 def _stage_line(f: Funnel) -> str:
@@ -3726,12 +3877,14 @@ def render_markdown(review: DayReview) -> str:
         w(line if line.startswith("  ") else f"- {line}")
     for line in review.stop_hold:
         w(line if line.startswith("  ") else f"- {line}")
+    for line in review.kill3:
+        w(line if line.startswith("  ") else f"- {line}")
     w("")
     w("| Strategy | Kind | Stream | Rows | Contracts | Independent n | Wins | Net before fees (independent) | Raw net before fees (overlapping, overstates) | Unknown | Open | Left out (excluded window) | Sample |")
     w("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for s in review.streams:
         w(f"| {s.strategy} | {s.kind} | {s.label} | {s.rows} | {s.contracts} | {s.independent_n} | "
-          f"{s.independent_wins} | {_money(s.independent_net)} | {_money(s.raw_net)} over {s.graded} graded "
+          f"{s.independent_wins} | {_money(s.independent_net)} ({_se_cell(s.summary)}) | {_money(s.raw_net)} over {s.graded} graded "
           f"({s.raw_wins} W, {s.raw_losses} L) | {s.unknown} | {s.open} | {s.excluded_degraded} | {s.sample_note} |")
     if not review.streams:
         w("| none | | | 0 | | | | | | | | | |")

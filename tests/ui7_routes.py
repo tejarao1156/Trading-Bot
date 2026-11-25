@@ -11,6 +11,7 @@ shape they serve it -- and the file says so, here and in the tests that use it.
 """
 from __future__ import annotations
 
+from tbot.research.pnl_summary import METHOD_SENTENCE
 from tests import rule_loop_support as RL
 from tests.ev2_support import event_study_missing
 from tests.ui2b_support import cost_alt_missing, exit_arms_off, switches_payload
@@ -260,6 +261,14 @@ def in_session_routes(*, potential_rows: int = 30) -> dict:
         "rules": [{**x, "plain": "nothing worth buying was found"
                    if x["rule_code"] == "NO_CANDIDATE" else None}
                   for x in r["/api/refusals"]["rules"]]}
+    # MONEY-FIGURES (25 Nov 2026): the live /api/pnl serves the mean, the SE and a one-sided 95% t bound on every window (a one-session
+    # window serves `se: null` and the reason), so the page's width tests measure the real texts and not an older server's.
+    _one = {"mean": -5.29, "se": None, "lower": None, "sessions": 1, "se_sessions": None, "lower_sessions": None,
+            "se_why": "one session: the lots of one day are not independent"}
+    _all = {"mean": -1.0, "se": 4.12, "lower": -7.95, "sessions": 7, "se_sessions": 5.31, "lower_sessions": -10.77, "se_why": None}
+    r["/api/pnl"] = {**r["/api/pnl"], "today": {**r["/api/pnl"]["today"], **_one}, "week": {**r["/api/pnl"]["week"], **_one},
+                     "all_time": {**r["/api/pnl"]["all_time"], **_all},
+                     "by_day": [{**x, "se": None, "se_why": _one["se_why"]} for x in r["/api/pnl"]["by_day"]]}
     r["/api/pnl"] = {**r["/api/pnl"], "orphan_orders": [
         {"order_id": "sim-20dd", "occ_symbol": "TSLA260925C00400000", "contracts": 3,
          "price": 0.8, "venue": "simulator", "closed_at": "2026-09-22T09:32:41-04:00",
@@ -325,12 +334,24 @@ def in_session_routes(*, potential_rows: int = 30) -> dict:
     return r
 
 
+def _at_summary(n: int, net, unit: str) -> dict:
+    """The served ``summary`` of a block (MONEY-FIGURES, 25 Nov 2026): built by the real functions on synthetic equal values. A
+    block is one day, so it is one session and carries no SE of its own, with the reason."""
+    from tbot.research.pnl_summary import summarize, summary_json
+
+    values = [net / n] * n if n and net is not None else []
+    out = summary_json(summarize(values, session_keys=["2026-11-18"] * len(values), unit=unit))
+    out.pop("method", None)                     # served once at the top of the payload (`summary_method`), not in each block
+    return out
+
+
 def _at_counts(rows: int = 0, *, wins: int = 0, losses: int = 0, net=None, contracts: int = 0,
                independent: int = 0, open_: int = 0) -> dict:
     return {"rows": rows, "graded": wins + losses, "unknown": 0, "open": open_,
             "contracts": contracts, "independent_n": independent, "independent_wins": wins,
             "independent_losses": losses, "independent_net": net, "verdict": "insufficient",
-            "win_rate": None, "floor": 30, "excluded_degraded": 0, "rows_collapsed": 0}
+            "win_rate": None, "floor": 30, "excluded_degraded": 0, "rows_collapsed": 0,
+            "summary": _at_summary(independent, net, "window")}
 
 
 def _at_paper_counts(rows: int = 0, *, wins: int = 0, losses: int = 0, net=None, contracts: int = 0,
@@ -339,7 +360,8 @@ def _at_paper_counts(rows: int = 0, *, wins: int = 0, losses: int = 0, net=None,
     (RD20-1, 20 Nov 2026: ``independent_n`` counts non-overlapping hold windows)."""
     return {**_at_counts(rows, wins=wins, losses=losses, net=net, contracts=contracts,
                          independent=independent, open_=open_),
-            "lots": rows, "lots_wins": wins, "lots_losses": losses, "lots_net": net}
+            "lots": rows, "lots_wins": wins, "lots_losses": losses, "lots_net": net,
+            "lots_summary": _at_summary(rows, net, "lot")}
 
 
 def _at_row(kind: str, strategy: str, *, result: str, pnl, gate=None, at=None) -> dict:
@@ -374,6 +396,7 @@ def all_trades_payload() -> dict:
         "available": True, "as_of": now_et(), "today": now_et()[:10], "floor": 30, "row_cap": 60,
         "kinds": ["paper", "shadow", "what_if", "blocked"],
         "pnl_basis": {"paper": "after fees, from the ledger"},
+        "summary_method": METHOD_SENTENCE,
         "days": [{"date": now_et()[:10], "is_today": True, "strategies": strategies,
                   "excluded_degraded": 0,
                   "ceilings": [{"label": "opening_drive confidence refusals",

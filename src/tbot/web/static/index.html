@@ -2695,6 +2695,58 @@ function signed(v){
   return (n>=0?"+$":"-$")+Math.abs(n).toFixed(2);
 }
 
+// MONEY-FIGURES (25 Nov 2026, INV-11): a money total never draws as a bare net. It carries its n and a standard error, or the
+// words "SE n/a (why)"; a payload with neither key is an older server's and the page says "SE not served". The numbers are
+// tbot.research.pnl_summary's (a one-sided 95% t bound, lots counted as independent, and the session-clustered figure). Display
+// only: nothing here decides, colours or hides a figure by its SE, and an under-30 sample is "a reading, not a finding".
+// ONE reading on every surface: the net beside these words is a SUM; the SE is the SE of the MEAN of one lot, and every bound is a
+// bound per lot ("mean +$20.07 a lot, SE ±$28.51", "lower bound -$27.99 per lot"). The chip FACES carry none of it (a longer face
+// wrapped the header to three rows): the words are in the chip's title, the Home block and the days note.
+// tbot.research.pnl_summary.TOO_FEW_SESSIONS: a by-session figure of fewer sessions is "too few to trust" (a test pins the two equal).
+const SE_TOO_FEW_SESSIONS=10;
+function seWhyShort(why){
+  return String(why==null?"":why).split(":")[0].trim()||"no reason served";
+}
+// A /api/pnl window (`mean`, `se`, `se_why`, `sessions`, `se_sessions`). Plain text: a caller that writes markup escapes it.
+function seClause(w){
+  if(!w||typeof w!=="object"||(w.se===undefined&&w.se_why===undefined)) return "SE not served";
+  const m=chN(w.mean);
+  const head=m==null?"mean unknown":`mean ${signed(m)} a lot`;
+  if(chN(w.se)==null) return `${head}, SE n/a (${seWhyShort(w.se_why)})`;
+  const ns=chN(w.sessions), ss=chN(w.se_sessions);
+  return `${head}, SE ±${money(w.se)} (lots counted as independent`
+    +(ns==null?"":`; ${ns} session${ns===1?"":"s"}`)
+    +(ss==null?"":`; by session ±${money(ss)}${ns!=null&&ns<SE_TOO_FEW_SESSIONS?", too few to trust":""}`)+")";
+}
+// The chip's title: each bound per lot, with its method, and what the figure is (a reading, not a finding). `floor` is the payload's
+// sample floor (null when the caller has none: the words then leave the floor out).
+function seTitle(w,floor){
+  if(!w||typeof w!=="object") return "";
+  const lo=chN(w.lower), los=chN(w.lower_sessions), tr=chN(w.trades), ns=chN(w.sessions), fl=chN(floor);
+  const parts=[];
+  if(lo!=null&&tr!=null) parts.push(`lower bound ${signed(lo)} per lot (one-sided 95%, t, ${tr-1} df, lots counted as independent)`);
+  if(los!=null&&ns!=null) parts.push(`by session ${signed(los)} per lot (one-sided 95%, t, ${ns-1} df`
+    +(ns<SE_TOO_FEW_SESSIONS?`; ${ns} sessions: too few to trust`:"")+")");
+  if(!parts.length&&w.se_why) parts.push(`no SE: ${w.se_why}`);
+  if(!parts.length) return "";
+  const why = fl!=null&&tr!=null&&tr<fl ? `${tr} of ${fl} trades is insufficient`
+    : fl!=null ? "a bound under zero says the data cannot exclude a mean under zero, not that it loses" : "not a verdict";
+  return parts.join("; ")+" — a reading, not a finding: "+why+".";
+}
+// A `summary` dict of a /api/all_trades block (tbot.research.pnl_summary.summary_json). Plain text. Self-contained on purpose
+// (it uses no helper that is not a one-line function), because the all-trades tests lift atCountsLine and what it calls by name.
+function sumWords(s,unit){
+  const fin=x=>(x==null||x===""||typeof x==="boolean"||!Number.isFinite(Number(x)))?null:Number(x);
+  if(!s||typeof s!=="object"||s.se===undefined) return "SE not served";
+  if(!(fin(s.n)>0)) return `no ${unit} to summarise`;
+  const m=fin(s.mean);
+  const head=m==null?"mean unknown":`mean ${signed(m)} a ${unit}`;
+  if(fin(s.se)==null) return `${head}, SE n/a (${seWhyShort(s.se_why)})`;
+  const ns=fin(s.sessions), ss=fin(s.se_sessions);
+  return `${head}, SE ±${money(s.se)} (n ${n(s.n)}${ns==null?"":`, ${ns} session${ns===1?"":"s"}`}`
+    +(ss==null?"":`; by session ±${money(ss)}${ns!=null&&ns<SE_TOO_FEW_SESSIONS?", too few to trust":""}`)+")";
+}
+
 function renderPnl(d){
   // ONE provenance tier per chip, and the tier is named on it. This used to
   // draw `w.net` when `w` was a straight sum of every round trip in the
@@ -2747,6 +2799,12 @@ function renderPnl(d){
           `${t.trades} ${t.tier} at ${signed(t.net)}`).join(", ")+`.`;
     if(apart.length||left)
       title+=` The book's own total across ${bt.tiers} tier(s) is ${signed(bt.net)}.`;
+    // INV-11: the net's n is `trades`; its SE is in the title, with the mean it belongs to (the net on the face is a sum). The
+    // all-time total pools every strategy that ever closed a lot, and says so.
+    title+=(label==="all time"?" This total pools all strategies: every strategy that ever closed a lot is in it.":"")
+      +" "+seClause(w)+".";
+    const seWords=seTitle(w,d.sample_floor);
+    if(seWords) title+=" "+seWords;
     el.title=title;
   };
   const days=$("days");
@@ -2806,6 +2864,9 @@ function renderPnl(d){
   // The tiers, said out loud where the number is. Provenance travels with
   // every result, and the reason the headline is not the book's own total has
   // to be on the page or the two figures disagree in silence.
+  // INV-11 (MONEY-FIGURES): a day row is one session, and the lots of one day are not independent draws, so it has no SE of its own.
+  $("daysnote").textContent+=` Each row above is one session: its lots are not independent, so a day has no standard error of its own.`
+    +(at.net==null?"":` All closed trades (all strategies): ${seClause(at)}.`);
   const apart=(at.held_apart||[]);
   if(apart.length){
     const others=(at.tiers||[]).filter(t=>t.tier!==at.tier)
@@ -5875,7 +5936,8 @@ function whatIfTodayHtml(strategy,atr,box){
     t+=" · independent net "+money(c.independent_net)+" on "+n(c.independent_n)
       +(nInd===1?" trade":" trades")+", before fees"
       +(!under?"":!isFinite(nInd)?" (insufficient: the number of independent trades was not served)"
-        :" ("+(nInd<10?"noisy and ":"")+"insufficient: "+n(nInd)+" of "+n(floor)+" independent trades)");
+        :" ("+(nInd<10?"noisy and ":"")+"insufficient: "+n(nInd)+" of "+n(floor)+" independent trades)")
+      +" · "+esc(sumWords(c.summary,"window"));
   }
   if(Number(c.contracts)>0) t+=" · "+n(c.contracts)+(Number(c.contracts)===1?" contract":" contracts");
   t+=blocked+tail;
@@ -6040,6 +6102,7 @@ function atCountsLine(kindKey,c){
       :`insufficient: ${n(c.independent_n)} of ${n(c.floor)} independent windows`;
     return `${n(c.lots)} lot(s) (${n(c.lots_wins)} won, ${n(c.lots_losses)} lost, net ${lnet}) · ${n(c.contracts)} contract(s) · `
       +`${n(c.independent_n)} independent window(s) (${n(c.independent_wins)} won, ${n(c.independent_losses)} lost, net ${net}) · ${wverdict}`
+      +` · ${esc(sumWords(c.lots_summary,"lot"))} · ${esc(sumWords(c.summary,"window"))}`
       +(c.open?` · ${n(c.open)} open`:"")
       +(c.unknown?` · ${n(c.unknown)} ungraded`:"")
       +(c.excluded_degraded?` · ${n(c.excluded_degraded)} left out as degraded`:"");
@@ -6049,6 +6112,7 @@ function atCountsLine(kindKey,c){
     :`insufficient: ${n(c.independent_n)} of ${n(c.floor)} independent`;
   return `${n(c.rows)} row(s) · ${n(c.contracts)} contract(s) · ${n(c.independent_n)} independent · `
     +`${n(c.independent_wins)} win(s), ${n(c.independent_losses)} loss(es) · net ${net} · ${verdict}`
+    +` · ${esc(sumWords(c.summary,"window"))}`
     +(c.open?` · ${n(c.open)} open`:"")
     +(c.unknown?` · ${n(c.unknown)} ungraded`:"")
     +(c.excluded_degraded?` · ${n(c.excluded_degraded)} left out as degraded`:"");
@@ -8646,7 +8710,8 @@ function figBlock(label,sub,w,haveReading){
   return `<div class="hfig">${head}`
     +`<div class="hbig ${w.net>0?"pos":w.net<0?"neg":""}">${signed(w.net)}${tier}</div>`
     +`<div class="hrow"><span>${n==null?"—":n} trade${n===1?"":"s"}</span><span class="pos">${wins==null?"—":wins} won</span><span class="neg">${losses==null?"—":losses} lost</span></div>`
-    +`<div class="hrow muted"><span>gross ${sgn(w.gross)}</span><span>fees ${chN(w.fees)==null?"—":"-"+money(w.fees)}</span><span>net ${signed(w.net)}</span></div></div>`;
+    +`<div class="hrow muted"><span>gross ${sgn(w.gross)}</span><span>fees ${chN(w.fees)==null?"—":"-"+money(w.fees)}</span><span>net ${signed(w.net)}</span></div>`
+    +`<div class="hrow muted"><span title="${esc(seTitle(w,null))}">${esc(seClause(w))}</span></div></div>`;
 }
 function renderHomeFigures(D){
   const el=$("home-today"); if(!el) return;

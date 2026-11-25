@@ -472,6 +472,12 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
             silence = None
         bars_raw = er.load_macd_bars(conn, day)
         learn = _read_learning_inputs(conn, day, sessions, clock)
+        # MONEY-FIGURES: long_term's parameter version, for the Kill-3 report. Read HERE: the connection is closed below, and a read on a
+        # closed connection is "could not be read" for ever (the review of 25 Nov 2026 found exactly that).
+        try:
+            kill3_version = er.read_kill3_version(conn)
+        except Exception:
+            kill3_version = None
         try:
             auto_rows = [dict(r) for r in conn.execute(
                 "SELECT id, strategy, key, old_value, new_value, independent_n, applied_at "
@@ -602,6 +608,14 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
             lock.sample, tuple(split_results[strategy]), why, learn.eligibility.get(strategy), freeze.entry(strategy),
             freeze.reason_for(strategy)))
     paper = tuple(er.paper_lines(review.paper_closed, review.funnels.get("long_term"), unreadable="trade_postmortem" in review.failed_reads))
+    # MONEY-FIGURES (25 Nov 2026): the Kill-3 report, from the SAME function the end-of-day review calls, so the words are one text.
+    # A report: it stops nothing and nothing below reads it. Wrapped like the other paper sections: a failure is a note.
+    try:
+        kill3 = tuple(er.kill3_lines(learn.trips, day, version=kill3_version))
+    except Exception as exc:
+        kill3 = ()
+        notes.append(f"the Kill-3 report could not be built ({type(exc).__name__}: {str(exc)[:160]}): no line is printed (unknown, not "
+                     "'no lot')")
     try:
         book = tb.build_cards(day, trips=learn.trips, postmortems=learn.postmortems, lot_paths=learn.lot_paths, rows=review.day_rows,
                               features=learn.decision_features, macd_bars=today_readings, desk_readings=learn.desk_readings,
@@ -655,7 +669,7 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
         verdicts=verdicts, paper_lines=paper, notes=tuple(notes), week=tuple(_week_lines(day, practice, rows, verdicts, money)),
         events_written=tuple(events_written), code_items=tuple(dict.fromkeys(code_items)), money=money, book=book,
         paper_results=paper_results, paper_proposals=proposals, paper_notes=tuple(paper_notes), freeze_lines=freeze_lines,
-        splits_k=sum(ps.splits_tested(r) for r in split_results.values()), fair_price=fair, stop_pair=pair)
+        splits_k=sum(ps.splits_tested(r) for r in split_results.values()), fair_price=fair, stop_pair=pair, kill3_lines=kill3)
     md = out_dir / f"{day.isoformat()}.md"
     js = out_dir / f"{day.isoformat()}.json"
     _write_atomic(md, rec.render_markdown(record))
