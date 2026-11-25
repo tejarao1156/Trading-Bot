@@ -153,7 +153,9 @@ def test_the_rulebook_text_omitted_the_floor():
 
 def test_the_enumeration_of_long_term_exit_reasons_missed_the_floor():
     assert lte.LongTermExitReason.PROFIT_FLOOR.name == "PROFIT_FLOOR"
-    assert len(list(lte.LongTermExitReason)) == 6
+    # SESSION_END_STALE joined on 24 Nov 2026 (LONG-TERM-SESSION-END-STALE): the same-day sale struck from the last known bid
+    assert len(list(lte.LongTermExitReason)) == 7
+    assert lte.LongTermExitReason.SESSION_END_STALE.name == "SESSION_END_STALE"
 
 
 # ------------------------------------------------------------------------------------------------ the trade book

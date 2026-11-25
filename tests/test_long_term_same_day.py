@@ -260,8 +260,10 @@ def test_the_same_day_rule_changed_a_verdict_it_had_no_business_to():
 def test_the_enumeration_of_long_term_exit_reasons_did_not_include_the_same_day_sale():
     # PROFIT_FLOOR joined on 24 Nov 2026 (LONG-TERM-PROFIT-FLOOR); the rung sits after the same-day rung, so the same-day sale
     # is still the last of the SALE rungs that the target and the stop do not decide (`tests/test_long_term_profit_floor_decide.py`).
+    # SESSION_END_STALE joined on 24 Nov 2026 (LONG-TERM-SESSION-END-STALE): the same sale struck from the last known bid, inside
+    # the due branch of the same rung and off unless the live exit stage passes its window (`tests/test_long_term_session_end_stale.py`).
     assert {r.name for r in lte.LongTermExitReason} == {
-        "TARGET", "STOP", "MAX_HOLD", "EVENT_FLATTEN", "SESSION_END", "PROFIT_FLOOR"}
+        "TARGET", "STOP", "MAX_HOLD", "EVENT_FLATTEN", "SESSION_END", "PROFIT_FLOOR", "SESSION_END_STALE"}
     # never a member of the shared enum: `should_exit` cannot return it (its own test enumerates
     # every ExitReason and needs a worked example for each)
     assert "long_term_session_end" not in {r.value for r in ExitReason}

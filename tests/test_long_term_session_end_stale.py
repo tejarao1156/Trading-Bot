@@ -82,14 +82,16 @@ class Spy(SimulatedBroker):
 
 class Declining(Spy):
     """A venue that declines every sell: the order comes back terminal, CANCELLED, with no fill. ``resting`` is what
-    ``resting_sell_on_contract`` answers (False: nothing rests, so an in-cycle retry may go)."""
+    ``resting_sell_on_contract`` answers from the start (False: nothing rests, so an offer and an in-cycle retry may go);
+    ``resting_after_first`` makes it answer True once one order has been sent (a sell that stays on the book)."""
 
-    def __init__(self, *a, resting=False, **kw):
+    def __init__(self, *a, resting=False, resting_after_first=False, **kw):
         super().__init__(*a, **kw)
         self._resting = resting
+        self._resting_after_first = resting_after_first
 
     def resting_sell_on_contract(self, occ):
-        return self._resting
+        return self._resting or (self._resting_after_first and bool(self.sent))
 
     def submit(self, intent, key):
         self.sent.append(intent)
@@ -510,12 +512,16 @@ def test_two_orders_went_out_for_one_lot():
     assert {i.meta["reason"] for i in broker.sells} == {LONG_TERM_SESSION_END_STALE}
     keys = [i.meta.get("retry_in_cycle") for i in broker.sells]
     assert keys == [None, 1, None, 1], keys
-    # a sell that still rests on the contract: exactly one offer, no second beside it
-    now = at(15, 50)
+    # a sell that already rests on the contract: no offer at all (never a second sell beside a live one)
     resting = Declining(clock=now, resting=True)
     eng, pf, _ = blind_engine(now, broker=resting, rules=ExitRules(first_concession_ticks=3, retry_max_in_cycle=1))
     eng.tick(now)
-    assert len(resting.sells) == 1, [i.limit_price for i in resting.sells]
+    assert not resting.sells and pf.open_positions, [i.limit_price for i in resting.sells]
+    # a sell that is left on the book by the first offer: exactly one offer, the retry is refused
+    stays = Declining(clock=now, resting_after_first=True)
+    eng, pf, _ = blind_engine(now, broker=stays, rules=ExitRules(first_concession_ticks=3, retry_max_in_cycle=1))
+    eng.tick(now)
+    assert len(stays.sells) == 1, [i.limit_price for i in stays.sells]
 
 
 def test_a_restart_inside_the_close_window_lost_the_sale():
@@ -562,6 +568,9 @@ def test_the_trade_card_said_nothing_of_the_stale_sale():
 
     from tests.test_review_trade_book import _path, _paths, book, clause_ids, post, trip
 
+    from tbot.research import trade_book as tb
+
+    assert tb.STALE_SALE_REASON == LONG_TERM_SESSION_END_STALE, "the review's copy of the reason drifted"
     t = trip(entry=8.0, exit_=8.2, reason="long_term_session_end_stale")
     card = book(trips=[t], posts=[post(move_usd=20.0)], paths=_paths(_path(low=7.9, high=8.4), t)).cards[0]
     assert "V3" in clause_ids(card), card.went_text

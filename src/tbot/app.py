@@ -188,6 +188,7 @@ from tbot.learning.long_term_entry_boot import (
 )
 from tbot.learning.long_term_entry_readings import entry_record_for
 from tbot.learning.long_term_profit_floor_boot import report_long_term_profit_floor
+from tbot.learning.long_term_session_end_stale_boot import report_long_term_session_end_stale
 from tbot.learning.long_term_same_day_boot import report_long_term_same_day
 from tbot.learning.loop import LearningLoop
 from tbot.learning.paper_loss_halts_boot import report_paper_loss_switches
@@ -13738,6 +13739,9 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # LONG-TERM-PROFIT-FLOOR (24 Nov 2026): the floor's switch, its numbers and sources, and that a restart forgets which lots
     # were armed. Never raises (it logs its own failure), like the reports around it.
     report_long_term_profit_floor(config, _built_in, _settings_rows, _merged_env)
+    # LONG-TERM-SESSION-END-STALE (24 Nov 2026): the close sale off the last known bid, its switch and source, and that it prices a
+    # limit off an old print. Never raises (it logs its own failure), like the reports around it.
+    report_long_term_session_end_stale(config, _built_in, _settings_rows, _merged_env)
     _report_shadow_auto_promotion(config, _built_in, _settings_rows, _merged_env)
     # LEARNING-LOOP (17 Nov 2026): the nightly loop's and the Apply gate's switches, each with its
     # value and its source. Never raises (it logs its own failure), like the reports around it.
