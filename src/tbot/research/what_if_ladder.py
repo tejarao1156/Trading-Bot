@@ -34,12 +34,30 @@ and :func:`tbot.risk.exits.should_exit` for every other. A decision taken on an 
 7. A ``long_term`` row from before the same-day sale (the 19 Nov 2026 boot) is another strategy: not graded.
 
 **What a grade says.** ``basis`` is ``measured`` when the walk had no hole over :data:`HOLE_S`, the sale came within
-:data:`FILL_LAG_S` of its decision and on a quote the exit rules would accept; ``modelled`` when the sale rests on a hole,
-a late fill, a stale quote or an exit that is no price decision (``unpriceable``, ``expiry``); ``unknown`` when there is no
-walk or no sale: no net, never zero. The shared ladder (every row that is not ``long_term``) is PARTIAL: no give-back, no
-chart-trend, no trail rung (``complete_ladder`` False), and no real shadow lot exists to check it against: its grade is a
-direction, not a number. **Not claimed:** any edge; that the replay is the truth for a lot (a hindsight model on recorded
-rows, before the venue's own fills); that more windows are more independent evidence.
+:data:`FILL_LAG_S` of its decision, on a quote the exit rules would accept, and the entry itself rests on a quote of that
+freshness (a row struck on a chain quote older than 30 s, or of unknown age, assumes a fill nobody saw: ``entry_quote_age_s``);
+``modelled`` when the sale or the entry rests on a hole, a late fill, a stale or unaged quote or an exit that is no price decision
+(``unpriceable``, ``expiry``); ``unknown`` when there is no walk or no sale: no net, never zero. The net does not move with the
+label. ``max_gap_s`` measures the gaps between RECORDED instants, not quote age (23% of the book's observations are older than
+30 s): the two are different holes.
+
+**The shared ladder is PARTIAL, and a ``macd_rsi`` row is not its own strategy's exit.** Every row that is not ``long_term`` runs
+:func:`tbot.risk.exits.should_exit` as :data:`SHARED_LADDER_OMISSIONS` say: no give-back, chart-trend or trail rung, and NO TREND
+HOLD (the engine hands ``should_exit`` the underlying's trend, so a lot the trend favours is held from 1 h up to the 4 h ceiling;
+this replay sells at 1 h: 110 of 1,357 shared-ladder rows ended on the time rung). A ``macd_rsi`` row also runs the shared
+$12 / 4% tier and not the strategy's own $30 target (``Engine._rules_for_position``) or its indicator exit
+(:data:`MACD_RSI_OMISSIONS`). ``complete_ladder`` is False for all of them, no real shadow lot exists to check them against, and
+the grade is a direction, not a number. **Not claimed:** any edge; that the replay is the truth for a lot (a hindsight model on
+recorded rows, before the venue's own fills); that more windows are more independent evidence; that every row runs its own
+strategy's exit (a ``long_term`` row does; the others run the part of the shared exit named above).
+
+**What "imports no engine" means.** The module and the store import none (a fresh interpreter that imports them loads no order
+path). :func:`ladder_windows`, :func:`one_hour_windows`, :func:`stream_kind` and :func:`summarise_streams` import
+``tbot.research.eod_review`` when CALLED, and the review loads ``tbot.engine`` and ``tbot.learning.tier_promotion``: a read of
+recorded rows, never an order path (no submit is called, no ``OrderIntent`` is built).
+
+**The label of a grade (``GRADER_VERSION``) must change with ANY change to what a grade says.** The store's key holds the label
+and no code version, so a changed grader that kept its label would mix new rows with old ones in a file that holds both.
 
 Not bot-loaded: ``tests/test_what_if_ladder_cannot_reach_the_live_desk.py``.
 """
@@ -51,7 +69,7 @@ import json
 import logging
 import math
 import statistics
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -71,14 +89,17 @@ __all__ = [
     "BASIS_UNKNOWN",
     "CONTROL_VERSION",
     "ENTRY_MATCH_TOLERANCE_S",
+    "ENTRY_QUOTE_WINDOW_S",
     "FILL_LAG_S",
     "GRADER_DIALS_BY_DATE",
     "GRADER_VERSION",
     "HOLE_S",
     "LONG_TERM_LADDER",
+    "MACD_RSI_OMISSIONS",
     "SAME_DAY_REGIME_START",
     "SETTINGS_ROWS_OVER_DEFAULTS",
     "SHARED_LADDER",
+    "SHARED_LADDER_OMISSIONS",
     "Dials",
     "DialsRow",
     "Fidelity",
@@ -88,8 +109,10 @@ __all__ = [
     "StreamSummary",
     "dials_at",
     "dials_drift",
+    "entry_quote_stale",
     "fidelity",
     "fidelity_lines",
+    "filled_entry_keys",
     "flat_net",
     "grade_row",
     "ladder_windows",
@@ -102,8 +125,10 @@ __all__ = [
     "summarise_streams",
 ]
 
-GRADER_VERSION = "wl1"
-"""This grade: the strategy's own exit replayed on the recorded book."""
+GRADER_VERSION = "wl2"
+"""This grade: the strategy's own exit replayed on the recorded book. ``wl1`` was the first build (25 Nov 2026, never written to a
+file anyone reads); ``wl2`` adds the entry quote to the basis (and its age to the grade) and the stream kinds of the review. **Bump
+this label with ANY change to what a grade says**: the store's key holds the label and no code version."""
 
 CONTROL_VERSION = "wl0"
 """The one-hour grade of ``resolve_due``, kept as the control. Never added to a ``wl1`` figure."""
@@ -117,6 +142,23 @@ BASIS_UNKNOWN = "unknown"
 
 ENTRY_SKIP_S = 10.0
 """The entry's own snapshot is left out: the walk starts on observations after ``cycle_at`` plus this."""
+
+ENTRY_QUOTE_WINDOW_S = 30.0
+"""The entry's own snapshot, whose recorded quote age is the age of the quote the row was struck on: the recorded snapshot of the
+contract nearest ``cycle_at`` from this many seconds before it to :data:`ENTRY_SKIP_S` after it. One cycle is 60 s, so an earlier
+snapshot is the cycle before's, and a later one is a snapshot the walk reads."""
+
+SHARED_LADDER_OMISSIONS = (
+    "no give-back, chart-trend or trail rung",
+    "no trend hold: the engine holds a lot the trend favours from 1 h up to its 4 h ceiling, this replay always sells at 1 h",
+)
+"""What the shared-ladder replay leaves out of every row that is not ``long_term`` (the adversarial review of 25 Nov 2026)."""
+
+MACD_RSI_OMISSIONS = (
+    "a macd_rsi row runs the shared $12 / 4% tier, not the strategy's own $30 target or its indicator exit",
+)
+"""What it also leaves out of a ``macd_rsi`` row: ``Engine._rules_for_position`` gives the strategy's own lot a $30 target and the
+indicator exit, which a replay on the shared rules does not."""
 
 HOLE_S = 300.0
 """A gap between two observations of the walk (the entry counts as the first) longer than this makes the grade ``modelled``."""
@@ -346,7 +388,7 @@ class LadderGrade:
     cycle_at: dt.datetime
     ladder: str
     complete_ladder: bool
-    """False for the shared ladder: no give-back, no chart-trend and no trail rung is replayed."""
+    """False for the shared ladder: see :data:`SHARED_LADDER_OMISSIONS` and :data:`MACD_RSI_OMISSIONS`."""
     basis: str
     unknown_why: str | None
     note: str | None
@@ -364,14 +406,43 @@ class LadderGrade:
     net: float | None = None
     hold_min: float | None = None
     max_gap_s: float | None = None
+    """The longest gap between two RECORDED instants of the walk (the entry counts as the first). Not quote age."""
     fill_lag_s: float | None = None
     fill_quote_age_s: float | None = None
+    entry_quote_age_s: float | None = None
+    """The recorded age of the quote the entry was struck on (:data:`ENTRY_QUOTE_WINDOW_S`); ``None`` is unknown."""
     observations_read: int = 0
     dials_hash: str | None = None
 
 
 def _ladder_of(pred: shadow_db.PredictionRow) -> str:
     return LONG_TERM_LADDER if pred.table == shadow_db.LONG_TERM_PREDICTION_TABLE else SHARED_LADDER
+
+
+def _entry_quote_age(cycle_at: dt.datetime, observations: Sequence[Observation]) -> float | None:
+    """The recorded quote age of the entry's own snapshot: the observation nearest ``cycle_at`` from
+    :data:`ENTRY_QUOTE_WINDOW_S` before it to :data:`ENTRY_SKIP_S` after it (the walk reads every later one). ``None`` is
+    unknown: no such snapshot, or one with no age. Of two equally near, the earlier."""
+    low = cycle_at - dt.timedelta(seconds=ENTRY_QUOTE_WINDOW_S)
+    high = cycle_at + dt.timedelta(seconds=ENTRY_SKIP_S)
+    near = [o for o in observations if low <= o.at <= high]
+    if not near:
+        return None
+    return min(near, key=lambda o: (abs((o.at - cycle_at).total_seconds()), o.at)).quote_age_s
+
+
+def _fresh_bound(grade: LadderGrade) -> float | None:
+    dials = dials_at(grade.ladder, grade.cycle_at)
+    return None if dials is None else float(dials.values["trail_max_quote_age_s"])           # type: ignore[arg-type]
+
+
+def entry_quote_stale(grade: LadderGrade) -> bool | None:
+    """True when the entry rests on a quote older than the dials' freshness bound or of unknown age (unknown is not fresh);
+    ``None`` for a grade that has no walk (no dials, no entry price: nothing was read)."""
+    bound = _fresh_bound(grade)
+    if bound is None or grade.dials_hash is None:
+        return None
+    return grade.entry_quote_age_s is None or grade.entry_quote_age_s > bound
 
 
 def _base_grade(pred: shadow_db.PredictionRow, **fields: object) -> LadderGrade:
@@ -486,6 +557,7 @@ def _grade_row(pred: shadow_db.PredictionRow, observations: Sequence[Observation
         walker = ExitLadder(entry_price=entry, opened_at=pred.cycle_at, expiry=pred.expiry,
                             occ_symbol=pred.occ_symbol, rules=base_rules)
     fresh_s = float(values["trail_max_quote_age_s"])                                                   # type: ignore[arg-type]
+    entry_age = _entry_quote_age(pred.cycle_at, observations)
     session_day = market_date(pred.cycle_at)
     earliest = pred.cycle_at + dt.timedelta(seconds=ENTRY_SKIP_S)
     last_at = pred.cycle_at
@@ -519,7 +591,8 @@ def _grade_row(pred: shadow_db.PredictionRow, observations: Sequence[Observation
             pending_since = obs.at
         elif step.managed:
             pending_since = None                                # a decision the rules withdrew does not persist
-    common = dict(observations_read=read, dials_hash=dials.hash, max_gap_s=max_gap if read else None)
+    common = dict(observations_read=read, dials_hash=dials.hash, max_gap_s=max_gap if read else None,
+                  entry_quote_age_s=entry_age)
     if read == 0:
         return _unknown(pred, "the recorded book places no quote of this contract inside the regular session after the "
                               "entry", **common)
@@ -543,6 +616,9 @@ def _grade_row(pred: shadow_db.PredictionRow, observations: Sequence[Observation
     if fill.quote_age_s is None or fill.quote_age_s > fresh_s:
         why.append("the sale rests on a quote " + ("of unknown age" if fill.quote_age_s is None
                                                    else f"{fill.quote_age_s:.0f} s old") + f" (over {fresh_s:.0f} s)")
+    if entry_age is None or entry_age > fresh_s:
+        why.append("the entry rests on a quote " + ("of unknown age" if entry_age is None else f"{entry_age:.0f} s old")
+                   + f" (over {fresh_s:.0f} s): the replay assumes a fill at the row's ask that nobody saw")
     return _base_grade(
         pred, basis=BASIS_MODELLED if why else BASIS_MEASURED, note="; ".join(why) or None,
         decided_at=decided_at, exit_at=fill.at, exit_price=fill.bid, exit_reason=str(reason), gross=gross, fees=fees,
@@ -606,13 +682,15 @@ def one_hour_windows(rows: Iterable[shadow_db.PredictionRow]) -> list[shadow_db.
 
 
 def stream_kind(pred: shadow_db.PredictionRow) -> str:
-    """``own``, ``what_if`` or ``mirror``, decided by NAME: a counterfactual signal is a what-if stream, a desk row of the
-    opposite bet (``*_inverted_*``) a mirror, never the strategy's own record, and the three are never added."""
-    if "_inverted_" in (pred.signal or ""):
+    """``mirror`` for the desk's row of the OPPOSITE bet (found by name, as the review's own readers find it), else the
+    review's own kind (:func:`tbot.research.eod_review.kind_of_row`: ``what_if`` for a counterfactual signal, a row a risk rule
+    refused and EVERY ``long_term_prediction`` row, ``shadow`` otherwise): one definition, imported when called. The three kinds
+    are never added."""
+    if "_inverted_below_bar" in (pred.signal or ""):
         return "mirror"
-    if pred.signal in shadow_db.COUNTERFACTUAL_SIGNALS or not pred.risk_allowed:
-        return "what_if"
-    return "own"
+    from tbot.research.eod_review import kind_of_row
+
+    return kind_of_row(pred)
 
 
 # ---------------------------------------------------------------------------------------- the real lots (fidelity)
@@ -700,6 +778,45 @@ def match_lots(lots: Iterable[RealLot], rows: Iterable[shadow_db.PredictionRow]
     return pairs
 
 
+_FILLED_ENTRY_ORDERS_SQL = (
+    "SELECT e.order_id, c.occ_symbol, e.occurred_at FROM fill f "
+    "JOIN order_events e ON e.order_id = f.order_id AND e.seq = 0 "
+    "JOIN option_contract c ON c.contract_id = f.contract_id "
+    "WHERE f.qty > 0 AND json_valid(e.payload_json) AND json_extract(e.payload_json, '$.meta.strategy') = 'long_term'")
+
+
+def filled_entry_keys(conn, rows: Iterable[shadow_db.PredictionRow]) -> set[tuple[str, int]]:
+    """``{(table, id)}`` of the ``long_term_prediction`` rows that had a FILLED ENTRY ORDER: LEARN-3's own rule
+    (``tbot.learning.tier_promotion._split_by_filled_entry``, held equal to it by a test): an order of the strategy
+    (``meta.strategy``) with an entry fill, the same contract, its clock within :data:`ENTRY_MATCH_TOLERANCE_S` of the row's
+    ``cycle_at``, the nearest first, one order to one row (one order is one entry however many partial fills it has).
+
+    A row of another table has no entry order and is never in the answer. ``conn`` is read only and is only asked ``SELECT``;
+    a ledger that cannot be read raises ``sqlite3.Error`` (the caller says "unknown", never zero)."""
+    orders: dict[str, list[dt.datetime]] = {}
+    seen: set[str] = set()
+    for order_id, occ, occurred in conn.execute(_FILLED_ENTRY_ORDERS_SQL).fetchall():
+        if order_id in seen:
+            continue
+        seen.add(order_id)
+        at = _aware(occurred)
+        if at is not None:
+            orders.setdefault(occ, []).append(at)
+    keys: set[tuple[str, int]] = set()
+    wanted = (row for row in rows if row.table == shadow_db.LONG_TERM_PREDICTION_TABLE)
+    for row in sorted(wanted, key=lambda r: r.cycle_at):
+        candidates = orders.get(row.occ_symbol, [])
+        best = None
+        for index, at in enumerate(candidates):
+            gap = abs((at - row.cycle_at).total_seconds())
+            if gap <= ENTRY_MATCH_TOLERANCE_S and (best is None or gap < best[0]):
+                best = (gap, index)
+        if best is not None:
+            del candidates[best[1]]
+            keys.add((row.table, row.id))
+    return keys
+
+
 @dataclass(frozen=True, slots=True)
 class Fidelity:
     """The replay against the real lots whose exit was the rule's own. Hindsight, one regime, a small sample."""
@@ -770,12 +887,16 @@ def fidelity(triples: Iterable[tuple[RealLot, shadow_db.PredictionRow, LadderGra
 # ----------------------------------------------------------------------------------------------- the stream summary
 @dataclass(frozen=True, slots=True)
 class StreamSummary:
-    """One stream (a prediction table and a signal) graded both ways. Streams are never added to each other."""
+    """One stream (a prediction table, a signal, a kind and whether the risk rules allowed it) graded both ways. Streams are
+    never added to each other, and a stream's nets are sums of ROWS that overlap in time: the windows count the independent ones."""
 
     table: str
     signal: str
     kind: str
+    risk_allowed: bool
     complete_ladder: bool
+    omissions: tuple[str, ...]
+    """What the replay of this stream leaves out of the strategy's exit (empty for the complete ladder)."""
     rows: int
     one_hour_graded: int
     one_hour_wins: int
@@ -795,17 +916,36 @@ class StreamSummary:
     windows_ladder: int
     reasons: tuple[tuple[str, int], ...]
     unknown_whys: tuple[tuple[str, int], ...]
+    entry_stale: int
+    """Rows with a net whose entry rests on a quote older than ``fresh_s`` or of unknown age."""
+    fresh_s: float | None
+    stands_for_an_order: bool
+    """True for a ``long_term_prediction`` stream: its rows stand for an entry order (LEARN-3); a shadow row places none."""
+    filled_entries: int | None
+    """How many rows had a filled entry order (``None``: not read, unknown, never zero; also ``None`` for a shadow stream)."""
+    filled_one_hour_graded: int | None
+    filled_one_hour_wins: int | None
+    filled_one_hour_net: float | None
+    filled_ladder_graded: int | None
+    filled_ladder_wins: int | None
+    filled_ladder_net: float | None
+    """The subtotals of the rows a lot was bought from (``None`` when ``filled_entries`` is)."""
 
 
-def summarise_streams(pairs: Iterable[tuple[shadow_db.PredictionRow, LadderGrade]]) -> list[StreamSummary]:
-    """One :class:`StreamSummary` for each ``(table, signal)`` among ``pairs``, in that order. The one-hour columns are the
-    ledger's own grade after the fees the ladder pays (:func:`flat_net`); a row with no sale has no ladder net and adds
-    nothing to the ladder's money (it is counted as ``unknown``, never as a zero)."""
-    groups: dict[tuple[str, str], list[tuple[shadow_db.PredictionRow, LadderGrade]]] = {}
+def summarise_streams(pairs: Iterable[tuple[shadow_db.PredictionRow, LadderGrade]], *,
+                      filled_entry_keys: Collection[tuple[str, int]] | None = None) -> list[StreamSummary]:
+    """One :class:`StreamSummary` for each ``(table, signal, kind, risk_allowed)`` among ``pairs``, in that order: an allowed
+    and a refused row of one signal are two streams (their money is never added), and so are the desk's plain and mirror rows.
+    The one-hour columns are the ledger's own grade after the fees the ladder pays (:func:`flat_net`); a row with no sale has
+    no ladder net and adds nothing to the ladder's money (it is counted as ``unknown``, never as a zero).
+
+    ``filled_entry_keys`` (:func:`filled_entry_keys`) says which ``long_term_prediction`` rows had a filled entry order; with it
+    a ``long_term`` stream also carries the count and the subtotals of those rows. ``None`` is "not read": unknown."""
+    groups: dict[tuple[str, str, str, bool], list[tuple[shadow_db.PredictionRow, LadderGrade]]] = {}
     for pred, grade in pairs:
-        groups.setdefault((pred.table, pred.signal or ""), []).append((pred, grade))
+        groups.setdefault((pred.table, pred.signal or "", stream_kind(pred), bool(pred.risk_allowed)), []).append((pred, grade))
     out = []
-    for (table, signal), items in sorted(groups.items()):
+    for (table, signal, kind, allowed), items in sorted(groups.items()):
         graded = [(p, g) for p, g in items if g.net is not None]
         flats = [(p, flat_net(p)) for p, _g in items]
         flats_known = [(p, f) for p, f in flats if f is not None]
@@ -820,8 +960,20 @@ def summarise_streams(pairs: Iterable[tuple[shadow_db.PredictionRow, LadderGrade
             if g.net is None:
                 key = (g.unknown_why or "no reason given").split(" (")[0]
                 whys[key] = whys.get(key, 0) + 1
+        complete = items[0][1].complete_ladder
+        omissions: tuple[str, ...] = ()
+        if not complete:
+            from tbot.research.eod_review import strategy_of_row
+
+            omissions = (*SHARED_LADDER_OMISSIONS, *(MACD_RSI_OMISSIONS if strategy_of_row(items[0][0]) == "macd_rsi" else ()))
+        bounds = sorted({b for _p, g in graded if (b := _fresh_bound(g)) is not None})
+        stands = table == shadow_db.LONG_TERM_PREDICTION_TABLE
+        filled = ([(p, g) for p, g in items if (p.table, p.id) in filled_entry_keys]
+                  if stands and filled_entry_keys is not None else None)
+        filled_flats = None if filled is None else [f for p, _g in filled if (f := flat_net(p)) is not None]
+        filled_graded = None if filled is None else [g for _p, g in filled if g.net is not None]
         out.append(StreamSummary(
-            table=table, signal=signal, kind=stream_kind(items[0][0]), complete_ladder=items[0][1].complete_ladder,
+            table=table, signal=signal, kind=kind, risk_allowed=allowed, complete_ladder=complete, omissions=omissions,
             rows=len(items), one_hour_graded=len(flats_known), one_hour_wins=sum(1 for _p, f in flats_known if f > 0),
             one_hour_net=sum(f for _p, f in flats_known), ladder_graded=len(graded),
             measured=sum(1 for _p, g in items if g.basis == BASIS_MEASURED),
@@ -833,7 +985,15 @@ def summarise_streams(pairs: Iterable[tuple[shadow_db.PredictionRow, LadderGrade
             median_hold_min=statistics.median(holds) if holds else None,
             windows_one_hour=len(one_hour_windows(p for p, _g in items)), windows_ladder=len(ladder_windows(items)),
             reasons=tuple(sorted(reasons.items(), key=lambda kv: (-kv[1], kv[0]))),
-            unknown_whys=tuple(sorted(whys.items(), key=lambda kv: (-kv[1], kv[0])))))
+            unknown_whys=tuple(sorted(whys.items(), key=lambda kv: (-kv[1], kv[0]))),
+            entry_stale=sum(1 for _p, g in graded if entry_quote_stale(g)), fresh_s=bounds[0] if bounds else None,
+            stands_for_an_order=stands, filled_entries=None if filled is None else len(filled),
+            filled_one_hour_graded=None if filled_flats is None else len(filled_flats),
+            filled_one_hour_wins=None if filled_flats is None else sum(1 for f in filled_flats if f > 0),
+            filled_one_hour_net=None if filled_flats is None else sum(filled_flats),
+            filled_ladder_graded=None if filled_graded is None else len(filled_graded),
+            filled_ladder_wins=None if filled_graded is None else sum(1 for g in filled_graded if g.net > 0),
+            filled_ladder_net=None if filled_graded is None else sum(g.net for g in filled_graded)))
     return out
 
 
@@ -842,19 +1002,39 @@ def _usd(value: float | None) -> str:
 
 
 def stream_lines(summaries: Sequence[StreamSummary]) -> list[str]:
-    """The streams as text: each graded both ways, side by side, never added. Every figure is hindsight on recorded rows."""
+    """The streams as text: each graded both ways, side by side, never added. Every figure is hindsight on recorded rows. A
+    stream's nets are sums of ALL its rows, which overlap in time: they are labelled so, beside the windows line."""
     lines = [f"Streams: {CONTROL_VERSION} is the one-hour grade after the same fees, {GRADER_VERSION} is the strategy's own "
              "exit replayed on the recorded book (decide on one observation, sell at the bid of the next). All of it is hindsight "
-             "on recorded rows, before the venue's own fills; the two grades and the streams are never added."]
+             "on recorded rows, before the venue's own fills; the two grades and the streams are never added. A net below is "
+             "the sum of every row of its stream, and the rows of one stream overlap in time: it is not the money of independent "
+             "trades (the independent windows line counts those)."]
     for s in summaries:
         ladder_note = ("complete ladder" if s.complete_ladder else
-                       "PARTIAL ladder (no give-back, chart-trend or trail rung): a direction, not a number")
+                       "PARTIAL ladder: " + "; ".join(s.omissions) + ": a direction, not a number")
+        head = f"  rows {s.rows}"
+        if s.stands_for_an_order:
+            head += ("; whether a filled entry order followed is unknown (the order ledger was not read)"
+                     if s.filled_entries is None else
+                     f"; {s.filled_entries} of {s.rows} rows had a filled entry order (LEARN-3); the others are what-ifs "
+                     "that no order followed")
+        bound = "the freshness bound" if s.fresh_s is None else f"{s.fresh_s:g} s"
         lines += [
             "",
-            f"{s.table} / {s.signal} ({s.kind}; {ladder_note})",
-            f"  rows {s.rows}; {CONTROL_VERSION}: graded {s.one_hour_graded}, wins {s.one_hour_wins}, net {_usd(s.one_hour_net)}"
+            f"{s.table} / {s.signal} ({s.kind}; risk_allowed {'true' if s.risk_allowed else 'false'}; {ladder_note})",
+            head,
+            f"  entry quote older than {bound} or of unknown age on {s.entry_stale} of the {s.ladder_graded} graded rows",
+            f"  {CONTROL_VERSION}: graded {s.one_hour_graded}, wins {s.one_hour_wins}, net {_usd(s.one_hour_net)}"
             f" | {GRADER_VERSION}: graded {s.ladder_graded} (measured {s.measured}, modelled {s.modelled}, unknown "
-            f"{s.unknown}), wins {s.ladder_wins}, net {_usd(s.ladder_net)}",
+            f"{s.unknown}), wins {s.ladder_wins}, net {_usd(s.ladder_net)}  [sums of overlapping rows]",
+        ]
+        if s.filled_entries:
+            lines.append(
+                f"  of the {s.filled_entries} rows with a filled entry order (the rows a real lot was bought from; the figure "
+                f"to read for what was traded, with the fidelity block): {CONTROL_VERSION}: graded {s.filled_one_hour_graded}, "
+                f"wins {s.filled_one_hour_wins}, net {_usd(s.filled_one_hour_net)} | {GRADER_VERSION}: graded "
+                f"{s.filled_ladder_graded}, wins {s.filled_ladder_wins}, net {_usd(s.filled_ladder_net)}")
+        lines += [
             f"  same sign as {CONTROL_VERSION} on {s.same_sign} of {s.both} rows graded both ways; mean difference "
             f"{_usd(s.mean_abs_diff).lstrip('+')}; median hold {'unknown' if s.median_hold_min is None else f'{s.median_hold_min:.1f} min'}",
             f"  independent windows: {CONTROL_VERSION} {s.windows_one_hour}, {GRADER_VERSION} {s.windows_ladder}",
