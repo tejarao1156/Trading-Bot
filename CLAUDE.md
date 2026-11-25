@@ -4455,12 +4455,14 @@ Each entry states its item's own order on the join head. **The join fixes** (eac
   mapping that holds a value that is not a whole number from 0 to 10, or a number from 0 to 60, read it as the TIGHT value of the proposal (3 and 15 minutes), said once at ERROR. **That is a
   backstop for a hand-built or frozen mapping (a test, a replay), not what a real door does.** One range is declared in `LONG_TERM_RANGES` and held equal in `BOUNDS`, `ENV_RANGES` and the reader's
   `_RANGES`, and **each real door leaves OFF, not tight:** the settings table refuses a bad row with a WARNING ("config row refused") and the key stays at its default 0; a `TBOT_*` line outside the
-  range (33, -1, a NaN) is refused with ONE ERROR and the default 0 is used; a line that is not a number at all (`2.5` for the count, `abc`) is a ConfigError and the bot does not start. **So a typo
-  in the `.env`, or a row at 33, switches the halt OFF with one ERROR (or WARNING) line; it never makes it tighter.** (5) `app._seed_long_term_stops` at boot: the ledger's round trips whose reason is `long_term_stop` and whose close has today's Eastern date, each keyed by the POSITION's own clock
+  range (33 or -1 for the count, 99 or -1 for the pause) is refused with ONE ERROR and the default 0 is used, and so is a NaN for the PAUSE key only (a float key); **for the COUNT key
+  `nan` is "not an integer": a ConfigError and the bot does not start, like `2.5` and `abc` (and `abc` for the pause).** **So a typo in the `.env`, or a row at 33, switches the halt OFF with one ERROR
+  (or WARNING) line, or stops the boot; it never makes it tighter.** (5) `app._seed_long_term_stops` at boot: the ledger's round trips whose reason is `long_term_stop` and whose close has today's Eastern date, each keyed by the POSITION's own clock
   (`position_opened_at` of the round trip, which is `Position.opened_at`, the first purchase's: the key the live path uses; an old row with none falls back to the purchase's own `opened_at`), so a
   position bought in two pieces and stopped once is one stop and two lots of one contract stopped on one day (the real ledger has that shape on 23 and 24 Nov) are two. A restart
   after the third stop does not reopen the day and a restart inside a pause continues it. A ledger that cannot be read seeds nothing and says "the stop count starts at 0" at WARNING: **fail-open
-  for a halt**, the same direction as the floor pause's seed. (6) Texts: two routine stems on BOTH note lists (`ROUTINE_CYCLE_NOTES` and `NORMAL_CYCLE_NOTES`, the sixteenth and seventeenth, after
+  for a halt**, the same direction as the floor pause's seed. One round trip the seed cannot read (a naive close stamp, a missing field) skips only itself, with an ERROR or a WARNING that names it, and
+  the other stops are still recovered; the day is read by its EASTERN date at every hour, including a restart between 19:00 ET and midnight, when UTC is already the next day. (6) Texts: two routine stems on BOTH note lists (`ROUTINE_CYCLE_NOTES` and `NORMAL_CYCLE_NOTES`, the sixteenth and seventeenth, after
   the floor's), each read off its producer by a test with `ast`; its own refusal code `LONG_TERM_STOP_HOLD` (with a plain name on the page's list) so a deliberate halt does not read as "nothing
   worth buying" (the floor's pause keeps its code: out of scope); one INFO boot line (`report_long_term_stop_hold`, `long_term_entry_boot.py`, called in `app.build`) with both values, their sources, that exits
   are never held back and the way back; and one review line (`eod_review.stop_hold_lines`): the day's stops with their times and, from the refusal rows, "halted after the Nth stop at HH:MM, M cycles
@@ -4500,7 +4502,7 @@ Each entry states its item's own order on the join head. **The join fixes** (eac
   row at a time with his word and a dry run first, `python -m tbot.storage.config_sync --set long_term_max_stops_per_day=3`; **a row that differs from the default makes `apply_overlay` log one WARNING per
   settings refresh while it stands, and a bare `config_sync --apply` would clear it: never run a bare `--apply`, name rows.** Setting both at one restart breaks the register's "never two live changes in one
   restart": advice, R-E first. By commit (the branch's own order, newest first; tried on a clean clone of the branch head by `tests/test_long_term_stop_claude_md_entry.py`,
-  which leaves `src/` equal to `20529576`): `git revert --no-commit fda89cd7 875f8134 42abdd04 67026b45 cada710d`. The commits that add or edit this entry and its text test
+  which leaves `src/` equal to `20529576`): `git revert --no-commit 6b467f41 19e9011f fda89cd7 875f8134 42abdd04 67026b45 cada710d`. The commits that add or edit this entry and its text test
   (`git log --oneline -- tests/test_long_term_stop_claude_md_entry.py`) stay in place under that order: the entry then stays as the record and its test fails against the old code, so take them out last. **Do not roll back by commit after a rule has been registered under the new keys**: a registered rule that froze them fails validation
   (`FrozenConfigError`), as the vocabulary-4 and R22 precedents do. Roll back by the rows instead. **Deployment:** the bot loads it; restart while flat, outside 09:30 to 16:00 ET on a trading day and outside
   05:45 to 06:15 ET; nothing to clear (the keys are new, so no stale row can outrank them). **Go-live check:** the boot line starts `long_term stop gate: OFF.` (or `ON.` with a row set).
@@ -4518,7 +4520,8 @@ Each entry states its item's own order on the join head. **The join fixes** (eac
   `test_a_bad_stop_count_row_switched_the_halt_off`, `test_the_stop_keys_differed_between_the_three_doors`, `test_the_stop_note_was_drawn_red`, `test_a_halt_was_filed_as_nothing_worth_buying`,
   `test_the_review_counted_a_halted_day_as_a_full_day`, `test_the_gate_changed_anything_with_both_keys_at_zero`, `test_the_stop_gate_build_added_an_order_site`, and, from the fix round,
   `test_a_stop_filled_by_the_in_cycle_retry_was_not_counted`, `test_a_restart_counted_two_stops_of_one_contract_as_one`,
-  `test_a_restart_counted_one_stop_per_purchase_of_a_position_bought_in_two_pieces`, `test_an_env_typo_switched_the_stop_halt_off_with_one_error_line`. The first run of the mutants (21 defects put back,
+  `test_a_restart_counted_one_stop_per_purchase_of_a_position_bought_in_two_pieces`, `test_an_env_typo_switched_the_stop_halt_off_with_one_error_line`, and, from the second fix round, `test_an_evening_restart_seeded_no_stops_of_the_day`,
+  `test_one_bad_round_trip_dropped_every_stop_of_the_day`. The first run of the mutants (21 defects put back,
   each through the three test files) let four live: the lot key, a fault of the writer, a fault of the reader and the seed's date filter; the tests above that pin them were written for it, and one mutant
   (the early return that is only an optimisation) is equivalent. The readers guard `tests/test_long_term_prediction_readers.py` caught one more: the boot line named the prediction table in a string, which
   that guard counts as a new reader of the table; the line was reworded (`875f8134`) and no module reads the table because of this build.
@@ -4529,6 +4532,14 @@ Each entry states its item's own order on the join head. **The join fixes** (eac
   purchase's own time and the live path by the position's, so a position bought in two pieces and stopped once would have counted twice after a restart (see (5)). The reviewer's note that
   the first text called a bad value a tighter one, which is true only for a hand-built mapping, is corrected in (4) and in the code's comments, and the lost-order side effect is in (3). The new tests kill these mutants (each
   through the three test files): M08 (retry call `if False:`), M20 (retry call removed), M31 (first site `if False:`), M29 (seed key the contract and the day) and M30 (seed keyed by the purchase).
+  **Second fix round (25 Nov 2026), after the independent verifier (VERIFIED WITH NOTES: no money-path defect; a 10-session differential with both keys 0 was byte-identical; 25 of 31 mutants killed).**
+  Three small items. (1) Mutant M09, the seed's "today" taken as the UTC date, lived: a restart between 19:00 ET and midnight, when UTC is already the next day, seeded no stops of the day. The new
+  test restarts at 19:30 and 23:59 ET (and passes the same instants in UTC, as `app.build` does) over a ledger that holds a stop at 19:10 ET, whose UTC date is already the next day; the same ledger at
+  00:30 ET the next day seeds nothing. It kills M09 and its variant that reads the stop's own date in UTC. (2) Mutant M24, one bad round trip among good ones: a stop with a naive close stamp was skipped
+  alone, but a row with a field missing (an `AttributeError`) dropped every stop of the day through the outer `try`, and a restart then reopened the day. **The code is fixed, not only the test:** each
+  round trip has its own `try`, so a row the seed cannot read skips only itself (a WARNING naming it) and the others are seeded. The test kills the removal of the naive guard and the narrowing of that
+  `try`. (3) Wording: a NaN beside 33 and -1 was listed for both keys as "ONE ERROR and the default 0". That holds only for the PAUSE key (a float key). For the COUNT key (an int key) `TBOT_...=nan`
+  is "not an integer", a ConfigError at boot, like `2.5` and `abc`; the sentence in (4), the reader's docstring and the door-by-door test (it now asserts the ConfigError for the count's `nan`) say so.
 
 - **One give-back record and one trend record for each `long_term` lot, and no trend latch on an old mark (LONG-TERM-SHADOW-PER-LOT,
   feature F7, 24 Nov 2026), record only; paper account only in effect; not locked to paper in code.** It amends LONG-TERM-GIVEBACK-SHADOW

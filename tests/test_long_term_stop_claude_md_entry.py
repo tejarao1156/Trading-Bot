@@ -173,7 +173,7 @@ def test_the_evidence_was_written_without_its_limits():
 def test_the_rollback_was_not_both_rows_to_zero():
     assert "set both rows to 0 (or clear them: the default IS the rollback" in ENTRY
     assert "never run a bare `--apply`, name rows" in ENTRY
-    assert "git revert --no-commit fda89cd7 875f8134 42abdd04 67026b45 cada710d" in ENTRY
+    assert "git revert --no-commit 6b467f41 19e9011f fda89cd7 875f8134 42abdd04 67026b45 cada710d" in ENTRY
     assert "Do not roll back by commit after a rule has been registered under the new keys" in ENTRY
     assert "Go-live check" in ENTRY and "long_term stop gate: OFF." in ENTRY
 
@@ -184,9 +184,34 @@ def test_the_entry_said_a_bad_value_restrains_when_every_real_door_leaves_the_ha
     assert "unknown restrains" not in ENTRY
     for needle in ("a backstop for a hand-built or frozen mapping (a test, a replay), not what a real door does",
                    "each real door leaves OFF, not tight", "the settings table refuses a bad row with a WARNING",
-                   "refused with ONE ERROR and the default 0 is used", "is a ConfigError and the bot does not start",
-                   "switches the halt OFF with one ERROR (or WARNING) line; it never makes it tighter"):
+                   "refused with ONE ERROR and the default 0 is used", "a ConfigError and the bot does not start",
+                   "and so is a NaN for the PAUSE key only (a float key)",
+                   "**for the COUNT key `nan` is \"not an integer\": a ConfigError and the bot does not start, like `2.5` and `abc`",
+                   "switches the halt OFF with one ERROR (or WARNING) line, or stops the boot; it never makes it tighter"):
         assert needle in ENTRY, needle
+
+
+def test_the_entry_listed_a_nan_count_as_one_error_and_the_default():
+    """Second fix round, item 3: for the COUNT key an environment `nan` is a ConfigError (an int key: "not an integer"); it is ONE ERROR and
+    the default only for the PAUSE (a float key). The entry must not put a NaN beside 33 and -1 for both keys, and the facts it states are
+    the code's."""
+    assert "(33, -1, a NaN)" not in ENTRY
+    from tbot.config import ConfigError, load_config
+
+    with pytest.raises(ConfigError, match="not an integer"):
+        load_config(env={"TBOT_LONG_TERM_MAX_STOPS_PER_DAY": "nan"})
+    assert load_config(env={"TBOT_LONG_TERM_PAUSE_AFTER_STOP_MIN": "nan"})["long_term_pause_after_stop_min"] == 0.0
+
+
+def test_the_entry_said_the_seed_read_a_bad_row_or_an_evening_wrongly():
+    """Second fix round, items 1 and 2: the entry says that one unreadable round trip skips only itself and that the day is the Eastern
+    date at every hour; the code has the per-row `try` and the Eastern date."""
+    for needle in ("skips only itself, with an ERROR or a WARNING that names it", "including a restart between 19:00 ET and midnight",
+                   "**The code is fixed, not only the test:**", "Mutant M09", "Mutant M24"):
+        assert needle in ENTRY, needle
+    app = (ROOT / "src" / "tbot" / "app.py").read_text()
+    seed = app[app.index("def _seed_long_term_stops"):app.index("def _seed_todays_spend")]
+    assert "except Exception as row_exc:" in seed and "today = market_date(now)" in seed
 
 
 def test_the_entry_hid_that_the_gate_sits_before_the_lost_order_checks():
@@ -240,7 +265,7 @@ def test_the_commits_named_in_the_entry_exist_and_the_revert_applied(tmp_path):
     hashes = re.findall(r"git revert --no-commit ((?:[0-9a-f]{8} ?)+)", ENTRY)
     assert len(hashes) == 1, ENTRY
     commits = hashes[0].split()
-    assert len(commits) == 5
+    assert len(commits) == 7
     if _git(ROOT, "rev-parse", "--git-dir").returncode != 0 or _git(ROOT, "cat-file", "-e", f"{BASE}^{{commit}}").returncode != 0:
         pytest.skip("no git history here (an export): the commits cannot be looked up")
     for commit in commits:
