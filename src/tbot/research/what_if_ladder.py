@@ -1,11 +1,12 @@
-"""Grade each what-if row with its own strategy's exit, on the recorded book (the second grade, ``wl1``). Research only.
+"""Grade each what-if row with the live exit of its strategy where one can be replayed, on the recorded book (the second grade, ``wl2``). Research only.
 
 **The mistake it answers.** Every what-if row of the shadow tables (``shadow_prediction``, ``long_term_prediction``) is
 graded by ONE function, :func:`tbot.learning.shadow.resolve_due`: the bid of the snapshot nearest ``entry + 1 hour``. No
 stop, no target, no fee, no stale-quote rule. On 18 real ``long_term`` lots whose exit was the rule's own it was within
 $15 of the real net on 5, and it scored the worst real lot of 23 Nov (a stop after 14 minutes, -$215.13) as ``UNKNOWN``
 (brief ``docs/audit/research/what-if-grading-real-exit-2026-11-24.md``, local only, sections 2.2 and 5.1). This module
-replays the exit the row's OWN strategy would have run, on the book as it was recorded, and says what that exit would
+replays the exit the row's strategy would have run (all of it for a ``long_term`` row; for every other row the shared ladder,
+which is only PART of what the engine runs for it: see below), on the book as it was recorded, and says what that exit would
 have cost and earned. The one-hour grade is not touched and stays beside it as ``wl0``, the control: the two are never
 added, and a reader must name the version of the grade it reads.
 
@@ -132,7 +133,7 @@ file anyone reads); ``wl2`` adds the entry quote to the basis (and its age to th
 this label with ANY change to what a grade says**: the store's key holds the label and no code version."""
 
 CONTROL_VERSION = "wl0"
-"""The one-hour grade of ``resolve_due``, kept as the control. Never added to a ``wl1`` figure."""
+"""The one-hour grade of ``resolve_due``, kept as the control. Never added to a ``wl2`` figure."""
 
 LONG_TERM_LADDER = "long_term"
 SHARED_LADDER = "shared"
@@ -378,7 +379,8 @@ def load_observations(book_root: str | Path, rows: Iterable[shadow_db.Prediction
 # ------------------------------------------------------------------------------------------------------ the grade
 @dataclass(frozen=True, slots=True)
 class LadderGrade:
-    """One what-if row graded by its own strategy's exit (``wl1``). ``None`` is unknown and is never zero."""
+    """One what-if row graded by the live exit of its strategy (``wl2``): all of it for ``long_term``, the shared ladder (PARTIAL)
+    for every other row. ``None`` is unknown and is never zero."""
 
     grader_version: str
     source_table: str
@@ -497,7 +499,8 @@ def _shared_rules(values: Mapping[str, object]) -> ExitRules:
 
 def grade_row(pred: shadow_db.PredictionRow, observations: Sequence[Observation], *,
               dials: Dials | None = None, schedule: Sequence[object] | None = None) -> LadderGrade:
-    """The what-if row ``pred`` replayed through its own strategy's exit over ``observations``.
+    """The what-if row ``pred`` replayed through the live exit of its strategy (:data:`SHARED_LADDER_OMISSIONS` for a row that is
+    not ``long_term``) over ``observations``.
 
     ``observations`` are this contract's recorded snapshots of the entry's session (any order; the walk sorts them). The
     walk starts after ``cycle_at`` plus :data:`ENTRY_SKIP_S`, reads only observations inside the entry's regular session,
@@ -823,7 +826,7 @@ class Fidelity:
     """The replay against the real lots whose exit was the rule's own. Hindsight, one regime, a small sample."""
 
     lots: int
-    """Rule-exit lots with a ladder grade (``wl1`` net known)."""
+    """Rule-exit lots with a ladder grade (``wl2`` net known)."""
     manual: int
     """Real lots the operator sold by hand: left out of every figure below."""
     ungraded: int

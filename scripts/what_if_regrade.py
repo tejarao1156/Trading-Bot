@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""The what-if re-grade: each graded what-if row replayed through its own strategy's exit on the recorded book (``wl1``).
+"""The what-if re-grade: each graded what-if row replayed through the live exit of its strategy where one can be replayed, on the recorded book (``wl2``).
 
     ./.venv/bin/python scripts/what_if_regrade.py                                  # print the report; write nothing
     ./.venv/bin/python scripts/what_if_regrade.py --data-dir DIR --from 2026-11-19 --to 2026-11-24
