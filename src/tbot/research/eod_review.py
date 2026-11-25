@@ -1710,6 +1710,13 @@ def _independent_net(rows: Sequence[PredictionRow]) -> tuple[int, int, float]:
             round(sum(r.pnl_dollars or 0.0 for r in indep), 2))
 
 
+def _independent_values(rows: Sequence[PredictionRow]) -> tuple[float, ...]:
+    """The dollars of each independent window of ``rows``, in the sweep's order: the values behind :func:`_independent_net`
+    (MONEY-FIGURES, 25 Nov 2026), so the daily rule review can print an SE beside the sum. Same rows, same sweep."""
+    indep = independent_rows_in_total_order([r for r in rows if is_graded(r)])
+    return tuple(float(r.pnl_dollars or 0.0) for r in indep)
+
+
 def strategy_samples(rows: Sequence[PredictionRow], day: dt.date, windows: Sequence[Any] = (),
                      bumps: Mapping[str, dt.datetime | None] | None = None) -> dict[str, DaySample]:
     """One :class:`DaySample` per shadow strategy from ``rows`` (every shadow prediction through ``day``).

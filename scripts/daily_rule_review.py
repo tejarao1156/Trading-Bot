@@ -602,6 +602,14 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
             lock.sample, tuple(split_results[strategy]), why, learn.eligibility.get(strategy), freeze.entry(strategy),
             freeze.reason_for(strategy)))
     paper = tuple(er.paper_lines(review.paper_closed, review.funnels.get("long_term"), unreadable="trade_postmortem" in review.failed_reads))
+    # MONEY-FIGURES (25 Nov 2026): the Kill-3 report, from the SAME function the end-of-day review calls, so the words are one text.
+    # A report: it stops nothing and nothing below reads it. Wrapped like the other paper sections: a failure is a note.
+    try:
+        kill3 = tuple(er.kill3_lines(learn.trips, day, version=er.read_kill3_version(conn)))
+    except Exception as exc:
+        kill3 = ()
+        notes.append(f"the Kill-3 report could not be built ({type(exc).__name__}: {str(exc)[:160]}): no line is printed (unknown, not "
+                     "'no lot')")
     try:
         book = tb.build_cards(day, trips=learn.trips, postmortems=learn.postmortems, lot_paths=learn.lot_paths, rows=review.day_rows,
                               features=learn.decision_features, macd_bars=today_readings, desk_readings=learn.desk_readings,
@@ -655,7 +663,7 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
         verdicts=verdicts, paper_lines=paper, notes=tuple(notes), week=tuple(_week_lines(day, practice, rows, verdicts, money)),
         events_written=tuple(events_written), code_items=tuple(dict.fromkeys(code_items)), money=money, book=book,
         paper_results=paper_results, paper_proposals=proposals, paper_notes=tuple(paper_notes), freeze_lines=freeze_lines,
-        splits_k=sum(ps.splits_tested(r) for r in split_results.values()), fair_price=fair, stop_pair=pair)
+        splits_k=sum(ps.splits_tested(r) for r in split_results.values()), fair_price=fair, stop_pair=pair, kill3_lines=kill3)
     md = out_dir / f"{day.isoformat()}.md"
     js = out_dir / f"{day.isoformat()}.json"
     _write_atomic(md, rec.render_markdown(record))

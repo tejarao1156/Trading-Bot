@@ -20,6 +20,7 @@ from tbot.learning.change_ledger_door import LedgerRow
 from tbot.market_calendar import ET
 from tbot.research import eod_review as er
 from tbot.research import fair_price_null as fp
+from tbot.research import pnl_summary as pnl
 from tbot.research import practice_splits as ps
 from tbot.research import rule_review as rr
 from tbot.research import stop_pair as sp
@@ -94,6 +95,9 @@ class DayRecord:
     """The day's paper lots against a modelled fair-price null (F12, :mod:`tbot.research.fair_price_null`); ``None`` = not built."""
     stop_pair: sp.StopPairDay | None = None
     """The day's paper lots replayed at a 15% stop and at a 20% stop (F14, :mod:`tbot.research.stop_pair`); ``None`` = not built."""
+    kill3_lines: tuple[str, ...] = ()
+    """The Kill-3 report (MONEY-FIGURES, 25 Nov 2026): the lines of :func:`tbot.research.eod_review.kill3_lines`, the SAME lines the
+    end-of-day review prints. A report: it stops nothing."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,15 +239,23 @@ def _clock(at: dt.datetime) -> str:
     return f"{at.astimezone(ET):%a %d %b %Y, %H:%M} ET"
 
 
-def _figure_json(f: rr.BasisFigure) -> dict[str, Any]:
+def _figure_json(f: rr.BasisFigure, summary: pnl.PnlSummary | None = None) -> dict[str, Any]:
     return {"n": f.n, "wins": f.wins, "net": f.net, "per_trade": None if f.per_trade is None else round(f.per_trade, 2),
-            "raw_n": f.raw_n, "raw_net": f.raw_net}
+            "raw_n": f.raw_n, "raw_net": f.raw_net,
+            "summary": None if summary is None else pnl.summary_json(summary)}
 
 
 def _sample_json(s: rr.MoneySample) -> dict[str, Any]:
+    chosen = s.summary()
     return {"basis": s.basis, "known": s.known, "n": s.n, "wins": s.wins, "net": s.net,
             "per_trade": None if s.per_trade is None else round(s.per_trade, 2),
-            "own": _figure_json(s.own), "what_if": _figure_json(s.what_if),
+            # MONEY-FIGURES (25 Nov 2026): the chosen basis's SE and one-sided 95% t bound, or why it has none (None = not recorded).
+            "se": None if chosen is None or chosen.se is None else round(chosen.se, 2),
+            "lower": None if chosen is None or chosen.lower is None else round(chosen.lower, 2),
+            "summary": None if chosen is None else pnl.summary_json(chosen),
+            "se_why": "the windows' dollars were not recorded" if chosen is None and s.known and s.n else (
+                None if chosen is None else chosen.se_why),
+            "own": _figure_json(s.own, s.summary("own")), "what_if": _figure_json(s.what_if, s.summary("what-if")),
             "sessions": [d.isoformat() for d in s.sessions], "skipped_degraded": [d.isoformat() for d in s.skipped],
             "clean_sessions": len(s.sessions), "asked_sessions": s.asked,
             "old_window_n": s.old_window_n, "old_window_rows": s.old_window_rows, "experiment_rows": s.experiment_rows,
@@ -557,6 +569,11 @@ def render_markdown(rec: DayRecord) -> str:
     for line in rec.paper_lines or ("No paper line was built (see the notes).",):
         w(f"- {line}")
     w("")
+    if rec.kill3_lines:
+        # MONEY-FIGURES (25 Nov 2026): the Kill-3 report, the SAME lines the end-of-day review prints (one function, two callers).
+        for line in rec.kill3_lines:
+            w(line if line.startswith("  ") else f"- {line}")
+        w("")
     w("### Paper proposals (the same analysis as the shadow strategies; proposals only, never applied, never a ledger row)")
     w("")
     for note in rec.paper_notes:
@@ -669,6 +686,7 @@ def record_json(rec: DayRecord) -> dict[str, Any]:
         "paper_held": dict(rr.PAPER_HELD_KEYS),
         "fair_price": None if rec.fair_price is None else fp.to_json(rec.fair_price),
         "stop_pair": None if rec.stop_pair is None else sp.to_json(rec.stop_pair),
+        "kill3": list(rec.kill3_lines),
     }
 
 
