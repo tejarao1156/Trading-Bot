@@ -86,7 +86,7 @@ def test_the_entry_text_ended_at_a_fixed_next_entry_heading():
     assert entry_in(f"{lead} (X).** one.\n\n---\n\n## 6. Next\n\n- **First of six.** two", lead).endswith("one.")
     # and the real entry has no top-level bullet inside it that would end it early: its last words are in the range
     real = _entry()
-    assert "Rollback" in real and real.rstrip().endswith("`test_the_decision_view_reached_the_live_desk`.")
+    assert "Rollback" in real and real.rstrip().endswith("`test_the_59_rows_with_a_move_and_no_stored_sentence_were_not_in_the_figure`.")
 
 
 def test_a_quotation_of_his_was_edited_into_a_paraphrase():
@@ -233,7 +233,7 @@ def _rollback_commits() -> list[str]:
 
 def test_the_rollback_named_a_commit_that_is_not_in_the_history():
     shas = _rollback_commits()
-    assert len(shas) == 4 and all(re.fullmatch(r"[0-9a-f]{8}", s) for s in shas), shas
+    assert len(shas) == 5 and all(re.fullmatch(r"[0-9a-f]{8}", s) for s in shas), shas
     if not _has_git():
         pytest.skip("no .git here (an export): the history cannot be asked")
     for sha in [*shas, BASE]:
@@ -270,3 +270,12 @@ def test_the_revert_order_was_applied_at_head_and_not_at_the_commit_that_edited_
     assert '"log", "-1", ' + '"--format=%H", "--", THIS' in source
     assert '"checkout", "--detach", ' + '"-q", where' in source
     assert not re.search(r"""["']rev-parse["'],\s*["']HEAD["']""", source)
+
+
+def test_the_entry_left_out_the_rows_replayed_as_a_chart_that_did_not_agree():
+    """The figure counts the rows that have a stored move and no stored sentence (`rows_without_chart_sentence`); the entry must say what
+    that count is and what it changes (59 rows; 69 decisions where 67 print), and what the review and the verifier found, so that a reader
+    of the figure is not left to the module's docstring."""
+    text = _entry()
+    assert "rows_without_chart_sentence" in text and "59 rows" in text and "69 decisions where 67 print" in text
+    assert "MERGE AFTER FIXES" in text and "VERIFIED WITH NOTES" in text and "Not fixed, said plainly" in text
