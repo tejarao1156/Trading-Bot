@@ -37,6 +37,7 @@ nothing is held; every figure is recomputed. Venue: none.
 from __future__ import annotations
 
 import argparse
+import ast
 import collections
 import contextlib
 import dataclasses
@@ -284,11 +285,26 @@ def _ask_chain_due(world, now):
     return _yn(scene.engine._chain_due(now, market_open=market_open))
 
 
-def _ask_sidecar(world, now):
-    from tbot.llm.shadow import DAILY_REVIEW_DELAY_AFTER_CLOSE
+def sidecar_delay_after_close() -> dt.timedelta | None:
+    """The model sidecar's wait after the close, READ FROM ITS SOURCE and not imported: the model layer is imported only by the modules
+    ``tests/test_model_layer_import_boundary.py`` names, and this tool is not one of them. ``None`` when the source no longer has the
+    assignment in the shape ``DAILY_REVIEW_DELAY_AFTER_CLOSE = dt.timedelta(minutes=N)``."""
+    path = Path(tbot.__file__).resolve().parent / "llm" / "shadow.py"
+    try:
+        for node in ast.walk(ast.parse(path.read_text())):
+            if (isinstance(node, ast.Assign) and any(isinstance(x, ast.Name) and x.id == "DAILY_REVIEW_DELAY_AFTER_CLOSE" for x in node.targets)
+                    and isinstance(node.value, ast.Call) and not node.value.args):
+                return dt.timedelta(**{k.arg: ast.literal_eval(k.value) for k in node.value.keywords})
+    except (OSError, SyntaxError, ValueError, TypeError):
+        return None
+    return None
 
-    session = session_for(world.day)
-    return f"{(session.close + DAILY_REVIEW_DELAY_AFTER_CLOSE).astimezone(ET):%H:%M}"
+
+def _ask_sidecar(world, _now):
+    delay = sidecar_delay_after_close()
+    if delay is None:
+        return "unreadable (the source of the sidecar's delay changed shape)"
+    return f"{(session_for(world.day).close + delay).astimezone(ET):%H:%M} (close + {delay.total_seconds() / 60:g} min)"
 
 
 def _ask_rule_review(world, _now):
@@ -317,7 +333,6 @@ def readers() -> tuple[Reader, ...]:
     """The pure readers, each with the value the calendar says it must give. Constants come from the owning module only where the
     code's own delay is the thing being added to the close (a margin, a lead); the CLOSE always comes from the calendar."""
     from tbot.data import market_lane
-    from tbot.llm.shadow import DAILY_REVIEW_DELAY_AFTER_CLOSE
     from tbot.research import eod_review
     from tbot.storage import postmortem
 
@@ -349,8 +364,6 @@ def readers() -> tuple[Reader, ...]:
                lambda w, e, n: "runs" if dt.time(8, 0) <= n.time() and n < e.close + watcher_after else "stopped"),
         Reader("R13", "chain read due (last read 12:59:08)", _ask_chain_due,
                lambda w, e, n: _yn(in_session(e, n) or (n - W.at(w.day, 12, 59, 8)).total_seconds() >= 900.0)),
-        Reader("R14", "sidecar daily review due (HH:MM, a time not a yes)", _ask_sidecar,
-               lambda w, e, n: f"{(e.close + DAILY_REVIEW_DELAY_AFTER_CLOSE).astimezone(ET):%H:%M}"),
         Reader("R15", "rule review earliest run", _ask_rule_review, lambda w, e, n: _pin(dt.timedelta(minutes=30), e)),
     )
 
@@ -358,6 +371,7 @@ def readers() -> tuple[Reader, ...]:
 FIXED_CLOCKS = (
     ("F1", "learning archive daily set from", _ask_archive_set, "fixed 16:30, not the calendar (a pin on today's clock; later than needed, not wrong)"),
     ("F2", "rule loop nightly start from", _ask_rule_loop, "fixed 16:20, not the calendar (late only)"),
+    ("F3", "sidecar daily review due", _ask_sidecar, "the calendar's close plus a delay read from the sidecar's source; the sidecar is not imported here"),
 )
 
 

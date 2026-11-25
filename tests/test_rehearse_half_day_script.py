@@ -89,7 +89,6 @@ GOLDEN_READERS = {
     "R11": row(("none", 9), ("2026-11-27", 4)),        # big moves: 27 Nov is a closed session from 13:00:00
     "R12": row(("runs", 11), ("stopped", 2)),          # the MACD/RSI watcher: to 13:10
     "R13": row(("yes", 9), ("no", 2), ("yes", 2)),     # the chain read: every minute, then every 900 s from 12:59:08
-    "R14": row(("13:15", 13)),
     "R15": row(("13:30", 13)),
 }
 
@@ -174,6 +173,23 @@ def test_the_half_day_readers_golden_table_moved(golden):
     for rid, want in GOLDEN_READERS.items():
         assert got[rid] == want, (rid, dict(zip(CLOCKS, got[rid], strict=True)))
     assert golden.doc["clocks"] == CLOCKS
+
+
+def test_the_fixed_clocks_were_called_the_calendar(golden):
+    """Three clocks are not the calendar's close alone: the archive's daily set (fixed 16:30), the rule loop's start (fixed 16:20) and
+    the sidecar's review, due the close plus a delay read from the sidecar's source (13:15; the sidecar is never imported by this tool
+    because the model layer is imported only by the modules the boundary test names)."""
+    got = {r["id"]: r["actual"] for r in golden.doc["fixed_clocks"]}
+    assert got == {"F1": "16:30", "F2": "16:20", "F3": "13:15 (close + 15 min)"}, got
+
+
+def test_the_half_day_rehearsal_imported_the_model_layer():
+    """The model layer (``tbot.llm``, ``tbot.agents``) is imported only by the modules ``tests/test_model_layer_import_boundary.py``
+    names. The first build imported ``tbot.llm.shadow`` for one constant and that guard failed."""
+    for path in MODULES:
+        for name in _imported_modules(_tree(path)):
+            assert not (name == "tbot.llm" or name.startswith("tbot.llm.") or name == "tbot.agents" or name.startswith("tbot.agents.")), (
+                f"{path.name} imports {name}")
 
 
 def test_the_closed_day_next_door_acted(golden):
