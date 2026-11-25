@@ -396,8 +396,9 @@ def test_an_evening_restart_seeded_no_stops_of_the_day(monkeypatch, hour, minute
     """A restart between 19:00 ET and midnight happens when UTC is already the next day (verifier mutant M09: the seed's "today" taken
     as the UTC date seeded 0 stops of the Eastern day). The application passes `now` in UTC, so both spellings of the same instant are
     tried. At 00:30 ET the next day the same ledger seeds nothing: those stops are yesterday's."""
+    # the last stop is at 19:10 ET: its UTC date is already the 25th, so a seed that read the STOP's date in UTC would drop it
     trips = [_trip(400.0, "long_term_stop", at(10, 5)), _trip(405.0, "long_term_stop", at(11, 5)),
-             _trip(410.0, "long_term_stop", at(12, 5))]
+             _trip(410.0, "long_term_stop", at(12, 5)), _trip(395.0, "long_term_stop", at(19, 10))]
     monkeypatch.setattr(roundtrips, "read_round_trips", lambda _conn: (trips, None))
 
     def instant(moment: dt.datetime) -> dt.datetime:
@@ -407,7 +408,7 @@ def test_an_evening_restart_seeded_no_stops_of_the_day(monkeypatch, hour, minute
     assert evening.astimezone(dt.UTC).date() == dt.date(2026, 11, 25), "the premise: UTC is already the next day"
     desk = desk_with_lots((400.0,), **{COUNT: 3})
     _seed_long_term_stops(desk.eng, object(), now=instant(evening))
-    assert len(desk.eng._long_term_stops) == 3, "an evening restart forgot the day's stops (the UTC date was read as today)"
+    assert len(desk.eng._long_term_stops) == 4, "an evening restart forgot the day's stops (the UTC date was read as a date of the day)"
     held = desk.eng._long_term_stop_hold(evening)
     assert held is not None and held[0] == "count", held
     next_day = dt.datetime(2026, 11, 25, 0, 30, tzinfo=ET)
