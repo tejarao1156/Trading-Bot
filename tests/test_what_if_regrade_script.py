@@ -282,7 +282,9 @@ def test_the_report_overwrote_the_ledger(data_dir, tmp_path, capsys):
     before = {p: _digest(p) for p in (ledger_copy, text_file, empty_file)}
     for target in (ledger_copy, symlink, hardlink, text_file, empty_file, dangling, scratch, scratch / "missing" / "r.txt"):
         assert _run("--data-dir", str(data_dir), "--from", "2026-11-19", "--to", "2026-11-24", "--report", str(target)) == 2, target
-        assert "--report" in capsys.readouterr().out, target
+        out = capsys.readouterr().out
+        assert "--report" in out, target
+        assert "What-if re-grade" not in out, f"{target}: the refusal came after the ledger was read and the report built"
     assert {p: _digest(p) for p in before} == before
     assert not (scratch / "missing").exists() and not (scratch / "nowhere").exists()
     assert _digest(ledger_copy) == _digest(data_dir / "tbot.sqlite3")

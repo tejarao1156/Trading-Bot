@@ -373,8 +373,10 @@ REVIEWED_READERS: dict[str, tuple[str, str, dict[str, int]]] = {
         DISPLAY,
         "The grader behind that command: it routes a row to the long_term ladder by the table it came from and returns "
         "'unknown, another regime' for a long_term row from before the 19 Nov 2026 06:18 ET boot (the overnight hold), so "
-        "no row across the break is graded by the same-day exit. Record only; nothing on the trading path reads it.",
-        {"uses LONG_TERM_PREDICTION_TABLE": 1},
+        "no row across the break is graded by the same-day exit. Its stream summary and its filled-entry count (LEARN-3's own "
+        "rule) also name the table: a long_term row stands for an entry order, a shadow row does not. Record only; nothing on "
+        "the trading path reads it.",
+        {"uses LONG_TERM_PREDICTION_TABLE": 3},
     ),
     "src/tbot/web/trades_view.py": (
         DISPLAY,

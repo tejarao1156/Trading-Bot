@@ -543,8 +543,8 @@ def test_a_later_snapshot_stood_for_the_entry_quote():
     """The entry's own snapshot is the one recorded from `ENTRY_QUOTE_WINDOW_S` before the row to `ENTRY_SKIP_S` after it. A
     snapshot the walk itself reads (any later one) is not the entry's quote: a fresh quote 20 s on must not make a stale
     entry look fresh."""
-    stale_entry = _obs(T0, 10.0, 125.0)
-    fresh_later = _obs(T0 + dt.timedelta(seconds=wl.ENTRY_SKIP_S + 10.0), 9.95, 2.0)
+    stale_entry = _obs(T0 - dt.timedelta(seconds=25), 10.0, 125.0)
+    fresh_later = _obs(T0 + dt.timedelta(seconds=wl.ENTRY_SKIP_S + 2.0), 9.95, 2.0)      # nearer the row than the entry's own
     grade = wl.grade_row(row(), [stale_entry, fresh_later, *path(T0, STOP_PATH, entry=False)], schedule=[])
     assert grade.basis == wl.BASIS_MODELLED
     assert grade.entry_quote_age_s == pytest.approx(125.0)
