@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 
 import pytest
@@ -112,6 +113,22 @@ def test_the_entry_said_the_nightly_float_was_changed():
     assert "must join BEFORE" in entry and "first nightly run" in entry
 
 
+def test_the_entry_said_the_review_had_not_run_or_that_the_verifier_had():
+    """The review has run (MERGE AFTER FIXES) and its findings are fixed; the verifier and the full suite have not run. The entry says so."""
+    entry = _entry()
+    assert "adversarial review has run" in entry and "MERGE AFTER FIXES" in entry
+    assert "the verifier has not yet" in entry and "the full suite has not been run on the exact commit" in entry
+    assert "have not" not in entry.split("**Not claimed.**")[1].split("**Not locked")[0], "an old sentence says the review has not run"
+
+
+def test_a_sha_of_the_order_that_is_not_a_commit_was_skipped():
+    """S2: the stated order must name commits that exist whenever there is a ``.git``. Read from the test's own source: no ``skip`` on a missing sha."""
+    source = pathlib.Path(__file__).read_text()
+    body = source[source.rindex("def test_the_stated_revert_order_did_not_apply"):]    # the real one: the last
+    assert 'pytest.skip(f"{sha} is not a commit' not in body
+    assert "assert have.returncode == 0" in body
+
+
 def test_the_entry_hid_that_it_reverses_a_documented_choice():
     entry = _entry()
     for words in ("reverses", "18 Nov", "PAPER-LOSS-HALTS-OFF", "bot-loaded", "restart"):
@@ -134,12 +151,14 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
     found = re.search(r"`git revert --no-commit ((?:[0-9a-f]{8} ?)+)`", entry)
     assert found, "the entry states no `git revert --no-commit ...` order"
     shas = found.group(1).split()
-    assert len(shas) >= 2, shas
-    if not (ROOT / ".git").exists():
-        pytest.skip("not a git checkout (no .git)")
+    assert len(shas) >= 4, shas
+    if not (ROOT / ".git").exists() or shutil.which("git") is None:
+        pytest.skip("no git here at all (an export, or no git binary): the order cannot be applied")
     for sha in (BASE, *shas):
-        if _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}").returncode != 0:
-            pytest.skip(f"{sha} is not a commit in this repository")
+        have = _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}")
+        assert have.returncode == 0, (
+            f"{sha} is not a commit of this repository, and there is a .git: a squash, a rebase or a wrong sha in the stated order "
+            "(a skip here let that pass silently, review S2)")
     head = _git(ROOT, "rev-parse", "HEAD")
     if head.returncode != 0:
         pytest.skip("no HEAD")
@@ -152,7 +171,7 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
     done = _git(clone, "revert", "--no-commit", *shas)
     assert done.returncode == 0, f"git revert --no-commit {' '.join(shas)} failed: {done.stdout[-200:]} {done.stderr[-200:]}"
     for path in ("src/tbot/shadow_learning/rules/research/replay.py", "src/tbot/shadow_learning/rules/interpret.py",
-                 "src/tbot/learning/paper_loss_halts_boot.py", "src/tbot/config.py", "tests/test_paper_loss_halts_off.py",
+                 "src/tbot/learning/paper_loss_halts_boot.py", "src/tbot/config.py", "src/tbot/risk/rules.py", "tests/test_paper_loss_halts_off.py",
                  "docs/research/long-term-arms-preregistration-2026-11-24.md"):
         same = _git(clone, "diff", "--quiet", BASE, "--", path)
         assert same.returncode == 0, f"{path} is not the text of {BASE} after the revert order"
