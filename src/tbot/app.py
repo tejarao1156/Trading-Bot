@@ -298,7 +298,6 @@ from tbot.shadow_learning.compute.signal_desk import LIVE_SIGNALS, propose_signa
 from tbot.shadow_learning.learning.drive_earn_back import (
     maybe_run_nightly as _maybe_run_drive_earn_back,
 )
-from tbot.shadow_learning.learning.model_proposed_books import active_books
 from tbot.shadow_learning.learning.shadow_auto_promotion import (
     maybe_run_nightly as _maybe_run_shadow_auto_promotion,
 )
@@ -13348,15 +13347,11 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # and its money is invented. Capping the chart here would stop the one
         # component that is supposed to collect chart-carried observations from
         # collecting them, which is the same defect in the other direction.
-        # SHADOW-LLM-OVERRIDE (6 Nov 2026): a model may propose a book's own
-        # declarative rules (tbot.shadow_learning.learning.model_proposed_books), never a
-        # price or a size -- `active_books` re-validates every row against
-        # today's bounds/signal/gates registries before it is trusted, so a
-        # row written under looser rules before a tightening restart cannot
-        # silently survive. Added to the hand-authored 24, never in place of
-        # them.
+        # D12 (25 Nov 2026): a model could once add books to the hand-authored ones
+        # (SHADOW-LLM-OVERRIDE, 6 Nov 2026); that path and its table reader were removed with
+        # the model layer, so the lab is the declared `BOOKS` and nothing else.
         lab = StrategyLab.build(
-            config, specs=BOOKS + active_books(conn),
+            config, specs=BOOKS,
             journal_path=Path(config["data_dir"]) / "lab_events.jsonl",
             registry=trials,
             chart_cap=1.0 if config.get("learning_mode", True) else CHART_CAP_WHEN_LIVE)

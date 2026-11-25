@@ -24,8 +24,6 @@
 # reaches it), so the two entries this round adds below are genuinely
 # unwired, not a false positive of the old, narrower guard.
 
-tbot.agents.schemas:parse_drive_view  # pending G-L2 LLM-SHADOW: the sidecar parses a model reply into a closed view (parse_news_view2 / parse_drive_view)
-tbot.agents.schemas:parse_news_view2  # pending G-L2 LLM-SHADOW: the sidecar parses a model reply into a closed view (parse_news_view2 / parse_drive_view)
 tbot.compute.shock:intraday_volume_baseline  # pending VOLUME-ADX-29-OCT: docs/audit/research/integration-design-volume-adx-2026-10-29.md -- tested arithmetic for an opening-range-breakout-on-high-volume-day idea; deliberately not wired into app.py's live cycle yet (needs a new historical-volume reader threaded through the highest-stakes file, held back as a separate, reviewed change)
 tbot.compute.shock:read_intraday_volume_flag  # pending VOLUME-ADX-29-OCT: same as intraday_volume_baseline above, its pair
 tbot.app:StrandedBookBroker.get_order
@@ -139,55 +137,6 @@ tbot.learning.shadow:independent_n
 tbot.learning.shadow:independent_rows
 tbot.learning.shadow:stats_for
 tbot.learning.shadow:wilson_interval
-tbot.llm.breaker:BreakerEffect  # pending G-L2 LLM-SHADOW: LiveGate records each attempt's outcome on its (host, route) breaker
-tbot.llm.breaker:HostBreaker.until  # pending G-L2 LLM-SHADOW: LiveGate records each attempt's outcome on its (host, route) breaker
-tbot.llm.breaker:breaker_effect  # pending G-L2 LLM-SHADOW: LiveGate records each attempt's outcome on its (host, route) breaker
-tbot.llm.budget:LlmSettings.cap  # pending G-L2 LLM-SHADOW: the sidecar's plan writer calls compute_plan / write_plan / plan_line at 08:30 ET and the gate reads the row
-tbot.llm.budget:LlmSettings.out_cap  # pending G-L2 LLM-SHADOW: the sidecar's plan writer calls compute_plan / write_plan / plan_line at 08:30 ET and the gate reads the row
-tbot.llm.budget:Plan.cap_for  # pending G-L2 LLM-SHADOW: the sidecar's plan writer calls compute_plan / write_plan / plan_line at 08:30 ET and the gate reads the row
-tbot.llm.budget:UseSpec.in_cap  # pending G-L2 LLM-SHADOW: the sidecar's plan writer calls compute_plan / write_plan / plan_line at 08:30 ET and the gate reads the row
-tbot.llm.budget:UseSpec.out_cap  # pending G-L2 LLM-SHADOW: the sidecar's plan writer calls compute_plan / write_plan / plan_line at 08:30 ET and the gate reads the row
-tbot.llm.budget:compute_plan  # pending G-L2 LLM-SHADOW: the sidecar's plan writer calls compute_plan / write_plan / plan_line at 08:30 ET and the gate reads the row
-tbot.llm.budget:model_enabled  # pending G-L2 LLM-SHADOW: the sidecar's plan writer calls compute_plan / write_plan / plan_line at 08:30 ET and the gate reads the row
-tbot.llm.budget:plan_line  # pending G-L2 LLM-SHADOW: the sidecar's plan writer calls compute_plan / write_plan / plan_line at 08:30 ET and the gate reads the row
-tbot.llm.budget:read_plan  # pending G-L2 LLM-SHADOW: the sidecar's plan writer calls compute_plan / write_plan / plan_line at 08:30 ET and the gate reads the row
-tbot.llm.budget:write_plan  # pending G-L2 LLM-SHADOW: the sidecar's plan writer calls compute_plan / write_plan / plan_line at 08:30 ET and the gate reads the row
-tbot.llm.catalog:fetch_pinned_listing  # pending G-L2 LLM-SHADOW: the sidecar schedules the pinned-model listing check after the daily canary
-tbot.llm.catalog:parse_pinned_listing  # pending G-L2 LLM-SHADOW: the sidecar schedules the pinned-model listing check after the daily canary
-tbot.llm.client:OpenRouterClient.send  # pending G-L2 LLM-SHADOW: the sidecar's shadow loop asks each pinned chat model through OpenRouterClient.send
-tbot.llm.decision:Choice  # pending G-L2 LLM-SHADOW: the sidecar's shadow loop asks the decision model through DecisionClient.send
-tbot.llm.decision:DecisionAnswer  # pending G-L2 LLM-SHADOW: the sidecar's shadow loop asks the decision model through DecisionClient.send
-tbot.llm.decision:DecisionClient  # pending G-L2 LLM-SHADOW: the sidecar's shadow loop asks the decision model through DecisionClient.send
-tbot.llm.decision:DecisionReply  # pending G-L2 LLM-SHADOW: the sidecar's shadow loop asks the decision model through DecisionClient.send
-tbot.llm.decision:DecisionRequest  # pending G-L2 LLM-SHADOW: the sidecar's shadow loop asks the decision model through DecisionClient.send
-tbot.llm.decision:DecisionStatus  # pending G-L2 LLM-SHADOW: the sidecar's shadow loop asks the decision model through DecisionClient.send
-tbot.llm.decision:Noul  # pending G-L2 LLM-SHADOW: the sidecar's shadow loop asks the decision model through DecisionClient.send
-tbot.llm.decision:ReviewReason  # pending G-L2 LLM-SHADOW: the sidecar's shadow loop asks the decision model through DecisionClient.send
-tbot.llm.decision:Score  # pending G-L2 LLM-SHADOW: the sidecar's shadow loop asks the decision model through DecisionClient.send
-tbot.llm.gate:DenyAll.admit_listing  # pending G-L2 LLM-SHADOW: the sidecar builds LiveGate and hands it to both clients; resolve_shadow_key reads its own key
-tbot.llm.gate:EgressGate.admit_listing  # pending G-L2 LLM-SHADOW: the sidecar builds LiveGate and hands it to both clients; resolve_shadow_key reads its own key
-tbot.llm.gate:LiveGate  # pending G-L2 LLM-SHADOW: the sidecar builds LiveGate and hands it to both clients; resolve_shadow_key reads its own key
-tbot.llm.gate:resolve_shadow_key  # pending G-L2 LLM-SHADOW: the sidecar builds LiveGate and hands it to both clients; resolve_shadow_key reads its own key
-tbot.llm.hours:check  # pending G-L2 LLM-SHADOW: LiveGate and the plan writer ask whether a model may be called now
-tbot.llm.hours:iso_utc  # pending G-L2 LLM-SHADOW: LiveGate and the plan writer ask whether a model may be called now
-tbot.llm.hours:last_sessions  # pending G-L2 LLM-SHADOW: LiveGate and the plan writer ask whether a model may be called now
-tbot.llm.hours:use_window  # pending G-L2 LLM-SHADOW: LiveGate and the plan writer ask whether a model may be called now
-tbot.llm.pinned:ListingStatus  # pending G-L2 LLM-SHADOW: LiveGate checks every request against the pin; the listing check compares prices
-tbot.llm.pinned:PinnedModel.cost_micro  # pending G-L2 LLM-SHADOW: LiveGate checks every request against the pin; the listing check compares prices
-tbot.llm.pinned:compare_listing  # pending G-L2 LLM-SHADOW: LiveGate checks every request against the pin; the listing check compares prices
-tbot.llm.pinned:lookup  # pending G-L2 LLM-SHADOW: LiveGate checks every request against the pin; the listing check compares prices
-tbot.llm.prompt_shape:assemble  # pending G-L2 LLM-SHADOW: the sidecar's prompt builder shapes every prompt through assemble
-tbot.llm.quota:QuotaExceeded
-tbot.llm.quota:QuotaLedger.reset_at
-tbot.llm.quota:QuotaLedger.usage
-tbot.llm.spend:LlmDbError  # pending G-L2 LLM-SHADOW: the sidecar opens the ledger, sweeps orphans at boot, and the status script calls read_day_totals
-tbot.llm.spend:SpendLedger  # pending G-L2 LLM-SHADOW: the sidecar opens the ledger, sweeps orphans at boot, and the status script calls read_day_totals
-tbot.llm.spend:computed_micro  # pending G-L2 LLM-SHADOW: the sidecar opens the ledger, sweeps orphans at boot, and the status script calls read_day_totals
-tbot.llm.spend:estimate_ratio  # pending G-L2 LLM-SHADOW: the sidecar opens the ledger, sweeps orphans at boot, and the status script calls read_day_totals
-tbot.llm.spend:open_llm_db  # pending G-L2 LLM-SHADOW: the sidecar opens the ledger, sweeps orphans at boot, and the status script calls read_day_totals
-tbot.llm.spend:open_llm_db_readonly  # pending G-L2 LLM-SHADOW: the sidecar opens the ledger, sweeps orphans at boot, and the status script calls read_day_totals
-tbot.llm.spend:read_day_totals  # pending G-L2 LLM-SHADOW: the sidecar opens the ledger, sweeps orphans at boot, and the status script calls read_day_totals
-tbot.llm.spend:sweep_orphans  # pending G-L2 LLM-SHADOW: the sidecar opens the ledger, sweeps orphans at boot, and the status script calls read_day_totals
 tbot.market_calendar:regular_bars_between
 tbot.money:FirstSessionsRefused  # RM-A round 3, as below -- returned by first_sessions_clamp in place of cfg; RM-H's B12 check acts on it (design section 2.6: entries halted, exits run)
 tbot.money:MoneyMode  # RM-A (DESIGN-real-money-switch.md section 6.2): the switch's own value type, built ahead of RM-H, which wires money_mode/load_live_credentials/first_sessions_clamp into app.py's composition root and the registry
@@ -383,19 +332,8 @@ tbot.storage.bar_book:BarBook.record_versions  # called by name through WebullBa
 # test_a_pending_wiring_entry_outlived_its_owner only reads the G-<x> kind).
 tbot.compute.premarket:params_fingerprint  # PM-A: pinned by tests/test_premarket_report.py (a constant changed without a new RULE_VERSION); a test is its only caller by design, so this is permanent, not pending
 tbot.learning.premarket:build_view  # DASH-PANELS: the locked reference reader; GET /api/premarket reads the same rows on the dashboard's private connection without write_lock (web.api._premarket_view_lock_free) and tests/test_premarket_panel.py pins the two equal field for field; a rows-in reader inside learning/ would make this live again, permanent until then
-tbot.llm.hours:Phase
-tbot.llm.gate:LiveGate.admit_listing  # the pinned-model listing check is a keyless second GET: not part of the Jev view slice, and a second egress the operator has not decided on
-tbot.llm.gate:LiveGate.note_listing  # applies the listing comparison; goes with the listing check above
-tbot.llm.spend:SpendLedger.estimate_ratio  # the token-estimate report; read by the status script of the full L2 sidecar, which this slice does not build
-tbot.risk.jev_hook:jev_raise  # a model may make the bot do less, never more: the raise half is a stub that raises NotImplementedError by decision, and tests/test_jev_hook.py fails the build if anything in src calls it
 tbot.learning.tier_promotion:compute_eligibility  # pending TIER-PROMOTION-4: computes a strategy's 5-day/30-trade/80%-win-rate/$0-avg-P&L eligibility; this build (docs/audit/research/dashboard-and-shadow-learning-redesign-2026-11-05.md section 7 steps 1-3) only builds the gate and seeds the shared tier, never flips one -- the confirm/notification step (step 4) that calls this every cycle is a separate, later build
 tbot.learning.tier_promotion:current_parameter_version  # pending TIER-PROMOTION-4: read only by compute_eligibility above and by tests; dead for the same reason
-tbot.shadow_learning.learning.model_proposed_books:BookProposal  # pending LLM-SHADOW-OVERRIDE (CLAUDE.md section 3, 6 Nov 2026): the plain-value shape a model's extracted answer is handed in as; nothing supplies one yet because the LLM sidecar (llm/shadow.py, `scripts/llm_shadow.py --serve`) is not started on this host -- same reason as jev_view/llm_call above
-tbot.shadow_learning.learning.model_proposed_books:RejectedProposal  # pending LLM-SHADOW-OVERRIDE: the refusal outcome validate_proposal returns; dead for the same reason as BookProposal above
-tbot.shadow_learning.learning.model_proposed_books:validate_proposal  # pending LLM-SHADOW-OVERRIDE: turns a BookProposal into a real BookSpec or a RejectedProposal; called only by record_proposal and by tests until a sidecar exists to call it live
-tbot.shadow_learning.learning.model_proposed_books:record_proposal  # pending LLM-SHADOW-OVERRIDE: validates and stores a proposal (model_proposed_book table, see scripts/dead_tables_baseline.txt); no caller because nothing supplies a proposal yet, and not wired into app.py:10343's StrategyLab.build(...) by design -- a separate, later change to the live bot's main entry point
-tbot.shadow_learning.learning.model_proposed_books:proposal_rows  # pending LLM-SHADOW-OVERRIDE: reads every stored proposal; called only by active_books and by tests until something writes a row
-tbot.shadow_learning.learning.model_proposed_books:active_books  # pending LLM-SHADOW-OVERRIDE: the reader StrategyLab.build(...) would take specs=BOOKS + active_books(conn) from; no caller yet, same reason as record_proposal above
 tbot.learning.parameter_candidates:candidate_verdict  # pending TRADE-LEARNING-LOOP Phase 4 (8 Nov 2026): grades a tested candidate the way tier_promotion.demotion_verdict grades a strategy's own shadow record -- demotion_verdict already has a real caller (web.api's GET /api/parameter_proposals reader); this group built the candidate-testing framework (parameter_candidates.py, the opening_drive handler, the strategy_parameter_candidate table) and candidate_verdict itself, but the dashboard reader that would call it is separate, later work, the same gap record_proposal/propose_nudge below describe for their own module
 tbot.learning.parameter_candidates:candidate_rows  # pending TRADE-LEARNING-LOOP Phase 4 (8 Nov 2026): every row (open and resolved) for one candidate trial, a generic inspection helper used today only by this module's own test suite -- the same "no dashboard reader yet" gap candidate_verdict above is in, not a different one
 tbot.learning.parameter_tuner:register_measured_target  # pending TRADE-LEARNING-LOOP (CLAUDE.md section 5, 7 Nov 2026): registers a real measured-target function for one tunable key; every key's method is honestly unbuilt today (no raw feature values are recorded in PredictionRow to compute an entry-side target, and an exit-side fraction's realised P&L is confounded by the current setting), so nothing calls this yet -- the per-key method lands key by key, in a later build, once its data exists
@@ -403,26 +341,9 @@ tbot.learning.parameter_tuner:propose_nudge  # pending TRADE-LEARNING-LOOP: comp
 tbot.learning.parameter_tuner:record_proposal  # pending TRADE-LEARNING-LOOP: validates and stores a parameter_tuner proposal (strategy_parameter_proposal table, see scripts/dead_tables_baseline.txt); no caller because nothing invokes propose_nudge on a schedule yet -- the scheduled caller is a separate, later build (Phase 3)
 tbot.storage.shadow:load_sizing_overlay  # pending VOL-SIZING-OVERLAY (8 Nov 2026, docs/AUDIT-2026-11-07-full-system-review.md): reads the shadow_sizing_overlay table _write_sizing_overlay populates every cycle; this is write-only measurement infrastructure as of this commit (same pattern as load_decision_features was before its own display reader existed) -- no dashboard or analysis reader has been built yet, so nothing calls it
 tbot.shadow_learning.storage.vrp_shadow:load_structures  # pending S4 (8 Nov 2026): reads vrp_shadow_structure, which _run_vrp_shadow populates every cycle; own docstring states plainly "not wired into any dashboard or decision yet -- a plain reader for a future one", the same write-only-infrastructure status load_sizing_overlay is in above
-tbot.learning.model_proposed_nudges:NudgeProposal  # pending MODEL-SOURCED-NUDGE (9 Nov 2026): the plain-value shape a model's extracted nudge is handed in as, the direct analogue of model_proposed_books:BookProposal above; nothing supplies one yet because no sidecar/param_council caller has been wired -- same reason as BookProposal
-tbot.learning.model_proposed_nudges:RejectedNudge  # pending MODEL-SOURCED-NUDGE: the refusal outcome validate_model_nudge returns; dead for the same reason as NudgeProposal above
-tbot.learning.model_proposed_nudges:validate_model_nudge  # pending MODEL-SOURCED-NUDGE: turns a NudgeProposal into a real parameter_tuner.Proposal or a RejectedNudge; called only by record_model_nudge and by tests until a live caller exists
-tbot.learning.model_proposed_nudges:record_model_nudge  # pending MODEL-SOURCED-NUDGE: validates and writes through parameter_tuner.record_proposal (source='model'); no caller because nothing supplies a model-sourced proposal yet -- the natural seam (tbot.llm.param_council's own review pass) is a separate, later build, same gap record_proposal (parameter_tuner, above) already describes for its own scheduled caller
 tbot.paper_trading.learning.long_term_giveback_shadow:giveback_shadow_rows  # pending LONG-TERM-GIVEBACK-SHADOW (10 Nov 2026): reads every lot's current shadow row, the direct analogue of parameter_candidates:candidate_rows above; record_giveback_shadow_reading (the writer, called every cycle from Application) has a real caller today, this reader does not -- no GET /api/long_term_giveback_shadow endpoint or dashboard panel has been built yet, the same "write-only infrastructure, no reader yet" gap load_sizing_overlay/load_structures above are in
 tbot.paper_trading.learning.long_term_trend_shadow:trend_shadow_rows  # pending LONG-TERM-TREND-SHADOW (11 Nov 2026): reads every lot's current trend-shadow row, the direct analogue of long_term_giveback_shadow:giveback_shadow_rows immediately above; record_trend_shadow_reading (the writer, called every cycle from Application) has a real caller today, this reader does not -- no GET /api/long_term_trend_shadow endpoint or dashboard panel has been built yet, the same "write-only infrastructure, no reader yet" gap its sibling is in
 tbot.storage.shadow:record_resolved_shadow_prediction  # orphaned by LAYER-CLEANUP (12 Nov 2026): strategy_space's shadow-prediction bridge (_strategy_space_shadow_prediction_fields, _record_strategy_space_shadow_predictions, both in app.py) was its only caller and is now removed (0/36 sides ever cleared to trade; see docs/LAYER-CLEANUP-PLAN-2026-11-12.md). Kept, not deleted: this is a generic, structurally-motivated writer -- it lets ANY dynamically-graded strategy bridge a closed trade into the shared shadow_prediction table without racing tbot.learning.shadow.resolve_due's fixed-horizon sweep (RESOLVED-SHADOW-BRIDGE, 8 Nov 2026) -- never strategy_space-specific by design, just its only consumer so far. Its own direct test (tests/test_long_term_prediction_readers.py) still exercises it. Remove this baseline entry the day a new caller adopts the same pattern.
-tbot.llm.strategy_rulebooks:rulebook_for  # pending LLM-COUNCIL (13 Nov 2026): the accessor for one strategy's short, prompt-ready rulebook (STRATEGY_RULEBOOKS); the LLM council this was built for -- to read each live strategy's own rulebook while debating whether it is working -- does not exist yet, so nothing in tbot.app or tbot.web.api calls this. Write-only infrastructure, the same "no reader yet" status load_sizing_overlay/giveback_shadow_rows/trend_shadow_rows above are in. Exercised today only by tests/test_strategy_rulebooks.py. Remove this baseline entry the day the council (or any other real caller) lands.
-tbot.llm.gex_greeks_summary:summarize_gex_day  # pending LLM-COUNCIL (13 Nov 2026): turns a day's recorded gex_levels readings into 3-5 plain-English checkpoints for the council to read; no caller until the council exists (same reason as strategy_rulebooks:rulebook_for above)
-tbot.llm.gex_greeks_summary:read_gex_day_summary  # pending LLM-COUNCIL: GexHistoryDoor + summarize_gex_day in one call, the council's intended entry point; dead for the same reason as summarize_gex_day
-tbot.llm.gex_greeks_summary:GexHistoryDoor  # pending LLM-COUNCIL: read-only door to gex_levels LEFT JOIN chain_summary for one Eastern session; called only by read_gex_day_summary
-tbot.llm.gex_greeks_summary:GexReading  # pending LLM-COUNCIL: one recorded gamma reading, built by GexHistoryDoor and read by summarize_gex_day
-tbot.llm.gex_greeks_summary:GexCheckpoint  # pending LLM-COUNCIL: one checkpoint of GexDaySummary
-tbot.llm.gex_greeks_summary:GexDaySummary  # pending LLM-COUNCIL: summarize_gex_day's result
-tbot.llm.gex_greeks_summary:InsufficientGexHistory  # pending LLM-COUNCIL: summarize_gex_day's stated too-little-data result, never a guessed day
-tbot.llm.gex_greeks_summary:contract_greeks_at_entry_exit  # pending LLM-COUNCIL: reads one contract's recorded Greeks at entry and exit through an injected load_option_book (tbot.llm may not import tbot.storage) and summarises the change; no caller until the council exists
-tbot.llm.gex_greeks_summary:summarize_contract_greeks  # pending LLM-COUNCIL: the pure half of contract_greeks_at_entry_exit, over option-book rows already in hand
-tbot.llm.gex_greeks_summary:GreeksReading  # pending LLM-COUNCIL: one contract's Greeks at one recorded snapshot, built by summarize_contract_greeks
-tbot.llm.gex_greeks_summary:ContractGreeksSummary  # pending LLM-COUNCIL: summarize_contract_greeks's result
-tbot.llm.gex_greeks_summary:InsufficientGreeks  # pending LLM-COUNCIL: summarize_contract_greeks's stated cannot-say result, carrying whichever side was found
 tbot.shadow_learning.rules.store:read_log  # pending LEARNING-LOOP (plan T3.2): the nightly's stage gates read the registry log (registered and retired events) to decide what to replay; rule_loop.py status reads the same log through store.status, and nothing else calls this accessor yet
 tbot.shadow_learning.rules.store:registered_rules  # pending LEARNING-LOOP (plan T3.1): the nightly replay loads every registered rule through this re-validating reader; rule_loop.py status reads them through store.status, and the nightly runner that calls this directly is a later task
 tbot.shadow_learning.rules.store:standing  # pending LEARNING-LOOP (plan T3.2): the slot-filling stage (S3) asks which rules stand and how many slots are free; rule_loop.py status reads the same counts through store.status, and the stage gates that call this directly are a later task
