@@ -1467,6 +1467,14 @@ class SourceSpec:
 #   Nothing has been read that either permits or forbids these, so none is
 #   built. That is the same treatment `nasdaq_halts` already carries.
 #
+#   * www.globenewswire.com   HTTP/2 403 "Access Denied" from AkamaiGHost on
+#     /robots.txt itself (one request, 24 Nov 2026, 23:53 ET, neutral agent),
+#     and 403 on the feed since 9 Oct 2026. Unlike the hosts above it WAS built
+#     and enabled (the list held it by 8 Sep 2026, before this standard was
+#     written down on 20 Sep), so the same treatment is applied late:
+#     `globe_newswire` is `enabled=False` below (CAPABILITY-LEVEL-SRC, 25 Nov
+#     2026).
+#
 #   PERMITTED BUT MEASURED AND NOT WORTH BUILDING
 #
 #   * federalregister.gov   robots.txt allows everything except /documents/
@@ -1625,7 +1633,37 @@ NEWS_SOURCES: list[SourceSpec] = [
                "https://www.globenewswire.com/RssFeed/orgclass/1/feedTitle/"
                "GlobeNewswire%20-%20News%20about%20Public%20Companies",
                parse_rss, expected_gap_s=3600,
-               note="primary wire for public-company releases"),
+               enabled=False,
+               note=("DISABLED by the terms-of-service rule (CLAUDE.md section "
+                     "8: a source whose terms cannot be read is shipped off, "
+                     "with the reason in code; CAPABILITY-LEVEL-SRC, 25 Nov "
+                     "2026). Primary wire for public-company releases. This "
+                     "host has answered HTTP 403 to every request since 9 Oct "
+                     "2026 (DEAD from 13:43:56 UTC; its newest stored item is "
+                     "dated 9 Oct), and its robots.txt cannot be read from "
+                     "here either: one request on 24 Nov 2026 at 23:53 ET, "
+                     "neutral agent, answered HTTP/2 403 'Access Denied' from "
+                     "AkamaiGHost. That is the 'CANNOT BE CLEARED' standard of "
+                     "the first-party block above (nhtsa.gov, tesla.com): "
+                     "robots.txt and terms are unread, which is not "
+                     "permission. The DATA-6 hold restarts at each boot, so "
+                     "the bot still asked it 9, 9 and 14 times on 24, 23 and "
+                     "22 Nov (log), each answered 403. One dead feed held the "
+                     "capability ladder at L3 for 46 days: with every other "
+                     "source answering the level is L4, and a source nothing "
+                     "asks reads UNKNOWN, not impaired. Nothing is lost: no "
+                     "news cluster reached a decision or an order in the 30 "
+                     "days to 20 Nov (see inside_evs below), "
+                     "`news_cluster_enabled` is false on paper and no "
+                     "news-path entry exists since September. Re-enable only "
+                     "after a person has read the terms in a browser and a "
+                     "measurement shows the host answering this bot with a "
+                     "200 and items: set `enabled=True` here. Do not send a "
+                     "browser-like agent to get past the block: that evades a "
+                     "refusal, it does not honour it. The spec stays in its "
+                     "place and is not deleted (`WIRE_SOURCES` and "
+                     "`SOURCE_RELIABILITY` name it, and `tests/test_fetch.py` "
+                     "addresses `NEWS_SOURCES` by index).")),
     SourceSpec("inside_evs",
                "https://insideevs.com/rss/make/tesla/",
                parse_rss, expected_gap_s=603600, sparse=True,
