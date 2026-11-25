@@ -382,14 +382,18 @@ def test_a_long_term_result_carried_no_label_for_what_the_replay_does_not_do():
 
 def test_a_long_term_result_said_nothing_of_the_virtual_float():
     """The replay's virtual float is the run's, not the live one: the nightly's default is $5,000 and the live float was $2,000 on
-    24 Nov 2026. R14, R15 and R21 bind on the float (about 270 refusals each on 20 Nov at $2,000 once R7 was off), so a result at
-    another float is not comparable. The label says the float of THIS run and the two others, for ``long_term`` plans only."""
+    24 Nov 2026. R14 (buying power) and R15 (exposure) are judged against the float. R21 is NOT: it compares the open ``long_term`` cost
+    with the fixed ``long_term_capital_dollars`` ($2,000), so a label that said R21 binds on the float was wrong (verifier note 4). At
+    $2,000 on 20 Nov each of the three refused about 270 cycles once R7 was off, so a result at another float is not comparable. The
+    label says the float of THIS run and the two others, for ``long_term`` plans only."""
     assert replay.ReplayParams().float_dollars == 5000.0, "the label says the nightly's default is $5,000: read it again"
     rule = make_rule("long_term@base", make_frozen())
     at_2000 = " | ".join(interpret.plan_for(rule, float_dollars=2000.0).not_as_live)
     at_5000 = " | ".join(interpret.plan_for(rule, float_dollars=5000.0).not_as_live)
-    for words in ("virtual float $2,000", "default is $5,000", "live float was $2,000", "R14, R15 and R21", "not comparable"):
+    for words in ("virtual float $2,000", "default is $5,000", "live float was $2,000", "R14 and R15 are judged against the float",
+                  "R21 against the fixed long_term_capital_dollars", "not comparable"):
         assert words in at_2000, (words, at_2000)
+    assert "R14, R15 and R21" not in at_2000 and "R21 bind" not in at_2000, "R21 does not bind on the float"
     assert "virtual float $5,000" in at_5000 and "virtual float $2,000" not in at_5000, at_5000
     other = interpret.plan_for(make_rule("macd_rsi@base", make_frozen()), float_dollars=2000.0)
     assert not any("virtual float" in line for line in other.not_as_live)
