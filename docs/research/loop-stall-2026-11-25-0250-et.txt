@@ -1,0 +1,176 @@
+Timeout (0:00:25)!
+Thread 0x00000003081ff000 (most recent call first):
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 5268 in _ro_read
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 12223 in parameter_proposals
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/.venv/lib/python3.12/site-packages/anyio/_backends/_asyncio.py", line 1100 in run
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1075 in _bootstrap_inner
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1032 in _bootstrap
+
+Thread 0x00000003071f3000 (most recent call first):
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 5268 in _ro_read
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 5438 in _macd_rsi_payload
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 14029 in macd_rsi
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 12169 in strategy_boxes
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/.venv/lib/python3.12/site-packages/anyio/_backends/_asyncio.py", line 1100 in run
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1075 in _bootstrap_inner
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1032 in _bootstrap
+
+Thread 0x00000003051db000 (most recent call first):
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 5268 in _ro_read
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 12223 in parameter_proposals
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/.venv/lib/python3.12/site-packages/anyio/_backends/_asyncio.py", line 1100 in run
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1075 in _bootstrap_inner
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1032 in _bootstrap
+
+Thread 0x00000003061e7000 (most recent call first):
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 5268 in _ro_read
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 5438 in _macd_rsi_payload
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 14029 in macd_rsi
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 12169 in strategy_boxes
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/.venv/lib/python3.12/site-packages/anyio/_backends/_asyncio.py", line 1100 in run
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1075 in _bootstrap_inner
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1032 in _bootstrap
+
+Thread 0x000000030301f000 (most recent call first):
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 5268 in _ro_read
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 7781 in _premarket_payload
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 14252 in premarket
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/.venv/lib/python3.12/site-packages/anyio/_backends/_asyncio.py", line 1100 in run
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1075 in _bootstrap_inner
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1032 in _bootstrap
+
+Thread 0x000000017f97b000 (most recent call first):
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/storage/exit_shadow.py", line 378 in load_exit_shadow
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 7406 in _read_exit_arm_facts
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 5288 in _ro_read
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 7632 in <lambda>
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 5581 in _ledger_cached
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 7630 in _exit_arms_payload
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 14216 in exit_arms
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/.venv/lib/python3.12/site-packages/anyio/_backends/_asyncio.py", line 1100 in run
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1075 in _bootstrap_inner
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1032 in _bootstrap
+
+Thread 0x000000017690f000 (most recent call first):
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 5268 in _ro_read
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 6189 in <lambda>
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 5581 in _ledger_cached
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 6187 in _refusal_ledger_extras
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 14161 in refusals
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/.venv/lib/python3.12/site-packages/anyio/_backends/_asyncio.py", line 1100 in run
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1075 in _bootstrap_inner
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1032 in _bootstrap
+
+Thread 0x000000030402b000 (most recent call first):
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 5268 in _ro_read
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 8882 in _llm_console_payload
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 14448 in llm_console
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/.venv/lib/python3.12/site-packages/anyio/_backends/_asyncio.py", line 1100 in run
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1075 in _bootstrap_inner
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1032 in _bootstrap
+
+Thread 0x0000000302013000 (most recent call first):
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 5268 in _ro_read
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 6287 in <lambda>
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 5581 in _ledger_cached
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 6286 in _long_term_gate_payload
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 13614 in blockers
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 13703 in news_to_trade
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/.venv/lib/python3.12/site-packages/anyio/_backends/_asyncio.py", line 1100 in run
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1075 in _bootstrap_inner
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1032 in _bootstrap
+
+Thread 0x0000000301007000 (most recent call first):
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 5268 in _ro_read
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 6638 in _shadow_pnl_payload
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/web/api.py", line 12140 in shadow_pnl
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/.venv/lib/python3.12/site-packages/anyio/_backends/_asyncio.py", line 1100 in run
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1075 in _bootstrap_inner
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1032 in _bootstrap
+
+Thread 0x00000001738d3000 (most recent call first):
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 355 in wait
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/queue.py", line 171 in get
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/.venv/lib/python3.12/site-packages/anyio/_backends/_asyncio.py", line 1089 in run
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1075 in _bootstrap_inner
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1032 in _bootstrap
+
+Thread 0x000000017e96f000 (most recent call first):
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/concurrent/futures/thread.py", line 90 in _worker
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1012 in run
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1075 in _bootstrap_inner
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1032 in _bootstrap
+
+Thread 0x000000017d963000 (most recent call first):
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/concurrent/futures/thread.py", line 90 in _worker
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1012 in run
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1075 in _bootstrap_inner
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1032 in _bootstrap
+
+Thread 0x000000017c957000 (most recent call first):
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/concurrent/futures/thread.py", line 90 in _worker
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1012 in run
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1075 in _bootstrap_inner
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1032 in _bootstrap
+
+Thread 0x000000017b94b000 (most recent call first):
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/concurrent/futures/thread.py", line 90 in _worker
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1012 in run
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1075 in _bootstrap_inner
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1032 in _bootstrap
+
+Thread 0x000000017a93f000 (most recent call first):
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/concurrent/futures/thread.py", line 90 in _worker
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1012 in run
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1075 in _bootstrap_inner
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1032 in _bootstrap
+
+Thread 0x0000000179933000 (most recent call first):
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/concurrent/futures/thread.py", line 90 in _worker
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1012 in run
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1075 in _bootstrap_inner
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1032 in _bootstrap
+
+Thread 0x0000000178927000 (most recent call first):
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/concurrent/futures/thread.py", line 90 in _worker
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1012 in run
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1075 in _bootstrap_inner
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1032 in _bootstrap
+
+Thread 0x000000017791b000 (most recent call first):
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/concurrent/futures/thread.py", line 90 in _worker
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1012 in run
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1075 in _bootstrap_inner
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1032 in _bootstrap
+
+Thread 0x00000001728c7000 (most recent call first):
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/app.py", line 14347 in watch
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1012 in run
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1075 in _bootstrap_inner
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1032 in _bootstrap
+
+Thread 0x00000001718bb000 (most recent call first):
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 359 in wait
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 655 in wait
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/ops/cadence.py", line 640 in _run
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1012 in run
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1075 in _bootstrap_inner
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1032 in _bootstrap
+
+Thread 0x00000001708af000 (most recent call first):
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/storage/news_store.py", line 290 in _executemany
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/storage/news_store.py", line 398 in record_cycle
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/app.py", line 5416 in _record_news
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/app.py", line 4408 in _record_history
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/app.py", line 2449 in run_once
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/app.py", line 3157 in run
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/app.py", line 14404 in run
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/ops/supervisor.py", line 280 in supervise
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/src/tbot/app.py", line 14559 in loop
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1012 in run
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1075 in _bootstrap_inner
+  File "/Users/tejaraognadra/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib/python3.12/threading.py", line 1032 in _bootstrap
+
+Thread 0x00000001f733e180 (most recent call first):
+  File "/Users/tejaraognadra/Documents/GitHub/https:/github.com/tejarao1156/Trading-Bot.git/.venv/lib/python3.12/site-packages/fastapi/routing.py"2026-11-25 02:50:42 ET ERROR   loop stalled for 316s; forcing a restart
+2026-11-25 02:51:32 ET WARNING post-mortem skipped: the cycle has already used its 60 seconds
