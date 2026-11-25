@@ -6076,10 +6076,12 @@ def _level_label(level: object) -> str | None:
     """The cycle's capability level as the short label the ledger stores ("L3"), or ``None``.
 
     Unknown is not a level and not the text "None": a value that is not one of the five
-    labels is ``None``, which the column stores as NULL ("unknown = never counted").
-    ``str(None).split("_")[0]``, the idiom of the other call sites, would write "None".
+    labels is ``None``, which the column stores as NULL ("unknown = never counted"). That
+    includes a level NAME such as "L3_REDUCED": a ``Level`` carries its label as its value,
+    and any other text is not cut into one. ``str(None).split("_")[0]``, the idiom of the
+    other call sites, would write "None".
     """
-    label = str(getattr(level, "value", level)).split("_")[0]
+    label = str(getattr(level, "value", level))
     return label if label in _LEVEL_LABELS else None
 
 

@@ -1,17 +1,25 @@
-"""A news feed that nobody could read held the capability ladder at L3 for 46 days (CAPABILITY-LEVEL-SRC, F1, 25 Nov 2026).
+"""A news feed that nobody could read was one cause of the capability ladder reading L3 for 46 days (CAPABILITY-LEVEL-SRC, F1, 25 Nov 2026).
 
 The ladder reads L3 ("a non-critical source down: half size, ceiling 0.75") when the registry holds
 any source that is not HEALTHY and not UNKNOWN (`CapabilityLadder._target`, `group_impaired`). Nothing
 asks whether a reader needs that source. `globe_newswire` answered HTTP 403 from 9 Oct 2026 13:43:56 UTC
-and never recovered: all 937 L3 rows of `capability_event` since then name it. Its `robots.txt` cannot be
-read from this host either (HTTP 403, `server: AkamaiGHost`, "Access Denied"), which is this repository's
-own "CANNOT BE CLEARED" standard (`sources.py`, the first-party block) and CLAUDE.md section 8's rule that
-a source whose terms cannot be read is shipped off, with the reason in code. The bot still sent it about 9
-requests a day. StockTwits is the precedent (DATA-6, `tests/test_stocktwits_shipped_enabled_with_no_reason.py`).
+and never recovered: all 937 L3 rows of `capability_event` since then name it. It was a NECESSARY cause and
+not a sufficient one: on 24 Nov the read timeouts of two NHTSA feeds held L3 for all but 0.8% of the session,
+so with this feed off and nothing else changed the level reads L4 about a third of the time (35.4% over the 5
+sessions 18 to 24 Nov, a hindsight replay in the research brief), not all of it.
+
+Its `robots.txt` cannot be read from this host either (HTTP 403, `server: AkamaiGHost`, "Access Denied"). That is
+this repository's own "CANNOT BE CLEARED" standard (`sources.py`, the first-party block): a robots.txt and terms
+that are unread are not permission, and "an unknown ships off", as `ir_tesla` does. CLAUDE.md section 8 asks that
+a disabled source say why in code; it says that of sources that PROHIBIT automated access, and an unread policy
+has not been shown to prohibit anything (the first build of the note said section 8 covers it: it does not). The
+bot still sent the feed about 9 requests a day. StockTwits is the precedent (DATA-6,
+`tests/test_stocktwits_shipped_enabled_with_no_reason.py`).
 
 What this file pins, and what it does not claim:
 
-* The shipped spec is disabled, says why, and keeps its place in the list.
+* The shipped spec is disabled, says why, and keeps its place in the list. Its note is short, because
+  `tbot --status` prints a spec's note on one line.
 * A disabled spec is never asked, and the repository's own ladder class reads it UNKNOWN, not impaired:
   with every other source answering, the level is L4. The same path with the spec forced back on and
   answering 403 reads L3, so the test shows the CAUSE and not only a level.
@@ -135,17 +143,48 @@ def test_a_dead_news_feed_capped_every_strategy_at_l3_for_seven_weeks():
 
 
 def test_globe_newswire_shipped_enabled_with_no_way_to_read_its_terms():
-    """CLAUDE.md section 8: "Sources that prohibit automated access are disabled by default with the
-    reason stated in code", and the standard for a host whose robots.txt cannot be read: that is not
-    permission. The spec shipped enabled with a note about what the feed carries and nothing about that.
-    The note now says the facts, as StockTwits' does."""
+    """The standard for a host whose robots.txt cannot be read is the first-party block of `sources.py`
+    ("CANNOT BE CLEARED": not permission) and the `ir_tesla` precedent ("an unknown ships off"). The spec
+    shipped enabled with a note about what the feed carries and nothing about that. The note now says the
+    facts, as StockTwits' does."""
     spec = _globe()
     assert spec.enabled is False, "a feed whose robots.txt cannot be read is polled"
     assert spec.note.startswith("DISABLED"), (
         "a disabled source says why in its own note, as stocktwits and google_news do")
-    for needle in ("robots.txt", "Akamai", "CLAUDE.md section 8", "403", "9 Oct 2026",
+    for needle in ("robots.txt", "Akamai", "CANNOT BE CLEARED", "ir_tesla", "403", "9 Oct 2026",
                    "terms", "Re-enable only"):
         assert needle in spec.note, f"the note does not say {needle!r}"
+
+
+def test_the_note_said_section_8_forbids_a_source_whose_terms_are_unread():
+    """CLAUDE.md section 8 says that sources that PROHIBIT automated access are disabled by default with the
+    reason stated in code. A host whose robots.txt and terms cannot be read has not been shown to prohibit
+    anything. The first build of the note said "CLAUDE.md section 8: a source whose terms cannot be read is
+    shipped off", which section 8 does not say. The unread-terms standard is the first-party block and the
+    ir_tesla and StockTwits precedents, and the note cites those."""
+    note = _globe().note
+    assert "section 8" not in note, "the note cites section 8 for a rule section 8 does not state"
+    assert "shipped off" not in note
+    assert "neither permission nor prohibition" in note
+
+
+def test_the_note_said_one_dead_feed_held_the_ladder_at_l3_alone():
+    """Necessary, not sufficient. All 937 L3 rows since 9 Oct name this feed, but with it off and nothing else
+    changed the level reads L4 for 35.4% of the 5 sessions 18 to 24 Nov and for 0.8% of 24 Nov: the NHTSA read
+    timeouts hold L3 the rest. The note must not say the feed alone held the ladder."""
+    note = _globe().note
+    assert "held the capability ladder at L3" not in note
+    assert "one cause" in note and "not the only one" in note
+
+
+def test_the_status_page_printed_a_two_kilobyte_note_on_one_line():
+    """`tbot --status` prints each spec's note on one line (`print(f"  {state} {spec.name:<16}{note}")`).
+    The first build of this note was 1.9 KB. It keeps every needle in about half of that."""
+    note = _globe().note
+    assert len(note) <= 1_200, len(note)
+    status_src = (ROOT / "src/tbot/app.py").read_text()
+    assert 'print(f"  {state} {spec.name:<16}{note}")' in status_src, (
+        "the status report no longer prints the note on one line: this test's reason is stale")
 
 
 def test_a_disabled_globe_newswire_was_still_asked():
