@@ -39,7 +39,12 @@ def _flat(text: str) -> str:
 
 START = "- **A close sale off the last known bid"
 END = "- **One give-back record and one trend record for each `long_term` lot"
-ENTRY = _flat(CLAUDE[CLAUDE.index(START):CLAUDE.index(END)])
+# Join fix (night build 24-25 Nov, found by the pre-check suite on the join head): another item's entry (LONG-TERM-STOP-COUNT) was filed between this
+# entry and the one END names, so the entry ran into it and its tests were counted as this entry's. The entry now ends at the FIRST of the headings
+# that can follow it; a heading that is not in the file (an item taken out) is skipped.
+FOLLOWERS = ("- **No new `long_term` entry after N stops in a day, and a pause after a stop", END)
+_START_AT = CLAUDE.index(START)
+ENTRY = _flat(CLAUDE[_START_AT:min(CLAUDE.index(m, _START_AT) for m in FOLLOWERS if m in CLAUDE[_START_AT:])])
 SAME_DAY = _flat(CLAUDE[CLAUDE.index("- **`long_term` sells every lot the day it is bought (LONG-TERM-SAME-DAY"):
                        CLAUDE.index("- **No loss-triggered halt on paper, and R7 off for `long_term` buys")])
 POINTER = '*Amended 24 Nov 2026 (LONG-TERM-SESSION-END-STALE; the entry "A close sale off the last known bid" below in this section).*'
