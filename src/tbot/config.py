@@ -4545,6 +4545,65 @@ def acknowledgement_notes(rows: Mapping[str, Any],
     return notes
 
 
+_DECIDED_24_NOV_0305 = (
+    "set by the operator on 24 Nov 2026 at 03:05:51 ET for a one-week trial of a 15% stop (Tue 24, Wed 25 and "
+    "Fri 27 Nov 2026), on his words of 03:04:26 ET: \"Maybe let's have the stop loss of 15%, not 20%.\" "
+    "(CLAUDE.md LONG-TERM-STOP-15); he decides to keep or revert it after the close of Fri 27 Nov 2026 (13:00 ET)")
+
+OPERATOR_SET_ROWS: dict[str, tuple[Any, str]] = {
+    "long_term_stop_fraction": (0.15, _DECIDED_24_NOV_0305),
+}
+"""Settings rows the operator set by hand ON PURPOSE, each at exactly the value he set, with the dated reason
+(OPERATOR-SET-ROWS, 24 Nov 2026; the research brief of that night, box G2 of the night plan).
+
+The first entry is the stop trial of 24 Nov 2026. Before this list a bare ``config_sync --apply`` deleted the row
+(``deleted ['long_term_stop_fraction']``, exit 0), and the settings read wrote "Clear it with: ... --apply
+long_term_stop_fraction" at WARNING 267 times on 24 Nov 2026, so a reader who followed the log undid the trial. It is
+the same class of defect as SHADOW-AUTO-PROMOTE-STALE (10 Nov 2026) and S-C11 (20 Nov 2026).
+
+A row is listed only while it holds THIS value, of this type: the same key at another value is a new decision nobody
+has listed, and is warned about as before. :func:`standing_rollback_rows` includes the listed rows, so
+:mod:`tbot.storage.config_sync` says each is kept on purpose (INFO, once per boot, nothing to clear, the way back is
+``--set``) and a bare ``--apply`` leaves it. Naming the key on the command line still clears it: that is the operator
+going back on purpose.
+
+Not a rollback, not a pin and not a default: it changes no value, adds no ``DEFAULTS`` key and gates nothing, so no
+frozen rule hash moves (the freeze reads ``DEFAULTS``, the settings rows and the profile pins, never this list).
+**Every ``--set`` of one of these keys needs this list edited in the same change**, and so does every new trial row he
+sets: nothing enforces that, so an entry that no longer matches is named once at INFO (:func:`operator_set_notes`,
+logged by ``config_sync.apply_overlay``) and its row is warned about as stale again. Every key must be a real setting
+whose default differs (``tests/test_operator_set_rows.py``). The list expires with the trial, not by date: when he
+decides, either the value moves into ``DEFAULTS`` and the entry goes, or the row is set back and the entry goes.
+
+**Profile-blind, like the ten shadow rows** (:data:`ACKNOWLEDGED_SHADOW_ROWS`): on a prod profile the same row is said
+to be deliberate and a bare ``--apply`` leaves it, so a prod-host command cannot delete the paper host's row from the
+shared table. It changes no value: a key that a prod pin, floor or ceiling names must say so in its reason (a build-time
+guard, ``tests/test_operator_set_rows.py``); ``long_term_stop_fraction`` is in no pin and ``long_term`` is pinned off on
+prod (:data:`LONG_TERM_PINNED`)."""
+
+
+def operator_set_rows(rows: Mapping[str, Any]) -> dict[str, str]:
+    """``{key: reason}`` of the rows in ``rows`` that hold exactly the listed value (:data:`OPERATOR_SET_ROWS`).
+    Same type and equal: a ``15`` is not a listed ``0.15``, nor is ``"0.15"``, ``True`` or ``0.1500001``. No profile
+    and no mode condition."""
+    out: dict[str, str] = {}
+    for key, (value, reason) in OPERATOR_SET_ROWS.items():
+        if key in rows and type(rows[key]) is type(value) and rows[key] == value:
+            out[key] = reason
+    return out
+
+
+def operator_set_notes(rows: Mapping[str, Any]) -> dict[str, str]:
+    """``{key: sentence}`` for every listed key that has a row at ANOTHER value, for one INFO line per boot: the list
+    went stale (he moved the row and nobody edited the list), so the row is warned about as stale again and the
+    operator is not left to guess why."""
+    standing = operator_set_rows(rows)
+    return {key: (f"operator-set row {key} is now {rows[key]!r}, not the listed {value!r}: update OPERATOR_SET_ROWS in "
+                  f"tbot.config in the same change that set it, or clear the row")
+            for key, (value, _reason) in OPERATOR_SET_ROWS.items()
+            if key in rows and key not in standing}
+
+
 def standing_rollback_rows(config: Mapping[str, Any],
                            rows: Mapping[str, Any]) -> frozenset[str]:
     """The settings rows that ARE the documented rollback, and are kept on purpose.
@@ -4727,6 +4786,9 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # rollback; kept for the same two reasons: said as deliberate, never advised for clearing, and
     # left alone by a bare `--apply`.
     kept |= frozenset(acknowledged_shadow_rows(rows, config))
+    # OPERATOR-SET-ROWS (24 Nov 2026): a row the operator set by hand at exactly the listed value (the stop trial). Not a
+    # rollback and not a shadow row; kept for the same two reasons, and left alone by a bare `--apply`.
+    kept |= frozenset(operator_set_rows(rows))
     return kept | watch | exit_fill
 
 
