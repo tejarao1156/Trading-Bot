@@ -30,6 +30,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
 THIS = "tests/test_long_term_session_end_stale_claude_md_entry.py"
 BASE = "20529576"
+# Join fix J1b (night build 24-25 Nov): at a join head the commit that last edited THIS file is a JOIN commit (J1), not the item's own entry commit, so the
+# order is applied at the item's own head, named here (the entry commit of ll/p25-close-sale). A missing commit FAILS when there is a .git.
+ITEM_HEAD = "89e0a8f6abf82f33f18c0db8de1cdc0974fdbb2a"
 """The live ``base_tsla`` the item was built on. The revert order is applied at the entry's own commit and must give this tree."""
 
 
@@ -237,10 +240,9 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
     assert len(shas) >= 4, shas
     if not (ROOT / ".git").exists():
         pytest.skip("not a git checkout (no .git)")
-    log = _git(ROOT, "log", "-1", "--format=%H", "--", THIS)
-    item_head = log.stdout.strip()
-    if log.returncode != 0 or not item_head:
-        pytest.skip("this test file has no history here: the order is not applied")
+    item_head = ITEM_HEAD
+    if _git(ROOT, "cat-file", "-e", f"{item_head}^{{commit}}").returncode != 0:
+        pytest.fail(f"the item's own head {item_head} is not a commit of this repository (a squash or a rebase?): the stated order cannot be applied")
     for sha in (BASE, *shas):
         if _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}").returncode != 0:
             pytest.skip(f"{sha} is not a commit in this repository (a rebased or squashed history)")
