@@ -266,7 +266,7 @@ def test_the_grader_dials_table_disagreed_with_the_live_config():
     for key in ("close_before_end_min", "pre_release_extra_flatten_min", "target_fraction", "theta_budget",
                 "trail_max_quote_age_s"):
         assert shared[key] == getattr(rules, key), key
-    for key, value in wl.SETTINGS_ROWS_OVER_DEFAULTS.items():
+    for key in wl.SETTINGS_ROWS_OVER_DEFAULTS:
         assert any(key in r.values for rows in wl.GRADER_DIALS_BY_DATE.values() for r in rows), key
 
 
@@ -390,18 +390,22 @@ def test_the_replay_disagreed_with_a_real_lot():
 
 # ------------------------------------------------------------------------------------------------- the book loader
 def _write_book(root, rows):
-    """Write an option book with the real recorder: `rows` = (at, occ, bid, ask, quote_age_s)."""
+    """Write an option book with the real recorder: `rows` = (at, occ, bid, ask, quote_age_s). One snapshot per instant
+    holds every contract of that instant (two snapshots with one stamp are one natural key and one file)."""
     from tbot.compute.timeto import market_date
     from tbot.data.chain import ChainSnapshot
     from tbot.storage.option_book import OptionBookRecorder
     from tests.test_risk_rules import quote as base_quote
 
     rec = OptionBookRecorder(root=root, compact_every=1000)
+    by_instant: dict[dt.datetime, list] = {}
     for at, occ, bid, ask, age in rows:
-        q = base_quote(occ_symbol=occ, bid=bid, ask=ask, delta=0.30, expiry=dt.date(2026, 12, 18), strike=400.0,
-                       quoted_at=None if age is None else at - dt.timedelta(seconds=age))
-        snap = ChainSnapshot(source="webull_chain", snapshot_ts=at, ingest_ts=at, spot=400.0, quotes=[q])
-        rec.record(snap, market_date(at))
+        by_instant.setdefault(at, []).append(base_quote(
+            occ_symbol=occ, bid=bid, ask=ask, delta=0.30, expiry=dt.date(2026, 12, 18), strike=400.0,
+            quoted_at=None if age is None else at - dt.timedelta(seconds=age)))
+    for at, quotes in sorted(by_instant.items()):
+        rec.record(ChainSnapshot(source="webull_chain", snapshot_ts=at, ingest_ts=at, spot=400.0, quotes=quotes),
+                   market_date(at))
 
 
 def test_the_loader_read_the_book_by_contract_and_day(tmp_path):
