@@ -11,14 +11,16 @@ A commit the entry names that is not in the history FAILS the build when a ``.gi
 (an export)."""
 from __future__ import annotations
 
+import functools
 import json
 import os
 import pathlib
 import re
+import statistics
 import subprocess
 
 import pytest
-from _host_clock_support import DAY_23, DAY_24
+from _host_clock_support import DAY_23, DAY_24, FIXTURE
 
 from tbot.ops import clock_lead as cl
 
@@ -66,35 +68,83 @@ def test_a_quotation_of_his_was_edited_into_a_paraphrase():
     assert "no words of his" in entry or "gave no words" in entry, "the entry does not say that he gave no words on the alarm"
 
 
-def test_a_quotation_of_his_is_not_in_the_transcript():
-    env = os.environ.get("TBOT_TRANSCRIPT")
-    found = [pathlib.Path(env)] if env else sorted(pathlib.Path.home().glob(".claude/projects/*/bac5f3c9-f843-4f92-9562-e6d5652e3ae0.jsonl"))
-    if not found or not found[0].exists():
-        pytest.skip("the session transcript is not on this machine")
+@functools.lru_cache(maxsize=1)
+def _transcript_scan():
+    """One streamed pass over the session transcript (close to a gigabyte): ``(his typed messages found, the bot's sntp runs found)``, each
+    as a set of ``HH:MM:SS`` Eastern stamps, or ``None`` when the transcript is not on this machine."""
     from datetime import datetime
     from zoneinfo import ZoneInfo
 
+    env = os.environ.get("TBOT_TRANSCRIPT")
+    found = [pathlib.Path(env)] if env else sorted(pathlib.Path.home().glob(".claude/projects/*/bac5f3c9-f843-4f92-9562-e6d5652e3ae0.jsonl"))
+    if not found or not found[0].exists():
+        return None
     et = ZoneInfo("America/New_York")
     hits: set[str] = set()
-    with found[0].open(encoding="utf-8", errors="replace") as handle:       # streamed: the transcript is close to a gigabyte
+    runs: set[str] = set()
+    with found[0].open(encoding="utf-8", errors="replace") as handle:
         for line in handle:
-            if '"type":"user"' not in line:
+            typed = '"type":"user"' in line and any(words in line for _stamp, words in WORDS)
+            ran = 'sntp -t 3 time.apple.com' in line and '"type":"assistant"' in line
+            if not (typed or ran):
                 continue
-            for stamp, words in WORDS:
-                if words not in line:
-                    continue
-                try:
-                    record = json.loads(line)
-                except ValueError:
-                    continue
-                content = (record.get("message") or {}).get("content")
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            moment = datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00")).astimezone(et)
+            content = (record.get("message") or {}).get("content")
+            if typed and record.get("type") == "user":
                 texts = [content] if isinstance(content, str) else [c.get("text", "") for c in (content or []) if isinstance(c, dict)]
-                if words not in texts:
-                    continue                   # his typed message is exactly these words, not a report that quotes them
-                moment = datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00")).astimezone(et)
-                if moment.strftime("%Y-%m-%d %H:%M:%S") == f"2026-11-24 {stamp}":
-                    hits.add(stamp)
+                for stamp, words in WORDS:
+                    if words in texts and moment.strftime("%Y-%m-%d %H:%M:%S") == f"2026-11-24 {stamp}":
+                        hits.add(stamp)          # his typed message is exactly these words, not a report that quotes them
+            if ran and record.get("type") == "assistant":
+                commands = [str((c.get("input") or {}).get("command", "")) for c in (content or [])
+                            if isinstance(c, dict) and c.get("type") == "tool_use"]
+                if any("sntp -t 3 time.apple.com" in c for c in commands) and moment.strftime("%Y-%m-%d") == "2026-11-23":
+                    runs.add(moment.strftime("%H:%M:%S"))
+    return hits, runs
+
+
+def test_a_quotation_of_his_is_not_in_the_transcript():
+    scan = _transcript_scan()
+    if scan is None:
+        pytest.skip("the session transcript is not on this machine")
+    hits, _runs = scan
     assert hits == {s for s, _w in WORDS}, f"a quotation or its time is not in the transcript: {hits}"
+
+
+def test_the_entry_gave_the_operator_an_sntp_he_did_not_run():
+    """The `sntp` of 17:05 ET on 23 Nov 2026 was run by the BOT (the assistant's own tool call, 17:05:50 ET), not by the operator. The first
+    version of this entry, of the module's docstring, of the test's docstring and of the fixture's note all said 'his own sntp'."""
+    entry = _entry()
+    assert "the bot's own `sntp -t 3 time.apple.com`" in entry and "17:05:50 ET" in entry and "the bot's `sntp` read 7.918 s" in entry
+    forbidden = ("operator's own ``sntp``", "operator's ``sntp``", "operator's own sntp", "his own `sntp`", "his `sntp`")
+    texts = {"the entry": entry}
+    for rel in ("src/tbot/ops/clock_lead.py", "tests/test_host_clock_alarm.py", "tests/fixtures/host_clock_fills_2026_11_23_24.json"):
+        texts[rel] = (ROOT / rel).read_text()
+    for where, text in texts.items():
+        for phrase in forbidden:
+            assert phrase not in text, f"{where} says {phrase!r}"
+    scan = _transcript_scan()
+    if scan is None:
+        pytest.skip("the session transcript is not on this machine")
+    _hits, runs = scan
+    assert "17:05:50" in runs, f"no assistant tool call ran sntp at 17:05:50 ET on 23 Nov in the transcript: {sorted(runs)}"
+
+
+def test_the_entry_named_a_median_the_data_does_not_have():
+    """'The send time is 4.31 to 21.33 s after the cycle's start (median 12.88, n = 20)': 12.88 is the upper of the two middle values of
+    20; the median is their mean, 11.11. The figures are computed here from the fixture (each fill's send time minus its cycle's start)."""
+    import datetime as dt
+
+    gaps = sorted((dt.datetime.fromisoformat(r["sent_at"]) - dt.datetime.fromisoformat(r["cycle_at"])).total_seconds()
+                  for r in FIXTURE["fills"])
+    entry = _entry()
+    assert len(gaps) == 20
+    assert f"{gaps[0]:.2f} to {gaps[-1]:.2f} s after the cycle's start (median {statistics.median(gaps):.2f}, n = 20)" in entry, "the entry's send-time statistics are not the fixture's"
+    assert "median 12.88" not in entry
 
 
 def test_the_entry_left_out_his_words_the_readings_or_the_limits():
@@ -118,7 +168,7 @@ def test_the_entry_named_a_constant_the_alarm_does_not_have():
     entry = _entry()
     expected = {"HOST_CLOCK_ALARM_ENABLED": True, "WARN_S": 2.0, "CRITICAL_S": 15.0, "LEAD_BELIEVED_MAX_S": 60.0,
                 "FILL_AFTER_SEND_BELIEVED_S": 120.0, "REPEAT_EVERY_S": 3600.0, "LOCK_WAIT_S": 0.2, "DISAGREE_SLACK_S": 0.5,
-                "FIRST_READ_FILLS": 400}
+                "FIRST_READ_FILLS": 400, "WINDOW_ORDERS": 3, "BUSY_LINE_AFTER": 5}
     for name, value in expected.items():
         assert f"`{name} = {value}`" in entry, f"the entry does not state `{name} = {value}`"
         assert getattr(cl, name) == value, f"the entry says {name} = {value}; the code holds {getattr(cl, name)}"
