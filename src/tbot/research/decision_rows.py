@@ -324,14 +324,26 @@ _NO_ROW = {
 }
 
 
+def _unread(row: Any, features: Mapping[Any, Any], unit: str) -> bool:
+    """True when the row has no usable decision-time reading for its unit: no stored move (the drive) or no stored bar stamp."""
+    feature = _features_of(row, features)
+    if unit == DRIVE_UNIT:
+        return _number(None if feature is None else feature.get("od_move")) is None
+    return _bar_key(feature) is None
+
+
 def three_counts(rows: Iterable[PredictionRow], decisions: Iterable[Decision], *, rule: DriveRule | None = None,
-                 unit: str | None = None) -> dict[str, Any]:
+                 unit: str | None = None, features: Mapping[Any, Any] | None = None) -> dict[str, Any]:
     """Rows, decisions and windows side by side, as plain values (a JSON-able dict), with the words that say what they are.
 
     ``windows_all_rows`` is the independent windows over the GRADED rows and ``windows_decision_rows`` over the graded decision
     rows, both through the review's own total-order sweep (the figure ``StreamStats.independent_n`` prints). ``rule`` is the drive's
     limits, printed with the figure (a drive figure with none says the settings are not stated). ``unit`` defaults to the unit of
     the decisions. A row the sweep cannot place (no aware start or end) is left out of the windows and counted in ``unplaced_rows``.
+    ``features`` (what the decisions were made from) lets the count say how many placed rows had no usable reading, ``rows_without_
+    reading``: no stored move (a later one cannot be told from the same move, so it is not a fire) or no stored bar stamp. A feature
+    table that could not be read gives ``{}``, and the drive's decisions then fall to one a day: that is said, not left to be read as
+    the day's count. ``None`` when ``features`` is not given: unknown is not zero.
     ``lower_bound`` is always true: a decision that left no row is invisible here, so a zero is not a measured zero."""
     # Imported here: the review (S1b) may import this module at the top of ITS file, and a module-level import the other way round
     # would be a cycle. Both are the review's own functions: the sweep is its total-order one, never the shared sweep.
@@ -346,18 +358,22 @@ def three_counts(rows: Iterable[PredictionRow], decisions: Iterable[Decision], *
     windows_all = len(independent_rows_in_total_order(r for r in graded if _swept(r)))
     windows_decision = len(independent_rows_in_total_order(r for r in graded_first if _swept(r)))
     per_decision = round(len(rows) / len(decisions), 2) if decisions else None
-    text = _text(unit, len(rows), len(graded), len(decisions), len(graded_first), windows_all, windows_decision, per_decision, rule)
+    unread = None
+    if features is not None and unit in (DRIVE_UNIT, SIGNAL_BAR_UNIT):
+        unread = sum(1 for r in rows if _placed(r) and _unread(r, features, unit))
+    text = _text(unit, len(rows), len(graded), len(decisions), len(graded_first), windows_all, windows_decision, per_decision, rule,
+                 unread)
     return {
         "label": "I", "unit": unit, "rows": len(rows), "graded_rows": len(graded),
         "unplaced_rows": sum(1 for r in rows if not _swept(r)), "decisions": len(decisions),
-        "graded_decisions": len(graded_first), "rows_per_decision": per_decision,
+        "graded_decisions": len(graded_first), "rows_per_decision": per_decision, "rows_without_reading": unread,
         "windows_all_rows": windows_all, "windows_decision_rows": windows_decision, "lower_bound": True,
         "settings": None if rule is None else rule.as_dict(), "text": text,
     }
 
 
 def _text(unit: str | None, rows: int, graded: int, decisions: int, graded_decisions: int, windows_all: int, windows_decision: int,
-          per_decision: float | None, rule: DriveRule | None) -> str:
+          per_decision: float | None, rule: DriveRule | None, unread: int | None) -> str:
     what = unit or "decision"
     ratio = "" if per_decision is None else f"; {per_decision:g} rows to a decision"
     head = (f"{rows} rows ({graded} graded), {decisions} decisions ({what}; {graded_decisions} graded), {windows_all} independent "
@@ -371,4 +387,8 @@ def _text(unit: str | None, rows: int, graded: int, decisions: int, graded_decis
         base = (f"a replay of the drive's own re-fire limits at today's settings for every session, as if every what-if fire had "
                 f"been filled: hindsight, an estimate, and a lower bound, because {invisible} is invisible here, so 0 rows is "
                 f"not a measured zero. Windows, not rows or decisions, are the unit of independence. {settings}.")
-    return f"{head}. {base[0].upper()}{base[1:]}"
+    note = ""
+    if unread:
+        note = (f" {unread} rows had no stored move (a later one cannot be told from the same move, so it was not counted as a fire)."
+                if unit == DRIVE_UNIT else f" {unread} rows had no stored bar stamp (each is counted as a decision of its own).")
+    return f"{head}.{note} {base[0].upper()}{base[1:]}"

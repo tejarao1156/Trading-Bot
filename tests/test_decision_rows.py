@@ -170,6 +170,8 @@ def test_856_drive_rows_were_read_as_856_decisions():
     assert (counts["rows"], counts["decisions"], counts["windows_all_rows"], counts["windows_decision_rows"]) == (856, 67, 40, 21)
     assert counts["graded_rows"] == 850 and counts["rows"] - counts["graded_rows"] == 6
     assert counts["rows_per_decision"] == 12.78 and counts["graded_decisions"] == 64
+    assert dr.three_counts(rows, decisions, rule=PAPER, features=feats)["rows_without_reading"] == 0
+    assert counts["rows_without_reading"] is None, "not asked: unknown is not zero"
     assert counts["unit"] == dr.DRIVE_UNIT and counts["lower_bound"] is True
     assert sum(1 + d.repeats for d in decisions) == 856, "every row belongs to exactly one decision"
     for day, (n_rows, n_dec, w_all, w_dec) in PER_DAY.items():
@@ -432,10 +434,32 @@ def test_a_drive_row_with_no_move_was_called_a_later_fire():
     del feats[(rows[3].cycle_at.astimezone(UTC).isoformat(), rows[3].occ_symbol)]       # the last row has no feature row
     assert _ids(dr.drive_decisions(rows, feats, PAPER)) == [1, 3]
     assert [d.repeats for d in dr.drive_decisions(rows, feats, PAPER)] == [1, 1]
+    # the figure counts the two rows it could not read: one whose stored move is empty and one with no feature row at all
+    assert dr.three_counts(rows, dr.drive_decisions(rows, feats, PAPER), rule=PAPER, features=feats)["rows_without_reading"] == 2
     # a non-finite or boolean move is unknown too
     for bad in (float("nan"), float("inf"), True):
         rows, feats = _stream([(at(D, 9, 40), 0.004, "veto"), (at(D, 9, 50), bad, "veto")])
         assert _ids(dr.drive_decisions(rows, feats, PAPER)) == [1], bad
+
+
+def test_rows_with_no_stored_reading_were_counted_without_a_word():
+    """The loader of the feature rows answers `{}` when the table cannot be read. Every later drive row then has no move and is not a
+    fire: one decision a day, which is the rule and is not the day's count. The figure says how many rows it could not read."""
+    rows, feats = _stream([(at(D, 9, 40 + 2 * k), 0.004 + 0.004 * k, "veto") for k in range(6)])
+    assert len(dr.drive_decisions(rows, feats, PAPER)) == 6
+    blind = dr.drive_decisions(rows, {}, PAPER)
+    assert len(blind) == 1
+    c = dr.three_counts(rows, blind, rule=PAPER, features={})
+    assert c["rows_without_reading"] == 6 and "6 rows had no stored move" in c["text"] and "not counted as a fire" in c["text"]
+    ok = dr.three_counts(rows, dr.drive_decisions(rows, feats, PAPER), rule=PAPER, features=feats)
+    assert ok["rows_without_reading"] == 0 and "no stored move" not in ok["text"]
+    assert dr.three_counts(rows, blind, rule=PAPER)["rows_without_reading"] is None
+    # macd_rsi: a row with no bar stamp is a decision of its own, and the figure says how many there were
+    mrows, mfeats = _macd(ids={3015, 3019, 3110, 3120})
+    c = dr.three_counts(mrows, dr.macd_rsi_decisions(mrows, {}), features={})
+    assert (c["decisions"], c["rows_without_reading"]) == (4, 4) and "4 rows had no stored bar stamp" in c["text"]
+    c = dr.three_counts(mrows, dr.macd_rsi_decisions(mrows, mfeats), features=mfeats)
+    assert (c["decisions"], c["rows_without_reading"]) == (2, 0)
 
 
 def test_a_days_first_row_with_no_move_was_dropped_from_the_decisions():
