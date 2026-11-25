@@ -325,12 +325,22 @@ def in_session_routes(*, potential_rows: int = 30) -> dict:
     return r
 
 
+def _at_summary(n: int, net, unit: str) -> dict:
+    """The served ``summary`` of a block (MONEY-FIGURES, 25 Nov 2026): built by the real functions on synthetic equal values. A
+    block is one day, so it is one session and carries no SE of its own, with the reason."""
+    from tbot.research.pnl_summary import summarize, summary_json
+
+    values = [net / n] * n if n and net is not None else []
+    return summary_json(summarize(values, session_keys=["2026-11-18"] * len(values), unit=unit))
+
+
 def _at_counts(rows: int = 0, *, wins: int = 0, losses: int = 0, net=None, contracts: int = 0,
                independent: int = 0, open_: int = 0) -> dict:
     return {"rows": rows, "graded": wins + losses, "unknown": 0, "open": open_,
             "contracts": contracts, "independent_n": independent, "independent_wins": wins,
             "independent_losses": losses, "independent_net": net, "verdict": "insufficient",
-            "win_rate": None, "floor": 30, "excluded_degraded": 0, "rows_collapsed": 0}
+            "win_rate": None, "floor": 30, "excluded_degraded": 0, "rows_collapsed": 0,
+            "summary": _at_summary(independent, net, "window")}
 
 
 def _at_paper_counts(rows: int = 0, *, wins: int = 0, losses: int = 0, net=None, contracts: int = 0,
@@ -339,7 +349,8 @@ def _at_paper_counts(rows: int = 0, *, wins: int = 0, losses: int = 0, net=None,
     (RD20-1, 20 Nov 2026: ``independent_n`` counts non-overlapping hold windows)."""
     return {**_at_counts(rows, wins=wins, losses=losses, net=net, contracts=contracts,
                          independent=independent, open_=open_),
-            "lots": rows, "lots_wins": wins, "lots_losses": losses, "lots_net": net}
+            "lots": rows, "lots_wins": wins, "lots_losses": losses, "lots_net": net,
+            "lots_summary": _at_summary(rows, net, "lot")}
 
 
 def _at_row(kind: str, strategy: str, *, result: str, pnl, gate=None, at=None) -> dict:
