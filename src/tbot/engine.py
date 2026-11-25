@@ -4493,9 +4493,10 @@ class Engine:
                 return
             self._stale_sale_logged.add(key)
             log.error(
-                "long_term session end on an OLD print: %s is due for its same day sale and has no fresh printed bid, so it is "
-                "offered for sale off the last known bid (a limit under it; the venue fills at its own bid; a sale that does "
-                "not fill leaves the lot overnight, and the next cycles offer lower). %s", pos.occ_symbol, decision.detail)
+                "long_term session end on an OLD print: %s is due for its same day sale and has no fresh printed bid, so it %s "
+                "off the last known bid (a limit under it; the venue fills at its own bid; a sale that does not fill leaves the "
+                "lot overnight, and the next cycles offer lower). %s", pos.occ_symbol,
+                "would be offered for sale (dry run: nothing is sent)" if self.dry_run else "is offered for sale", decision.detail)
         except Exception:
             log.exception("the close sale off an old print could not be logged for %s",
                           getattr(pos, "occ_symbol", "?"))

@@ -551,6 +551,19 @@ def test_the_close_sale_was_logged_once_a_lot_and_day(caplog):
     assert OCC in lines[0] and "$10.00" in lines[0] and "same day" in lines[0], lines[0]
 
 
+def test_the_close_sale_said_it_sent_an_order_in_a_dry_run(caplog):
+    """A dry run sends nothing: the ERROR line says "would be offered ... (dry run: nothing is sent)", never "is offered"."""
+    now = at(15, 50)
+    broker = Spy(clock=now)
+    eng, pf, _ = blind_engine(now, broker=broker)
+    eng.dry_run = True
+    with caplog.at_level(logging.ERROR, logger="tbot.engine"):
+        eng.tick(now)
+    assert not broker.sells and pf.open_positions, "a dry run sent an order"
+    lines = [r.getMessage() for r in caplog.records if "OLD print" in r.getMessage()]
+    assert len(lines) == 1 and "would be offered for sale (dry run: nothing is sent)" in lines[0], lines
+
+
 def test_the_close_sale_left_the_exit_look_of_a_lot_it_did_not_sell_alone():
     """Outside the lead, with the switch on, the lot's exit look is today's text and the lot is still held."""
     now = at(15, 45)
