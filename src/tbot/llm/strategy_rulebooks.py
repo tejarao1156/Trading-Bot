@@ -105,9 +105,6 @@ _RULEBOOKS: dict[str, str] = {
         "paid; while long_term_same_day_only is on (the "
         "paper default) every lot is also sold the day it is bought, inside the "
         "session-end flatten window, and no new entry opens in the last 10 minutes before it; a "
-        "due lot that still has no fresh printed bid in the last 10 minutes before the close "
-        "(long_term_session_end_stale_ok) is offered for sale under the last known bid of the "
-        "day, instead of being carried overnight; a "
         "45-day max hold and an early flatten ahead of an earnings/deliveries event remain as "
         "backstops."
     ),
