@@ -46,6 +46,7 @@ __all__ = [
     "TOO_FEW_SESSIONS",
     "PnlSummary",
     "clustered_se",
+    "se_text",
     "summarize",
     "summary_json",
     "summary_text",
@@ -229,16 +230,12 @@ def _plural(unit: str, n: int) -> str:
     return unit if n == 1 else _UNITS.get(unit, unit + "s")
 
 
-def summary_text(s: PnlSummary, *, fees: str) -> str:
-    """The ONE sentence, with the same words on every surface that prints it. ``fees`` is ``after fees`` (the ledger's real
-    lots) or ``before fees`` (a modelled row). It states a reading and never a verdict: under :data:`FLOOR` it says so."""
+def se_text(s: PnlSummary) -> str:
+    """The standard-error part of the sentence, for a line that already says the count and the net: the mean, the SE (or why there
+    is none), the lower bound with its method, and the session-clustered figures. The same words on every surface."""
     if s.n == 0:
-        return (f"no {s.unit}: nothing to summarise (unknown, never read as zero)"
-                + (f"; {s.skipped} left out as not a number" if s.skipped else ""))
-    where = f" on {s.sessions} {_plural('session', s.sessions)}" if s.sessions is not None else ""
-    parts = [f"n={s.n} {_plural(s.unit, s.n)}{where}",
-             f"net {usd(s.total, signed=True)} {fees}",
-             f"mean {usd(s.mean, signed=True)} a {s.unit}"]
+        return f"no {s.unit}: nothing to summarise (unknown, never read as zero)"
+    parts = [f"mean {usd(s.mean, signed=True)} a {s.unit}"]
     if s.se is None:
         parts.append(f"SE n/a ({s.se_why})")
     elif s.sd == 0:
@@ -251,13 +248,27 @@ def summary_text(s: PnlSummary, *, fees: str) -> str:
         rough = f", {s.sessions} sessions: too few to trust" if (s.sessions or 0) < TOO_FEW_SESSIONS else ""
         parts.append(f"by session: SE {usd(s.se_sessions)}, lower bound {usd(s.lower_sessions, signed=True)} "
                      f"({METHOD_WORDS}, {s.df_sessions} df{rough})")
+    return "; ".join(parts)
+
+
+def summary_text(s: PnlSummary, *, fees: str, with_label: bool = True) -> str:
+    """The ONE sentence, with the same words on every surface that prints it. ``fees`` is ``after fees`` (the ledger's real
+    lots) or ``before fees`` (a modelled row). It states a reading and never a verdict: under :data:`FLOOR` it says so.
+    ``with_label=False`` leaves out the closing word about the sample size, for a caller that judges it on another unit (the
+    Kill-3 line judges on independent windows, because the lots overlap)."""
+    if s.n == 0:
+        return (f"no {s.unit}: nothing to summarise (unknown, never read as zero)"
+                + (f"; {s.skipped} left out as not a number" if s.skipped else ""))
+    where = f" on {s.sessions} {_plural('session', s.sessions)}" if s.sessions is not None else ""
+    parts = [f"n={s.n} {_plural(s.unit, s.n)}{where}", f"net {usd(s.total, signed=True)} {fees}", se_text(s)]
     if s.skipped:
         parts.append(f"{s.skipped} left out as not a number")
-    if s.label == INSUFFICIENT:
-        parts.append(f"insufficient: n={s.n} of {FLOOR}, a reading, not a finding")
-    else:
-        parts.append(f"{s.label}: n={s.n} reaches the floor of {FLOOR}; a bound under zero says the data cannot exclude a mean "
-                     "under zero, not that it loses")
+    if with_label:
+        if s.label == INSUFFICIENT:
+            parts.append(f"insufficient: n={s.n} of {FLOOR}, a reading, not a finding")
+        else:
+            parts.append(f"{s.label}: n={s.n} reaches the floor of {FLOOR}; a bound under zero says the data cannot exclude a mean "
+                         "under zero, not that it loses")
     return "; ".join(parts)
 
 
