@@ -258,7 +258,8 @@ def test_the_version_row_cut_its_lots_by_the_day_they_closed():
 
 def test_the_era_was_cut_on_the_utc_date_of_the_opening():
     """E: section 1 says the market's date is Eastern. A lot opened at 21:30 ET on 18 Nov is 02:30 UTC on 19 Nov: not the era."""
-    evening = _trip(-5.0, dt.datetime(2026, 11, 18, 21, 30, tzinfo=ET), dt.datetime(2026, 11, 18, 21, 50, tzinfo=ET), n=1)
+    # the ledger stamps are UTC: 02:30 UTC on 19 Nov is 21:30 ET on 18 Nov (an ET-aware stamp would read the same date either way)
+    evening = _trip(-5.0, dt.datetime(2026, 11, 19, 2, 30, tzinfo=dt.UTC), dt.datetime(2026, 11, 19, 2, 50, tzinfo=dt.UTC), n=1)
     morning = _trip(20.0, dt.datetime(2026, 11, 19, 10, 0, tzinfo=ET), dt.datetime(2026, 11, 19, 10, 20, tzinfo=ET), n=2)
     lines = er.kill3_lines([evening, morning], dt.date(2026, 11, 19), version=None)
     era = _row(lines, "Same-day era")
