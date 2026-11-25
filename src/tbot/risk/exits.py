@@ -109,6 +109,7 @@ __all__ = [
     "EXIT_CONCESSION_PER_UNFILLED",
     "GAIN_REASONS",
     "LONG_TERM_SESSION_END",
+    "LONG_TERM_SESSION_END_STALE",
     "MIN_TICK",
     "MUST_FILL_REASONS",
     "THETA_BUDGET_DEFAULT",
@@ -2859,15 +2860,24 @@ import would cycle). ``long_term_exits`` builds its enum member from THIS consta
 cannot drift apart (``test_the_session_end_value_in_must_fill_is_the_enums``). Both reason enums are
 ``StrEnum``, so ``LongTermExitReason.SESSION_END in MUST_FILL_REASONS`` is a plain string match."""
 
+LONG_TERM_SESSION_END_STALE = "long_term_session_end_stale"
+"""The value of ``tbot.paper_trading.risk.long_term_exits.LongTermExitReason.SESSION_END_STALE``: ``long_term``'s same-day sale
+struck from the LAST KNOWN printed bid when no fresh one exists in the last ten minutes before the close
+(LONG-TERM-SESSION-END-STALE, 24 Nov 2026). Declared HERE for the reason :data:`LONG_TERM_SESSION_END` is: :data:`MUST_FILL_REASONS`
+must name it and this module may not import ``long_term_exits``. ``long_term_exits`` builds its enum member from THIS constant, so
+the two cannot drift apart. It starts with ``long_term_`` (the ledger views find an exit order by that prefix) and is a member of
+no re-buy set: it fires on the calendar, not on the price."""
+
 MUST_FILL_REASONS: frozenset[ExitReason | str] = frozenset(
     {ExitReason.STOP, ExitReason.TRAIL, ExitReason.SESSION_END, ExitReason.EXPIRY,
-     ExitReason.UNPRICEABLE, LONG_TERM_SESSION_END})
+     ExitReason.UNPRICEABLE, LONG_TERM_SESSION_END, LONG_TERM_SESSION_END_STALE})
 """The rungs whose offer is conceded twice as far: the ones that exist to be out.
 
 ``long_term``'s own same-day sale (:data:`LONG_TERM_SESSION_END`) is the one member that is not an
 :class:`ExitReason`: like the shared session-end flatten it has no better cycle, because its lot
 is carried overnight if the sale does not fill. Its stop (``long_term_stop``) is NOT a member and
-keeps its own concession, so no other paper exit changed.
+keeps its own concession, so no other paper exit changed. The same sale struck from an old print
+(:data:`LONG_TERM_SESSION_END_STALE`, 24 Nov 2026) is the second member of that kind, for the same reason.
 
 A stop fires because the contract is falling, so the bid at the venue is more likely a tick or
 two under the printed one than on any other rung; the session-end flatten, an expiry and an

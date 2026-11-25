@@ -2598,6 +2598,12 @@ Each entry states its item's own order on the join head. **The join fixes** (eac
   fresh decision). Line 62 of the plan: `long_term`'s parameter version is bumped once at the wave-3 go-live; the go-live
   record says whether it was done.
 
+  *Amended 24 Nov 2026 (LONG-TERM-SESSION-END-STALE; the entry "A close sale off the last known bid" below in this section).* "A due lot with no fresh
+  printed bid HOLDS" no longer holds in the last ten minutes before the close while `long_term_session_end_stale_ok` is on (paper only): the lot is then offered
+  for sale off the last known printed bid of today's session, as `long_term_session_end_stale`, a must-fill reason. The page text "A HELD LOT CANNOT BE SOLD
+  NOW" (section 7, G1 item 6) is not shown for a lot that rung is selling. Outside that window, with the key off, and for every other caller of `decide`, the
+  HOLD is as written. The text above stays as the record of 18 Nov.
+
 - **No loss-triggered halt on paper, and R7 off for `long_term` buys (PAPER-LOSS-HALTS-OFF,
   18 Nov 2026), paper account only.** On paper the three rules that stop trading after a loss no
   longer halt, and the day's friction budget (R7) no longer refuses a real-tier `long_term` buy.
@@ -4417,6 +4423,137 @@ Each entry states its item's own order on the join head. **The join fixes** (eac
   clear. **Deployment:** the bot loads it; restart while flat, outside 09:30 to 16:00 ET. The boot line starts `long_term profit floor: ON.`
 
   **What the verifier found, and the join (wave 5, 24 Nov 2026).** The independent verifier's report reads VERIFIED WITH NOTES, no defect on the money path: through the real `Engine.tick`, a fall-back is sold by the floor with no entry for 15 trading minutes, a gap from +12% to -18% is the stop's sale as before, at +15% the target sells, a stale or one-sided bid at the floor holds, a restart un-arms the lot; with the switch off, 2,006 ticks of orders, exits, refusals and exit looks are byte-identical to `c349e90f`; its own replay on the ledger copy reproduces the brief (+$381 against +$606 at the 15% stop, two lots changed in one cycle, before fees); 29 of 33 mutants were caught (the 4 survivors equivalent or redundant); the prod pins hold. **Its note, said plainly:** the floor sells at the first fresh bid at or under the price paid, so a gap down can sell below it (lot 17 of 23 Nov at -2.1%, a fall to -8% possible). It merged with conflicts in `src/tbot/app.py`, `src/tbot/config.py` and `src/tbot/web/api.py` (both additions kept) and in `rules/seed/NOTES.md` (the registration prep's row kept: it says both the 15% control and that the control has no profit floor; the floor branch's sentence said the seed is 0.20). **Rollback at the join**, applied to a clean copy of the join head `09eead9b`: `git revert --no-commit -m 1 010fed13 7c8b61af` (join fix W5-E first): clean; the way back with no deploy is the row `long_term_profit_floor_enabled` false, then a restart (the pause alone: `long_term_profit_floor_pause_min` 0). A branch order in the text above is the branch's own; on the join head use this one. On a later head the wave-5 CLAUDE.md commit goes first (its subject starts `CLAUDE.md (wave 5)`).
+
+- **A close sale off the last known bid: a due `long_term` lot with no fresh price is offered for sale in the last ten minutes, not carried overnight
+  (LONG-TERM-SESSION-END-STALE, 24 Nov 2026), paper account only, and enforced.** One rung inside the due branch of `long_term_exits.decide`, one reason, one key.
+  It turns a HOLD into a sale and nothing else. It amends LONG-TERM-SAME-DAY (the dated pointer at the end of that entry) and the module docstring of
+  `long_term_exits.py` ("a stale or modelled price is never a fill").
+
+  **A stated exception to a rule of this file, said first.** Section 4 and this module say `long_term` sells only off a FRESH, PRINTED bid (30 s). This rung
+  strikes a LIMIT from an OLD print: the last known printed bid of TODAY's session, of any age. It does so because the alternative, a lot held past the bell,
+  breaks the operator's same-day rule. **What bounds the price:** the reference bid is the LOWER of the printed bid and the corrected bid (so a print that is too
+  high never raises a limit); the order is a limit under it, six ticks for a must-fill reason (twice `exit_first_concession_ticks` 3), never under 85% of the
+  bid on the tick term; every declined offer is lower than the last (5% of the book a cycle, up to 50%: on a 10.00 print the limits by declined cycle are 9.70,
+  9.50, 9.00, 8.50, 8.00 ... 5.50); a print from before today's open, a print of unknown age and a bid that is not a finite positive number are no price at all.
+  **What it cannot do:** it cannot fill a sale after 16:00; it does not know the real bid (the venue fills at ITS bid, never at the print: 5 of 5 same-day
+  fills on the sandbox were at or above their limit, and that is the sandbox only); it cannot sell with no quote object in any layer ("no quote to sell
+  against"); it does not run on a sleeping host or a halted ladder.
+
+  **The worst price, said plainly so that he sees it before he says yes** (the real engine and the existing ladder, a test builds it): on a 10.00 reference bid with EVERY offer declined,
+  the first offer of each cycle from 15:50 to 15:59 is 9.70, 9.50, 9.00, 8.50, 8.00, 7.50, 7.00, 6.50, 6.00 and 5.50, and the in-cycle retry of the 15:59 cycle reaches 5.00, the 50% cap
+  of the print (the review's own estimate was about 4.95; the engine's retry on a 0.05 tick grid gives 5.00). The limit sets only how low the bot is WILLING to sell. A marketable sell
+  fills at the venue's best bid, so while the venue's bid is near the print the fill is near the print; if the venue's bid is far under the print the fill is far under it too, and a
+  limit of 5.50 would let it. The fill is always the venue's, never a price the bot chose.
+
+  **The operator's words: none about this rung.** The words behind the same-day rule are his, 18 Nov 2026, 10:32 ET (the LONG-TERM-SAME-DAY entry has the whole
+  message): "write a rule where it has to be sold in that day". The gap register he supplied on 24 Nov names the rule: row B10, "Same-day sale with no fresh bid
+  holds: a lot can pass the bell", with the resolution "Session-end fires on the last known bid at 15:50 regardless of age", the spec "reason
+  long_term_session_end_stale ... Rollback: setting long_term_session_end_stale_ok false", and the same rule again as the hard rule R-C
+  (`docs/research/fixes-to-be-done-2026-11-24.md`, items 33 and 119, local and not tracked; the night plan, `docs/PLAN-2026-11-24-NIGHT-BUILD.md`, lists it as row 15 with "yes" in its "Your yes?" column, which means it needs his yes). That is a document
+  of rows, not a sentence of his in the session transcript, and he has said no yes to building or running this rung. **Readings, said plainly (the coordinator's
+  defaults, not his words):** (1) "regardless of age" is read as "a print from today's session, of any age"; a print from before the open or of unknown age is not a price
+  for today. (2) The lead is a fixed ten minutes before the calendar's close (the register says 15:50), never a typed time: a 13:00 close gives 12:50. (3) The paper
+  default is ON (the brief's recommendation); it goes live only with his yes to the list and a restart. (4) The prod pin is False. (5) The event-flatten and max-hold
+  holds are NOT covered (the brief's question 4). (6) An alarm with no sell rule is not built. (7) A second offer at 15:55 is not built: the engine re-offers every
+  cycle and each declined offer is lower. The brief is `docs/audit/research/long-term-session-end-stale-bid-2026-11-24.md` (`confident: yes`; local only; by Working
+  practice it is deleted once the task has merged).
+
+  **The mistake, reproduced, never seen live.** Through the real `Engine.tick` (the fixtures of `tests/test_long_term_same_day.py`, no chain read this cycle, the app's
+  history layer handing back the print of 15:20): a lot bought at 10:00 for $10.00 and due from 15:40 was HELD at 15:40, 15:50, 15:55 and 15:59 ("same-day sale due ...
+  no fresh printed bid to sell against this cycle; held, and asked again every cycle") and was open after 16:00. With this build it is offered at 15:50: limit 9.70 on
+  a 10.00 print, `concession_ticks` 6, reason `long_term_session_end_stale`. **Never seen live** (the brief's measurements on the ledger, read only, 19 to 24 Nov; not
+  re-measured here): 25 `long_term` lots opened since 19 Nov all closed the same Eastern day; 75 of 1,644 held-lot snapshots (4.6%) had a quote older than 30 s; the
+  longest run of consecutive stale cycles for one lot was 5 (23 Nov, 10:33 to 10:37) and there were no runs of 10 or more; the one long blind spell on record is 17 Nov
+  (two lots, 69 cycles, a quote 4,929 s old), before the held read acted. The rung needs a blind cycle (no fresh printed bid in THAT cycle) inside the last ten minutes, so it is insurance
+  against a failure not seen since the held read went live. **Not claimed:** a probability of that failure.
+
+  **What changes.** (1) `long_term_exits.decide` gains the keyword `stale_sale_before_end_min` (default `None` = off). In the due branch, when there is no fresh printed bid
+  and the keyword is set, `_stale_close_sale` answers; it sells only when: the lead is a finite positive number (a bool, a string, NaN, zero or a negative is not a lead);
+  `now` is between the calendar's close less the lead and the close (`session_for(today).close`: 15:50 on a full day, 12:50 on a 13:00 close); `sellable` and the printed
+  bid are real prices (finite, positive, not bool); and the print's age is a known, finite, non-negative number of seconds that puts the print at or after today's open.
+  Otherwise the lot is held with TODAY's text, byte for byte. A fault in the helper or the calendar is logged and holds, and can never skip the target or the stop, which
+  are decided first. (2) `LongTermExitReason.SESSION_END_STALE` = `long_term_session_end_stale`, declared in `tbot.risk.exits` as `LONG_TERM_SESSION_END_STALE` and a member
+  of `MUST_FILL_REASONS` (the first offer is twice the concession); it starts with `long_term_` (the ledger views find an exit order by the prefix); it is in no re-buy
+  set (it fires on the calendar, not on the price); it is not a member of the shared `ExitReason`. (3) `Engine._stale_sale_window_min` hands the lead to the ONE call of
+  `decide` in the live exit stage, only while `long_term_session_end_stale_ok` is exactly `True` and the profile is exactly `paper` (the profit floor's two locks). The
+  manual-Sell verdict line, the replays, the nightly loop and the parameter-candidate test pass nothing, so they keep the fresh-only verdict (a test finds the one caller by
+  AST). (4) The order is the SAME exit loop and the SAME order path: no new order site (`broker.submit(` 3 and `OrderIntent(` 2 in `engine.py`, 0 and 4 in `app.py`, as
+  before; a test counts them). (5) One ERROR line the first cycle the rung is DECIDED for a lot on an Eastern day (`long_term session end on an OLD print: ...`). It is written right after `decide`, before the exit
+  loop's own checks (the dry run, a sell resting on the contract, an earlier order whose outcome is unknown, a venue mismatch), so it says the lot is "due to be offered" and that those
+  checks still apply, never that an order was sent (the review of 24 Nov found a probe that sent 0 orders under the first wording "is offered for sale"); a later cycle that does send
+  writes no second line, and the key is the contract AND the date, so a second lot has its own line. The order meta
+  (`reason`, `printed_bid`, `book` "history quoted 1800s ago", `concession_ticks`) and the exit line carry every attempt. (6) One boot line (`long_term close sale on an old
+  print: ON ...`, `tbot.learning.long_term_session_end_stale_boot`, one call in `app.build`) with the value and its source, the lead, the exception and what it does not cover.
+  (7) Text and display: the trade card's clause V3 reads the new reason and says the sale was struck from an old print and how old (from the order's own detail; no new clause
+  id); the page's `EXIT_REASON_LABELS` gets a label; the Switches page describes the key; `docs/long-term.md` section 4d. **Four texts that said a due lot with no fresh bid always holds now name the exception** ("except in the last
+  10 minutes before the close while `long_term_session_end_stale_ok` is on"): the Switches text of `long_term_same_day_only`, the same-day boot line, the docstring of `long_term_exits.py` and
+  `docs/long-term.md` section 4b (a test holds each). **Not built:** a sentence in the `long_term` rulebook of the
+  model sidecar (`llm/strategy_rulebooks.py`): that rulebook is 42 characters under its 1,600-character prompt budget and the sentence took it to 1,770, so the council's text for
+  `long_term` does not mention the close sale.
+
+  **The four things.** *Writer, and its cycle:* `Engine._run_exits`, once per held `long_term` lot per cycle (60 s), inside the exit stage after the held read. *Reader, and
+  where it is seen:* the same loop sends the order; the operator reads the ERROR line, the exit look (`exit_detail`), the order's meta, the trade card and the page label.
+  The page alert "A HELD LOT CANNOT BE SOLD NOW" reads the text before the first ` | ` of a HOLD: **from 15:50 the alert goes for a lot the rung is selling, although the feed
+  is blind** (the stale decision is not a HOLD); the DEAD FEED strip and the source-health rows still show it, and `EXIT NOT FILLING` is drawn after 3 declined cycles. The stale
+  detail carries none of the four blocked openings and not the phrase "no fresh printed bid" (a test pins it). *Across a restart:* the rung is stateless (a function of the
+  clock, the lot and the quote); only the once-a-day ERROR line is remembered in memory, so a restart in the lead says it once more; `_unfilled_exit_cycles` restarts at 0, so
+  the first offer after a restart is the mildest. *Which venue:* only a lot this broker holds is sold (`_venue_refusal`), as for every exit.
+
+  **Paper only, and enforced.** `LONG_TERM_SESSION_END_STALE_PINNED` holds a prod profile (or any real-money venue's credentials) at False at every door (the environment, the
+  settings table and `enforce_profile` called again), judged with `is not`; the engine checks the exact profile `paper` again and the leaf reader reads only an exact `True`
+  (a string, a number or `None` reads OFF, said once at ERROR: unknown restrains; a missing key, as in a rule frozen earlier, reads OFF silently). Moot today: `long_term` is
+  pinned off on prod (`LONG_TERM_PINNED`). **Not locked to paper in code beyond those pins, said plainly:** `STALE_SALE_LEAD_MIN` (10) is a module constant, not a setting; the
+  rung's price rules are the shared exit rules. **Rollback needs no deploy and is one row to SET, not clear:** `long_term_session_end_stale_ok` false
+  (`python -m tbot.storage.config_sync --set long_term_session_end_stale_ok=false`, a dry run first, never a bare `--apply`; `LONG_TERM_SESSION_END_STALE_ROLLBACK` is kept by
+  `standing_rollback_rows`), then a restart (the configuration is a boot snapshot). The key is new: nothing to clear. A due lot with no fresh bid is then held, as before.
+
+  **Known limits.** (1) The event-flatten and max-hold rungs return their own HOLD on "no fresh printed bid" BEFORE the same-day rung, so an earlier-day lot inside a Tesla event
+  lead (or past 45 days) is still held past the bell when it has no fresh bid; a lot opened today is exempt from the event flatten (R17-EVERY-REPORT) and is covered. Not built
+  (the brief's question 4); a test pins the limit so a later change is a decision. (2) A held read that answered "no two-sided market" this cycle is invisible to `decide`: the
+  old print then prices a limit the venue cannot fill. A non-fill, not a loss; the ladder lowers the next offer. (3) A sale that does not fill leaves the lot overnight; the next
+  morning it is sold at the first fresh bid, as an earlier-day lot. (4) The rung never sells a lot that has a fresh bid in the cycle: it is only the branch of a due lot with no fresh printed bid
+  in THAT cycle, and the normal rung (from 15:40) sells at the first fresh bid. **It is NOT true that a lot still held at 15:50 had no fresh bid in any cycle since 15:40** (an
+  earlier text said so; the review of 24 Nov found it false): a lot can be held because its fresh-bid offers were DECLINED, and the rung then also fires on the first blind cycle
+  inside the lead. (5) **Declined offers in stale cycles carry into the next fresh cycle's ladder.** The unfilled count that lowers each offer is one count for the lot: after two
+  declined stale offers, a FRESH bid of 10.15 is offered at 9.10, where the base (no stale offers declined) offered 9.85, six ticks under (a test builds both numbers). There is no
+  money effect while the venue fills at its own bid, but it is a change inside the window. (6) The sandbox filled 5 of 5 same-day sales at the touch; nothing is known of a deep limit
+  on a real venue.
+
+  **A break for any reader of `long_term` outcomes, and no parameter version bump.** A lot sold at 15:50 on an old print is a different sale from a fresh one: its `reason` says
+  which (`long_term_session_end_stale` against `long_term_session_end`). The rung changes no setting a learner tunes, so `long_term`'s parameter version is not bumped. The
+  parameter-candidate test never passes the keyword, so its hypothetical verdict never holds the stale rung and `hyp_reason == real_exit_reason` cannot be true for such a lot
+  (inert). **A new `DEFAULTS` key moves the rule-loop freeze** (every key not in `NEVER_SHARED` is stored): the registration pin step (`scripts/registration_pin_step.py`) must
+  run again before any registration, and the pins of the opening-drive arms (the addendum of 23 Nov) and of the long-term arms (placeholders until the pin step) move with it. A
+  registered rule is write-once and keeps its own freeze, and the nightly replay is unchanged because it never passes the keyword.
+
+  **Not claimed.** Any edge: the effect is whether a lot is carried overnight, in a failure not seen live. That the deep limit fills on a real venue. That the page shows a lot that
+  is being sold as stuck. That the venue's bid is near the print: the print can be 30 minutes old. **Deployment:** the bot loads it (`long_term_exits.py`, `exits.py`, `engine.py`,
+  `config.py`, `app.py`); the model sidecar needs no restart. Merge after the close, restart while flat, outside 09:30 to 16:00 ET and outside
+  05:45 to 06:15 ET; the 06:00 ET launchd restart loads whatever is on disk, so hold the merge until his yes. **Go-live check:** the boot line `long_term close sale on an old
+  print: ON`; after each close `SELECT order_id, occurred_at FROM order_events WHERE json_extract(payload_json,'$.meta.reason') = 'long_term_session_end_stale'` (expected: no row on
+  a normal day) and no `long_term` lot open after 16:00:30 ET. The independent verifier's report and the join are not part of this entry; the coordinator adds them at the join.
+
+  **Rollback by commit.** No settings row beyond the one above. `git revert --no-commit` the commits of the item, newest first; the commit that LAST edited this entry and its test is text only,
+  and goes FIRST (find it with `git log --oneline -- tests/test_long_term_session_end_stale_claude_md_entry.py`): `git revert --no-commit bc7d6219 bc4d2bdd 45ba4f7d 3cdf4795 92677836 f7b8f383 406620ed a49e4688 fa31d5e4 2f1cce10` (tried in a `git clone --shared` scratch clone
+  with `GIT_CEILING_DIRECTORIES` set, at the commit that last edited this entry: clean, and the tree equals `20529576`). `3cdf4795` is the commit that first added this entry; the commit
+  that last edited it (the one this order starts after) is found with the `git log` above and goes first. The join's own commits for this item go before these.
+
+  Files: `src/tbot/paper_trading/risk/long_term_exits.py`, `src/tbot/risk/exits.py`, `src/tbot/engine.py`, `src/tbot/config.py`, `src/tbot/app.py`,
+  `src/tbot/learning/long_term_session_end_stale_boot.py` (new), `src/tbot/web/api.py` (the Switches text), `src/tbot/web/static/index.html` (one label),
+  `src/tbot/research/trade_book.py` (clause V3), `docs/long-term.md`. Tests: `tests/test_long_term_session_end_stale.py`,
+  `tests/test_long_term_session_end_stale_config.py`, `tests/test_long_term_session_end_stale_claude_md_entry.py`; changed with the reason: `tests/test_long_term_same_day.py` and
+  `tests/test_long_term_profit_floor_dependencies.py` (the enumeration of `LongTermExitReason` gained `SESSION_END_STALE`). Tests named after the mistake:
+  `test_a_due_lot_with_no_fresh_bid_was_carried_overnight`, `test_the_close_sale_fired_with_a_fresh_bid_available`, `test_the_close_sale_fired_before_the_lead`,
+  `test_the_close_time_was_a_literal_not_the_calendars`, `test_the_close_sale_skipped_the_stop_or_the_target`, `test_the_replay_ran_the_close_sale`,
+  `test_the_prod_profile_ran_the_close_sale`, `test_the_close_sale_added_an_order_site`, `test_two_orders_went_out_for_one_lot`, `test_the_close_sale_used_a_bid_from_yesterday`,
+  `test_the_close_sale_sold_off_a_zero_or_nan_bid`, `test_the_close_sale_priced_above_the_corrected_mark`, `test_the_close_sale_fired_with_the_switch_off`,
+  `test_the_close_sale_was_not_a_must_fill`, `test_the_close_sale_reached_the_rebuy_sets`, `test_a_restart_inside_the_close_window_lost_the_sale`,
+  `test_the_close_sale_changed_a_decision_outside_its_window`, `test_the_close_sale_hid_the_blocked_opening`, `test_a_fault_in_the_close_sale_skipped_the_stop`,
+  `test_the_trade_card_said_nothing_of_the_stale_sale`, `test_the_stale_switch_was_on_for_a_prod_profile`, `test_the_stale_rollback_row_was_deleted_by_a_bare_apply`,
+  `test_a_non_bool_stale_switch_read_as_on`, `test_the_boot_never_reported_the_close_sale`, and of the review's fix round
+  `test_a_healthy_lot_was_logged_as_an_old_print_sale`, `test_a_second_lot_was_swallowed_by_the_once_a_day_error_key`, `test_the_close_sale_logged_an_offer_the_exit_loop_never_sent`,
+  `test_the_same_day_texts_said_a_due_lot_with_no_fresh_bid_always_holds`, `test_a_declined_ladder_reached_the_cap_by_the_bell`,
+  `test_declined_stale_offers_changed_the_ladder_of_the_next_fresh_cycle` (and 0 and 0.0 added to `test_the_stale_switch_was_on_for_a_prod_profile`).
 
 - **One give-back record and one trend record for each `long_term` lot, and no trend latch on an old mark (LONG-TERM-SHADOW-PER-LOT,
   feature F7, 24 Nov 2026), record only; paper account only in effect; not locked to paper in code.** It amends LONG-TERM-GIVEBACK-SHADOW

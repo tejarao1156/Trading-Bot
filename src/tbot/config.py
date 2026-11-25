@@ -76,6 +76,8 @@ __all__ = [
     "LONG_TERM_ROLLBACK",
     "LONG_TERM_SAME_DAY_PINNED",
     "LONG_TERM_SAME_DAY_ROLLBACK",
+    "LONG_TERM_SESSION_END_STALE_PINNED",
+    "LONG_TERM_SESSION_END_STALE_ROLLBACK",
     "MACD_RSI_PINNED",
     "MACD_RSI_RANGES",
     "MACD_RSI_ROLLBACK",
@@ -1943,6 +1945,19 @@ DEFAULTS: dict[str, Any] = {
     # `standing_rollback_rows`). Bounds 0 to 60 (`LONG_TERM_RANGES`). A prod profile runs 0 (`LONG_TERM_PROFIT_FLOOR_PAUSE_PINNED`:
     # moot, `long_term` is off there). The sold CONTRACT has its own re-buy hold, `reentry_after_profit_cooloff_minutes`, whatever this says.
     "long_term_profit_floor_pause_min": 15.0,
+    # --- LONG-TERM-SESSION-END-STALE (24 Nov 2026, paper account only; brief docs/audit/research/long-term-session-end-stale-bid-
+    # 2026-11-24.md) --- a `long_term` lot that is DUE for the same-day sale and has had no fresh printed bid is, in the last
+    # `long_term_exits.STALE_SALE_LEAD_MIN` (10) minutes before the calendar's close (15:50 on a full day, 12:50 on a 13:00 close),
+    # offered for sale off the LAST KNOWN printed bid of today's session instead of being carried overnight against the operator's
+    # same-day rule. **A stated exception to "long_term sells only off a fresh printed bid":** a LIMIT is struck from an old print
+    # (the venue fills at its own bid; the print never is the fill). Reason `long_term_session_end_stale`, a must-fill reason (the
+    # first offer is twice `exit_first_concession_ticks` under the print). One rung inside the due branch of `long_term_exits.decide`,
+    # reached only through a keyword that the live exit stage alone passes; no new order site. Not covered: the event-flatten and
+    # max-hold holds. **Paper only, and enforced**: `LONG_TERM_SESSION_END_STALE_PINNED` holds a prod profile (or any real-money
+    # venue's credentials) at False. Rollback is one row to SET, not clear: `long_term_session_end_stale_ok` false
+    # (`LONG_TERM_SESSION_END_STALE_ROLLBACK`; `standing_rollback_rows` keeps it), then a restart. The key is NEW: no stale settings
+    # row can outrank it. The defaults of this entry are the coordinator's; the operator has said nothing about this rung.
+    "long_term_session_end_stale_ok": True,
     # --- LONG-TERM-ENTRY-READ (wave 3, plan row 16; L-C1 and L-C2) --- the price a `long_term` entry
     # is struck at. `off`: the chain row's ask, as before this feature. `shadow`: the contract is read
     # once before an entry and the fresh price is RECORDED (`meta.long_term.entry_read`), nothing is
@@ -3493,6 +3508,25 @@ LONG_TERM_PROFIT_FLOOR_PAUSE_ROLLBACK: dict[str, Any] = {"long_term_profit_floor
 A row to **keep**, not to clear: the built-in default (15) is the decision, so deleting the 0 row would re-seed it under the rollback
 (:func:`standing_rollback_rows`). The key is NEW, so no old default can have seeded a stale 0. Only a paper profile can hold it."""
 
+LONG_TERM_SESSION_END_STALE_PINNED: dict[str, Any] = {"long_term_session_end_stale_ok": False}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (LONG-TERM-SESSION-END-STALE, 24 Nov 2026).
+
+The close sale off an old print prices an order from a bid that is NOT fresh. That is the paper account's own decision, taken so that
+a lot is not carried overnight against the operator's same-day rule; on real money the conservative reading is OFF. Moot today
+(``long_term`` is off on prod: ``LONG_TERM_PINNED``), held anyway at every door: the environment, the settings table and
+``enforce_profile`` called again after it. Judged with ``is not`` so a ``1``, a string or ``None`` is replaced by the real boolean. A
+separate dict from :data:`PROD_PINNED` (held to an exact equality by its own test).
+"""
+
+LONG_TERM_SESSION_END_STALE_ROLLBACK: dict[str, Any] = {"long_term_session_end_stale_ok": False}
+"""The one row that stops the close sale off an old print (LONG-TERM-SESSION-END-STALE). Then a restart: the configuration is read
+once at boot.
+
+A row to **keep**, not to clear: the built-in default (``True``) is the paper decision, so deleting the ``False`` row would re-seed
+``True`` under the rollback. The key is NEW, so no old default can have seeded a stale ``False``. A lot due for the same-day sale
+with no fresh printed bid is then held and asked again every cycle, as before.
+"""
+
 LONG_TERM_ENTRY_READ_MODES: tuple[str, ...] = ("off", "shadow", "read", "read_resend")
 """The values ``long_term_entry_read_mode`` may hold, from ANY source (LONG-TERM-ENTRY-READ, wave 3, plan row 16).
 
@@ -4689,6 +4723,9 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # ...and the pause's (fix round): a NUMBER row, so equality on a real number (never a bool: `False == 0`).
     kept |= frozenset(k for k, v in LONG_TERM_PROFIT_FLOOR_PAUSE_ROLLBACK.items()
                       if k in rows and type(rows[k]) in (int, float) and rows[k] == v)
+    # LONG-TERM-SESSION-END-STALE (24 Nov 2026): the way back is one row (`long_term_session_end_stale_ok` false), a NEW key with no
+    # stale seeded copy; a bare `--apply` would delete it and re-seed True under the rollback. A bool only, judged with `is`.
+    kept |= frozenset(k for k, v in LONG_TERM_SESSION_END_STALE_ROLLBACK.items() if k in rows and rows[k] is v)
     # PAPER-LOSS-HALTS-OFF (18 Nov 2026): the way back is one row per switch (each set to True), both
     # NEW keys with no stale seeded copy; a bare `--apply` would delete either and re-seed the paper
     # default (False) under the rollback. A bool only, judged with `is`, so a `1` is not the
@@ -5172,6 +5209,14 @@ def enforce_profile(cfg: dict[str, Any],
                 log.warning(
                     "prod: %s=%r is the paper account's long-term profit floor; using %r. The floor runs on paper "
                     "only", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # LONG-TERM-SESSION-END-STALE (24 Nov 2026): the close sale prices an order off an OLD print: the paper account's own
+        # decision. A prod profile (or any real-money venue's credentials) holds it OFF at every door, judged with `is not`.
+        for key, pinned in LONG_TERM_SESSION_END_STALE_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r would sell a long_term lot off an old print; using %r. The close sale off the last known "
+                    "bid runs on paper only", key, cfg[key], pinned)
                 cfg[key] = pinned
         # The floor's pause (fix round): moot on prod, and held at 0 like the switch beside it. Exact number, exact type.
         for key, pinned in LONG_TERM_PROFIT_FLOOR_PAUSE_PINNED.items():

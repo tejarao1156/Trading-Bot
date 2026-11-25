@@ -2808,6 +2808,8 @@ const EXIT_REASON_LABELS={
   operator_manual:"operator requested this close",
   // The profit floor of `long_term` (24 Nov 2026): no percentage here, the arm and the level are dials.
   long_term_profit_floor:"profit floor (it had been up, and fell back to its price paid)",
+  // The same-day sale of `long_term` struck from the last known bid (24 Nov 2026), in the last ten minutes before the close.
+  long_term_session_end_stale:"same-day sale on an old price (no fresh bid in the last minutes before the close)",
   theta:"time decay",
   time:"hold-time limit",
   session_end:"session-end flatten",

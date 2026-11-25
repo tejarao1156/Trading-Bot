@@ -32,14 +32,21 @@ target, the 15-minute re-buy cool-off; SESSION_END is in neither cool-off set. I
 lot opened on an EARLIER Eastern day, or when ``now`` is inside the flatten window
 (``close_before_end_min`` minutes before the close, read from the exchange calendar, never a
 literal 16:00). A due lot with no fresh printed bid HOLDS and says so in its detail; a stale or
-modelled price is never a fill. A fault in the rung's own reading (a calendar that cannot answer)
+modelled price is never a fill. **Amended 24 Nov 2026 (LONG-TERM-SESSION-END-STALE):** in the last
+:data:`STALE_SALE_LEAD_MIN` minutes before the close, and only when the live exit stage passes
+``stale_sale_before_end_min``, a due lot with no fresh printed bid is offered for sale off the LAST KNOWN printed bid
+of today's session (:func:`_stale_close_sale`; reason ``long_term_session_end_stale``, a must-fill reason): the
+one case in which a LIMIT may be struck from an old print, because the alternative is a lot carried overnight against the
+operator's same-day rule. The fill price is still the venue's, never the print. A fault in the rung's own reading (a calendar that cannot answer)
 is logged and holds, and can never skip the target or the stop, which are decided first.
 ``close_before_end_min=None`` means "no window": only the earlier-day half can fire, which is what
 every caller that does not know the window (the parameter-candidate test, the replays) gets.
 
 A degraded or stale quote (no fresh printed bid) means "no sale this cycle", exactly the universal
 behaviour ``fresh_printed_bid`` already gives every other strategy -- no new degraded-mode logic
-was invented here.
+was invented here -- **except** for a lot that is due for the same-day sale in the last
+:data:`STALE_SALE_LEAD_MIN` minutes before the close, while ``long_term_session_end_stale_ok`` is on and the live
+exit stage passes the window: that one case is offered off the last known bid of the day (the rung of the amendment above).
 
 **Precedence, cheapest and most decisive first:**
 
@@ -66,7 +73,9 @@ was invented here.
    Both edges fire AT the stated level, to within :data:`EDGE_TOLERANCE` (M-1: a bid at exactly
    +15% or exactly -20% used to miss on floating-point arithmetic).
 6. same-day sale (only while ``long_term_same_day_only`` is on): the lot opened on an earlier
-   Eastern day, or ``now`` is inside the flatten window -> sell at the fresh printed bid.
+   Eastern day, or ``now`` is inside the flatten window -> sell at the fresh printed bid. With no fresh printed
+   bid it holds, except in the last :data:`STALE_SALE_LEAD_MIN` minutes before the close when the caller passed
+   ``stale_sale_before_end_min`` (LONG-TERM-SESSION-END-STALE): then the offer is struck off the last known bid of today.
 7. profit floor (LONG-TERM-PROFIT-FLOOR, 24 Nov 2026; "7a" in the brief): an ARMED lot (a fresh printed
    bid has been at or above ``profit_floor_arm`` of the price paid, remembered by the engine and handed in
    as ``floor_peak``) is sold at the first fresh printed bid at or below ``profit_floor_level`` of the price
@@ -99,6 +108,7 @@ from enum import StrEnum
 from tbot.market_calendar import ET, session_for
 from tbot.risk.exits import (
     LONG_TERM_SESSION_END,
+    LONG_TERM_SESSION_END_STALE,
     ExitDecision,
     ExitReason,
     ExitRules,
@@ -113,6 +123,7 @@ __all__ = [
     "LONG_TERM_LAST_ENTRY_BUFFER_MIN",
     "PROFIT_FLOOR_PAUSE_DEFAULT_MIN",
     "REBUY_HOLD_ANY_RESULT",
+    "STALE_SALE_LEAD_MIN",
     "LongTermExitReason",
     "decide",
     "next_floor_peak",
@@ -120,6 +131,7 @@ __all__ = [
     "profit_floor_pause_min",
     "profit_floor_prices",
     "profit_floor_profile",
+    "stale_sale_before_end_min",
     "too_late_for_a_long_term_entry",
 ]
 
@@ -162,6 +174,11 @@ class LongTermExitReason(StrEnum):
     loop's ``floor_ride`` rung already uses that word for a PROFIT sale, and two meanings would file a break-even sale as
     a profit sale there) and does not end in ``stop``, ``target`` or ``session_end`` (the trade book reads those endings).
     Not in :data:`COOLOFF_AFTER_PROFIT`, :data:`COOLOFF_NEEDS_A_GAIN` or ``MUST_FILL_REASONS``."""
+    SESSION_END_STALE = LONG_TERM_SESSION_END_STALE
+    """The same-day sale struck from the LAST KNOWN printed bid (LONG-TERM-SESSION-END-STALE, 24 Nov 2026), in the last
+    :data:`STALE_SALE_LEAD_MIN` minutes before the close, for a lot that is due and has had no fresh printed bid. Its value is
+    declared in ``tbot.risk.exits`` so that ``MUST_FILL_REASONS`` can name it without importing this module. Starts with
+    ``long_term_`` (the ledger views find an exit order by that prefix); in no re-buy set."""
 
 
 COOLOFF_AFTER_PROFIT: frozenset[LongTermExitReason] = frozenset({LongTermExitReason.TARGET})
@@ -228,6 +245,43 @@ def profit_floor_pause_min(config: object) -> float:
 
 
 _PAUSE_REPORTED: set[str] = set()
+
+
+STALE_SALE_LEAD_MIN = 10.0
+"""Minutes before the exchange calendar's close at which a due ``long_term`` lot with no fresh printed bid is offered for sale
+off the last known bid (LONG-TERM-SESSION-END-STALE, 24 Nov 2026): 15:50 on a full day, 12:50 on a 13:00 close, never typed. A
+module constant, not a settings key: it is a margin, not a tuning dial (``LONG_TERM_LAST_ENTRY_BUFFER_MIN`` has the same status).
+Why the rung cannot sell a lot that has a fresh bid: the rung is only the branch of a due lot with NO fresh printed bid in THIS cycle,
+and the normal same-day rung (from the flatten window, 15:40) sells at the first fresh bid. **A lot still held at the lead did not
+necessarily have no fresh bid since 15:40:** it may have been held because its fresh-bid offers were declined (the unfilled count, not a
+blind spell, held it). What the rung needs is a blind cycle inside the lead, whatever held the lot before."""
+
+_STALE_KEY = "long_term_session_end_stale_ok"
+
+
+def stale_sale_before_end_min(config: object) -> float | None:
+    """The lead in minutes the live exit stage hands :func:`decide` as ``stale_sale_before_end_min``, or ``None`` (the rung is off).
+
+    ``STALE_SALE_LEAD_MIN`` only while ``long_term_session_end_stale_ok`` is exactly ``True`` in ``config``. A configuration without
+    the key (a rule frozen before it existed, a hand-built mapping) reads OFF silently: a replay never passes the window. A value
+    that is present and is not a bool (a string, a number, ``None``) reads OFF too, said once at ERROR: the rung only ADDS a sale
+    off an old print, so unknown restrains. ``in`` is asked first, because a frozen configuration RAISES on a missing key. The
+    profile lock (exactly ``paper``) is the engine's own second lock, not this reader's. Never raises."""
+    try:
+        if _STALE_KEY not in config:                                                       # type: ignore[operator]
+            return None
+        raw = config[_STALE_KEY]                                                           # type: ignore[index]
+    except Exception:
+        return None
+    if raw is True:
+        return STALE_SALE_LEAD_MIN
+    if raw is not False and repr(raw) not in _STALE_REPORTED:
+        _STALE_REPORTED.add(repr(raw))
+        log.error("%s=%r is not a boolean; the long_term close sale off an old print stays OFF", _STALE_KEY, raw)
+    return None
+
+
+_STALE_REPORTED: set[str] = set()
 
 
 _STALE_QUOTE = ExitRules()
@@ -448,12 +502,55 @@ def too_late_for_a_long_term_entry(now: dt.datetime, rules: ExitRules | None,
     return 0.0 <= (session.close - now).total_seconds() <= limit_s
 
 
+def _stale_close_sale(now: dt.datetime, entry_price: float, sellable: float | None, printed_bid: float | None,
+                      quote_age_s: float | None, lead_min: float, due: str) -> ExitDecision | None:
+    """The close sale off the LAST KNOWN printed bid (LONG-TERM-SESSION-END-STALE, 24 Nov 2026), or ``None`` (no sale: the caller
+    holds the lot with today's text).
+
+    Called by :func:`decide` only inside the branch of a lot that is DUE for the same-day sale and has no FRESH printed bid, and
+    only when the engine passed the lead. A sale only when ALL hold: the lead is a finite positive number (a bool, a string, NaN,
+    zero or a negative is not a lead); ``now`` is between the calendar's close less ``lead_min`` minutes and the close (the close is
+    ``session_for(today).close``, never a typed time: 12:50 on a 13:00 close); the sellable and the printed bid are real prices
+    (finite, positive, not bool); and the print's age is a known, finite, non-negative number of seconds that puts the print at or
+    after TODAY's open (a print from yesterday, the pre-market or of unknown age is not a price for today). The reference bid is the
+    LOWER of the printed bid and the corrected ``sellable``, the rule ``fresh_printed_bid`` applies without its age test, so a print
+    that is too high never raises a limit. **A stated exception to "``long_term`` sells only off a fresh printed bid":** the offer's
+    LIMIT is struck from an old print (the engine's own ``exit_limit``, six ticks under for a must-fill reason, deeper for each
+    declined offer); the fill is the venue's own bid and the print is never a fill. May raise (the calendar); the caller answers a
+    raise with the HOLD."""
+    if not _real_price(lead_min):
+        return None
+    today = now.astimezone(ET).date()
+    session = session_for(today)
+    if session is None:
+        return None
+    minutes_to_close = (session.close - now).total_seconds() / 60.0
+    if not 0.0 <= minutes_to_close <= float(lead_min):
+        return None
+    if not _real_price(sellable) or not _real_price(printed_bid):
+        return None
+    age = quote_age_s
+    if isinstance(age, bool) or not isinstance(age, (int, float)) or not math.isfinite(age) or age < 0.0:
+        return None
+    if float(age) > (now - session.open).total_seconds():
+        return None
+    bid = min(float(sellable), float(printed_bid))
+    printed_at = now - dt.timedelta(seconds=float(age))
+    gain_fraction = (bid - entry_price) / entry_price
+    return ExitDecision(
+        LongTermExitReason.SESSION_END_STALE,
+        f"same-day sale on an old print: {due}; no fresh price this cycle; the newest printed bid ${bid:.2f} was seen "
+        f"{float(age):.0f} s ago (about {printed_at.astimezone(ET):%H:%M} ET); offered as a limit under it, and the venue "
+        f"fills at its own bid; {gain_fraction:+.1%} of the ${entry_price:.2f} paid", urgency="immediate")
+
+
 def decide(*, now: dt.datetime, entry_price: float, mark: float | None, sellable: float | None,
           opened_at: dt.datetime | None, expiry: dt.date | None, config: object,
           next_event_date: dt.date | None, printed_bid: float | None = None,
           quote_age_s: float | None = None, profile: object = None,
           close_before_end_min: float | None = None,
-          floor_peak: float | None = None) -> ExitDecision:
+          floor_peak: float | None = None,
+          stale_sale_before_end_min: float | None = None) -> ExitDecision:
     """The long-term strategy's exit verdict for one held lot, this cycle.
 
     ``config`` is the live configuration (a :class:`tbot.paper_trading.compute.long_term.LongTermProfile` is
@@ -466,7 +563,9 @@ def decide(*, now: dt.datetime, entry_price: float, mark: float | None, sellable
     the default, means "no window", so a caller that does not know it gets the earlier-day half of
     the same-day rule only. ``floor_peak`` is the engine's memory of the highest fresh printed bid since this lot's fill
     (LONG-TERM-PROFIT-FLOOR, :func:`next_floor_peak`); ``None`` (the default: every caller that keeps no memory) makes the
-    profit-floor rung inert. Never raises outward for a bad ``config`` value (the profile reader
+    profit-floor rung inert. ``stale_sale_before_end_min`` is the lead in minutes before the close for the close sale off the
+    last known bid (LONG-TERM-SESSION-END-STALE, :func:`stale_sale_before_end_min`); ``None`` (the default: every caller but the live
+    exit stage) leaves the due-and-blind HOLD exactly as it was. Never raises outward for a bad ``config`` value (the profile reader
     falls back to the shipped default and logs once); DOES raise ``ValueError`` on a naive
     timestamp, exactly as ``should_exit`` does -- a naive clock is an error, not a default to
     UTC (CLAUDE.md section 1).
@@ -559,6 +658,16 @@ def decide(*, now: dt.datetime, entry_price: float, mark: float | None, sellable
                       f"it did not sell this cycle")
     if due is not None:
         if bid is None:
+            stale = None
+            if stale_sale_before_end_min is not None:
+                try:
+                    stale = _stale_close_sale(now, entry_price, sellable, printed_bid, quote_age_s,
+                                              stale_sale_before_end_min, due)
+                except Exception:
+                    log.exception("long_term close sale off an old print could not be read; the lot is held this cycle "
+                                  "(the target and the stop were already decided)")
+            if stale is not None:
+                return stale
             return ExitDecision(
                 ExitReason.HOLD,
                 f"same-day sale due ({due}), no fresh printed bid to sell against this cycle; "

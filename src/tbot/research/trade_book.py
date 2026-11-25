@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import datetime as dt
 import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -170,8 +171,17 @@ def _cap(clauses: list[Clause]) -> tuple[Clause, ...]:
     return tuple(sorted(clauses, key=lambda c: order[c.cid])[:MAX_CLAUSES])
 
 
+STALE_SALE_REASON = "long_term_session_end_stale"
+"""``long_term``'s same-day sale struck from an OLD print (LONG-TERM-SESSION-END-STALE, 24 Nov 2026). Its name ends in ``_stale``, not
+``session_end``, so clause V3 reads it by the whole string. A copy of ``tbot.risk.exits.LONG_TERM_SESSION_END_STALE`` (this module
+imports the review, not the exit rules); a test holds the two equal."""
+
+_SEEN_AGO = re.compile(r"seen (\d+) s ago")
+
+
 def _paper_clauses(*, entry: float, exit_price: float, reason: str, path: Mapping[str, Any], split: Mapping[str, Any] | None,
-                   stop: float | None, target: float | None, split_why: str | None, is_long_term: bool) -> tuple[list[Clause], list[str]]:
+                   stop: float | None, target: float | None, split_why: str | None, is_long_term: bool,
+                   sold_detail: str | None = None) -> tuple[list[Clause], list[str]]:
     clauses: list[Clause] = []
     missing: list[str] = []
     move = (exit_price - entry) / entry if entry else None
@@ -187,6 +197,12 @@ def _paper_clauses(*, entry: float, exit_price: float, reason: str, path: Mappin
             clauses.append(Clause("V2", f"sold at the target at ${exit_price:.2f}; no fresh printed bid at the target was recorded"))
     if reason.endswith("session_end") and move is not None:
         clauses.append(Clause("V3", f"sold by the same-day rule at {_pct(move)}"))
+    if reason == STALE_SALE_REASON and move is not None:
+        # LONG-TERM-SESSION-END-STALE: the offer was struck from the last known bid, with no fresh price that cycle. The age is
+        # the order's own detail ("seen N s ago"); a detail that does not say is "not recorded", never a guess.
+        seen = _SEEN_AGO.search(sold_detail or "")
+        age = f"; the bid it was struck from was seen {int(seen.group(1))} s before the sale" if seen else "; the age of that bid was not recorded"
+        clauses.append(Clause("V3", f"sold by the same-day rule at {_pct(move)} on an old print (no fresh bid that cycle){age}"))
     if reason == "long_term_profit_floor" and move is not None:
         # LONG-TERM-PROFIT-FLOOR: the peak is the lot's own highest recorded bid while held (a recorded price, or "not
         # recorded"); the clause names no cause the prices do not show.
@@ -332,7 +348,7 @@ def _paper_card(trip: Any, *, posts: Sequence[Mapping[str, Any]], paths: Mapping
         if record is None:
             record = meta.get("entry_record")
     clauses, missing = _paper_clauses(entry=entry, exit_price=exit_price, reason=reason, path=path, split=split, stop=stop, target=target,
-                                      split_why=split_why, is_long_term=is_lt)
+                                      split_why=split_why, is_long_term=is_lt, sold_detail=str(why_sold.get("detail") or ""))
     went = _cap(clauses)
     held = float(trip.held_minutes)
     return TradeCard(

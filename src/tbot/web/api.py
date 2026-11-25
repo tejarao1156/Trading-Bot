@@ -9337,8 +9337,8 @@ _SWITCH_WHAT: dict[str, str] = {
         "day. It has its own exit rules. A prod profile always sets this switch to OFF."),
     "long_term_same_day_only": (
         "Same-day sale for long_term. On tries to sell every lot the day it is bought, by the "
-        "session-end flatten window. With no fresh printed bid it holds the lot, "
-        "and a sale that does not fill leaves it overnight. Off carries a lot to its target, its "
+        "session-end flatten window. With no fresh printed bid it holds the lot, except in the last 10 minutes "
+        "before the close while long_term_session_end_stale_ok is on. A sale that does not fill leaves it overnight. Off carries a lot to its target, its "
         "stop or its 45-day limit. A prod profile always sets this switch to ON."),
     "long_term_one_side_only": (
         "One side for long_term. On refuses a new long_term buy when an open long_term lot is on the other "
@@ -9364,6 +9364,12 @@ _SWITCH_WHAT: dict[str, str] = {
         "long_term_profit_floor_pause_min (15) trading minutes. A restart forgets which lots were armed. A prod profile always "
         "sets this switch to OFF. To stop it, set the settings row long_term_profit_floor_enabled to false, and "
         "then restart."),
+    "long_term_session_end_stale_ok": (
+        "Close sale for long_term, paper only. On is the paper default. A lot due for the same-day sale, with no "
+        "fresh printed bid, is offered for sale in the last 10 minutes before the close. The offer is struck under "
+        "the last known bid of today, even if that bid is old. The venue fills at its own bid. It is a must-fill "
+        "offer, with twice exit_first_concession_ticks. A prod profile always sets this switch to OFF. To stop it, "
+        "set the settings row long_term_session_end_stale_ok to false, and then restart."),
     "capability_events_enabled": (
         "Capability record. It writes each change of the capability level, and the reason, to "
         "the ledger. Only the --status command and the end-of-day review read it. It only "
