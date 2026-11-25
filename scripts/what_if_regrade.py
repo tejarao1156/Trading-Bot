@@ -187,8 +187,8 @@ def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -
         "A long_term stream holds rows no order followed (its line says how many did; read the filled-entry subtotal and the "
         "fidelity block for what was traded), and entries struck on a quote older than the bound (its line counts them). "
         "The shared-ladder streams are PARTIAL and unchecked against any real shadow lot, a direction and not a number: "
-        + " ".join(f"{words}." for words in (*wl.SHARED_LADDER_OMISSIONS, *wl.MACD_RSI_OMISSIONS)) +
-        " A stream's net is the sum of overlapping rows: the independent windows line counts the independent ones. "
+        + "; ".join((*wl.SHARED_LADDER_OMISSIONS, *wl.MACD_RSI_OMISSIONS)) + ". "
+        "A stream's net is the sum of overlapping rows: the independent windows line counts the independent ones. "
         f"The one-hour grade ({wl.CONTROL_VERSION}) is unchanged and stays the control; nothing reads this grade yet and no "
         "decision changes.",
     ]

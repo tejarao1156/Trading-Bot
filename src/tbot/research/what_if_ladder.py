@@ -38,8 +38,9 @@ and :func:`tbot.risk.exits.should_exit` for every other. A decision taken on an 
 freshness (a row struck on a chain quote older than 30 s, or of unknown age, assumes a fill nobody saw: ``entry_quote_age_s``);
 ``modelled`` when the sale or the entry rests on a hole, a late fill, a stale or unaged quote or an exit that is no price decision
 (``unpriceable``, ``expiry``); ``unknown`` when there is no walk or no sale: no net, never zero. The net does not move with the
-label. ``max_gap_s`` measures the gaps between RECORDED instants, not quote age (23% of the book's observations are older than
-30 s): the two are different holes.
+label. ``max_gap_s`` measures the gaps between RECORDED instants, not quote age: a recorded instant can carry a quote far older
+than the gap (16% of the 50,325 observations of the contract-days the rows of 19 to 24 Nov name are older than 30 s): the two are
+different holes.
 
 **The shared ladder is PARTIAL, and a ``macd_rsi`` row is not its own strategy's exit.** Every row that is not ``long_term`` runs
 :func:`tbot.risk.exits.should_exit` as :data:`SHARED_LADDER_OMISSIONS` say: no give-back, chart-trend or trail rung, and NO TREND
