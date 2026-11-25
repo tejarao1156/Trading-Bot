@@ -9976,23 +9976,29 @@ def _seed_long_term_stops(engine, conn, *, now: dt.datetime) -> None:
         today = market_date(now)
         stops: dict[tuple[str, dt.datetime], dt.datetime] = {}
         for trip in read[0]:
-            reason = (trip.why_sold or {}).get("reason")
-            closed = trip.closed_at
-            if reason != "long_term_stop" or closed is None:
-                continue
-            if closed.tzinfo is None:
-                log.error("long_term stop of %s has a naive close time; not seeded", trip.occ_symbol)
-                continue
-            if market_date(closed) != today:
-                continue
-            # The live path keys a stop by `Position.opened_at`, the clock of the position's FIRST purchase. The ledger splits a
-            # position bought in two pieces into one round trip per purchase, each with its own `opened_at` and all with the
-            # position's `position_opened_at`: keyed by the purchase, a restart would count one stop per piece. An old row with no
-            # position clock falls back to the purchase's own, then to the close.
-            opened = (getattr(trip, "position_opened_at", None) or getattr(trip, "opened_at", None) or closed)
-            key = (trip.occ_symbol, opened)
-            if key not in stops or stops[key] < closed:
-                stops[key] = closed
+            # One row the seed cannot read skips only itself: a fault outside this `try` would drop every stop of the day and a
+            # restart would reopen it (the fail-open direction, but for one bad row instead of a bad ledger).
+            try:
+                reason = (trip.why_sold or {}).get("reason")
+                closed = trip.closed_at
+                if reason != "long_term_stop" or closed is None:
+                    continue
+                if closed.tzinfo is None:
+                    log.error("long_term stop of %s has a naive close time; not seeded", trip.occ_symbol)
+                    continue
+                if market_date(closed) != today:
+                    continue
+                # The live path keys a stop by `Position.opened_at`, the clock of the position's FIRST purchase. The ledger splits a
+                # position bought in two pieces into one round trip per purchase, each with its own `opened_at` and all with the
+                # position's `position_opened_at`: keyed by the purchase, a restart would count one stop per piece. An old row with no
+                # position clock falls back to the purchase's own, then to the close.
+                opened = (getattr(trip, "position_opened_at", None) or getattr(trip, "opened_at", None) or closed)
+                key = (trip.occ_symbol, opened)
+                if key not in stops or stops[key] < closed:
+                    stops[key] = closed
+            except Exception as row_exc:
+                log.warning("a round trip of %s could not be read (%s); it is skipped, the other stops are still recovered",
+                            getattr(trip, "occ_symbol", "?"), type(row_exc).__name__)
         if stops:
             engine.seed_long_term_stops(stops)
             log.info("recovered %d long_term stop(s) of this session from the ledger; the stop count and the pause continue from there",

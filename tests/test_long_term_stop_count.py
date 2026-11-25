@@ -390,6 +390,49 @@ def test_a_restart_read_a_naive_stop_stamp(monkeypatch, caplog):
     assert any("naive" in r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR)
 
 
+@pytest.mark.parametrize("hour, minute", [(19, 30), (23, 59)])
+@pytest.mark.parametrize("zone", ["ET", "UTC"])
+def test_an_evening_restart_seeded_no_stops_of_the_day(monkeypatch, hour, minute, zone):
+    """A restart between 19:00 ET and midnight happens when UTC is already the next day (verifier mutant M09: the seed's "today" taken
+    as the UTC date seeded 0 stops of the Eastern day). The application passes `now` in UTC, so both spellings of the same instant are
+    tried. At 00:30 ET the next day the same ledger seeds nothing: those stops are yesterday's."""
+    trips = [_trip(400.0, "long_term_stop", at(10, 5)), _trip(405.0, "long_term_stop", at(11, 5)),
+             _trip(410.0, "long_term_stop", at(12, 5))]
+    monkeypatch.setattr(roundtrips, "read_round_trips", lambda _conn: (trips, None))
+
+    def instant(moment: dt.datetime) -> dt.datetime:
+        return moment if zone == "ET" else moment.astimezone(dt.UTC)
+
+    evening = dt.datetime(2026, 11, 24, hour, minute, tzinfo=ET)
+    assert evening.astimezone(dt.UTC).date() == dt.date(2026, 11, 25), "the premise: UTC is already the next day"
+    desk = desk_with_lots((400.0,), **{COUNT: 3})
+    _seed_long_term_stops(desk.eng, object(), now=instant(evening))
+    assert len(desk.eng._long_term_stops) == 3, "an evening restart forgot the day's stops (the UTC date was read as today)"
+    held = desk.eng._long_term_stop_hold(evening)
+    assert held is not None and held[0] == "count", held
+    next_day = dt.datetime(2026, 11, 25, 0, 30, tzinfo=ET)
+    tomorrow = desk_with_lots((400.0,), **{COUNT: 3})
+    _seed_long_term_stops(tomorrow.eng, object(), now=instant(next_day))
+    assert len(tomorrow.eng._long_term_stops) == 0, "yesterday's stops were seeded into the next Eastern day"
+
+
+def test_one_bad_round_trip_dropped_every_stop_of_the_day(monkeypatch, caplog):
+    """One row the seed cannot read must skip only itself (verifier mutant M24): two aware stops, one trip with a NAIVE close stamp and one
+    that is missing its close stamp altogether. The two good stops are seeded; each bad row is said at WARNING or above and skipped."""
+    naive = _trip(415.0, "long_term_stop", dt.datetime(2026, 11, 24, 11, 30))
+    broken = SimpleNamespace(occ_symbol=occ_of(420.0), why_sold={"reason": "long_term_stop"})          # no `closed_at` at all
+    trips = [_trip(400.0, "long_term_stop", at(10, 5)), naive, broken, _trip(405.0, "long_term_stop", at(11, 5))]
+    monkeypatch.setattr(roundtrips, "read_round_trips", lambda _conn: (trips, None))
+    desk = desk_with_lots((400.0,), **{COUNT: 3})
+    with caplog.at_level(logging.WARNING):
+        _seed_long_term_stops(desk.eng, object(), now=at(14, 0))
+    assert stops_today(desk, at(14, 0)) == 2 and len(desk.eng._long_term_stops) == 2, desk.eng._long_term_stops
+    said = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any("naive close time" in m and occ_of(415.0) in m for m in said), said
+    assert any("could not be read" in m and occ_of(420.0) in m for m in said), said
+    assert not any("starts at 0" in m for m in said), "one bad row was reported as the whole read failing"
+
+
 @pytest.mark.parametrize("failure", ["none", "raises"])
 def test_an_unreadable_ledger_stopped_the_boot(monkeypatch, caplog, failure):
     """The seed never raises: a ledger that cannot be read seeds nothing (the halt is off for the rest of the day after a restart: the

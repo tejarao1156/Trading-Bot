@@ -240,9 +240,10 @@ from 0 to 10 (LONG-TERM-STOP-COUNT, 24 Nov 2026): the proposal's own limit, not 
 
 **This is a backstop for a hand-built or frozen mapping, and it is NOT what a real door does.** The doors refuse a bad value BEFORE it
 gets here, and what they leave is the default, 0 = OFF: the settings table refuses a bad row with a WARNING (`config row refused`)
-and the key stays at its default; an environment line outside the range is refused with one ERROR and the default is used (NaN the
-same); a line that is not a number at all (`2.5` for a count, `abc`) is a ConfigError at boot. So a typo in the `.env` switches the
-halt OFF, with one ERROR line. The reader's tight value only reads what a test or a replay hands it."""
+and the key stays at its default; an environment line outside the range (`33`, `-1`) is refused with one ERROR and the default is
+used; a line that is not a whole number (`2.5`, `abc` and `nan` for this INT key) is a ConfigError at boot (for the float pause key
+`nan` is one ERROR and the default 0.0 instead). So a typo in the `.env` switches the halt OFF, with one ERROR line, or stops the
+boot. The reader's tight value only reads what a test or a replay hands it."""
 
 STOP_PAUSE_TIGHT_VALUE_MIN = 15.0
 """What the READER takes ``long_term_pause_after_stop_min`` to be when the mapping it is handed holds a value that is not a number from

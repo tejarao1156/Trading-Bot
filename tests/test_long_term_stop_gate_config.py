@@ -142,8 +142,10 @@ def test_an_env_typo_switched_the_stop_halt_off_with_one_error_line(caplog):
         assert len(errors) == 1, (name, raw, caplog.text)
         key = COUNT if "STOPS" in name else PAUSE
         assert cfg[key] == off and (lte.max_stops_per_day(cfg), lte.pause_after_stop_min(cfg)) == (0, 0.0), (name, raw)
+    # a NaN is ONE ERROR and the default only for the PAUSE (a float key); for the COUNT, an int key, `nan` is "not an integer": a
+    # ConfigError at boot, like `2.5` and `abc` (verifier note: the first text of the entry listed a NaN beside 33 and -1 for both keys)
     for name, raw in (("TBOT_LONG_TERM_MAX_STOPS_PER_DAY", "2.5"), ("TBOT_LONG_TERM_MAX_STOPS_PER_DAY", "abc"),
-                      ("TBOT_LONG_TERM_PAUSE_AFTER_STOP_MIN", "abc")):
+                      ("TBOT_LONG_TERM_MAX_STOPS_PER_DAY", "nan"), ("TBOT_LONG_TERM_PAUSE_AFTER_STOP_MIN", "abc")):
         with pytest.raises(ConfigError):
             load_config(env={name: raw})
     config = load_config(env={})
