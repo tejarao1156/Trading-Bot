@@ -79,3 +79,14 @@ class Capture(logging.Handler):
 
     def texts(self, level: int = logging.INFO) -> list[str]:
         return [r.getMessage() for r in self.at_least(level)]
+
+
+def rows_today(day: str = "2026-11-20", n: int = 2, lead: float = 6.0):
+    """Fills stamped on the day of the Rig's cycle clock (``AT``: 20 Nov, 10:00 ET), a host about ``lead`` s ahead."""
+    out = []
+    for i in range(n):
+        filled = dt.datetime.fromisoformat(f"{day}T14:00:00.000+00:00") + dt.timedelta(minutes=7 * i)
+        out.append({"fill_id": 9000 + i, "order_id": f"today-{i}", "side": "buy", "filled_at": filled.isoformat(),
+                    "sent_at": (filled + dt.timedelta(seconds=lead)).isoformat(), "terminal_at": None, "rested_s": 1.0,
+                    "cycle_at": filled.isoformat()})
+    return out

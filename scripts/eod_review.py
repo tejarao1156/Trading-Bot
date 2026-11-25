@@ -31,7 +31,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from tbot.market_calendar import ET, is_trading_day, session_for
-from tbot.research import desk_fates
+from tbot.research import desk_fates, host_clock_lines
 from tbot.research import eod_review as er
 
 NICE = 19
@@ -192,6 +192,14 @@ def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -
         except Exception as exc:                            # one section must not take the report down
             fate_lines = desk_fates.unbuilt_line(exc)
         review = dataclasses.replace(review, desk_silence=(*review.desk_silence, "", *fate_lines))
+        # HOST-CLOCK-ALARM: the host clock's offset from the venue's stamps, from the day's fills, in the data-quality part. A module of its
+        # own (as the fates are), so `eod_review.py` is not edited; it reads this connection, says "NOT MEASURED" on a day with no usable
+        # fill (never ok), and never raises into the report.
+        try:
+            clock_lines = host_clock_lines.day_lines(conn, day)
+        except Exception as exc:                            # one section must not take the report down
+            clock_lines = host_clock_lines.unbuilt_line(exc)
+        review = dataclasses.replace(review, mirror=(*review.mirror, *clock_lines))
     finally:
         conn.close()
 
