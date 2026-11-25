@@ -34,7 +34,7 @@ import datetime as dt
 
 import pytest
 
-from tbot.agents.panel import DIRECTIONAL_PRIOR
+from tbot.compute.polarity import DIRECTIONAL_PRIOR
 from tbot.compute.polarity import direction_for_cluster, read_polarity
 from tbot.data.news import EventClass, NewsCluster, NewsItem, classify
 

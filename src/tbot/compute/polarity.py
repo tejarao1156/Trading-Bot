@@ -45,10 +45,11 @@ from collections import Counter
 from dataclasses import dataclass, field
 
 from tbot.config import load_config
+from tbot.data.news import EventClass
 
 log = logging.getLogger(__name__)
 
-__all__ = ["Polarity", "direction_for_cluster", "read_polarity", "widened_direction_enabled"]
+__all__ = ["DIRECTIONAL_PRIOR", "Polarity", "direction_for_cluster", "read_polarity", "widened_direction_enabled"]
 
 # Weights are deliberately coarse. A finer scale would imply a precision that
 # keyword matching does not have, and nothing downstream needs one: this feeds a
@@ -402,6 +403,24 @@ def _record_widened(cluster, titles: str, live: Polarity) -> None:
         log.debug("news widened-direction record skipped: %s", type(exc).__name__)
 
 
+# The direction an event class implies before any word of a headline is read. Deliberately
+# incomplete: a class with no established direction is absent (or unclear) and the words decide.
+#
+# D12 (25 Nov 2026): this table lived in ``tbot/agents/panel.py``, the model layer's news
+# triage panel, which was removed with the rest of that layer. The table is not a model: it is a
+# fixed mapping that the engine's news direction (below) and the dashboard's news panel read, so
+# it moved here with the same six entries and the same values (strings, not the enum the panel used:
+# every reader compared ``str(direction)``).
+DIRECTIONAL_PRIOR: dict[EventClass, str] = {
+    EventClass.RECALL: "down",
+    EventClass.HALT: "unclear",
+    EventClass.REGULATORY: "down",
+    EventClass.LEGAL: "down",
+    EventClass.EXEC_CHANGE: "unclear",
+    EventClass.PRICE_CHANGE: "unclear",
+}
+
+
 def direction_for_cluster(cluster) -> str:
     """Which way a news cluster points: ``"up"``, ``"down"`` or ``"unclear"``.
 
@@ -428,8 +447,6 @@ def direction_for_cluster(cluster) -> str:
     route to a put. The headline that prompted it, "Tesla's top engineer
     departs", reads unclear from its words now that "top" needs an estimate.
     """
-    from tbot.agents.panel import DIRECTIONAL_PRIOR
-
     prior = DIRECTIONAL_PRIOR.get(cluster.event_class)
     if prior is not None and str(prior) in ("up", "down"):
         return str(prior)

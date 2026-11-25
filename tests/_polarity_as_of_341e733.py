@@ -211,7 +211,7 @@ def direction_for_cluster(cluster) -> str:
     route to a put. The headline that prompted it, "Tesla's top engineer
     departs", reads unclear from its words now that "top" needs an estimate.
     """
-    from tbot.agents.panel import DIRECTIONAL_PRIOR
+    from tbot.compute.polarity import DIRECTIONAL_PRIOR
 
     prior = DIRECTIONAL_PRIOR.get(cluster.event_class)
     if prior is not None and str(prior) in ("up", "down"):

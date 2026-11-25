@@ -28,7 +28,6 @@ from fastapi import FastAPI, Query
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from tbot.agents.panel import DIRECTIONAL_PRIOR  # noqa: F401  (re-exported for tests)
 from tbot.broker.base import VENUE_UNKNOWN, Protection, ProtectionState
 from tbot.broker.webull import _BALANCE_REFRESH_S, PROTECTIVE_ORDERS_KEY, protective_orders_armed
 from tbot.compute.confidence import BANDS, TradeableBand, assess_data, explain
