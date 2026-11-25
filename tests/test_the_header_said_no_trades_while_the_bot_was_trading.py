@@ -198,7 +198,8 @@ def test_a_simulated_only_week_hid_its_tier(tmp_path):
             "held_apart": [], "book_total": {"net": -31.72, "tiers": 1}}
     out = run(tmp_path, {"/api/status": status(), "/api/pnl": {**pnl, "today": real}},
               "{t:__els['c-pnl-day'].textContent, title:__els['c-pnl-day'].title}")
-    assert out["t"] == "today: 6 closed -$31.72"
+    # MONEY-FIGURES (25 Nov 2026, INV-11): the face carries the SE, or says it was not served (this payload is an older server's).
+    assert out["t"] == "today: 6 closed -$31.72 · SE not served"
     assert "6 recorded round trips at webull" in out["title"]
 
     # No single-tier headline: a count, and NEVER a sum.
