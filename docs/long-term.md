@@ -85,6 +85,7 @@ entries elsewhere, CLAUDE.md included, still name the paths they had before.
 | `long_term_profit_floor_arm` (24 Nov 2026, section 4c) | `0.10` | moot (off) | 0.03-0.30 |
 | `long_term_profit_floor_level` (24 Nov 2026, section 4c) | `0.0` | moot (off) | 0.0-0.10, and below the arm |
 | `long_term_profit_floor_pause_min` (24 Nov 2026, section 4c) | `15.0` | `0.0` (`LONG_TERM_PROFIT_FLOOR_PAUSE_PINNED`) | 0-60 (0 is off) |
+| `long_term_session_end_stale_ok` (24 Nov 2026, section 4d) | `True` | `False` (`LONG_TERM_SESSION_END_STALE_PINNED`) | bool |
 
 (The stop and the daily-cap rows above are the 27 Oct build. The shipped defaults are 0.20 and 10; on 24 Nov 2026 a
 settings row holds the stop at 0.15 for one week, see CLAUDE.md section 4, LONG-TERM-STOP-15.)
@@ -122,6 +123,32 @@ give-back from the peak.
   (`LONG_TERM_PROFIT_FLOOR_ROLLBACK`; kept by `standing_rollback_rows`), then a restart.
 * **Not claimed:** any edge. The replay is hindsight on 19 same-day lots (2 changed, one window) and 14 lots of an older
   era (the floor cost money there).
+
+## 4d. Close sale off the last known bid (LONG-TERM-SESSION-END-STALE, 24 Nov 2026)
+
+Paper account only. Brief: `docs/audit/research/long-term-session-end-stale-bid-2026-11-24.md`. A lot that is **due** for the
+same-day sale (section 4b) and has had **no fresh printed bid** is, in the last 10 minutes before the exchange calendar's close
+(15:50 on a full day, 12:50 on a 13:00 close; `long_term_exits.STALE_SALE_LEAD_MIN`), offered for sale off the **last known printed
+bid of today's session** instead of being held overnight.
+
+* **A stated exception.** Everywhere else `long_term` sells only off a fresh printed bid (the 30 s bound). This one rung strikes a
+  **limit** from an OLD print, because the alternative is a lot carried overnight against the same-day rule. The fill price is the
+  venue's own bid; the print is never the fill. Six ticks under (twice `exit_first_concession_ticks`: it is a must-fill reason), the
+  lower of the printed bid and the corrected bid, and every declined offer is lower than the last (5% of the book a cycle, up to 50%).
+* **Where it sits.** Inside the due branch of `long_term_exits.decide` (the branch that held the lot with "no fresh printed bid ...
+  asked again every cycle"), reached only through the keyword `stale_sale_before_end_min`, which the live exit stage alone passes
+  (`Engine._stale_sale_window_min`: the key exactly `True` and the profile exactly `paper`). The replays, the nightly loop, the
+  parameter-candidate test and the manual-Sell verdict line never pass it. Its reason is `long_term_session_end_stale`; it is in
+  `MUST_FILL_REASONS` and in no re-buy set. The order goes through the same exit loop and the same order path as every other exit.
+* **What it needs.** A print from TODAY's session of known age (never one from before the open, never an unknown age), a finite
+  positive printed bid and corrected bid, and a calendar that answers. With no quote object at all nothing can be sold.
+* **Not covered:** the event-flatten and max-hold holds (they return their own HOLD first); a venue that answered "no two-sided
+  market" this cycle (the old print then prices a limit the venue cannot fill: a non-fill, not a loss); a host asleep; a halted
+  ladder. Nothing can be sold after 16:00.
+* **Paper only, and enforced:** `LONG_TERM_SESSION_END_STALE_PINNED` holds a prod profile at False. Rollback is one row to SET:
+  `long_term_session_end_stale_ok` false (`LONG_TERM_SESSION_END_STALE_ROLLBACK`; kept by `standing_rollback_rows`), then a restart.
+* **Not claimed:** any edge, a probability of the failure (none seen live since the held read went live), or that a deep limit fills
+  on a real venue as it did on the sandbox.
 
 ## 4b. Same-day sale (LONG-TERM-SAME-DAY, 18 Nov 2026)
 
