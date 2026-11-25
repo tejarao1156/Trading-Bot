@@ -25,6 +25,7 @@ script prints it and compares it with the expectation. Across a restart: nothing
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import datetime as dt
 import pathlib
@@ -180,6 +181,16 @@ def keep_sources_fresh(ladder: CapabilityLadder, now: dt.datetime) -> None:
         ladder.registry.get(name).record_success(stamp, content_ts=stamp)
 
 
+def fresh_folder(path: pathlib.Path) -> pathlib.Path:
+    """``path`` made, with the plain files of an earlier run removed (never a sub-folder, never a link's target): a halt latch left
+    by a previous run in the same ``--out`` would otherwise halt this one before it decided anything."""
+    path.mkdir(parents=True, exist_ok=True)
+    for f in path.iterdir():
+        if f.is_file() or f.is_symlink():
+            f.unlink()
+    return path
+
+
 def exit_rules_from(cfg: dict) -> ExitRules:
     """The exit rules ``app.build`` hands the engine, off the same post-overlay configuration."""
     return ExitRules(
@@ -267,8 +278,7 @@ def build_engine(world: World, now: dt.datetime, *, lot: bool, strategy: str | N
             out[state["candidate"].occ_symbol] = state["candidate"].mid
         return out
 
-    scratch = world.scratch / scratch_name
-    scratch.mkdir(parents=True, exist_ok=True)
+    scratch = fresh_folder(world.scratch / scratch_name)
     broker = RecordingBroker(clock=now)
     engine = Engine(
         ladder=ladder_at(now), portfolio=pf, broker=broker, config=world.cfg, fetch_news=lambda _now: [],
@@ -320,6 +330,7 @@ STOP_DAY_NOTE = "halted for the day"
 
 ENTER, ALLOWED, WINDOW, BUFFER, PAUSE = "ENTER", "ALLOWED", "WINDOW", "BUFFER", "PAUSE"
 STOP_PAUSE, STOP_DAY = "STOP_PAUSE", "STOP_DAY"
+RAN, NOT_RUN, COVERED, NOT_COVERED = "RAN", "NOT_RUN", "COVERED", "NOT_COVERED"
 HOLD, SESSION_END, STOP, FLOOR, STALE_SALE = "HOLD", "SESSION_END", "STOP", "PROFIT_FLOOR", "SESSION_END_STALE"
 
 _REASON_CODES = {
@@ -418,6 +429,76 @@ def stage_floor_pause(world: World, now: dt.datetime) -> Cell:
     if left is not None and cell.code not in (PAUSE, CODES_CLOSED):
         return Cell(cell.code, f"{cell.text}; pause still has {left[1] - left[0]:.0f} trading minute(s)")
     return cell
+
+
+_LEDGERS: dict[str, Any] = {}
+
+
+def nightly_ledger(world: World) -> Any:
+    """One empty, migrated ledger under the scratch folder for the whole run (the nightly passes read it and write only their own
+    proposal tables into it). Closed by :func:`close_ledgers`."""
+    from tbot.storage.db import connect, migrate
+
+    base = world.scratch / "s15"
+    base.mkdir(parents=True, exist_ok=True)
+    key = str(base)
+    if key not in _LEDGERS:
+        conn = connect(base / "ledger.sqlite3")
+        migrate(conn, parquet_dir=base / "parquet")
+        _LEDGERS[key] = conn
+    return _LEDGERS[key]
+
+
+def close_ledgers() -> None:
+    for conn in list(_LEDGERS.values()):
+        with contextlib.suppress(Exception):
+            conn.close()
+    _LEDGERS.clear()
+
+
+def _nightly_config(world: World, now: dt.datetime) -> dict:
+    """The configuration with a fresh data folder for THIS clock, so each clock is the day's first pass (the passes stamp the day)."""
+    data = fresh_folder(world.scratch / "s15" / f"data-{now:%H%M%S}")
+    return {**world.cfg, "data_dir": str(data)}
+
+
+def _ran(code_if_ran: str, code_if_not: str, outcome: Any) -> Cell:
+    return Cell(code_if_ran, "the pass ran") if outcome is not None else Cell(code_if_not, "nothing is due")
+
+
+def stage_nightly_tuner(world: World, now: dt.datetime) -> Cell:
+    """S15t: the parameter tuner's once-a-day pass, called as ``Application._run_parameter_tuner_nightly`` calls it."""
+    from tbot.learning.parameter_tuner import maybe_run_nightly
+
+    return _ran(RAN, NOT_RUN, maybe_run_nightly(nightly_ledger(world), _nightly_config(world, now), now=now))
+
+
+def stage_nightly_auto_promotion(world: World, now: dt.datetime) -> Cell:
+    """S15a: shadow auto-promotion's pass. Its settings-write closure raises if it is ever called: the rehearsal writes no row."""
+    from tbot.shadow_learning.learning.shadow_auto_promotion import maybe_run_nightly
+
+    def never_write(*_args: Any, **_kwargs: Any):
+        raise AssertionError("the rehearsal's auto-promotion tried to write a settings row")
+
+    return _ran(RAN, NOT_RUN, maybe_run_nightly(nightly_ledger(world), _nightly_config(world, now), now=now, apply_row=never_write))
+
+
+def stage_nightly_earn_back(world: World, now: dt.datetime) -> Cell:
+    """S15e: the drive's earn-back readiness pass."""
+    from tbot.shadow_learning.learning.drive_earn_back import maybe_run_nightly
+
+    return _ran(RAN, NOT_RUN, maybe_run_nightly(nightly_ledger(world), _nightly_config(world, now), now=now))
+
+
+def stage_nightly_big_moves(world: World, now: dt.datetime) -> Cell:
+    """S15b: the big moves record covers the day under rehearsal from its close. (The same pass also makes up an EARLIER closed session
+    before that; the cell is about the day under rehearsal, judged by the date in the pass's own note.)"""
+    from tbot.research.big_moves import maybe_run_nightly
+
+    note = maybe_run_nightly(nightly_ledger(world), _nightly_config(world, now), now=now)
+    if note and str(world.day) in note:
+        return Cell(COVERED, str(note)[:100])
+    return Cell(NOT_COVERED, (str(note)[:100] if note else "nothing is due"))
 
 
 STOP_AT = (12, 20)
@@ -626,6 +707,15 @@ def expect_close_sale(w: World, now: dt.datetime) -> str:
     return HOLD
 
 
+def expect_nightly(w: World, now: dt.datetime) -> str:
+    """The once-a-day passes run from the first cycle at or after the calendar's close."""
+    return RAN if now >= edges_of(w).close else NOT_RUN
+
+
+def expect_big_moves(w: World, now: dt.datetime) -> str:
+    return COVERED if now >= edges_of(w).close else NOT_COVERED
+
+
 def expect_closed_day(_w: World, _now: dt.datetime) -> str:
     return CODES_CLOSED
 
@@ -660,4 +750,8 @@ STAGES: tuple[Stage, ...] = (
     Stage("S8", "stop-count gate: pause (stop at 12:20, new contract)", stage_stop_gate, expect_stop_gate),
     Stage("S8d", "stop-count gate: day halt (stop at 12:20, limit 1)", stage_stop_day, expect_stop_day),
     Stage("S9", "close sale off an old print (print from 12:45)", stage_close_sale, expect_close_sale),
+    Stage("S15t", "once a day: parameter tuner pass", stage_nightly_tuner, expect_nightly),
+    Stage("S15a", "once a day: shadow auto-promotion pass", stage_nightly_auto_promotion, expect_nightly),
+    Stage("S15e", "once a day: drive earn-back pass", stage_nightly_earn_back, expect_nightly),
+    Stage("S15b", "once a day: big moves record covers the day", stage_nightly_big_moves, expect_big_moves),
 )

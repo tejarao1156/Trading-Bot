@@ -66,6 +66,12 @@ GOLDEN_STAGES = {
     "S7": row(("PAUSE", 2), ("BUFFER", 2), ("WINDOW", 5), ("CLOSED", 4)),
     # the pause's own reading, in trading minutes: held to 12:35:00 (the buffer note hides it from 12:29)
     "S7p": row(("ACTIVE", 3), ("EXPIRED", 10)),
+    # the once-a-day passes (the tuner, shadow auto-promotion, the drive's earn-back readiness): nothing before 13:00:00, the whole pass from it;
+    # a fresh data folder for each clock, so each clock is the day's first pass. The big moves record covers the day from its close.
+    "S15t": row(("NOT_RUN", 9), ("RAN", 4)),
+    "S15a": row(("NOT_RUN", 9), ("RAN", 4)),
+    "S15e": row(("NOT_RUN", 9), ("RAN", 4)),
+    "S15b": row(("NOT_COVERED", 9), ("COVERED", 4)),
 }
 GOLDEN_STAGES_WHEN_PRESENT = {
     # tonight's two branches, when this build has them (the keys are NOT in DEFAULTS before they merge)
@@ -120,7 +126,7 @@ def go(rh, tmp_path, *argv, rows: dict | None = None, out: str = "out", cache: p
     out_dir = tmp_path / out
     cache = cache if cache is not None else cache_file(tmp_path, rows)
     command, *rest = argv
-    extra = ["--config-cache", str(cache)] if command == "run" else []
+    extra = ["--config-cache", str(cache)]
     stdout, stderr = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
         try:
@@ -321,6 +327,51 @@ def test_a_missing_settings_cache_ran_the_defaults_and_said_nothing(rh, tmp_path
     empty.write_text("")
     code, _out, err = go(rh, tmp_path, "run", "--date", "2026-11-27", cache=empty, out="out2")
     assert code == 3 and "empty.json" in err, err
+
+
+def test_check_with_no_settings_cache_ran_the_run_mode_default(rh, tmp_path):
+    """``check`` builds no engine of its own, so a missing cache is the shipped defaults (an empty copy in ``--out``); ``run`` refuses it
+    (the test above). The copy is made either way, so everything reads one file in ``--out``."""
+    code, out, err = go(rh, tmp_path, "check", "--date", "2026-11-27", "--times", "12:28,13:05", cache=tmp_path / "none.json")
+    assert code == 0 and "Traceback" not in err, out[-1500:] + err
+    assert (tmp_path / "out" / "config_cache.copy.json").read_text() == "{}"
+
+
+def test_a_halt_latch_left_by_an_earlier_run_halted_this_one(tmp_path):
+    """The engine's halt latches live in a scratch folder under ``--out``. A run into the SAME ``--out`` as an earlier one would have
+    read the earlier run's latch files; every scene's folder is emptied of plain files first (and nothing else is touched)."""
+    from rehearsal import half_day_world as w
+
+    world = w.make_world(HALF, cache_file(tmp_path), tmp_path / "scratch")
+    folder = tmp_path / "scratch" / "s3"
+    folder.mkdir(parents=True)
+    (folder / "drawdown_halt.json").write_text("stale latch of an earlier run")
+    (folder / "streak_halt.json").write_text("stale")
+    (folder / "nested").mkdir()
+    (folder / "nested" / "keep.txt").write_text("keep")
+    sibling = tmp_path / "scratch" / "other"
+    sibling.mkdir()
+    (sibling / "keep.json").write_text("keep")
+    w.build_engine(world, w.at(HALF, 12, 28), lot=False, strategy=None, scratch_name="s3")
+    assert not (folder / "drawdown_halt.json").exists() and not (folder / "streak_halt.json").exists()
+    assert (folder / "nested" / "keep.txt").read_text() == "keep" and (sibling / "keep.json").read_text() == "keep"
+
+
+def test_the_watcher_check_wrote_outside_out(rh, tmp_path, monkeypatch):
+    """Reader R12 builds a real watcher, which makes a log folder: it is made INSIDE ``--out``, not in the system's temp folder."""
+    import tempfile
+
+    seen = []
+    real = tempfile.TemporaryDirectory
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs.get("dir"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", spy)
+    code, _out, err = go(rh, tmp_path, "check", "--times", "12:28,13:05")
+    assert code == 0, err
+    assert seen and all(d is not None and (tmp_path / "out").resolve() in pathlib.Path(d).resolve().parents for d in seen), seen
 
 
 def test_the_settings_cache_was_changed_by_the_run(rh, tmp_path):

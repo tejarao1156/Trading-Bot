@@ -71,10 +71,6 @@ LIVE_CACHE = Path.home() / ".trading-bot" / "config_cache.json"
 LIVE_DATA_DIR = Path.home() / ".trading-bot"
 
 
-class MissingInput(Exception):
-    """An input the run cannot go on without is absent or unreadable. Never an empty run."""
-
-
 # ----------------------------------------------------------------------------- the command line
 def check_out_dir(out, *, data_dir) -> Path:
     """``out`` resolved, or ValueError: never inside this repository, and never inside the live data directory."""
@@ -119,15 +115,16 @@ def build_parser() -> argparse.ArgumentParser:
                              "the repository and inside ~/.trading-bot")
     common.add_argument("--json", type=Path, default=None, metavar="NAME",
                         help="write the result as JSON to <out>/NAME (a plain file name)")
+    common.add_argument("--config-cache", type=Path, default=LIVE_CACHE, metavar="FILE",
+                        help="the settings cache to compose the configuration from, copied into --out first "
+                             "(default ~/.trading-bot/config_cache.json; for check a missing file means the shipped defaults, "
+                             "for run it is an error)")
     common.add_argument("--strict", action="store_true", help="a known unfixed defect (D1) is also a failure")
     common.add_argument("--verbose", action="store_true", help="print every distinct log line at WARNING or above, not the first eight")
     parser = argparse.ArgumentParser(prog="rehearse_half_day.py", description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("check", parents=[common], help="the pure readers at every clock (no engine, about 2 s)")
     run = sub.add_parser("run", parents=[common], help="the real engine at every clock, and the pure readers")
-    run.add_argument("--config-cache", type=Path, default=LIVE_CACHE, metavar="FILE",
-                     help="the settings cache to compose the configuration from, copied into --out first "
-                          "(default ~/.trading-bot/config_cache.json)")
     run.add_argument("--float", type=float, default=W.FLOAT_IN_FORCE, dest="float_cash", metavar="DOLLARS",
                      help="the float of the synthetic book (default the float in force, 2000)")
     run.add_argument("--no-closed-day", action="store_true", dest="no_closed_day",
@@ -257,6 +254,8 @@ def _ask_watcher(world, now):
 
     from tbot.shadow_learning.research.macd_rsi_watcher import MacdRsiWatcher
 
+    world.scratch.mkdir(parents=True, exist_ok=True)
+
     class _NoRequests:
         def __init__(self) -> None:
             self.calls: list = []
@@ -268,7 +267,7 @@ def _ask_watcher(world, now):
     previous = logging.root.manager.disable
     logging.disable(logging.CRITICAL)
     try:
-        with _tf.TemporaryDirectory(prefix="watcher-") as folder:
+        with _tf.TemporaryDirectory(prefix="watcher-", dir=world.scratch) as folder:
             watcher = MacdRsiWatcher(quotes=_NoRequests(), data_dir=folder, config=world.cfg, env={}, bars_deadline_s=None)
             summary = watcher.run_cycle(now)
     finally:
@@ -333,12 +332,16 @@ def readers() -> tuple[Reader, ...]:
     """The pure readers, each with the value the calendar says it must give. Constants come from the owning module only where the
     code's own delay is the thing being added to the close (a margin, a lead); the CLOSE always comes from the calendar."""
     from tbot.data import market_lane
-    from tbot.research import eod_review
+    from tbot.engine import Engine
+    from tbot.research import eod_review, rule_review
+    from tbot.shadow_learning.research import macd_rsi_watcher
     from tbot.storage import postmortem
 
     lane_after = dt.timedelta(seconds=float(market_lane._LATE_AFTER_CLOSE_S))
     margin = dt.timedelta(seconds=float(postmortem.SESSION_OVER_MARGIN_CYCLES) * 60.0)
-    watcher_after = dt.timedelta(minutes=10)
+    watcher_after = macd_rsi_watcher._AFTER_CLOSE
+    watcher_from = macd_rsi_watcher.PREMARKET_FROM
+    chain_poll_s = float(Engine.closed_chain_poll_s)
 
     def in_session(e, n):
         return e.open <= n < e.close
@@ -356,15 +359,15 @@ def readers() -> tuple[Reader, ...]:
         Reader("R8", "bar opening one minute earlier is regular session", _ask_bar,
                lambda w, e, n: _yn(in_session(e, n - dt.timedelta(minutes=1)))),
         Reader("R9", "end-of-day review refused", _ask_eod_refusal,
-               lambda w, e, n: _yn(dt.time(9, 20) <= n.time() and n < e.close + eod_review.GUARD_AFTER_CLOSE)),
+               lambda w, e, n: _yn(n.time() >= eod_review.GUARD_START and n < e.close + eod_review.GUARD_AFTER_CLOSE)),
         Reader("R10", "post-mortem session over", _ask_postmortem_over, lambda w, e, n: _yn(n >= e.close + margin)),
         Reader("R11", "big moves: the day is a closed session", _ask_big_moves,
                lambda w, e, n: str(w.day) if n >= e.close else "none"),
         Reader("R12", "MACD/RSI watcher runs", _ask_watcher,
-               lambda w, e, n: "runs" if dt.time(8, 0) <= n.time() and n < e.close + watcher_after else "stopped"),
+               lambda w, e, n: "runs" if watcher_from <= n.time() and n < e.close + watcher_after else "stopped"),
         Reader("R13", "chain read due (last read 12:59:08)", _ask_chain_due,
-               lambda w, e, n: _yn(in_session(e, n) or (n - W.at(w.day, 12, 59, 8)).total_seconds() >= 900.0)),
-        Reader("R15", "rule review earliest run", _ask_rule_review, lambda w, e, n: _pin(dt.timedelta(minutes=30), e)),
+               lambda w, e, n: _yn(in_session(e, n) or (n - W.at(w.day, 12, 59, 8)).total_seconds() >= chain_poll_s)),
+        Reader("R15", "rule review earliest run", _ask_rule_review, lambda w, e, n: _pin(rule_review.FINAL_AFTER_CLOSE, e)),
     )
 
 
@@ -508,18 +511,17 @@ def execute(ns: argparse.Namespace) -> tuple[Result | None, int]:
               f"13:00 close (Fri 2026-11-27 and Thu 2026-12-24)", file=sys.stderr)
         return None, EXIT_MISSING
     ns.out.mkdir(parents=True, exist_ok=True)
-    if ns.command == "run":
-        cache = Path(ns.config_cache).expanduser()
-        if not cache.is_file() or cache.stat().st_size == 0:
-            print(f"rehearse_half_day: the settings cache {cache} is missing or empty; the run would not be the configuration "
-                  f"that is live (pass --config-cache)", file=sys.stderr)
-            return None, EXIT_MISSING
-        copy = ns.out / "config_cache.copy.json"
-        shutil.copyfile(cache, copy)
+    cache = Path(ns.config_cache).expanduser()
+    copy = ns.out / "config_cache.copy.json"
+    have_cache = cache.is_file() and cache.stat().st_size > 0
+    if ns.command == "run" and not have_cache:
+        print(f"rehearse_half_day: the settings cache {cache} is missing or empty; the run would not be the configuration "
+              f"that is live (pass --config-cache)", file=sys.stderr)
+        return None, EXIT_MISSING
+    if have_cache:
+        shutil.copyfile(cache, copy)          # the original is only READ; everything below reads the copy
     else:
-        copy = ns.out / "config_cache.copy.json"
-        if not copy.exists():
-            copy.write_text("{}")             # check builds no engine of its own; the shipped defaults are enough for a reader
+        copy.write_text("{}")                 # check only: no cache to read, so the shipped defaults are the configuration
     float_cash = getattr(ns, "float_cash", W.FLOAT_IN_FORCE)
     world = W.make_world(ns.date, copy, ns.out / "scratch_state", float_cash=float_cash)
     labels = [_label(c) for c in ns.clocks]
@@ -531,7 +533,10 @@ def execute(ns: argparse.Namespace) -> tuple[Result | None, int]:
     thursday: list[dict] = []
     closed_day: dt.date | None = None
     if ns.command == "run":
-        stage_rows = run_stages(world, ns.clocks)
+        try:
+            stage_rows = run_stages(world, ns.clocks)
+        finally:
+            W.close_ledgers()
         if not getattr(ns, "no_closed_day", False):
             thu = closed_day = closed_neighbour(ns.date)
             world_thu = W.make_world(thu, copy, ns.out / "scratch_state_closed", float_cash=float_cash)
@@ -649,11 +654,7 @@ def render_logs(handler: _Capture, *, verbose: bool) -> str:
 def main(argv=None) -> int:
     ns = parse_args(argv)
     with capture_logs() as handler:
-        try:
-            result, code = execute(ns)
-        except MissingInput as exc:
-            print(f"rehearse_half_day: {exc}", file=sys.stderr)
-            return EXIT_MISSING
+        result, code = execute(ns)
     if result is None:
         return code
     print(render(result, command=ns.command, strict=ns.strict))
