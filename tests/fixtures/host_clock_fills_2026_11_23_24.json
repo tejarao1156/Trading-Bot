@@ -1,7 +1,7 @@
 {
  "source": "The 20 fills of 23 and 24 Nov 2026 whose order carries a `timing` object (order_events.payload_json), read on 25 Nov 2026 from a COPY of the live ledger (sqlite backup API, opened mode=ro). Order ids are replaced. `cycle_at` is the order event's occurred_at: the engine's cycle clock, the stamp a fill gets when the vendor's own stamp cannot be read.",
  "host_clock_notes": {
-  "2026-11-23": "the operator's own sntp read an offset of -7.918 s at 17:05 ET: the host was about 7.9 s fast (CLAUDE.md, HOST-CLOCK)",
+  "2026-11-23": "the bot's own sntp (run by the assistant, not by the operator) read an offset of -7.918 s at 17:05:50 ET: the host was about 7.9 s fast (the session transcript; CLAUDE.md, HOST-CLOCK)",
   "2026-11-24": "automatic time was turned on at about 03:16 ET; hand checks that day read within 0.1 s of the server (read from the session transcript, not measured here)"
  },
  "fills": [

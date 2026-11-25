@@ -2567,7 +2567,8 @@ function archiveCell(a){
 // HOST-CLOCK-ALARM (25 Nov 2026): how far this machine's clock is from the venue's stamps, bounded from the day's fills, off
 // `/api/resilience` `host_clock`. Absent is "nobody published a reading", never "ok". `unknown` (no fill with a send time today) is muted,
 // never green. Red when two orders agree the clock is off by more than 2 s (FAST or SLOW), amber for one order or stamps that disagree,
-// and a reading older than 15 minutes says STALE (an ok one turns amber). Display only: the bot stops no order on it.
+// and a reading older than 15 minutes says STALE (an ok one turns amber). A day whose offset moved (`moved`) is judged on its newest
+// orders and says so. Display only: the bot stops no order on it.
 const HOST_CLOCK_LEFT_OUT={no_timing:"no timing on the order",no_send_time:"no send time",unreadable_time:"an unreadable stamp",
   cycle_clock_stamp:"stamped by the cycle clock, not the venue",outside_band:"more than a minute from the send time"};
 function hostClockCell(h){
@@ -2575,10 +2576,14 @@ function hostClockCell(h){
   if(h.enabled===false) return '<span class="muted">off in this build</span>';
   const num=v=>(v==null||v===""||!isFinite(Number(v)))?null:Number(v);
   const signed=v=>{ const n=num(v); return n==null?null:(n<0?"-":"+")+Math.abs(n).toFixed(2); };
-  const lo=signed(h.offset_lo_s), hi=signed(h.offset_hi_s);
-  const span=lo&&hi?`between ${lo} and ${hi} s`:lo?`above ${lo} s`:hi?`below ${hi} s`:"no bound";
-  const n=num(h.fills)||0, seen=num(h.seen)||0;
-  const fills=`${n} fill${n===1?"":"s"} today`;
+  const lo=signed(h.offset_lo_s), hi=signed(h.offset_hi_s), loN=num(h.offset_lo_s), hiN=num(h.offset_hi_s);
+  // An interval is drawn the right way round or not at all: stamps that disagree have none, and edges that cross by the venue's jitter read "about".
+  const span=h.consistent===false?"no offset can be read"
+    :loN!=null&&hiN!=null?(loN<=hiN?`between ${lo} and ${hi} s`:`about ${signed((loN+hiN)/2)} s`)
+    :lo?`above ${lo} s`:hi?`below ${hi} s`:"no bound";
+  const n=num(h.fills)||0, seen=num(h.seen)||0, judged=num(h.judged_orders)||0, orders=num(h.orders)||0;
+  const moved=h.moved===true;
+  const fills=`${n} fill${n===1?"":"s"} today`+(moved&&judged>0?`, judged on the newest ${judged} of ${orders} orders`:"");
   const stamp=Date.parse(h.as_of);
   const stale=!isNaN(stamp)&&(Date.now()-stamp)/1000>900;
   const asOf=isNaN(stamp)?"":` <span class="muted">· as of ${esc(etTime(h.as_of))}</span>`;
@@ -2596,7 +2601,8 @@ function hostClockCell(h){
   const word={ok:"ok",suspect:"suspect",fast:"FAST",slow:"SLOW"}[h.state];
   if(!word) return `<span class="muted">unreadable state ${esc(String(h.state))}</span>`;
   const colour=({ok:stale?"#ff9d3d":"#5fd97a",suspect:"#ff9d3d",fast:"#ff6b6b",slow:"#ff6b6b"})[h.state];
-  const tail=h.state==="ok"?"":noteHtml;
+  const movedHtml=moved?" — the offset moved earlier today":"";
+  const tail=h.state==="ok"?movedHtml:noteHtml;
   return `<span style="color:${colour}">${staleWord}${word}: ${span} (${fills})${tail}</span>${failed}${asOf}`;
 }
 

@@ -8,7 +8,16 @@ from __future__ import annotations
 
 import datetime as dt
 
-from _host_clock_support import DAY_23, DAY_24, ROOT, add_fill, at_of, new_ledger, rows_today
+from _host_clock_support import (
+    DAY_23,
+    DAY_24,
+    FAST_THEN_FIXED,
+    ROOT,
+    add_fill,
+    at_of,
+    new_ledger,
+    rows_today,
+)
 from fastapi.testclient import TestClient
 
 from tbot.ops import clock_lead as cl
@@ -109,6 +118,49 @@ __out = hostClockCell({enabled:true, state:"suspect", fills:1, orders:1, seen:1,
 """, tmp_path=tmp_path)
     for tag in ("<img", "<script", "<b>", "<i>"):
         assert tag not in out, f"{tag} reached the page as markup: {out}"
+
+
+def _disagreeing_rows():
+    """Five orders of a right clock and a sixth whose send time is 30 s after its fill stamp (one bad stamp)."""
+    rows = rows_today(day="2026-11-24", n=6, lead=-1.0)
+    last = dt.datetime.fromisoformat(rows[-1]["filled_at"])
+    return [*rows[:-1], dict(rows[-1], sent_at=(last + dt.timedelta(seconds=30)).isoformat())]
+
+
+def test_a_day_whose_offset_moved_was_drawn_as_a_plain_ok(tmp_path):
+    """A clock fixed in the morning: the afternoon reads ok, and the cell says that the day's stamps moved and what it judged on (the
+    first build drew the day amber with an interval that ran backwards, all afternoon)."""
+    moved = {**_status(FAST_THEN_FIXED), "as_of": dt.datetime.now(dt.UTC).isoformat()}
+    out = run_page(f"__out = hostClockCell({js(moved)});", tmp_path=tmp_path)
+    assert "ok: between -0.30 and +0.49 s" in out and "#5fd97a" in out, out
+    assert "judged on the newest 3 of 11 orders" in out and "the offset moved earlier today" in out, out
+    assert "#ff9d3d" not in out and "#ff6b6b" not in out
+
+
+def test_a_day_whose_stamps_disagreed_was_drawn_as_an_interval_that_ran_backwards(tmp_path):
+    """Stamps that disagree have no interval: the cell says so in words, amber, and does not print 'between +30.00 and +0.00 s'. Edges
+    that cross by less than the venue's jitter read ok and say 'about', not an interval that runs backwards."""
+    now = dt.datetime.now(dt.UTC).isoformat()
+    disagree = {**_status(_disagreeing_rows()), "as_of": now}
+    assert disagree["state"] == "suspect" and disagree["consistent"] is False
+    crossed = {"enabled": True, "state": "ok", "fills": 2, "orders": 2, "seen": 2, "offset_lo_s": 0.30, "offset_hi_s": 0.14,
+               "consistent": True, "as_of": now, "left_out": {}}
+    out = run_page(f"__out = {{disagree: hostClockCell({js(disagree)}), crossed: hostClockCell({js(crossed)})}};", tmp_path=tmp_path)
+    assert "suspect: no offset can be read (6 fills today)" in out["disagree"] and "#ff9d3d" in out["disagree"], out["disagree"]
+    assert "the stamps of the newest 3 orders disagree" in out["disagree"], out["disagree"]
+    assert "between" not in out["disagree"] and "above" not in out["disagree"], out["disagree"]
+    assert "ok: about +0.22 s" in out["crossed"] and "between" not in out["crossed"], out["crossed"]
+
+
+def test_the_route_dropped_the_moved_flag(tmp_path):
+    """The page can only draw what the route serves: ``moved`` and ``judged_orders`` are in the whitelist of served keys."""
+    state = DashboardState(config={"data_dir": str(tmp_path)})
+    state.host_clock_status = _status(FAST_THEN_FIXED)
+    served = TestClient(create_app(state)).get("/api/resilience").json()["host_clock"]
+    assert served["moved"] is True and served["judged_orders"] == 3 and served["orders"] == 11 and served["state"] == "ok", served
+    state.host_clock_status = _status(DAY_24)
+    steady = TestClient(create_app(state)).get("/api/resilience").json()["host_clock"]
+    assert steady["moved"] is False and steady["judged_orders"] == 12
 
 
 def test_the_page_added_a_control_for_the_clock():

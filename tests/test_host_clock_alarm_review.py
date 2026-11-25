@@ -11,7 +11,15 @@ import datetime as dt
 import json
 
 import pytest
-from _host_clock_support import DAY_23, DAY_24, ROOT, add_fill, new_ledger, rows_today
+from _host_clock_support import (
+    DAY_23,
+    DAY_24,
+    FAST_THEN_FIXED,
+    ROOT,
+    add_fill,
+    new_ledger,
+    rows_today,
+)
 
 from tbot.research import host_clock_lines as hcl
 
@@ -51,6 +59,7 @@ def test_the_review_printed_a_fast_day_as_a_number_and_a_right_day_as_an_interva
     assert "more sensitive than the alarm" in text
     right = "\n".join(hcl.day_lines(_review_ledger(DAY_24), dt.date(2026, 11, 24)))
     assert "-0.27" in right and "+0.20" in right and "12 fills" in right and "sntp" not in right, right
+    assert "lies between +7.06 and +7.80 s" in text and "lies between -0.27 and +0.20 s" in right, "the interval was printed the wrong way round"
 
 
 def test_the_review_called_a_one_second_offset_quiet():
@@ -61,6 +70,37 @@ def test_the_review_called_a_one_second_offset_quiet():
     text = "\n".join(hcl.day_lines(_review_ledger(rows), dt.date(2026, 11, 24)))
     assert "+1.30" in text and "+1.70" in text, text
     assert "sntp time.apple.com" in text and "fires nothing" in text
+
+
+def test_the_review_hid_that_the_offset_moved_in_the_day():
+    """A clock fixed in the morning: the review says the day's stamps disagree, that the offset moved, what the newest orders put it at,
+    and still lists every fill (the whole day's table) and the hand cross-check."""
+    text = "\n".join(hcl.day_lines(_review_ledger(FAST_THEN_FIXED), dt.date(2026, 11, 24)))
+    head = text.splitlines()[0]
+    assert ": ok (" in head and "moved" in head, head
+    assert "newest 3 of 11 orders put the offset between -0.30 and +0.49 s" in text, text
+    assert text.count("sent +") == 4 and text.count("sent -") == 7, "the whole day's table was not printed"
+    assert "sntp time.apple.com" in text, "a day whose clock moved is not a quiet day"
+
+
+def test_the_review_printed_a_disagreeing_day_as_an_interval():
+    """Stamps that disagree have no interval: 'between +30.00 and +0.00 s' runs backwards. The review says which edges clash."""
+    rows = rows_today(day="2026-11-24", n=6, lead=-1.0)
+    last = dt.datetime.fromisoformat(rows[-1]["filled_at"])
+    rows = [*rows[:-1], dict(rows[-1], sent_at=(last + dt.timedelta(seconds=30)).isoformat())]
+    text = "\n".join(hcl.day_lines(_review_ledger(rows), dt.date(2026, 11, 24)))
+    assert "SUSPECT" in text and "disagree" in text and "between" not in text, text
+    assert "above +30.00 s" in text and "below +0.00 s" in text, text
+
+
+def test_the_review_printed_edges_that_cross_as_an_interval():
+    """Edges that cross by less than the venue's jitter still read; the review says 'about', not 'between +0.30 and +0.14 s'."""
+    first, second = rows_today(day="2026-11-24", n=2, lead=0.30)
+    first["rested_s"] = 0.05
+    filled = dt.datetime.fromisoformat(second["filled_at"])
+    second = dict(second, sent_at=(filled - dt.timedelta(seconds=0.5)).isoformat(), rested_s=0.64)
+    text = "\n".join(hcl.day_lines(_review_ledger([first, second]), dt.date(2026, 11, 24)))
+    assert "lies about +0.22 s" in text and "between +0.30" not in text, text
 
 
 def test_the_review_ran_a_clock_section_that_raised():

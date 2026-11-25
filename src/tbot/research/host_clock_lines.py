@@ -2,8 +2,9 @@
 
 Every fill the adapter sent carries the host's send time and rest time (``order_events.payload_json`` -> ``timing``); the fill row carries
 the venue's stamp. :mod:`tbot.ops.clock_lead` turns each pair into a bound on the host clock's offset (host minus venue) and intersects the
-day's bounds. This module prints that day for the review: every fill's lead and rest time, the interval, the state, and "NOT MEASURED"
-(never "ok") on a day with no fill that carries a send time.
+day's bounds (when the day's stamps contradict each other, the newest orders' bounds: the offset moved, and the line says so). This module
+prints that day for the review: every fill's lead and rest time, the interval, the state, and "NOT MEASURED" (never "ok") on a day with no
+fill that carries a send time. An interval is printed the right way round or not at all: stamps that disagree have none.
 
 **This line is more sensitive than the alarm.** The bot's alarm fires on a lower edge above +2.0 s or an upper edge below -2.0 s, because
 the venue's own latency (0.3 to 2.3 s on 24 Nov) comes off every lead. An offset of +1.0 s shows here as an interval around +1 s and fires
@@ -63,13 +64,19 @@ def day_lines(conn: sqlite3.Connection, day: dt.date) -> list[str]:
                 f"{_reasons(reading.left_out)}). That is not the same as ok."]
     word = _WORDS.get(reading.state, reading.state)
     lo, hi = reading.offset_lo_s, reading.offset_hi_s
-    if reading.fills:
-        if hi is not None:
-            where = f"The offset lies between {lo:+.2f} and {hi:+.2f} s"
-        else:
-            where = f"The offset lies above {lo:+.2f} s (no rest time was known, so there is no upper edge)"
-    else:
+    if not reading.fills:
         where = "No offset can be read"
+    elif not reading.consistent:
+        scope = "" if reading.judged_orders >= reading.orders else f" (the newest {reading.judged_orders} orders)"
+        where = (f"The stamps disagree{scope}: one order puts the offset above {lo:+.2f} s and another below {hi:+.2f} s, "
+                 "so no offset can be read")
+    elif reading.moved:
+        where = (f"The newest {reading.judged_orders} of {reading.orders} orders put the offset {cl.interval_words(lo, hi)}; the day's "
+                 "earlier stamps disagree with them, so read the whole day's table below")
+    elif hi is None:
+        where = f"The offset lies above {lo:+.2f} s (no rest time was known, so there is no upper edge)"
+    else:
+        where = f"The offset lies {cl.interval_words(lo, hi)}"
     detail = f" ({reading.note})" if reading.note else ""
     left_n = sum(reading.left_out.values())
     counts = (f"{reading.fills} fill{'' if reading.fills == 1 else 's'}, {reading.orders} order{'' if reading.orders == 1 else 's'}"
@@ -88,7 +95,7 @@ def day_lines(conn: sqlite3.Connection, day: dt.date) -> list[str]:
                          f"[{_signed(p.lead_s)}, {_signed(p.upper_s)}] s")
         else:
             lines.append(f"  - {at} ET fill {row.fill_id}: left out ({cl.REASON_WORDS.get(row.reason or '', row.reason or 'unknown')})")
-    quiet = (reading.state == cl.STATE_OK and (lo is None or lo <= HAND_CHECK_EDGE_S)
+    quiet = (reading.state == cl.STATE_OK and not reading.moved and (lo is None or lo <= HAND_CHECK_EDGE_S)
              and (hi is None or hi >= -HAND_CHECK_EDGE_S))
     if not quiet:
         lines.append("  - Cross-check by hand: `sntp time.apple.com` (it prints the server's time minus this clock's, so a clock that is "

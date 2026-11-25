@@ -3475,8 +3475,8 @@ def _learning_archive_status(state: Any) -> dict[str, Any] | None:
         return None
 
 
-_HOST_CLOCK_SERVED = ("enabled", "state", "cause", "fills", "orders", "seen", "offset_lo_s", "offset_hi_s", "consistent",
-                      "newest_fill_at", "day", "as_of", "left_out", "note", "error")
+_HOST_CLOCK_SERVED = ("enabled", "state", "cause", "fills", "orders", "seen", "offset_lo_s", "offset_hi_s", "consistent", "moved",
+                      "judged_orders", "newest_fill_at", "day", "as_of", "left_out", "note", "error")
 """The keys of the host-clock reading the page may be given (``tbot.ops.clock_lead.ClockReading.as_status``). Nothing else is copied."""
 
 

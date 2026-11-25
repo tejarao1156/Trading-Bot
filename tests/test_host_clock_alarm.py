@@ -1,6 +1,6 @@
 """HOST-CLOCK-ALARM (25 Nov 2026): the host clock's offset from the venue's stamps, bounded from the fills the ledger holds.
 
-On Mon 23 Nov 2026 the host clock ran about 7.9 s fast (the operator's own ``sntp``). Nothing in the bot said so: it was found from three
+On Mon 23 Nov 2026 the host clock ran about 7.9 s fast (the bot's own ``sntp``, run at 17:05:50 ET). Nothing in the bot said so: it was found from three
 blank post-mortems and a hand check about seven hours after the first fill. Each fill carries two stamps of two clocks: the venue's
 (``fill.filled_at``, taken as true time) and the host's own send time and rest time (``order_events.payload_json -> timing``:
 ``sent_at``, ``rested_s``). The fill happened between the send and the moment the adapter saw the order end, so the host's offset lies in
@@ -26,8 +26,10 @@ import pytest
 from _host_clock_support import (
     DAY_23,
     DAY_24,
+    FAST_THEN_FIXED,
     FIXTURE,
     LOGGER,
+    RIGHT_THEN_FAST,
     ROOT,
     Capture,
     add_fill,
@@ -151,6 +153,87 @@ def test_the_two_days_replayed_through_one_watch_kept_the_days_apart(capture):
     assert len(infos) == 1 and "back to ok" in infos[0].getMessage(), "the fix was not confirmed in the log"
 
 
+# ============================================================================ an offset that changes within a day
+def test_a_clock_fixed_in_the_morning_stayed_suspect_for_the_rest_of_the_day(capture):
+    """The day's stamps were intersected as ONE constant offset. A clock that is 6 s fast in the morning and is fixed at 11:00 leaves a day
+    whose stamps contradict each other for good: ``suspect, stamps_disagree`` from the first right fill to the close, no 'back to ok' ever,
+    the page amber with an interval that runs backwards. Replayed with real fills: the four fast fills of 23 Nov's morning, then 24 Nov's
+    right-clock fills from 11:37 ET. Once the day contradicts itself the state is judged on the newest ``WINDOW_ORDERS`` orders: the two
+    orders after the fix mix both clocks (a WARNING), the third reads ok again (one INFO)."""
+    steps = replay(FAST_THEN_FIXED, capture=capture)
+    keys = [(s.reading.state, s.reading.cause) for s in steps]
+    assert keys == [("suspect", "one_order"), ("fast", None), ("fast", None), ("fast", None),
+                    ("suspect", "stamps_disagree"), ("suspect", "stamps_disagree")] + [("ok", None)] * 5, keys
+    assert steps[3].reading.moved is False and steps[3].reading.judged_orders == 4, "a day whose stamps agree is judged whole"
+    back = steps[6].reading
+    assert back.moved is True and back.consistent is True and (back.judged_orders, back.orders, back.fills) == (3, 7, 7), back
+    assert (round(back.offset_lo_s, 2), round(back.offset_hi_s, 2)) == (-0.52, 0.27)
+    assert [r.levelno for s in steps for r in s.new] == [logging.WARNING, logging.ERROR, logging.WARNING, logging.INFO]
+    infos = [r.getMessage() for r in capture.records if r.levelno == logging.INFO]
+    assert len(infos) == 1 and "back to ok" in infos[0] and "moved" in infos[0], infos
+    assert steps[-1].reading.moved is True and steps[-1].reading.fills == 11, "the day's earlier fills were forgotten"
+
+
+def test_a_clock_that_jumped_in_the_afternoon_was_never_called_fast(capture):
+    """The other way round: right in the morning, 6 to 7 s ahead from 12:49 ET. The first fast order and the second are mixed with right
+    ones (a WARNING: the stamps disagree), the third fast order has three agreeing orders in the window and reads FAST (one ERROR), where the
+    day-wide intersection stayed ``suspect`` with 'the clock is not called wrong' for the rest of the day."""
+    steps = replay(RIGHT_THEN_FAST, capture=capture)
+    keys = [(s.reading.state, s.reading.cause) for s in steps]
+    assert keys == [("ok", None)] * 4 + [("suspect", "stamps_disagree")] * 2 + [("fast", None)] * 2, keys
+    last = steps[-1].reading
+    assert last.moved is True and (last.judged_orders, last.orders, last.fills) == (3, 8, 8), last
+    assert (round(last.offset_lo_s, 2), round(last.offset_hi_s, 2)) == (7.06, 8.28)
+    assert [r.levelno for s in steps for r in s.new] == [logging.WARNING, logging.ERROR, logging.ERROR], "a warning, the error, its repeat"
+    first_error = next(r for s in steps for r in s.new if r.levelno == logging.ERROR)
+    assert "FAST by 7.06 to 8.28 s" in first_error.getMessage() and "moved" in first_error.getMessage(), first_error.getMessage()
+    assert not [r for r in capture.records if r.levelno == logging.INFO], "an ok was announced that was never bad"
+
+
+def test_the_window_counted_fills_not_orders(capture):
+    """The window is the newest three ORDERS: two partial fills of one order are one observation here as everywhere. Three fast orders and
+    then ONE right order that filled in three parts: a window of three FILLS holds that one order alone and reads ok; a window of three
+    ORDERS holds two fast orders with it, and the stamps disagree."""
+    conn = new_ledger()
+    fast = [synth(i, 6.0 + i / 10, 1.0) for i in range(3)]
+    right = synth(3, -1.0, 1.5, order="right-order")
+    parts = [right] + [dict(right, fill_id=right["fill_id"] + k,
+                            filled_at=(dt.datetime.fromisoformat(right["filled_at"]) + dt.timedelta(milliseconds=100 * k)).isoformat())
+                       for k in (1, 2)]
+    for row in fast + parts:
+        add_fill(conn, row)
+    reading = cl.HostClockWatch(conn).step(at_of(parts[-1]))
+    assert (reading.fills, reading.orders, reading.judged_orders) == (6, 4, 3), reading
+    assert (reading.state, reading.cause, reading.moved) == ("suspect", "stamps_disagree", False), "a window of fills held one order"
+    assert cl.WINDOW_ORDERS == 3
+
+
+def test_the_window_took_the_newest_inserted_not_the_newest_stamped():
+    """The newest orders are the newest by the VENUE's stamp, not the last rows written: a ledger that was filled in another order (a
+    restore, a discovered fill) must read the same. The right-clock fills are written first and the fast ones last, with higher fill
+    ids, though the venue stamped the fast ones five hours earlier."""
+    rows = FAST_THEN_FIXED
+    conn = new_ledger()
+    for i, row in enumerate(rows[4:] + rows[:4]):
+        add_fill(conn, row, fill_id=8000 + i)
+    reading = cl.HostClockWatch(conn).step(at_of(rows[-1]))
+    assert (reading.state, reading.moved, reading.judged_orders) == ("ok", True, 3), reading
+    assert (round(reading.offset_lo_s, 2), round(reading.offset_hi_s, 2)) == (-0.3, 0.49)
+
+
+def test_the_whole_day_was_judged_on_a_window_while_its_stamps_agreed():
+    """While the day's stamps agree nothing changes: the whole day is judged and its interval served. 24 Nov's 12 fills read the interval of
+    all twelve (the newest three alone would give [-0.30, +0.49]), and a day whose early fast orders are NOT contradicted by later orders
+    (no rest time, so no upper edge) stays FAST: the later orders say nothing against it."""
+    ok = cl.assess([cl.fill_point(r["sent_at"], r["filled_at"], r["rested_s"], fill_id=r["fill_id"], order_id=r["order_id"]) for r in DAY_24])
+    assert (ok.state, ok.moved, ok.judged_orders, ok.orders) == ("ok", False, 12, 12)
+    assert (round(ok.offset_lo_s, 2), round(ok.offset_hi_s, 2)) == (-0.27, 0.2)
+    early = [cl.fill_point(r["sent_at"], r["filled_at"], r["rested_s"], fill_id=r["fill_id"], order_id=r["order_id"]) for r in DAY_23[:2]]
+    later = [cl.fill_point(r["sent_at"], r["filled_at"], None, fill_id=7100 + i, order_id=f"late-{i}") for i, r in enumerate(DAY_24[:5])]
+    kept = cl.assess(early + later)
+    assert (kept.state, kept.moved, kept.judged_orders, kept.orders) == ("fast", False, 7, 7), kept
+
+
 # ============================================================================ the four traps
 def test_a_fill_stamped_by_the_engine_clock_read_as_a_fast_host(capture):
     """The vendor's stamps have millisecond precision. When the vendor's stamp cannot be read the adapter falls back to the engine's own
@@ -227,6 +310,9 @@ def test_two_partial_fills_of_one_order_raised_the_error(capture):
     assert reading.fills == 2 and reading.orders == 1
     assert reading.state == "suspect", "two rows of one order were counted as two agreeing observations"
     assert capture.at_least(logging.ERROR) == []
+    # the order's own bounds are the tightest of its fills: the part filled first gives the larger lead (6.8), the part filled 0.3 s later
+    # the smaller upper edge (6.5 + 0.9 = 7.4)
+    assert (round(reading.offset_lo_s, 3), round(reading.offset_hi_s, 3)) == (6.8, 7.4), "an order did not keep its tightest bounds"
 
 
 def test_a_clock_two_minutes_off_was_silent(capture):
@@ -309,10 +395,15 @@ def test_a_restart_forgot_the_clock_alarm(capture):
 
 
 def test_a_naive_or_unreadable_send_time_stopped_the_clock_check(capture):
-    """A bad payload costs its own fill, never the batch: every case beside a good fill, no raise, the good fill still counts."""
+    """A bad payload costs its own fill, never the batch: every case beside a good fill, no raise, the good fill still counts, and every
+    left-out fill is counted under ITS reason (a naive time is an error, never a guess of a zone: read as UTC, the naive copies below would
+    be good points)."""
+    def naive(text: str) -> str:
+        return dt.datetime.fromisoformat(text).replace(tzinfo=None).isoformat()      # the same wall time, no zone
+
     good = synth(0, -1.0, 1.5)
     bad_payloads = {
-        "naive send time": {"timing": {"sent_at": "2026-11-24T10:00:00.000", "rested_s": 1.0}},
+        "naive send time": {"timing": {"sent_at": naive(synth(1, 6.0, 1.0)["sent_at"]), "rested_s": 1.0}},
         "send time that is not a time": {"timing": {"sent_at": "yesterday", "rested_s": 1.0}},
         "send time that is a number": {"timing": {"sent_at": 1790000000, "rested_s": 1.0}},
         "send time missing": {"timing": {"rested_s": 1.0}},
@@ -327,13 +418,16 @@ def test_a_naive_or_unreadable_send_time_stopped_the_clock_check(capture):
     for i, payload in enumerate(bad_payloads.values(), start=1):
         add_fill(conn, synth(i, 6.0, 1.0), payload=payload)
     add_fill(conn, synth(20, 6.0, 1.0), filled_at="not a time")
-    add_fill(conn, synth(21, 6.0, 1.0), filled_at="2026-11-24T15:00:00.000")             # a naive fill stamp
+    add_fill(conn, synth(21, 6.0, 1.0), filled_at=naive(synth(21, 6.0, 1.0)["filled_at"]))      # a naive fill stamp
     add_fill(conn, synth(22, 6.0, 1.0), with_event=False)
     reading = cl.HostClockWatch(conn).step(at_of(synth(22, 6.0, 1.0)))
     assert reading.fills == 1 and reading.state == "ok", reading
     assert reading.seen == len(bad_payloads) + 4, "every fill was looked at"
     assert reading.error is None
     assert sum(reading.left_out.values()) == len(bad_payloads) + 3, reading.left_out
+    # a naive send time, a send time that is no time, a number, a timing that is no object, a fill stamp that is no time and a naive one;
+    # one timing with no send time; five fills whose order carries no timing at all
+    assert dict(reading.left_out) == {cl.UNREADABLE_TIME: 6, cl.NO_SEND_TIME: 1, cl.NO_TIMING: 5}, reading.left_out
     assert capture.at_least(logging.WARNING) == []
 
 
@@ -462,7 +556,113 @@ def test_the_clock_step_took_the_write_lock_without_a_bound(capture):
     release.set()
     thread.join(2.0)
     assert watch.step(at_of(DAY_23[0], after_s=120)).state == "suspect", "the check was not tried again after the lock came free"
-    assert len(capture.at_least(logging.WARNING)) == 2     # the busy lock (once) and the one-fill suspect
+    assert len(capture.at_least(logging.WARNING)) == 1, "a lock missed once was said: the only WARNING is the one-fill suspect"
+
+
+class FlakyLock:
+    """A stand-in for the process-wide write lock, busy on demand (the real one is a re-entrant lock the page's panels hold)."""
+
+    def __init__(self) -> None:
+        self.busy = False
+
+    def acquire(self, timeout: float | None = None) -> bool:
+        return not self.busy
+
+    def release(self) -> None:
+        pass
+
+
+def test_a_busy_write_lock_repeated_its_warning_after_every_good_read(capture):
+    """A lock the page held for a moment is "try again next cycle", not news: one miss costs a DEBUG line, so a right day writes no WARNING.
+    A lock that stays busy for ``BUSY_LINE_AFTER`` cycles in a row is news, said once, and not again for an hour however many good reads
+    come between (the first build cleared its memory at every good read: a miss, a read, a miss ... was a WARNING at every miss)."""
+    watch = cl.HostClockWatch(new_ledger(), lock := FlakyLock())
+    t0 = dt.datetime(2026, 11, 24, 15, 0, tzinfo=dt.UTC)
+    cycle = iter(range(100_000))
+
+    def step(busy: bool):
+        lock.busy = busy
+        return watch.step(t0 + dt.timedelta(minutes=next(cycle)))
+
+    for _ in range(20):                                   # a miss, a good read, a miss ...
+        assert "busy" in (step(True).error or "")
+        assert step(False).error is None
+    assert capture.at_least(logging.WARNING) == [], capture.texts(logging.WARNING)
+    for _ in range(cl.BUSY_LINE_AFTER):                   # busy for several cycles in a row
+        step(True)
+    assert len(capture.at_least(logging.WARNING)) == 1 and "busy" in capture.texts(logging.WARNING)[0], capture.texts(logging.WARNING)
+    step(False)
+    for _ in range(cl.BUSY_LINE_AFTER + 3):               # a good read, then busy again inside the hour
+        step(True)
+    assert len(capture.at_least(logging.WARNING)) == 1, "the line came back after one good read"
+    for _ in range(int(cl.REPEAT_EVERY_S // 60)):         # an hour of good reads
+        step(False)
+    for _ in range(cl.BUSY_LINE_AFTER):
+        step(True)
+    assert len(capture.at_least(logging.WARNING)) == 2, "a lock busy again an hour later was not said"
+
+
+def test_a_fill_after_the_utc_midnight_was_read_on_the_utc_day(capture):
+    """At 19:55 ET the UTC date is already tomorrow (CLAUDE.md, section 1). Two fast fills at 19:55 and 19:58 ET and a cycle at 19:59 ET
+    belong to the Eastern day of 20 Nov: the loop's watch and the review's read of that day both say FAST, on that day."""
+    rows = [{"fill_id": 9300 + i, "order_id": f"late-{i}", "side": "buy", "filled_at": f"2026-11-21T00:{minute}:00.000+00:00",
+             "sent_at": f"2026-11-21T00:{minute}:06.000+00:00", "terminal_at": None, "rested_s": 1.0,
+             "cycle_at": f"2026-11-21T00:{minute}:00.000+00:00"} for i, minute in enumerate(("55", "58"))]
+    conn = new_ledger()
+    for row in rows:
+        add_fill(conn, row)
+    reading = cl.HostClockWatch(conn).step(dt.datetime(2026, 11, 21, 0, 59, 30, tzinfo=dt.UTC))          # 19:59:30 ET on 20 Nov
+    assert (reading.day, reading.state, reading.fills) == (dt.date(2026, 11, 20), "fast", 2), reading
+    read = cl.read_day(conn, dt.date(2026, 11, 20))
+    assert (read.reading.state, len(read.rows)) == ("fast", 2)
+    assert cl.read_day(conn, dt.date(2026, 11, 21)).rows == (), "the fills were read on the UTC day"
+
+
+def test_a_naive_cycle_clock_stopped_the_clock_check(capture):
+    """The loop hands the watch an aware time. A naive one is a bug somewhere else, and the check must not take the cycle down with it: no
+    raise, the reading says why, the state is not ok, and the same fault is said once."""
+    watch = cl.HostClockWatch(new_ledger())
+    reading = watch.step(dt.datetime(2026, 11, 24, 15, 0))                            # naive
+    assert reading.state == "unknown" and reading.error and "aware" in reading.error, reading
+    assert len(capture.at_least(logging.WARNING)) == 1
+    again = watch.step(dt.datetime(2026, 11, 24, 15, 1))
+    assert again.error and len(capture.at_least(logging.WARNING)) == 1, "the same fault was said every cycle"
+
+
+def test_a_swapped_ledger_was_not_read_again(capture):
+    """A ledger restored from a backup, or another file behind the same connection, holds LOWER fill ids than the cursor. The watch must
+    notice, forget its points and read the new ledger; it must not sit on the old reading for ever."""
+    conn = new_ledger()
+    watch = cl.HostClockWatch(conn)
+    right = [synth(i, -1.0, 1.5) for i in range(4)]
+    for i, row in enumerate(right):
+        add_fill(conn, row, fill_id=100 + i)
+    assert watch.step(at_of(right[-1])).state == "ok"
+    conn.execute("DELETE FROM fill")
+    conn.execute("DELETE FROM order_events")
+    conn.commit()
+    fast = [synth(i, 6.0 + i / 10, 1.0, order=f"swapped-{i}") for i in range(2)]
+    for i, row in enumerate(fast):
+        add_fill(conn, row, fill_id=1 + i)
+    after = watch.step(at_of(fast[-1], after_s=120))
+    assert (after.state, after.fills) == ("fast", 2), "the old ledger's reading was kept"
+
+
+def test_an_interval_that_ran_backwards_was_printed_as_an_interval(capture):
+    """The lower edge may exceed the upper by ``DISAGREE_SLACK_S`` (the venue's own jitter) and the day still reads: the words must not
+    print 'between +0.30 and +0.14 s', an interval that runs backwards, in the log, the review or the page."""
+    assert cl.interval_words(-0.27, 0.20) == "between -0.27 and +0.20 s"
+    assert cl.interval_words(7.06, None) == "above +7.06 s" and cl.interval_words(None, 0.3) == "below +0.30 s"
+    assert cl.interval_words(None, None) == "no bound"
+    crossed = cl.interval_words(0.30, 0.14)
+    assert "between" not in crossed and "+0.22" in crossed and "0.16" in crossed, crossed
+    two = [cl.fill_point("2026-11-24T15:00:02.400+00:00", "2026-11-24T15:00:00.000+00:00", 0.0, fill_id=1, order_id="a"),
+           cl.fill_point("2026-11-24T15:00:02.300+00:00", "2026-11-24T15:00:00.000+00:00", 0.0, fill_id=2, order_id="b")]
+    reading = cl.assess(two)                                                  # leads 2.4 and 2.3 with no rest: the edges cross by 0.1
+    assert reading.state == "fast" and reading.offset_lo_s > reading.offset_hi_s, "premise: the edges cross"
+    level, text = cl.describe(reading)
+    assert level == logging.ERROR and "2.40 to 2.30" not in text and "about 2.35 s" in text, text
+    assert "between +2.40 and +2.30" not in cl.describe_recovery(reading)
 
 
 # ============================================================================ guards on the source

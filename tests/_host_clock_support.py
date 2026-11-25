@@ -81,6 +81,32 @@ class Capture(logging.Handler):
         return [r.getMessage() for r in self.at_least(level)]
 
 
+def on_day(rows: list[dict], day: str = "2026-11-24") -> list[dict]:
+    """The fixture rows moved to ``day`` by whole days (the same wall times), so that one watch reads them as one Eastern day."""
+    target = dt.date.fromisoformat(day)
+    out = []
+    for row in rows:
+        delta = dt.timedelta(days=(target - dt.datetime.fromisoformat(row["filled_at"]).date()).days)
+        moved = {key: (dt.datetime.fromisoformat(row[key]) + delta).isoformat()
+                 for key in ("filled_at", "sent_at", "cycle_at", "terminal_at") if row.get(key)}
+        out.append(dict(row, **moved))
+    return out
+
+
+def renumbered(rows: list[dict], start: int = 7000) -> list[dict]:
+    """The rows with fill ids that ascend in this order (the watch reads past a cursor on ``fill_id``)."""
+    return [dict(row, fill_id=start + i) for i, row in enumerate(rows)]
+
+
+FAST_THEN_FIXED = renumbered(on_day(DAY_23[:4]) + DAY_24[5:])
+"""One day in which the offset changed: the four real fills of 23 Nov's morning (a clock 5.7 to 6.8 s ahead, 09:38 to 10:11 ET), then the
+real fills of 24 Nov from 11:37 ET (automatic time on, a clock within a quarter second): the operator fixed the clock in between."""
+
+RIGHT_THEN_FAST = renumbered(DAY_24[:4] + on_day(DAY_23[4:]))
+"""The other way: four real right-clock fills (09:34 to 10:28 ET), then four real fills of a clock that is 5.4 to 7.1 s ahead (12:49 to
+15:40 ET): the clock went wrong in the middle of the day."""
+
+
 def rows_today(day: str = "2026-11-20", n: int = 2, lead: float = 6.0):
     """Fills stamped on the day of the Rig's cycle clock (``AT``: 20 Nov, 10:00 ET), a host about ``lead`` s ahead."""
     out = []

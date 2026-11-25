@@ -1,6 +1,6 @@
 """How far this machine's clock is from the venue's, bounded from the fills the ledger already holds (HOST-CLOCK-ALARM, 25 Nov 2026).
 
-**The mistake it answers.** On Mon 23 Nov 2026 the host clock ran about 7.9 s fast (the operator's own ``sntp``). Nothing in the bot
+**The mistake it answers.** On Mon 23 Nov 2026 the host clock ran about 7.9 s fast (the bot's own ``sntp``, run at 17:05:50 ET). Nothing in the bot
 said so: it was found from three blank post-mortems and a hand check about seven hours after the first fill, and nothing watched for it
 to come back. Every quote age the bot measures is the host's clock minus the venue's stamp, so this is the one offset that matters to it.
 
@@ -13,7 +13,7 @@ the send and the moment the adapter saw the end, so for every fill::
 
 The day's fills intersect: the largest lower edge and the smallest upper edge. A fast clock shows in the lower edge (a venue stamp BEFORE
 the send is impossible on a right clock), a slow clock in the upper edge (a stamp after the order was seen to end). On the real ledger
-the 8 fills of 23 Nov give [+7.06, +7.80] s (the operator's ``sntp`` said +7.9) and the 12 fills of 24 Nov, with automatic time on, give
+the 8 fills of 23 Nov give [+7.06, +7.80] s (the bot's ``sntp`` said +7.9) and the 12 fills of 24 Nov, with automatic time on, give
 [-0.27, +0.20] s. A lead above :data:`WARN_S` is certain, not probable, because the venue's latency only ever lowers it.
 
 **What it says.** Two orders that agree (a lower edge above :data:`WARN_S`, or an upper edge below its negative) make ``fast`` or
@@ -21,6 +21,13 @@ the 8 fills of 23 Nov give [+7.06, +7.80] s (the operator's ``sntp`` said +7.9) 
 and never an ERROR. A line is written when the state changes and at most once an hour while it stays bad, never one a cycle. A day with
 no fill that carries a send time is ``unknown``: it is never drawn as ok. The reading is also served to the page and printed by the
 evening review (``tbot.research.host_clock_lines``).
+
+**An offset that changes within a day.** While the day's stamps agree, the whole day is judged and its interval served. When they contradict
+each other (the clock was fixed, or went wrong, in the middle of the day; or one stamp is not its order's) the day-wide intersection is empty
+for good, and a state read from it would stay ``suspect`` until the close and never say ok again. So then the state is judged on the newest
+:data:`WINDOW_ORDERS` orders (orders, not fills): if those agree, the state and the interval are read from them and ``moved`` says that the
+day's earlier stamps do not; if they disagree too, the state is ``suspect`` (a WARNING). An offset that changed is read again three orders
+after the change, and the orders in between read ``suspect``. The evening review prints the whole day's table beside it.
 
 **Four traps, each with a test named after it.** (1) The venue's stamps have millisecond precision; when the adapter cannot read the
 venue's stamp it falls back to the cycle clock, which has microseconds, and a cycle's send time is 4 to 21 s later than the cycle's start,
@@ -58,6 +65,7 @@ from tbot.market_calendar import ET
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "BUSY_LINE_AFTER",
     "CRITICAL_S",
     "CYCLE_CLOCK_STAMP",
     "DISAGREE_SLACK_S",
@@ -73,6 +81,7 @@ __all__ = [
     "STATES",
     "UNREADABLE_TIME",
     "WARN_S",
+    "WINDOW_ORDERS",
     "ClockPoint",
     "ClockReading",
     "DayRead",
@@ -82,6 +91,7 @@ __all__ = [
     "describe",
     "describe_recovery",
     "fill_point",
+    "interval_words",
     "read_day",
     "why_not_a_point",
 ]
@@ -113,12 +123,22 @@ REST_BELIEVED_MAX_S = 600.0
 DISAGREE_SLACK_S = 0.5
 """The lower edge may exceed the upper by this much before the day's stamps are said to disagree (the venue's own jitter)."""
 
+WINDOW_ORDERS = 3
+"""When the day's stamps contradict each other, the state is judged on the newest this-many ORDERS (two partial fills of one order are one).
+Three: two orders are the least that can agree, and a third lets one stamp that is not its order's stand out as a disagreement instead of
+passing as half of an agreement. While the day's stamps agree the whole day is judged, however many orders it holds."""
+
 REPEAT_EVERY_S = 3600.0
-"""A bad state repeats its line at most this often (in cycle-clock seconds). A change of state writes at once."""
+"""A bad state repeats its line at most this often (in cycle-clock seconds). A change of state writes at once. A failed read of the ledger
+repeats its WARNING at most this often too, however many good reads come between."""
+
+BUSY_LINE_AFTER = 5
+"""A write lock that another thread holds past :data:`LOCK_WAIT_S` is "try again next cycle": a DEBUG line. After this many cycles in a row
+it is a WARNING, said once and then at most once every :data:`REPEAT_EVERY_S`; a lock the page held for a moment is not news."""
 
 LOCK_WAIT_S = 0.2
 """The most the read waits for the shared write lock (the bound the Sell lane and the entry record use for the same lock). A miss is
-"try again next cycle", said once."""
+"try again next cycle" (:data:`BUSY_LINE_AFTER`)."""
 
 FIRST_READ_FILLS = 400
 """The first step of a process looks at this many of the newest fills, so a restart does not forget the day (a day has about 20)."""
@@ -264,7 +284,10 @@ def _judge(fill_id: int, order_id: str, filled_at: object, timing: Any) -> tuple
 class ClockReading:
     """The day's reading. ``offset_lo_s`` and ``offset_hi_s`` bound the host's offset (host minus venue, seconds; ``None`` is unknown,
     never zero). ``fills`` are the fills that made a point, ``orders`` the distinct orders among them (two partial fills of one order are
-    ONE observation), ``seen`` every fill of the day looked at."""
+    ONE observation), ``seen`` every fill of the day looked at. ``consistent`` says that the stamps the state is judged on agree, and
+    ``judged_orders`` how many orders those are: the whole day while its stamps agree, else the newest :data:`WINDOW_ORDERS`. ``moved`` says
+    that the day's stamps contradict each other while the newest orders agree: the offset changed during the day (or an earlier stamp is not
+    its order's), and the state and the interval are those of the newest orders alone."""
 
     state: str
     cause: str | None = None
@@ -275,6 +298,8 @@ class ClockReading:
     offset_lo_s: float | None = None
     offset_hi_s: float | None = None
     consistent: bool = True
+    moved: bool = False
+    judged_orders: int = 0
     newest_fill_at: dt.datetime | None = None
     day: dt.date | None = None
     as_of: dt.datetime | None = None
@@ -293,32 +318,71 @@ class ClockReading:
 
         return {"enabled": self.enabled, "state": self.state, "cause": self.cause, "fills": self.fills, "orders": self.orders,
                 "seen": self.seen, "offset_lo_s": r3(self.offset_lo_s), "offset_hi_s": r3(self.offset_hi_s),
-                "consistent": self.consistent, "newest_fill_at": iso(self.newest_fill_at), "day": iso(self.day),
+                "consistent": self.consistent, "moved": self.moved, "judged_orders": self.judged_orders,
+                "newest_fill_at": iso(self.newest_fill_at), "day": iso(self.day),
                 "as_of": iso(self.as_of), "left_out": dict(self.left_out), "note": self.note, "error": self.error}
 
 
 def _by_order(points: Iterable[ClockPoint]) -> list[dict[str, Any]]:
-    """One record per ORDER: the tightest bounds of its fills (the largest lead, the smallest known upper edge)."""
+    """One record per ORDER: the tightest bounds of its fills (the largest lead, the smallest known upper edge), the venue's stamp of its
+    newest fill and the highest of its fill ids."""
     orders: dict[str, dict[str, Any]] = {}
     for p in points:
         key = p.order_id or f"fill-{p.fill_id}"
         cur = orders.get(key)
         if cur is None:
-            orders[key] = {"order_id": p.order_id, "lead": p.lead_s, "upper": p.upper_s, "fills": 1}
+            orders[key] = {"order_id": p.order_id, "lead": p.lead_s, "upper": p.upper_s, "fills": 1, "newest": p.filled_at,
+                           "last_fill": p.fill_id}
             continue
         cur["fills"] += 1
         cur["lead"] = max(cur["lead"], p.lead_s)
         if p.upper_s is not None:
             cur["upper"] = p.upper_s if cur["upper"] is None else min(cur["upper"], p.upper_s)
+        cur["newest"] = max(cur["newest"], p.filled_at)
+        cur["last_fill"] = max(cur["last_fill"], p.fill_id)
     return list(orders.values())
+
+
+def _bounds(orders: list[dict[str, Any]]) -> tuple[float, float | None, bool]:
+    """The intersection of the orders' bounds: the largest lower edge, the smallest known upper edge (``None`` when no order has one), and
+    whether the stamps agree (the lower edge is not above the upper by more than :data:`DISAGREE_SLACK_S`)."""
+    lo = max(o["lead"] for o in orders)
+    uppers = [o["upper"] for o in orders if o["upper"] is not None]
+    hi = min(uppers) if uppers else None
+    return lo, hi, hi is None or lo <= hi + DISAGREE_SLACK_S
+
+
+def _verdict(orders: list[dict[str, Any]]) -> tuple[str, str | None, str | None, dict[str, Any] | None]:
+    """``(state, cause, note, witness)`` of orders whose stamps agree: two orders over :data:`WARN_S` are ``fast``, two with an upper edge
+    below its negative ``slow``, one order alone ``suspect``, otherwise ``ok``."""
+    fast = [o for o in orders if o["lead"] > WARN_S]
+    slow = [o for o in orders if o["upper"] is not None and o["upper"] < -WARN_S]
+    if len(fast) >= 2:
+        return STATE_FAST, None, None, None
+    if len(slow) >= 2:
+        return STATE_SLOW, None, None, None
+    if fast:
+        top = max(fast, key=lambda o: o["lead"])
+        return STATE_SUSPECT, CAUSE_ONE_ORDER, "one order only: not proof", {
+            "side": STATE_FAST, "order_id": top["order_id"], "lead_s": top["lead"]}
+    if slow:
+        low = min(slow, key=lambda o: o["upper"])
+        return STATE_SUSPECT, CAUSE_ONE_ORDER, "one order only: not proof", {
+            "side": STATE_SLOW, "order_id": low["order_id"], "upper_s": low["upper"]}
+    return STATE_OK, None, None, None
+
+
+MOVED_NOTE = "the offset moved today, or an earlier stamp is not its order's"
 
 
 def assess(points: Iterable[ClockPoint], *, left_out: Mapping[str, int] | None = None, seen: int | None = None,
            day: dt.date | None = None) -> ClockReading:
     """The state of a set of points (pure). Rules: no point is ``unknown`` (unless two or more fills were left out as outside the band:
-    ``suspect``); stamps that disagree (the lower edge above the upper by more than :data:`DISAGREE_SLACK_S`) are ``suspect`` and never
-    ``fast`` or ``slow``; two orders with a lead above :data:`WARN_S` are ``fast``; two with an upper edge below its negative are
-    ``slow``; one order is ``suspect``; otherwise ``ok``."""
+    ``suspect``). While the day's stamps agree the whole day is judged: two orders with a lead above :data:`WARN_S` are ``fast``, two with
+    an upper edge below its negative ``slow``, one order ``suspect``, otherwise ``ok``. When the day's stamps disagree (the lower edge above
+    the upper by more than :data:`DISAGREE_SLACK_S`) and the day holds more than :data:`WINDOW_ORDERS` orders, the same rules are applied to
+    the newest :data:`WINDOW_ORDERS` orders (by the venue's stamp): if those agree the reading is theirs, ``moved``; if they disagree too
+    the state is ``suspect`` and never ``fast`` or ``slow``."""
     pts = list(points)
     left = {k: int(v) for k, v in (left_out or {}).items() if v}
     total = sum(left.values()) + len(pts) if seen is None else seen
@@ -329,35 +393,26 @@ def assess(points: Iterable[ClockPoint], *, left_out: Mapping[str, int] | None =
                                 note="every fill of the day is more than a minute from its send time")
         return ClockReading(state=STATE_UNKNOWN, seen=total, left_out=left, day=day,
                             note="no fill with a send time today")
-    lo = max(o["lead"] for o in orders)
-    uppers = [o["upper"] for o in orders if o["upper"] is not None]
-    hi = min(uppers) if uppers else None
-    consistent = hi is None or lo <= hi + DISAGREE_SLACK_S
-    fast = [o for o in orders if o["lead"] > WARN_S]
-    slow = [o for o in orders if o["upper"] is not None and o["upper"] < -WARN_S]
+    lo, hi, consistent = _bounds(orders)
+    judged, moved = orders, False
+    if not consistent and len(orders) > WINDOW_ORDERS:
+        judged = sorted(orders, key=lambda o: (o["newest"], o["last_fill"]))[-WINDOW_ORDERS:]
+        lo, hi, consistent = _bounds(judged)
+        moved = consistent
     cause: str | None = None
     note: str | None = None
     witness: dict[str, Any] | None = None
     if not consistent:
-        state, cause, note = STATE_SUSPECT, CAUSE_DISAGREE, "the day's stamps disagree"
-    elif len(fast) >= 2:
-        state = STATE_FAST
-    elif len(slow) >= 2:
-        state = STATE_SLOW
-    elif fast or slow:
-        state, cause, note = STATE_SUSPECT, CAUSE_ONE_ORDER, "one order only: not proof"
-        if fast:
-            top = max(fast, key=lambda o: o["lead"])
-            witness = {"side": STATE_FAST, "order_id": top["order_id"], "lead_s": top["lead"]}
-        else:
-            low = min(slow, key=lambda o: o["upper"])
-            witness = {"side": STATE_SLOW, "order_id": low["order_id"], "upper_s": low["upper"]}
+        scope = "the day's stamps" if len(judged) == len(orders) else f"the stamps of the newest {len(judged)} orders"
+        state, cause, note = STATE_SUSPECT, CAUSE_DISAGREE, f"{scope} disagree"
     else:
-        state = STATE_OK
+        state, cause, note, witness = _verdict(judged)
+        if moved:
+            note = MOVED_NOTE if note is None else f"{note}; {MOVED_NOTE}"
     return ClockReading(
         state=state, cause=cause, fills=len(pts), orders=len(orders), seen=total, offset_lo_s=lo, offset_hi_s=hi,
-        consistent=consistent, newest_fill_at=max(p.filled_at for p in pts), day=day, left_out=left, note=note,
-        witness=witness)
+        consistent=consistent, moved=moved, judged_orders=len(judged), newest_fill_at=max(p.filled_at for p in pts), day=day,
+        left_out=left, note=note, witness=witness)
 
 
 # ---------------------------------------------------------------------------------------------- the words
@@ -371,15 +426,41 @@ def _newest(reading: ClockReading) -> str:
     return f"newest {reading.newest_fill_at.astimezone(ET):%H:%M} ET"
 
 
+def interval_words(lo: float | None, hi: float | None) -> str:
+    """The bounds of an offset in words that always read the right way round: ``between -0.27 and +0.20 s``, ``above +7.06 s``,
+    ``below +0.30 s``, ``no bound``; and, for edges that cross by the venue's jitter (the lower edge above the upper, by at most
+    :data:`DISAGREE_SLACK_S`), ``about +0.22 s (the edges cross by 0.16 s)``. An interval that runs backwards is never printed."""
+    if lo is None and hi is None:
+        return "no bound"
+    if hi is None:
+        return f"above {lo:+.2f} s"
+    if lo is None:
+        return f"below {hi:+.2f} s"
+    if lo <= hi:
+        return f"between {lo:+.2f} and {hi:+.2f} s"
+    return f"about {(lo + hi) / 2:+.2f} s (the edges cross by {lo - hi:.2f} s)"
+
+
+def _when(reading: ClockReading) -> str:
+    """What the line was made from: the day's fills and, when the offset moved, that it is judged on the newest orders alone."""
+    text = f"{_plural(reading.fills, 'fill')} today, {_newest(reading)}"
+    if reading.moved:
+        text += f"; the offset moved today (or an earlier stamp is not its order's): judged on the newest {reading.judged_orders} of {reading.orders} orders"
+    return text
+
+
 def describe(reading: ClockReading) -> tuple[int, str] | None:
     """The log line a bad reading earns, as ``(level, text)``; ``None`` for ``ok``, ``unknown`` and a switched-off reading. A WARNING
     for ``suspect``, an ERROR for ``fast`` and ``slow``."""
     if not reading.enabled or reading.state not in (STATE_SUSPECT, STATE_FAST, STATE_SLOW):
         return None
     lo, hi = reading.offset_lo_s, reading.offset_hi_s
-    when = f"{_plural(reading.fills, 'fill')} today, {_newest(reading)}"
+    when = _when(reading)
     if reading.state == STATE_FAST and lo is not None:
-        span = f"{lo:.2f} to {hi:.2f} s" if hi is not None else f"at least {lo:.2f} s"
+        if hi is None:
+            span = f"at least {lo:.2f} s"
+        else:
+            span = f"{lo:.2f} to {hi:.2f} s" if lo <= hi else f"about {(lo + hi) / 2:.2f} s"
         text = (f"host clock: FAST by {span} against the venue's stamps ({when}). Quote ages read about {lo:.0f} s too old, the safe "
                 "direction for entries. Check System Settings > Date & Time; a venue clock that runs behind reads the same. "
                 "This alarm does not stop an order.")
@@ -388,16 +469,19 @@ def describe(reading: ClockReading) -> tuple[int, str] | None:
                      f"{max(0.0, FRESH_BID_LIMIT_S - lo):.0f} s old.")
         return logging.ERROR, text
     if reading.state == STATE_SLOW and lo is not None and hi is not None:
-        text = (f"host clock: SLOW by {-hi:.2f} to {-lo:.2f} s against the venue's stamps ({when}). A quote reads fresher than it is by up "
+        span = f"{-hi:.2f} to {-lo:.2f} s" if lo <= hi else f"about {-(lo + hi) / 2:.2f} s"
+        text = (f"host clock: SLOW by {span} against the venue's stamps ({when}). A quote reads fresher than it is by up "
                 f"to this much (its age is clamped at zero), so a bid just past the {FRESH_BID_LIMIT_S:.0f} s limit can pass it. "
                 "Check System Settings > Date & Time; a venue clock that runs ahead reads the same. This alarm does not stop an order.")
         if -hi >= CRITICAL_S:
             text += f" At this offset a bid as old as {FRESH_BID_LIMIT_S - hi:.0f} s can pass the {FRESH_BID_LIMIT_S:.0f} s fresh-bid rule."
         return logging.ERROR, text
     if reading.cause == CAUSE_DISAGREE and lo is not None and hi is not None:
+        scope = "today" if reading.judged_orders >= reading.orders else f"the newest {reading.judged_orders} orders"
         return logging.WARNING, (
-            f"host clock: the stamps of today disagree: the fills put the offset above {lo:+.2f} s and below {hi:+.2f} s at once, "
-            f"so no offset is read ({when}). A bad stamp or a jittering venue clock; the clock is not called wrong on this evidence.")
+            f"host clock: the stamps of {scope} disagree: the fills put the offset above {lo:+.2f} s and below {hi:+.2f} s at once, "
+            f"so no offset is read ({when}). A bad stamp, a jittering venue clock or an offset that changed between these orders; the "
+            f"clock is not called wrong on this evidence. It is read again from the newest {WINDOW_ORDERS} orders once they agree.")
     if reading.cause == CAUSE_OUT_OF_BAND:
         n = reading.left_out.get(OUTSIDE_BAND, 0)
         return logging.WARNING, (
@@ -421,13 +505,11 @@ def describe(reading: ClockReading) -> tuple[int, str] | None:
 def describe_recovery(reading: ClockReading) -> str:
     """The INFO line that follows a bad state when the day reads ok again."""
     lo, hi = reading.offset_lo_s, reading.offset_hi_s
-    if lo is not None and hi is not None:
-        span = f"between {lo:+.2f} and {hi:+.2f} s"
-    elif lo is not None:
-        span = f"above {lo:+.2f} s"
-    else:
-        span = "inside the limit"
+    span = "inside the limit" if lo is None and hi is None else interval_words(lo, hi)
     day = reading.day.isoformat() if reading.day else "today"
+    if reading.moved:
+        return (f"host clock: back to ok. The newest {reading.judged_orders} of {reading.orders} orders of {day} put the offset {span}; the "
+                f"day's earlier stamps disagree with them: {MOVED_NOTE}.")
     return f"host clock: back to ok. The {_plural(reading.fills, 'fill')} of {day} put the offset {span}."
 
 
@@ -447,7 +529,9 @@ class HostClockWatch:
         self._seen = 0
         self._reading: ClockReading | None = None
         self._error: str | None = None
-        self._said: set[str] = set()
+        self._said: dict[str, dt.datetime | None] = {}           # cause -> the cycle clock when its WARNING was last written
+        self._busy_run = 0                                       # cycles in a row in which the write lock was busy
+        self._now: dt.datetime | None = None                     # the cycle clock of the step in progress
         self._last_key: tuple[str, str | None] | None = None
         self._last_line_at: dt.datetime | None = None
         self._announced_bad = False
@@ -467,6 +551,7 @@ class HostClockWatch:
     def _step(self, now: dt.datetime) -> ClockReading:
         if not isinstance(now, dt.datetime) or now.tzinfo is None:
             raise ValueError("the cycle's clock is not an aware time")
+        self._now = now
         today = now.astimezone(ET).date()
         changed = self._reading is None
         if self._day != today:                                      # a new day starts clean: the clock may have been fixed overnight
@@ -492,7 +577,7 @@ class HostClockWatch:
         lock = self._lock
         got = True if lock is None else lock.acquire(timeout=LOCK_WAIT_S)
         if not got:
-            self._fail(f"the write lock was busy for more than {LOCK_WAIT_S:g} s; tried again next cycle")
+            self._fail(f"the write lock was busy for more than {LOCK_WAIT_S:g} s; tried again next cycle", busy=True)
             return False
         try:
             top_row = self._conn.execute("SELECT MAX(fill_id) FROM fill").fetchone()
@@ -538,15 +623,30 @@ class HostClockWatch:
         self._ok()
         return changed
 
-    def _fail(self, cause: str) -> None:
+    def _fail(self, cause: str, *, busy: bool = False) -> None:
+        """Record why the ledger was not read, and say it at WARNING once, then at most once every :data:`REPEAT_EVERY_S` (the memory is
+        NOT cleared by a good read: a miss, a read, a miss ... is one line an hour, not one a miss). A busy write lock is said only after
+        :data:`BUSY_LINE_AFTER` cycles in a row."""
         self._error = cause
-        if cause not in self._said:
-            self._said.add(cause)
+        if busy:
+            self._busy_run += 1
+            if self._busy_run < BUSY_LINE_AFTER:
+                log.debug("host clock: %s (%d of %d cycles before a line)", cause, self._busy_run, BUSY_LINE_AFTER)
+                return
+        if cause in self._said:
+            last = self._said[cause]
+            if last is None or self._now is None or (self._now - last).total_seconds() < REPEAT_EVERY_S:
+                return
+        self._said[cause] = self._now
+        if busy:
+            log.warning("host clock: the write lock was busy for %d cycles in a row (%g s each): the ledger was not read and the check is "
+                        "tried again next cycle", self._busy_run, LOCK_WAIT_S)
+        else:
             log.warning("host clock: the ledger could not be read (%s); the check is tried again next cycle", cause)
 
     def _ok(self) -> None:
         self._error = None
-        self._said.clear()
+        self._busy_run = 0
 
     # -------------------------------------------------------------------------- the lines
     def _announce(self, reading: ClockReading, now: dt.datetime) -> None:
