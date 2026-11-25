@@ -109,7 +109,7 @@ def _found(mm: mmap.mmap, words: str, stamp: str) -> bool:
 def test_a_quotation_of_his_was_paraphrased_inside_quote_marks():
     """Every quotation of his is in the entry character for character, in quote marks, and (when the session transcript is on this machine)
     is in a message of his sent at the time the entry gives. A paraphrase inside quote marks is how an operator's words were once invented."""
-    for name, (words, stamp) in QUOTES.items():
+    for name, (words, _stamp) in QUOTES.items():
         assert f'"{words}' in ENTRY or f'"{words[:60]}' in ENTRY, f"{name}: his words are not in the entry"
     for stamp in ("22:17:29 ET", "10:32:52 ET", "12:00:54 ET", "19:47:11 ET"):
         assert stamp in ENTRY, stamp

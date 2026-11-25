@@ -242,8 +242,9 @@ def report_long_term_stop_hold(config: Mapping[str, Any], built_in: Mapping[str,
             line = (
                 f"long_term stop gate: ON. {halt}{wait}A stop is exactly the exit reason long_term_stop (never a manual Sell, the "
                 "same-day sale, the profit floor, the target, the max hold or the event flatten), counted once per lot. A refused "
-                "candidate leaves no long_term_prediction row. Exits are never held back by this gate: exits are never held back, a "
-                "held lot still stops, takes its target and is sold at the bell. A restart recovers today's stops from the ledger; a "
+                "candidate leaves no prediction row (the long_term record of what each cycle would have bought). On a held lot, "
+                "exits are never held back by this gate: it still stops, takes its target and is sold at the bell. A restart "
+                "recovers today's stops from the ledger; a "
                 "ledger that cannot be read starts the count at 0. The numbers are read once at boot: a changed row needs a restart. "
                 f"To turn it off, set both rows to 0 (or clear them) and restart. {values}")
         log.info("%s", line)
