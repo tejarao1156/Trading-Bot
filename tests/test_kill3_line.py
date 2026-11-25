@@ -83,10 +83,10 @@ def test_the_kill_counted_overlapping_lots_as_independent():
     windows = len(independent_windows(lots, opened=lambda t: t.opened_at, closed=lambda t: t.closed_at))
     assert windows == 29
     row = _row(er.kill3_lines(lots, DAY_24, version=V4), "Every lot since")
-    assert "n=39 lots" in row and "29 independent windows: 29 of 30: insufficient" in row, row
+    assert "n=39 lots" in row and "29 independent windows: 29 of 30 windows and 12 of 15 sessions: insufficient" in row, row
     assert "measured" not in row, "the evidence word was judged on the lots"
     era = _row(er.kill3_lines(lots, DAY_24, version=V4), "Same-day era")
-    assert "19 independent windows: 19 of 30: insufficient" in era, era
+    assert "19 independent windows: 19 of 30 windows and 4 of 15 sessions: insufficient" in era, era
 
 
 def test_the_kill_pooled_two_parameter_versions():
@@ -164,6 +164,24 @@ def test_the_kill_used_the_bound_of_one_sample_when_the_clustered_one_was_lower(
     assert s.lower_sessions < s.lower
     text = _text(er.kill3_lines(lots, DAY_24, version=V4))
     assert "the lower of the per-lot bound and the by-session bound" in text, text
+
+
+def test_the_kill_read_the_higher_of_the_two_bounds():
+    """60 lots on 6 sessions whose means are +40, +40, +40, -10, -10, -10 (every lot of a day moves with its day): the per-lot bound is
+    above zero (about +9.5) and the by-session bound is under it (about -7.5). The bound Kill 3 reads is the LOWER, so it fires; a
+    reading of the higher one would call the same record safe. Both are printed."""
+    lots = []
+    for s, mean in enumerate((40.0, 40.0, 40.0, -10.0, -10.0, -10.0)):
+        day = dt.date(2026, 11, 19) + dt.timedelta(days=s)
+        for i in range(10):
+            opened = dt.datetime.combine(day, dt.time(10, i * 5), tzinfo=ET)
+            lots.append(_trip(mean + (i % 2) * 0.5, opened, opened + dt.timedelta(minutes=3), n=s * 10 + i))
+    summary = ps.summarize([t.net for t in lots], session_keys=[t.closed_on for t in lots])
+    assert summary.lower > 0 > summary.lower_sessions, (summary.lower, summary.lower_sessions)
+    text = _text(er.kill3_lines(lots, dt.date(2026, 12, 31), version=(2, dt.datetime(2026, 11, 19, 11, 18, tzinfo=dt.UTC))))
+    assert "n = 60 of 60 lots: Kill 3 HAS FIRED" in text, text
+    era = next(x for x in text.splitlines() if x.strip().startswith("- Same-day era ("))
+    assert f"lower bound +${summary.lower:.2f}" in era and f"lower bound -${abs(summary.lower_sessions):.2f}" in era, era
 
 
 def test_the_kill_line_stopped_a_strategy():

@@ -2291,8 +2291,9 @@ def _kill3_row(label: str, lots: Sequence[Any], *, note: str = "") -> tuple[str,
     windows = len(independent_windows(lots, opened=lambda t: t.opened_at, closed=lambda t: t.closed_at))
     word = floor_word(windows, summary.sessions or 0)
     text = pnl.summary_text(summary, fees="after fees", with_label=False)
-    return (f"  - {label}: {text}; {windows} independent window{'' if windows == 1 else 's'}: {windows} of {pnl.FLOOR}: {word}"
-            f"{note}."), summary, windows
+    sessions = summary.sessions or 0
+    return (f"  - {label}: {text}; {windows} independent window{'' if windows == 1 else 's'}: {windows} of {pnl.FLOOR} windows and "
+            f"{sessions} of {FLOOR_SESSIONS} sessions: {word}{note}."), summary, windows
 
 
 def kill3_lines(trips: Sequence[Any] | None, day: dt.date, *, version: tuple[int, dt.datetime | None] | None = None,

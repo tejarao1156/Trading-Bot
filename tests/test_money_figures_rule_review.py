@@ -17,6 +17,8 @@ from tbot.research import rule_review as rr
 from tbot.research import rule_review_record as rec
 from tests.eod_review_fixture import prediction
 from tests.test_daily_rule_review_rules import DAY, WINDOW, at
+from tests.test_daily_rule_review_script import DAY as SCRIPT_DAY
+from tests.test_daily_rule_review_script import _run, world  # noqa: F401  (a fixture)
 
 DRIVE_WHAT_IF = "opening_drive_confidence_refused"
 
@@ -139,3 +141,22 @@ def test_the_day_file_had_no_kill3_section():
     js = rec.record_json(_record(kill3_lines=lines))
     assert js["kill3"] == list(lines)
     assert rec.record_json(_record())["kill3"] == [], "a record with no Kill-3 lines serves an empty list, not a missing key"
+
+
+def test_the_day_file_and_the_review_printed_two_texts_for_the_kill3_line(world):  # noqa: F811
+    """`run the checks` end to end on a small real-schema ledger: the day file's section 5 and its JSON carry the lines of
+    `eod_review.kill3_lines` (one function, two callers), not a second text and not a missing section."""
+    import json
+
+    from tbot.research import eod_review as er
+
+    _script, rc = _run(world)
+    assert rc == 0
+    out = world / "rules-daily"
+    md = (out / f"{SCRIPT_DAY.isoformat()}.md").read_text()
+    js = json.loads((out / f"{SCRIPT_DAY.isoformat()}.json").read_text())
+    assert js["kill3"], "the day record carries no Kill-3 line"
+    assert js["kill3"][0].startswith("Kill 3 (the operator's rule, #150"), js["kill3"]
+    assert js["kill3"] in (er.kill3_lines([], SCRIPT_DAY), er.kill3_lines(None, SCRIPT_DAY)), "the day file's lines are not the review's"
+    section = md[md.index("## 5. Paper"):md.index("## 5b.")]
+    assert all(line in section for line in js["kill3"]), section
