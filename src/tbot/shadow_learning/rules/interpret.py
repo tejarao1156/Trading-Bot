@@ -143,6 +143,20 @@ GATE_TABLES: Mapping[str, tuple[GateNote, ...]] = {
         _g("R20/R21/R22", "replayed",
            "daily fires, capital envelope and one side (no opposite-side lot while one is held), from the "
            "book across nights"),
+        _g("R7 friction budget", "replayed",
+           "not enforced for a long_term buy when the rule's frozen config says profile paper, "
+           "paper_friction_budget_enabled false and long_term_mode act (as the live engine, "
+           "PAPER-LOSS-HALTS-OFF); enforced in every other case, and for every other base"),
+        _g("profit floor and its pause", "dropped",
+           "the live strategy sells a lot armed at +10% when a fresh printed bid returns to the price paid, and "
+           "makes no new entry for 15 trading minutes after such a sale; the replay has no floor memory "
+           "(the profile's flag is off), so neither happens"),
+        _g("entry read and re-send", "dropped",
+           "the live bot reads one fresh price before a long_term buy and re-sends once after a cancel; the "
+           "replay fills at the next snapshot's ask if it is at or under the limit"),
+        _g("last-entry buffer, 10 minutes", "dropped",
+           "live, no new long_term entry from 10 minutes before the session-end flatten (15:29 on a normal "
+           "day); the replay stops entries with the whole-tick gate (the flatten window, one cycle wider), from about 15:39"),
         *_COMMON_GATES,
     ),
     "opening_drive": (
@@ -411,6 +425,9 @@ def plan_for(rule: Rule, *, float_dollars: float | None = None) -> Plan:
     labels: list[str] = []
     if base in ("opening_drive", "macd_rsi", "signal_desk"):
         labels.append(f"{base_full}: not as live (see the gate table)")
+    if base == "long_term":
+        labels.append("long_term: not as live: no profit floor or its pause, no entry read or re-send, no "
+                      "10-minute last-entry buffer (see the gate table)")
     if base == "signal_desk":
         labels.append("signal_desk: 3 bar-only signals, accuracy approximated (a declared "
                       f"{DESK_ACCURACY_SCORE}, not measured); the picker is select_contract, "

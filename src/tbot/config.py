@@ -1317,7 +1317,9 @@ DEFAULTS: dict[str, Any] = {
     # `paper_friction_budget_enabled` False: R7 (the day's bid-ask budget) is not enforced for a
     # real-tier `long_term` BUY on a paper profile, and for nothing else -- a promoted
     # `opening_drive` or `macd_rsi`, the untagged news path, a shadow-tier candidate, the Strategy
-    # Lab and the replays keep R7 (`RuleContext.r7_enforced`, set only by `Engine._rule_context`).
+    # Lab and the older exit replay keep R7 (`RuleContext.r7_enforced`, set by `Engine._rule_context`
+    # and, since REPLAY-R7 of 24 Nov 2026, by the nightly rule loop's replay for a `long_term` rule
+    # from the rule's own frozen config: `replay._r7_is_off_for`, a copy of the engine's predicate).
     #
     # **Paper only, and enforced**: `PAPER_LOSS_HALTS_PINNED` and `PAPER_FRICTION_BUDGET_PINNED`
     # hold a prod profile (or any real-money venue's credentials) at True, judged with `is not
