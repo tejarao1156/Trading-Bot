@@ -191,6 +191,19 @@ def test_a_cache_boot_row_drew_green_on_the_page(tmp_path, monkeypatch):
             assert GREEN not in html, f"{kind} drew in the colour of a healthy Postgres read"
 
 
+def test_a_process_booted_on_the_defaults_with_a_copy_now_readable_drew_amber_or_green(tmp_path, monkeypatch):
+    clock = _clock(monkeypatch)
+    cache = tmp_path / "config_cache.json"
+    table = ConfigTable(mirror=FakeMirror(connects=False), cache_path=cache)
+    table.load(DEFAULTS)
+    write_copy(cache, COPY, clock, age_s=30)
+    clock.advance(120)
+    table.load(DEFAULTS)
+    html = cell(serve(rebased(table.status(), as_of_s=3, since_s=120, copy_s=150)), tmp_path)
+    assert "BOOTED ON THE BUILT-IN DEFAULTS" in html and RED in html and GREEN not in html and AMBER not in html
+    assert "restart to read the copy" in html
+
+
 def test_an_absent_settings_key_drew_green(tmp_path):
     out = run_page("__out = [settingsCell(null), settingsCell(undefined), settingsCell({reported:true, source:null, loads:0}), "
                    "settingsCell({reported:true, source:'something else'})];", tmp_path=tmp_path)

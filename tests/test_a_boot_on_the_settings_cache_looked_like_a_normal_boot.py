@@ -472,6 +472,50 @@ def test_a_boot_with_no_source_that_later_reached_postgres_was_not_closed(tmp_pa
     assert table.status()["source"] == "postgres" and table.status()["booted_on_defaults"] is True
 
 
+def test_a_boot_on_the_defaults_that_later_read_a_copy_was_not_told_to_restart(tmp_path, clock, caplog):
+    """Started with no source at all, then a copy appeared, then Postgres came back and agreed with the copy: the process still runs on
+    the built-in defaults, so "no row differs" would be a false comfort. It is told to restart, at WARNING, whatever the diff."""
+    cache = tmp_path / "config_cache.json"
+    mirror = FakeMirror(dict(COPY), connects=False)
+    table = ConfigTable(mirror=mirror, cache_path=cache)
+    table.load(DEFAULTS)                                           # nothing answers: the boot is on the defaults
+    write_copy(cache, COPY, clock, age_s=30)
+    clock.advance(120)
+    assert table.load(DEFAULTS) == COPY                            # a copy can be read now
+    status = table.status()
+    assert status["source"] == "local cache" and status["booted_on_defaults"] is True and status["booted_on_copy"] is False
+    mirror.connects = True
+    clock.advance(120)
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        table.load(DEFAULTS)
+    (text,) = said(caplog, logging.WARNING)
+    assert "no row differs" in text and "started on the BUILT-IN defaults" in text and "restart to read them" in text
+    assert table.status()["needs_restart"] is True and table.status()["differing_rows"] == 0
+
+
+def test_a_later_spell_forgot_that_the_process_booted_on_stale_rows(tmp_path, clock, caplog):
+    """A process that started on a copy that differed from Postgres keeps running on those rows: a LATER spell's recovery says so again."""
+    table, mirror, cache = boot_on_the_copy(tmp_path, clock, rows=COPY)
+    table.load(DEFAULTS)
+    mirror.connects = True
+    mirror.rows = {**COPY, "max_trades_per_day": 9}
+    clock.advance(200)
+    table.load(DEFAULTS)                                           # the boot spell ends: 1 row differs
+    assert table.status()["needs_restart"] is True
+    write_copy(cache, mirror.rows, clock, age_s=10)
+    mirror.connects = False
+    clock.advance(100)
+    table.load(DEFAULTS)
+    clock.advance(100)
+    mirror.connects = True
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        table.load(DEFAULTS)
+    (line,) = [m for m in said(caplog) if m.startswith("settings: Postgres is back")]
+    assert "no row differs" in line and "still runs on the rows it booted with" in line and "started on the copy," not in line
+
+
 # ---------------------------------------------------------------- 9. the age
 def test_an_unreadable_cache_age_was_called_zero(tmp_path, clock, caplog):
     class StatFails(pathlib.PosixPath):

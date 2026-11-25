@@ -1397,46 +1397,49 @@ class ConfigTable:
 
     @staticmethod
     def _close_spell(w: _SourceWatch, accepted: dict[str, Any], now: dt.datetime, mono: float) -> tuple[int, str]:
-        """The first Postgres load after a spell: one line with its length and the rows that differ, then the spell is over."""
+        """The first Postgres load after a spell: one line with its length and the rows that differ, then the spell is over.
+
+        WARNING when any row differs or when this process started with no settings at all; INFO when the copy it served equals Postgres.
+        A process that STARTED on the copy (or on the built-in defaults) is told to restart, because the boot rows are never read
+        again; a spell inside a process that started on Postgres only meant the strategy tiers read the copy for a while."""
         spell = duration_words(mono - (w.spell_mono if w.spell_mono is not None else mono))
         booted_copy = w.boot_expected and w.boot_source == "local cache"
         booted_none = w.boot_expected and w.boot_source == "none"
-        this_is_the_boot_spell = w.in_boot_spell
-        remind = (" This process still runs on the rows it booted with; restart to apply them."
-                  if w.boot_stale and not this_is_the_boot_spell else "")
-        if w.spell_rows is None:                          # no copy was ever served: neither source answered in this spell
-            w.differing_rows = None
-            text = f"settings: Postgres is back after {spell} with no settings source."
-            if booted_none and this_is_the_boot_spell:
-                w.boot_stale = True
-                text += (f" This process started on the BUILT-IN defaults and still runs on them, not on the {len(accepted)} "
-                         f"row(s) Postgres holds; restart to read them.")
-            else:
-                text += " The strategy tiers were read from the built-in defaults meanwhile; they follow Postgres again from this read."
+        boot_here = w.in_boot_spell
+        copy_served = w.spell_rows is not None
+        diff = _differing_rows(w.spell_rows, accepted) if w.spell_rows is not None else []
+        w.differing_rows = len(diff) if copy_served else None
+        if boot_here and booted_none:
+            w.boot_stale = True
+        elif boot_here and booted_copy:
+            w.boot_stale = bool(diff)
+        if not copy_served:                               # neither source answered at any load of this spell
             level = logging.WARNING
+            text = f"settings: Postgres is back after {spell} with no settings source."
+        elif diff:
+            level = logging.WARNING
+            named = ", ".join(f"{_show_name(k)} {_show_value(a)} -> {_show_value(b)}" for k, a, b in diff[:NAMED_ROWS_MAX])
+            more = f" and {len(diff) - NAMED_ROWS_MAX} more" if len(diff) > NAMED_ROWS_MAX else ""
+            text = (f"settings: Postgres is back after {spell} on the local copy. {len(diff)} row(s) differ between what the "
+                    f"copy served and what Postgres holds now: {named}{more}.")
         else:
-            diff = _differing_rows(w.spell_rows, accepted)
-            w.differing_rows = len(diff)
-            if diff:
-                named = ", ".join(f"{_show_name(k)} {_show_value(a)} -> {_show_value(b)}" for k, a, b in diff[:NAMED_ROWS_MAX])
-                more = f" and {len(diff) - NAMED_ROWS_MAX} more" if len(diff) > NAMED_ROWS_MAX else ""
-                text = (f"settings: Postgres is back after {spell} on the local copy. {len(diff)} row(s) differ between what the "
-                        f"copy served and what Postgres holds now: {named}{more}.")
-                if booted_copy and this_is_the_boot_spell:
-                    w.boot_stale = True
-                    text += (" This process started on the copy: every row except the strategy tiers still has the value it "
-                             "booted with; restart to apply the rows above.")
-                else:
-                    text += " The strategy tiers read from the copy meanwhile follow Postgres again from this read." + remind
-                level = logging.WARNING
-            else:
-                text = f"settings: Postgres is back after {spell} on the local copy; no row differs from what the copy served."
-                if booted_copy and this_is_the_boot_spell:
-                    w.boot_stale = False
-                    text += " This process started on the copy, and its rows equal Postgres's: no restart is needed for them."
-                else:
-                    text += remind
-                level = logging.INFO
+            level = logging.INFO
+            text = f"settings: Postgres is back after {spell} on the local copy; no row differs from what the copy served."
+        if boot_here and booted_none:
+            level = logging.WARNING
+            text += (f" This process started on the BUILT-IN defaults and still runs on them, not on the {len(accepted)} row(s) "
+                     f"Postgres holds; restart to read them.")
+        elif boot_here and booted_copy:
+            text += (" This process started on the copy: every row except the strategy tiers still has the value it booted with; "
+                     "restart to apply the rows above." if diff else
+                     " This process started on the copy, and its rows equal Postgres's: no restart is needed for them.")
+        else:
+            if not copy_served:
+                text += " The strategy tiers were read from the built-in defaults meanwhile; they follow Postgres again from this read."
+            elif diff:
+                text += " The strategy tiers read from the copy meanwhile follow Postgres again from this read."
+            if w.boot_stale:
+                text += " This process still runs on the rows it booted with; restart to apply them."
         w.recovered_at = now
         w.spell_since = w.spell_mono = w.spell_rows = w.warned_mono = w.none_warned_mono = None
         w.in_boot_spell = False

@@ -2592,6 +2592,9 @@ function settingsCell(s){
   }
   if(s.source==="local cache"){
     if(s.by_design) return '<span class="muted">local copy by design (no database configured)</span>';
+    if(s.booted_on_defaults)
+      return `<span style="color:#ff6b6b">BOOTED ON THE BUILT-IN DEFAULTS</span> `
+        +`<span class="muted">· a local copy can be read now (${copyWords}) but Postgres cannot, and this process still runs on the defaults: restart to read the copy</span>`;
     if(s.booted_on_copy)
       return `<span style="color:#ff6b6b">BOOTED ON THE LOCAL COPY</span> `
         +`<span class="muted">· ${copyWords} (${at}): rows changed in Postgres since then are NOT in force; restart to read them</span>`;
