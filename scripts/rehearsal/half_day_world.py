@@ -57,12 +57,26 @@ FLOAT_IN_FORCE = 2000.0
 """Dollars. The float in force on 24 Nov 2026 (the capital ledger holds one event, dated 4 Nov 2026, that brings the book to
 $2,000; the ``capital`` setting still reads 1,000). ``--float`` changes it."""
 
-LOT_OCC = "TSLA261218C00400000"
-"""The held contract. 18 Dec 2026, 21 days out on 27 Nov: inside the long-term picker's 14 to 90 day window."""
-NEW_OCC = "TSLA261218C00405000"
-"""The contract a candidate proposes. A DIFFERENT contract from the held one on purpose: the sold contract has its own
-re-buy cool-off (15 trading minutes), which would refuse first and hide the gate under test."""
-EXPIRY = dt.date(2026, 12, 18)
+EXPIRY_DAYS_OUT = 21
+"""The held contract and every candidate expire this many calendar days after the day under rehearsal (18 Dec 2026 on 27 Nov):
+inside the long-term picker's 14 to 90 day window, and never already expired on the other half day, 24 Dec."""
+LOT_STRIKE = 400.0
+"""The held contract's strike."""
+NEW_STRIKE = 405.0
+"""The strike of the contract a candidate proposes when the held lot's own contract must not be it: a DIFFERENT contract, on
+purpose, because the sold contract has its own re-buy cool-off (15 trading minutes), which would refuse first and hide the gate
+under test."""
+
+
+def expiry_for(day: dt.date) -> dt.date:
+    return day + dt.timedelta(days=EXPIRY_DAYS_OUT)
+
+
+def occ_for(expiry: dt.date, strike: float) -> str:
+    """The OCC symbol of a TSLA call."""
+    return f"TSLA{expiry:%y%m%d}C{round(strike * 1000):08d}"
+
+
 PAID = 10.00
 """Dollars a share. One contract, $1,000 for the lot."""
 OPENED_AT = (10, 0)
@@ -123,20 +137,20 @@ def at(day: dt.date, hour: int, minute: int, second: int = 0) -> dt.datetime:
 
 
 # ----------------------------------------------------------------------------- the book
-def make_quote(occ: str, strike: float, bid: float, ask: float, *, expiry: dt.date = EXPIRY, delta: float = 0.35) -> OptionQuote:
+def make_quote(expiry: dt.date, strike: float, bid: float, ask: float, *, delta: float = 0.35) -> OptionQuote:
     """One liquid call, priced the way the project's own fixtures price a tradeable contract."""
     return OptionQuote(
-        occ_symbol=occ, root="TSLA", expiry=expiry, right="C", strike=strike, bid=bid, ask=ask, bid_size=50, ask_size=50,
+        occ_symbol=occ_for(expiry, strike), root="TSLA", expiry=expiry, right="C", strike=strike, bid=bid, ask=ask, bid_size=50, ask_size=50,
         last=round((bid + ask) / 2.0, 4), volume=1000, open_interest=500, iv=0.45, delta=delta, gamma=0.01, theta=-0.6, vega=0.3)
 
 
-def lot_quote(bid: float) -> OptionQuote:
-    return make_quote(LOT_OCC, 400.0, bid, round(bid + 0.10, 2))
+def lot_quote(expiry: dt.date, bid: float) -> OptionQuote:
+    return make_quote(expiry, LOT_STRIKE, bid, round(bid + 0.10, 2))
 
 
-def candidate_quote(occ: str = LOT_OCC, strike: float = 400.0) -> OptionQuote:
+def candidate_quote(expiry: dt.date, strike: float = LOT_STRIKE) -> OptionQuote:
     """About $141 a contract, a $0.02 spread: the R6 cost gate passes it and so does every other rule at 12:28."""
-    return make_quote(occ, strike, 1.39, 1.41)
+    return make_quote(expiry, strike, 1.39, 1.41)
 
 
 def snapshot_of(*quotes: OptionQuote, now: dt.datetime) -> ChainSnapshot:
@@ -203,27 +217,36 @@ class Scene:
     broker: RecordingBroker
     lt_log: LongTermLog
     state: dict
+    expiry: dt.date
+    lot_occ: str
+
+    def candidate(self, strike: float = LOT_STRIKE) -> OptionQuote:
+        """A tradeable candidate quote in this scene's expiry."""
+        return candidate_quote(self.expiry, strike)
 
 
-def build_engine(world: World, now: dt.datetime, *, lot: bool, strategy: str | None, candidate: OptionQuote | None = None,
+def build_engine(world: World, now: dt.datetime, *, lot: bool, strategy: str | None, candidate_strike: float | None = None,
                  lot_bid: float = PAID, scratch_name: str = "engine") -> Scene:
     """The real engine over one synthetic chain.
 
     ``lot``: a ``long_term`` call bought at 10:00 for $10.00 and held. ``strategy``: the tag the stub proposer puts on
-    ``candidate`` (``None``: it proposes nothing). The chain holds the lot's contract at ``lot_bid`` and, when there is one,
+    the candidate at ``candidate_strike`` (``None``: it proposes nothing). The chain holds the lot's contract at ``lot_bid`` and, when there is one,
     the candidate. The state dict is what a stage changes between ticks of one engine (the chain and the bid)."""
     day = now.astimezone(ET).date()
+    expiry = expiry_for(day)
+    lot_occ = occ_for(expiry, LOT_STRIKE)
     pf = Portfolio(starting_cash=world.float_cash)
     lt_log = LongTermLog(path=None)
     opened = at(day, *OPENED_AT)
     if lot:
-        pf.apply_fill(Fill(occ_symbol=LOT_OCC, quantity=1, price=PAID, fees=0.0, filled_at=opened, spread_at_fill=0.04),
-                      fill_key=f"buy-{LOT_OCC}-{opened.isoformat()}")
-        lt_log.note_entry(day, occ=LOT_OCC, filled_at=opened, side="call", qty=1)
-    state: dict[str, Any] = {"now": now, "lot_bid": lot_bid, "candidate": candidate}
+        pf.apply_fill(Fill(occ_symbol=lot_occ, quantity=1, price=PAID, fees=0.0, filled_at=opened, spread_at_fill=0.04),
+                      fill_key=f"buy-{lot_occ}-{opened.isoformat()}")
+        lt_log.note_entry(day, occ=lot_occ, filled_at=opened, side="call", qty=1)
+    state: dict[str, Any] = {"now": now, "lot_bid": lot_bid,
+                             "candidate": None if candidate_strike is None else candidate_quote(expiry, candidate_strike)}
 
     def chain(_now: dt.datetime) -> ChainSnapshot:
-        quotes = [lot_quote(state["lot_bid"])] if lot else []
+        quotes = [lot_quote(expiry, state["lot_bid"])] if lot else []
         if state["candidate"] is not None:
             quotes.append(state["candidate"])
         return snapshot_of(*quotes, now=state["now"])
@@ -239,7 +262,7 @@ def build_engine(world: World, now: dt.datetime, *, lot: bool, strategy: str | N
     def marks() -> dict[str, float]:
         out = {}
         if lot:
-            out[LOT_OCC] = round(state["lot_bid"] + 0.05, 2)
+            out[lot_occ] = round(state["lot_bid"] + 0.05, 2)
         if state["candidate"] is not None:
             out[state["candidate"].occ_symbol] = state["candidate"].mid
         return out
@@ -254,16 +277,16 @@ def build_engine(world: World, now: dt.datetime, *, lot: bool, strategy: str | N
         drawdown_halt=DrawdownHalt(scratch / "drawdown_halt.json"),
         consecutive_loss_halt=ConsecutiveLossHalt(scratch / "streak_halt.json"),
         deadline_s=900.0, ingest_deadline_s=900.0, exit_arms_enabled=False)
-    return Scene(engine=engine, portfolio=pf, broker=broker, lt_log=lt_log, state=state)
+    return Scene(engine=engine, portfolio=pf, broker=broker, lt_log=lt_log, state=state, expiry=expiry, lot_occ=lot_occ)
 
 
-def tick(scene: Scene, now: dt.datetime, *, lot_bid: float | None = None, candidate: OptionQuote | bool | None = False):
-    """One real ``Engine.tick`` at ``now``. ``lot_bid`` and ``candidate`` change the chain first; the broker's clock moves."""
+def tick(scene: Scene, now: dt.datetime, *, lot_bid: float | None = None, candidate_strike: float | None = None):
+    """One real ``Engine.tick`` at ``now``. ``lot_bid`` and ``candidate_strike`` change the chain first; the broker's clock moves."""
     scene.state["now"] = now
     if lot_bid is not None:
         scene.state["lot_bid"] = lot_bid
-    if candidate is not False:
-        scene.state["candidate"] = candidate
+    if candidate_strike is not None:
+        scene.state["candidate"] = scene.candidate(candidate_strike)
     scene.broker.clock = now
     keep_sources_fresh(scene.engine.ladder, now)
     return scene.engine.tick(now)
@@ -271,7 +294,7 @@ def tick(scene: Scene, now: dt.datetime, *, lot_bid: float | None = None, candid
 
 def exit_look(scene: Scene) -> tuple[str | None, str]:
     """``(reason, detail)`` the engine recorded for the held lot on its last tick, or ``(None, "")``."""
-    got = scene.engine.last_exit_look.get(LOT_OCC)
+    got = scene.engine.last_exit_look.get(scene.lot_occ)
     if not got:
         return None, ""
     return str(got[0]), str(got[1])
@@ -339,13 +362,13 @@ def exit_cell(result: Any, scene: Scene) -> Cell:
 # ----------------------------------------------------------------------------- the stages (run mode)
 def stage_shared_entry(world: World, now: dt.datetime) -> Cell:
     """S2: another proposer's candidate meets the engine's whole-tick gate (``too_late_to_open``)."""
-    scene = build_engine(world, now, lot=False, strategy="macd_rsi", candidate=candidate_quote(), scratch_name="s2")
+    scene = build_engine(world, now, lot=False, strategy="macd_rsi", candidate_strike=LOT_STRIKE, scratch_name="s2")
     return entry_cell(tick(scene, now), scene)
 
 
 def stage_long_term_entry(world: World, now: dt.datetime) -> Cell:
     """S3: a ``long_term`` candidate, the engine's own gates."""
-    scene = build_engine(world, now, lot=False, strategy="long_term", candidate=candidate_quote(), scratch_name="s3")
+    scene = build_engine(world, now, lot=False, strategy="long_term", candidate_strike=LOT_STRIKE, scratch_name="s3")
     return entry_cell(tick(scene, now), scene)
 
 
@@ -383,13 +406,13 @@ def stage_floor_pause(world: World, now: dt.datetime) -> Cell:
     sale = at(day, 12, 20)
     if now <= sale:
         return Cell("N/A", "before the sale of the scenario (12:20)")
-    scene = build_engine(world, sale, lot=True, strategy="long_term", candidate=None, lot_bid=UPSIDE_BID, scratch_name="s7")
+    scene = build_engine(world, sale, lot=True, strategy="long_term", lot_bid=UPSIDE_BID, scratch_name="s7")
     tick(scene, at(day, *PRIME_AT))
     tick(scene, sale, lot_bid=PAID)
     if scene.portfolio.open_positions:
         return Cell("SETUP_FAILED", "the floor did not sell the lot at 12:20")
     scene.broker.submitted.clear()
-    result = tick(scene, now, candidate=candidate_quote(NEW_OCC, 405.0))
+    result = tick(scene, now, candidate_strike=NEW_STRIKE)
     cell = entry_cell(result, scene)
     left = scene.engine._profit_floor_pause_left(now)
     if left is not None and cell.code not in (PAUSE, CODES_CLOSED):
@@ -413,12 +436,12 @@ def _stop_gate(world: World, now: dt.datetime, *, scratch_name: str, overrides: 
         return Cell("N/A", "before the stop of the scenario (12:20)")
     what_if = World(day=world.day, session=world.session, scratch=world.scratch, float_cash=world.float_cash,
                     cfg={**world.cfg, **overrides})
-    scene = build_engine(what_if, stop_at, lot=True, strategy="long_term", candidate=None, lot_bid=PAID, scratch_name=scratch_name)
+    scene = build_engine(what_if, stop_at, lot=True, strategy="long_term", lot_bid=PAID, scratch_name=scratch_name)
     tick(scene, stop_at, lot_bid=STOP_BID)
     if scene.portfolio.open_positions:
         return Cell("SETUP_FAILED", "the stop did not sell the lot at 12:20")
     scene.broker.submitted.clear()
-    result = tick(scene, now, candidate=candidate_quote(NEW_OCC, 405.0))
+    result = tick(scene, now, candidate_strike=NEW_STRIKE)
     return entry_cell(result, scene)
 
 
@@ -440,7 +463,7 @@ def stage_close_sale(world: World, now: dt.datetime) -> Cell:
         return Cell("ABSENT", "this build has no close sale off an old print")
     day = now.astimezone(ET).date()
     scene = build_engine(world, now, lot=True, strategy=None, lot_bid=PAID, scratch_name="s9")
-    old = lot_quote(PAID)
+    old = lot_quote(scene.expiry, PAID)
     # "a print from 12:45": 5 minutes old at 12:50. At a clock before 12:46 the print is 5 minutes old instead, never in the future.
     stamped = dataclasses.replace(old, quoted_at=min(at(day, 12, 45), now - dt.timedelta(minutes=5)))
     scene.state["lot_bid"] = PAID
@@ -451,7 +474,7 @@ def stage_close_sale(world: World, now: dt.datetime) -> Cell:
 
 def stage_thursday(world: World, now: dt.datetime) -> Cell:
     """S17: a closed day. A lot left over from the day before, a ``long_term`` candidate: no decision, no order."""
-    scene = build_engine(world, now, lot=True, strategy="long_term", candidate=candidate_quote(NEW_OCC, 405.0), scratch_name="s17")
+    scene = build_engine(world, now, lot=True, strategy="long_term", candidate_strike=NEW_STRIKE, scratch_name="s17")
     result = tick(scene, now)
     still = bool(scene.portfolio.open_positions)
     if result.market_open or scene.broker.submitted or exit_look(scene)[0] is not None or not still:
@@ -615,7 +638,7 @@ def stage_floor_pause_reading(world: World, now: dt.datetime) -> Cell:
     sale = at(day, 12, 20)
     if now <= sale:
         return Cell("N/A", "before the sale of the scenario (12:20)")
-    scene = build_engine(world, sale, lot=True, strategy="long_term", candidate=None, lot_bid=UPSIDE_BID, scratch_name="s7p")
+    scene = build_engine(world, sale, lot=True, strategy="long_term", lot_bid=UPSIDE_BID, scratch_name="s7p")
     tick(scene, at(day, *PRIME_AT))
     tick(scene, sale, lot_bid=PAID)
     if scene.portfolio.open_positions:

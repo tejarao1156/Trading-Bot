@@ -129,7 +129,8 @@ def build_parser() -> argparse.ArgumentParser:
                           "(default ~/.trading-bot/config_cache.json)")
     run.add_argument("--float", type=float, default=W.FLOAT_IN_FORCE, dest="float_cash", metavar="DOLLARS",
                      help="the float of the synthetic book (default the float in force, 2000)")
-    run.add_argument("--no-thursday", action="store_true", help="leave out the closed Thursday (S17)")
+    run.add_argument("--no-closed-day", action="store_true", dest="no_closed_day",
+                     help="leave out the closed day next door (S17: Thu 26 Nov for Fri 27 Nov)")
     return parser
 
 
@@ -145,6 +146,8 @@ def parse_args(argv=None, *, data_dir=LIVE_DATA_DIR) -> argparse.Namespace:
         parser.error(str(exc))
     ns.clocks = sorted(parsed)
     ns.times = [parsed[c] for c in ns.clocks]
+    if not ns.clocks:
+        parser.error("--times named no clock: give at least one clock (HH:MM or HH:MM:SS); a run that asked nothing is not a rehearsal")
     if ns.json is not None and (ns.json.name != str(ns.json) or str(ns.json) in ("", ".", "..")):
         parser.error("--json takes a plain file name; it is written inside --out")
     try:
@@ -413,6 +416,7 @@ class Result:
     fixed: list[dict]
     lab: list[dict]
     thursday: list[dict]
+    closed_day: dt.date | None = None
 
     @property
     def failures(self) -> list[dict]:
@@ -474,7 +478,7 @@ def run_thursday(world_thu: W.World, clocks: list[dt.datetime]) -> list[dict]:
             cell = W.stage_thursday(world_thu, now)
         except Exception as exc:
             cell = W.Cell("RAISED", f"{type(exc).__name__}: {exc}"[:110])
-        rows.append({"stage": "S17", "name": "closed Thursday: a lot left over, a candidate", "clock": _label(now),
+        rows.append({"stage": "S17", "name": "a closed day: a held lot, a candidate", "clock": _label(now),
                      "actual": cell.code, "expected": W.CODES_CLOSED, "text": cell.text, "ok": cell.code == W.CODES_CLOSED})
     return rows
 
@@ -511,17 +515,24 @@ def execute(ns: argparse.Namespace) -> tuple[Result | None, int]:
     lab = lab_rows(world)
     stage_rows: list[dict] = []
     thursday: list[dict] = []
+    closed_day: dt.date | None = None
     if ns.command == "run":
         stage_rows = run_stages(world, ns.clocks)
-        if not getattr(ns, "no_thursday", False):
-            thu = dt.date(2026, 11, 26) if ns.date == dt.date(2026, 11, 27) else _previous_closed_day(ns.date)
-            world_thu = W.make_world(thu, copy, ns.out / "scratch_state_thu", float_cash=float_cash)
+        if not getattr(ns, "no_closed_day", False):
+            thu = closed_day = closed_neighbour(ns.date)
+            world_thu = W.make_world(thu, copy, ns.out / "scratch_state_closed", float_cash=float_cash)
             thursday = run_thursday(world_thu, [parse_clock(thu, t) for t in THURSDAY_TIMES])
-    return Result(ns.date, labels, reader_rows, stage_rows, calendar, fixed, lab, thursday), 0
+    return Result(ns.date, labels, reader_rows, stage_rows, calendar, fixed, lab, thursday, closed_day=closed_day), 0
 
 
-def _previous_closed_day(day: dt.date) -> dt.date:
-    d = day - dt.timedelta(days=1)
+def closed_neighbour(day: dt.date) -> dt.date:
+    """The closed day next to ``day``: the day before when the exchange is shut (Thu 26 Nov for Fri 27 Nov), else the day after
+    (Fri 25 Dec for Thu 24 Dec), else the nearest closed day before it."""
+    for step in (-1, 1):
+        d = day + dt.timedelta(days=step)
+        if session_for(d) is None:
+            return d
+    d = day - dt.timedelta(days=2)
     while session_for(d) is not None:
         d -= dt.timedelta(days=1)
     return d
@@ -555,7 +566,7 @@ def render(result: Result, *, command: str, strict: bool) -> str:
         out.extend(_matrix("Engine stages: what the real Engine.tick did (a * marks a cell that differs)", result.stage_rows, "stage", result.clocks))
     if result.thursday:
         out.append("")
-        out.append("S17 closed Thursday (the real engine, a lot left over from Wednesday, a long_term candidate)")
+        out.append(f"S17 the closed day next door, {result.closed_day:%a %d %b} (the real engine, a held lot and a long_term candidate)")
         for r in result.thursday:
             out.append(f"  {r['clock']:<6} {r['actual']:<8} {'ok' if r['ok'] else 'DIFFERS'}  {r['text']}")
     out.append("")
