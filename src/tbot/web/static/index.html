@@ -2595,7 +2595,7 @@ function settingsCell(s){
     if(s.booted_on_defaults)
       return `<span style="color:#ff6b6b">BOOTED ON THE BUILT-IN DEFAULTS</span> `
         +`<span class="muted">· a local copy can be read now (${copyWords}) but Postgres cannot, and this process still runs on the defaults: restart to read the copy</span>`;
-    if(s.booted_on_copy)
+    if(s.booted_on_copy&&s.needs_restart!==false)
       return `<span style="color:#ff6b6b">BOOTED ON THE LOCAL COPY</span> `
         +`<span class="muted">· ${copyWords} (${at}): rows changed in Postgres since then are NOT in force; restart to read them</span>`;
     return `<span style="color:#ff9d3d">LOCAL COPY${since?` for ${esc(since)}`:""}</span> <span class="muted">· ${copyWords}</span>`;

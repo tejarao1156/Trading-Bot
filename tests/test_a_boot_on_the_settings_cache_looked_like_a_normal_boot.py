@@ -468,7 +468,10 @@ def test_no_settings_source_at_all_booted_on_the_built_in_defaults_in_silence(tm
         assert len(said(caplog, logging.ERROR)) == 1, "at most one ERROR an hour"
         clock.advance(1800)
         table.load(DEFAULTS)
-        assert len(said(caplog, logging.ERROR)) == 2
+        errors = said(caplog, logging.ERROR)
+        assert len(errors) == 2
+        assert "strategy tiers are read from the BUILT-IN defaults" in errors[1] and "moved between shadow and paper" in errors[1]
+        assert "this process runs on the BUILT-IN defaults" not in errors[1], "the later line is not the boot line"
     status = table.status()
     assert status["source"] == "none" and status["degraded"] is True and status["loads"] == 4
 

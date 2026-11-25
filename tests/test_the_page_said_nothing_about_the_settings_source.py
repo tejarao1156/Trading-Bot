@@ -204,6 +204,27 @@ def test_a_process_booted_on_the_defaults_with_a_copy_now_readable_drew_amber_or
     assert "restart to read the copy" in html
 
 
+def test_a_later_spell_after_a_clean_copy_boot_drew_red(tmp_path, monkeypatch):
+    """A process that booted on a copy equal to Postgres (so it runs on the right rows) and meets a LATER spell is in an ordinary spell: amber.
+    The red is for the rows it may be running on, and ``needs_restart`` False says they are right."""
+    clock = _clock(monkeypatch)
+    cache = tmp_path / "config_cache.json"
+    write_copy(cache, COPY, clock, age_s=360)
+    table = ConfigTable(mirror=FakeMirror(dict(COPY), connects=False), cache_path=cache)
+    table.load(DEFAULTS)
+    table.mirror.connects = True
+    clock.advance(60)
+    table.load(DEFAULTS)                                           # recovery: nothing differs, no restart is needed
+    write_copy(cache, COPY, clock, age_s=30)
+    table.mirror.connects = False
+    clock.advance(60)
+    table.load(DEFAULTS)                                           # a new, ordinary spell
+    status = table.status()
+    assert status["booted_on_copy"] is True and status["needs_restart"] is False and status["degraded"] is True
+    html = cell(serve(rebased(status, as_of_s=3, since_s=60, copy_s=90)), tmp_path)
+    assert "LOCAL COPY for 1 min" in html and AMBER in html and RED not in html and "BOOTED ON" not in html
+
+
 def test_an_absent_settings_key_drew_green(tmp_path):
     out = run_page("__out = [settingsCell(null), settingsCell(undefined), settingsCell({reported:true, source:null, loads:0}), "
                    "settingsCell({reported:true, source:'something else'})];", tmp_path=tmp_path)

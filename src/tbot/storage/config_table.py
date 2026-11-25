@@ -1392,8 +1392,9 @@ class ConfigTable:
                     head + "this process runs on the BUILT-IN defaults, not on the rows the operator set in the table"
                     f"{example}. Restart once Postgres answers to read the table.")
         return (logging.ERROR,
-                head + "the strategy tiers are read from the BUILT-IN defaults, not from the rows the operator set in the table. "
-                "Every other row stays as this process booted.")
+                head + "the strategy tiers are read from the BUILT-IN defaults, not from the rows the operator set in the table "
+                "(a strategy that a row moved between shadow and paper reads at its built-in tier). Every other row stays as this "
+                "process booted.")
 
     @staticmethod
     def _close_spell(w: _SourceWatch, accepted: dict[str, Any], now: dt.datetime, mono: float) -> tuple[int, str]:
