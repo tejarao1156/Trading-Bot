@@ -121,7 +121,7 @@ def _wall_now() -> dt.datetime:
     return dt.datetime.now(dt.UTC)
 
 
-def _duration_words(seconds: float) -> str:
+def duration_words(seconds: float) -> str:
     """``45 s``, ``6 min``, ``3 h 26 min``, ``1 d 2 h``: whole units, rounded down, never negative."""
     s = max(0, int(seconds))
     if s < 60:
@@ -1357,7 +1357,7 @@ class ConfigTable:
                    mono: float) -> tuple[int, str] | None:
         """The boot WARNING, or the spell WARNING when it is due, or nothing. Sets ``warned_mono`` when it speaks."""
         age = None if written is None else (now - written).total_seconds()
-        age_words = "age unknown" if age is None or age < 0 else f"last written {_duration_words(age)} ago"
+        age_words = "age unknown" if age is None or age < 0 else f"last written {duration_words(age)} ago"
         if first:
             w.warned_mono = mono
             return (logging.WARNING,
@@ -1374,7 +1374,7 @@ class ConfigTable:
         tail = " This process started on the copy too: every row it runs on is the copy's." if (
             w.boot_expected and w.boot_source == "local cache") else ""
         return (logging.WARNING,
-                f"settings: the strategy tiers have been read from the LOCAL COPY for {_duration_words(spell)} ({age_words}). "
+                f"settings: the strategy tiers have been read from the LOCAL COPY for {duration_words(spell)} ({age_words}). "
                 f"Postgres cannot be read; a row changed in Postgres since the copy was written is NOT in force.{tail}")
 
     @staticmethod
@@ -1398,7 +1398,7 @@ class ConfigTable:
     @staticmethod
     def _close_spell(w: _SourceWatch, accepted: dict[str, Any], now: dt.datetime, mono: float) -> tuple[int, str]:
         """The first Postgres load after a spell: one line with its length and the rows that differ, then the spell is over."""
-        spell = _duration_words(mono - (w.spell_mono if w.spell_mono is not None else mono))
+        spell = duration_words(mono - (w.spell_mono if w.spell_mono is not None else mono))
         booted_copy = w.boot_expected and w.boot_source == "local cache"
         booted_none = w.boot_expected and w.boot_source == "none"
         this_is_the_boot_spell = w.in_boot_spell

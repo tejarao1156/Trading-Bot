@@ -1737,6 +1737,13 @@ class Application:
     same "no callback, no action" discipline ``Engine.refresh_promoted_strategies`` already
     has."""
 
+    settings_status_reader: Callable[[], dict[str, Any]] | None = None
+    """CACHE-BOOT-WARNING (25 Nov 2026): ``ConfigTable.status()`` of the SAME ``settings`` instance :func:`build` loaded, or ``None`` for a
+    hand-built ``Application`` (then :meth:`_publish_settings_status` does nothing). **Writer / cycle.** The table writes its own state at
+    every ``load`` (boot, the page's tier read every 120 s, the engine's tier gate); this field only reads it, once a cycle, in the loop's
+    own ``try``, with no I/O. **Reader / seen.** ``DashboardState.settings_status``, ``/api/resilience`` ``settings`` and the resilience
+    panel. **Restart.** Nothing relied on. Places no order and reads no setting."""
+
     option_book: object | None = None
     macd_rsi: MacdRsiRuntime | None = None
     """The MACD/RSI strategy's wiring (:class:`MacdRsiRuntime`), or ``None`` for a hand-built
@@ -2670,6 +2677,13 @@ class Application:
                     self._publish_live_tiers(at)
             except Exception:
                 log.exception("live tier publish failed; trading unaffected")
+            # CACHE-BOOT-WARNING (25 Nov 2026): where the settings rows came from, for the page. After the tier read above, so a
+            # settings load made by it (or by the engine's gate) is in what is published. Its own try; a cheap read of in-memory state.
+            try:
+                with self._step("publish_settings"):
+                    self._publish_settings_status()
+            except Exception:
+                log.exception("settings source publish failed; trading unaffected")
             # The dashboard observes; it is never in the decision path, and a
             # failure to update it must not affect the cycle that just ran.
             try:
@@ -2819,6 +2833,26 @@ class Application:
         dashboard.live_tiers = tiers
         dashboard.live_tiers_at = at
         self._live_tiers_read_at = at
+
+    def _publish_settings_status(self) -> None:
+        """Copy ``ConfigTable.status()`` to the dashboard (CACHE-BOOT-WARNING, 25 Nov 2026). Never raises.
+
+        **Writer / cycle.** Called once a cycle from ``run_once``, after the live-tier publish. **Reader.** ``/api/resilience``
+        ``settings`` and the resilience panel; the "Postgres storage" row of ``/api/features``. The status is a dict read from memory
+        under the table's own small lock: no query, no file, no network, so it is safe on every cycle and the page route never asks.
+        A reader that raises or answers something that is not a dict leaves the last published reading in place (an older reading
+        says so by its age); with no reader or no dashboard it does nothing. It reads no setting and decides nothing."""
+        dashboard = self.dashboard
+        reader = self.settings_status_reader
+        if dashboard is None or not callable(reader):
+            return
+        try:
+            status = reader()
+        except Exception as exc:
+            log.debug("settings source status unavailable: %s", type(exc).__name__)
+            return
+        if isinstance(status, dict):
+            dashboard.settings_status = status
 
     # ------------------------------------------------------------- MACD/RSI (paper)
     def _run_macd_rsi_watcher(self, at: dt.datetime, *, room_s: float | None = None) -> None:
@@ -14012,6 +14046,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         checkpoint=ckpt, learning=learning, lab=lab, conn=conn, mirror=mirror,
         state_archive=state_archive,
         apply_shadow_auto_promotion_row=_apply_shadow_auto_promotion_row,
+        settings_status_reader=settings.status,
         option_book=option_book,
         market_detail_log=market_detail_log,
         macd_rsi=macd_runtime,

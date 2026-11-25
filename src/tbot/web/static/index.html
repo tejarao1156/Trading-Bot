@@ -2564,6 +2564,47 @@ function archiveCell(a){
     +`<span class="muted">· ${newest} · locked with ${esc(String(a.locked||"unknown"))} · off-machine copy: ${a.off_machine==="configured"?"configured":"none configured"}${restore}</span>`;
 }
 
+// CACHE-BOOT-WARNING (25 Nov 2026): where the settings rows came from, off `/api/resilience` `settings`. A boot on the local copy of the
+// settings looked like any other boot, and the boot rows are never read again, so a process that started on the copy runs on it for its
+// life: that is red. A spell on the copy is amber, a host with no database reads the copy on purpose and is muted, and Postgres is the one
+// green. Absent is "no reading published", never "healthy". The server works every age out at its own clock and serves a fixed word for
+// the source, so nothing drawn here is a free server string; each piece that is drawn still goes through `esc()`.
+function settingsCell(s){
+  if(!s||typeof s!=="object") return '<span class="muted">no reading published</span>';
+  if(s.reported===false) return '<span class="muted">not reported (the settings-source watch is switched off)</span>';
+  const dur=v=>(v==null||v===""||!isFinite(Number(v))||Number(v)<0)?null:durText(Number(v));
+  const read=dur(s.as_of_age_s), copy=dur(s.copy_age_s), since=dur(s.since_age_s);
+  const readWords=read?`read ${esc(read)} ago`:"read time unknown";
+  const copyWords=copy?`copy written ${esc(copy)} ago`:"copy age unknown";
+  const at=s.copy_written_at?esc(etTime(s.copy_written_at)):"an unknown time";
+  const rows=s.differing_rows==null?NaN:Number(s.differing_rows);
+  if(s.source==="postgres"){
+    if(s.needs_restart===true){
+      const what=s.booted_on_defaults?"THE BUILT-IN DEFAULTS":"THE LOCAL COPY";
+      const diff=(s.booted_on_copy&&isFinite(rows))?`${rows} row(s) differ in Postgres; `:"";
+      return `<span style="color:#ff6b6b">BOOTED ON ${what}</span> `
+        +`<span class="muted">· Postgres is back (${readWords}); ${diff}this process still runs on the values it booted with: restart to read them</span>`;
+    }
+    if(s.booted_on_copy&&s.needs_restart===false)
+      return `<span style="color:#ff9d3d">postgres</span> `
+        +`<span class="muted">· ${readWords} · this process booted on the local copy; its rows equal Postgres's: no restart needed</span>`;
+    return `<span style="color:#5fd97a">postgres</span> <span class="muted">· ${readWords}</span>`;
+  }
+  if(s.source==="local cache"){
+    if(s.by_design) return '<span class="muted">local copy by design (no database configured)</span>';
+    if(s.booted_on_copy)
+      return `<span style="color:#ff6b6b">BOOTED ON THE LOCAL COPY</span> `
+        +`<span class="muted">· ${copyWords} (${at}): rows changed in Postgres since then are NOT in force; restart to read them</span>`;
+    return `<span style="color:#ff9d3d">LOCAL COPY${since?` for ${esc(since)}`:""}</span> <span class="muted">· ${copyWords}</span>`;
+  }
+  if(s.source==="none"){
+    if(s.by_design) return '<span class="muted">no settings table or copy (no database configured): the built-in defaults</span>';
+    return '<span style="color:#ff6b6b">NO SETTINGS SOURCE</span> '
+      +'<span class="muted">· Postgres cannot be read and no copy exists: running on the BUILT-IN defaults</span>';
+  }
+  return '<span class="muted">no load recorded yet</span>';
+}
+
 function renderResilience(rs){
   const el=$("resilience"); if(!el) return;
   if(!rs){el.innerHTML='<dt>state</dt><dd class="muted">unknown</dd>';return}
@@ -2577,6 +2618,7 @@ function renderResilience(rs){
     ["recoveries", rs.restarts??0],
     ["data dir", owner(rs.data_dir_owner)],
     ["mirror", mirrorCell(rs.mirror)],
+    ["settings", settingsCell(rs.settings)],
     ["learning archive", archiveCell(rs.learning_archive)],
   ].map(([k,v])=>`<dt>${k}</dt><dd>${v}</dd>`).join("");
   const r=$("restarts");

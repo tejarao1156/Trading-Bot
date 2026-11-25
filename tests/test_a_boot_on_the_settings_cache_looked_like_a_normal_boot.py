@@ -18,7 +18,6 @@ import inspect
 import itertools
 import json
 import logging
-import os
 import pathlib
 import statistics
 import sys
@@ -31,86 +30,16 @@ import pytest
 from tbot.config import DEFAULTS
 from tbot.storage import config_table as ct
 from tbot.storage.config_table import ConfigTable
+from tests._settings_source_support import FakeMirror, install_clock, write_copy
 
 LOGGER = "tbot.storage.config_table"
 
 COPY = {"long_term_stop_fraction": 0.2, "max_trades_per_day": 7, "long_term_mode": "act"}
 
 
-# ---------------------------------------------------------------- the stand-ins
-class FakeMirror:
-    """Just enough of ``PostgresMirror`` for ``ConfigTable.load``: ``enabled``, ``connect()`` and a cursor over ``bot_config``."""
-
-    def __init__(self, rows=None, *, enabled=True, connects=True, select_fails=False, barrier=None):
-        self.rows = dict(rows or {})
-        self.enabled = enabled
-        self.connects = connects
-        self.select_fails = select_fails
-        self.barrier = barrier
-
-    def connect(self):
-        if self.barrier is not None:
-            self.barrier.wait(timeout=10)
-        return self.connects
-
-    @property
-    def _conn(self):
-        return _Conn(self)
-
-
-class _Conn:
-    def __init__(self, mirror):
-        self.mirror = mirror
-
-    def cursor(self):
-        return _Cursor(self.mirror)
-
-
-class _Cursor:
-    def __init__(self, mirror):
-        self.mirror = mirror
-        self._rows = []
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-    def execute(self, sql, params=None):
-        if self.mirror.select_fails:
-            raise RuntimeError("the statement failed")
-        self._rows = [(k, json.dumps(v)) for k, v in self.mirror.rows.items()]
-
-    def fetchall(self):
-        return list(self._rows)
-
-
-class Clock:
-    """One monotonic and one wall clock the test moves by hand."""
-
-    def __init__(self):
-        self.mono = 5_000.0
-        self.wall = dt.datetime.now(dt.UTC)
-
-    def advance(self, seconds):
-        self.mono += seconds
-        self.wall += dt.timedelta(seconds=seconds)
-
-
 @pytest.fixture
 def clock(monkeypatch):
-    c = Clock()
-    monkeypatch.setattr(ct, "_monotonic", lambda: c.mono, raising=False)
-    monkeypatch.setattr(ct, "_wall_now", lambda: c.wall, raising=False)
-    return c
-
-
-def write_copy(path, rows, clock, *, age_s):
-    """A copy file with the given rows whose mtime says it was written ``age_s`` seconds before the clock's now."""
-    path.write_text(json.dumps(rows))
-    stamp = (clock.wall - dt.timedelta(seconds=age_s)).timestamp()
-    os.utime(path, (stamp, stamp))
+    return install_clock(monkeypatch)
 
 
 def records(caplog, *levels):
@@ -572,10 +501,10 @@ def test_an_mtime_in_the_future_was_called_zero(tmp_path, clock, caplog):
 
 
 def test_the_copy_age_words(tmp_path):
-    assert ct._duration_words(0) == "0 s" and ct._duration_words(45) == "45 s"
-    assert ct._duration_words(60) == "1 min" and ct._duration_words(52 * 60 + 59) == "52 min"
-    assert ct._duration_words(3 * 3600 + 26 * 60) == "3 h 26 min" and ct._duration_words(7200) == "2 h"
-    assert ct._duration_words(26 * 3600) == "1 d 2 h" and ct._duration_words(-5) == "0 s"
+    assert ct.duration_words(0) == "0 s" and ct.duration_words(45) == "45 s"
+    assert ct.duration_words(60) == "1 min" and ct.duration_words(52 * 60 + 59) == "52 min"
+    assert ct.duration_words(3 * 3600 + 26 * 60) == "3 h 26 min" and ct.duration_words(7200) == "2 h"
+    assert ct.duration_words(26 * 3600) == "1 d 2 h" and ct.duration_words(-5) == "0 s"
 
 
 # ---------------------------------------------------------------- 10. what load returns
@@ -628,7 +557,7 @@ def test_the_settings_line_changed_what_the_loader_returned(kind, tmp_path, cloc
     the same OTHER log lines in the same order. The only difference is lines that start with ``settings:``."""
     out = {}
     for switch in (True, False):
-        monkeypatch.setattr(ct, "WARN_ON_CACHE_SPELL", switch, raising=False)
+        monkeypatch.setattr(ct, "WARN_ON_CACHE_SPELL", switch)
         sub = tmp_path / ("on" if switch else "off")
         sub.mkdir()
         caplog.clear()
@@ -701,7 +630,7 @@ def test_the_source_watch_raised_into_the_boot_path(tmp_path, clock, caplog, mon
     def boom():
         raise RuntimeError("the clock failed")
 
-    monkeypatch.setattr(ct, "_wall_now", boom, raising=False)
+    monkeypatch.setattr(ct, "_wall_now", boom)
     with caplog.at_level(logging.DEBUG, logger=LOGGER):
         for _ in range(3):
             assert table.load(DEFAULTS) == COPY
@@ -719,7 +648,7 @@ def test_the_status_of_a_broken_watch_raised(tmp_path, clock):
 
 
 def test_the_switch_off_wrote_nothing_and_said_not_reported(tmp_path, clock, caplog, monkeypatch):
-    monkeypatch.setattr(ct, "WARN_ON_CACHE_SPELL", False, raising=False)
+    monkeypatch.setattr(ct, "WARN_ON_CACHE_SPELL", False)
     table, _m, _c = boot_on_the_copy(tmp_path, clock)
     with caplog.at_level(logging.DEBUG, logger=LOGGER):
         assert table.load(DEFAULTS) == COPY
@@ -735,7 +664,7 @@ def test_the_source_watch_slowed_the_load(tmp_path, clock, monkeypatch):
     write_copy(cache, {**COPY, "held_read_mode": "off"}, clock, age_s=60)
 
     def median_cost(switch, connects):
-        monkeypatch.setattr(ct, "WARN_ON_CACHE_SPELL", switch, raising=False)
+        monkeypatch.setattr(ct, "WARN_ON_CACHE_SPELL", switch)
         mirror = FakeMirror({**COPY, "held_read_mode": "off"}, connects=connects)
         table = ConfigTable(mirror=mirror, cache_path=cache)
         cost = []

@@ -1273,6 +1273,18 @@ class DashboardState:
     **Writer / cycle.** ``app.build`` assigns it once. **Reader / seen.** ``/api/resilience`` serves its ``status()`` as
     ``learning_archive`` and the resilience panel draws one line from it. Read only here: the page cannot write the archive."""
 
+    settings_status: dict | None = None
+    """Where the settings rows were last read from (CACHE-BOOT-WARNING, 25 Nov 2026), or ``None`` before the loop published one.
+
+    **Writer / cycle.** ``Application._publish_settings_status`` assigns ``ConfigTable.status()`` once a cycle, in its own ``try``
+    after the live-tier publish: ``source`` (``postgres``, ``local cache`` or ``none``), ``degraded`` (a Postgres mirror is configured
+    and the last load did not come from it), ``by_design`` (no database is configured, so the copy is the source on purpose), where
+    this process BOOTED, when the open spell began and when the copy was written. **Reader / seen.** ``/api/resilience`` serves it as
+    ``settings`` (ages worked out at the request, no free text) and the resilience panel draws one row; the "Postgres storage" row of
+    ``/api/features`` adds one clause while the copy is in use. **Restart.** Lost on purpose: a new process knows only its own first
+    load, and the copy's mtime is the one memory that outlives it. ``None`` is "no reading published", never "healthy". Nothing in
+    the API writes it."""
+
     macd_rsi: dict | None = None
     """The MACD/RSI strategy's state as of its last cycle, or ``None`` before any cycle published.
 
@@ -1885,7 +1897,8 @@ def _derived_feature_rows(
                 DOWN, today,
                 f"enabled and NOT CONNECTED: {mirror.get('last_error') or 'no error recorded'}; "
                 f"{mirror.get('behind_rows', 0)} rows behind{_mirror_unkeyed_clause(mirror)}; "
-                f"the local ledger is unaffected and the mirror catches up from disk when it returns")
+                f"the local ledger is unaffected and the mirror catches up from disk when it returns"
+                f"{_settings_copy_clause(state)}")
         elif isinstance(mirror.get("stalled"), Mapping) and mirror.get("stalled"):
             # Connected is not working (hunk of W3-SCHEMA S3-2, 21 Nov 2026). A server that ANSWERED a catalogue
             # probe with an error keeps its link (D1), so `connected` stays True while no table can be copied: every
@@ -1899,14 +1912,15 @@ def _derived_feature_rows(
                 DOWN, today,
                 f"connected but STALLED on {len(names)} table(s) ({shown}): {reason}; "
                 f"{mirror.get('behind_rows', 0)} rows behind{_mirror_unkeyed_clause(mirror)}; "
-                f"the local ledger is unaffected and the mirror catches up from disk once Postgres answers")
+                f"the local ledger is unaffected and the mirror catches up from disk once Postgres answers"
+                f"{_settings_copy_clause(state)}")
         else:
             rows["Postgres storage"] = (
                 "LIVE", today,
                 f"{counted} mirrored behind a local queue, "
                 f"{mirror.get('behind_rows', 0)} rows behind{_mirror_unkeyed_clause(mirror)}, "
                 f"{mirror.get('dropped', 0)} dropped; SQLite remains the "
-                f"system of record")
+                f"system of record{_settings_copy_clause(state)}")
 
     # The venue halt. Armed only against a venue that can go away.
     status = getattr(state, "venue_status", None)
@@ -3443,6 +3457,90 @@ _LEARNING_ARCHIVE_SERVED = ("enabled", "names", "versions", "bytes", "quarantine
 """The keys of the archive's own status the page may be given. NOT served: the folder's absolute path (it carries the operator's
 account name, and this page sits behind a public tunnel), the text of a last error (it can name a path) and the off-machine
 destination (a future path): the page gets ``off_machine`` as the word ``configured`` or ``None``, and ``broken`` as a bool."""
+
+
+_SETTINGS_SOURCES = ("postgres", "local cache", "none")
+"""The only three words ``ConfigTable.status()`` uses for a source; anything else is served as unknown."""
+
+
+def _aware_stamp(value: Any) -> dt.datetime | None:
+    """``value`` as an aware instant, or ``None``: a time the loop published is served only if it still parses as one."""
+    if not isinstance(value, str) or len(value) > 64:
+        return None
+    try:
+        stamp = dt.datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return stamp if stamp.tzinfo is not None else None
+
+
+def _settings_source_status(state: Any) -> dict[str, Any] | None:
+    """What the page may be told about where the settings rows came from (CACHE-BOOT-WARNING), or ``None`` when nothing was published.
+
+    Built from ``state.settings_status`` (``ConfigTable.status()``): a word from a fixed list, booleans, counts and aware stamps, each
+    re-checked here, so no text the loop or a log line held can reach a page that sits behind a public tunnel. Ages are worked out
+    against THIS request's clock; a stamp that is missing, naive or ahead of the clock gives ``None`` (unknown, never "0 s ago").
+    ``{"reported": False}`` is the switch off. Never raises."""
+    raw = getattr(state, "settings_status", None)
+    if not isinstance(raw, Mapping):
+        return None
+    try:
+        if raw.get("reported") is False:
+            return {"reported": False}
+        now = dt.datetime.now(dt.UTC)
+
+        def word(key: str) -> str | None:
+            value = raw.get(key)
+            return value if isinstance(value, str) and value in _SETTINGS_SOURCES else None
+
+        def count(key: str) -> int | None:
+            value = raw.get(key)
+            return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+        def stamp(key: str) -> dt.datetime | None:
+            return _aware_stamp(raw.get(key))
+
+        def age(then: dt.datetime | None) -> float | None:
+            return None if then is None else _unsigned_age_s((now - then).total_seconds())
+
+        since, copy, as_of, recovered = stamp("since"), stamp("copy_written_at"), stamp("as_of"), stamp("recovered_at")
+        restart = raw.get("needs_restart")
+        return {
+            "reported": True,
+            "source": word("source"),
+            "boot_source": word("boot_source"),
+            "degraded": raw.get("degraded") is True,
+            "by_design": raw.get("by_design") is True,
+            "booted_on_copy": raw.get("booted_on_copy") is True,
+            "booted_on_defaults": raw.get("booted_on_defaults") is True,
+            "needs_restart": restart if isinstance(restart, bool) else None,
+            "since": None if since is None else since.isoformat(), "since_age_s": age(since),
+            "copy_written_at": None if copy is None else copy.isoformat(), "copy_age_s": age(copy),
+            "as_of": None if as_of is None else as_of.isoformat(), "as_of_age_s": age(as_of),
+            "recovered_at": None if recovered is None else recovered.isoformat(),
+            "differing_rows": count("differing_rows"),
+            "loads": count("loads") or 0,
+        }
+    except Exception:
+        return None
+
+
+def _settings_copy_clause(state: Any) -> str:
+    """One clause for the "Postgres storage" row while the settings are read from the local copy, or ``""``. A host with no database
+    reads the copy on purpose and gets none. Never raises."""
+    try:
+        served = _settings_source_status(state)
+        if not served or served.get("reported") is not True or served.get("degraded") is not True:
+            return ""
+        if served["source"] == "none":
+            return "; NO settings source answers (Postgres cannot be read and no copy exists): the built-in defaults are in force"
+        from tbot.storage.config_table import duration_words
+        age = served.get("since_age_s")
+        how = f" for {duration_words(age)}" if age is not None else ""
+        return (f"; the settings are being read from the LOCAL COPY{how}, not from Postgres: a row changed in Postgres "
+                f"since the copy was written is not in force")
+    except Exception:
+        return ""
 
 
 def _learning_archive_status(state: Any) -> dict[str, Any] | None:
@@ -13346,6 +13444,11 @@ def create_app(state: DashboardState) -> FastAPI:
             # `None` means the loop has not published one, which is "nobody has
             # checked" and is rendered as that, never as healthy.
             "mirror": getattr(state, "mirror_status", None),
+            # CACHE-BOOT-WARNING (25 Nov 2026): where the settings rows came from. A boot on the local copy looked like any other
+            # boot, and the boot rows are never read again, so a process that started on the copy runs on it for its life. Read from
+            # what the loop published (`ConfigTable.status()`, no I/O); ages are worked out here, at the request's clock, and no free
+            # text is served. `None` is "no reading published", rendered as that and never as healthy.
+            "settings": _settings_source_status(state),
             # LEARNING-ARCHIVE (22 Nov 2026): what the locked, versioned archive of the learning state holds. `None` is "no
             # archive in this process" (a reporting process, or the switch off), never "healthy". `stale` is true when the working
             # lessons.json was written more than five minutes after the last instant the archive CONFIRMED it (a new version, or a save
