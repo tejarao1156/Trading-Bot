@@ -169,6 +169,7 @@ def test_856_drive_rows_were_read_as_856_decisions():
     counts = dr.three_counts(rows, decisions, rule=PAPER)
     assert (counts["rows"], counts["decisions"], counts["windows_all_rows"], counts["windows_decision_rows"]) == (856, 67, 40, 21)
     assert counts["graded_rows"] == 850 and counts["rows"] - counts["graded_rows"] == 6
+    assert counts["rows_per_decision"] == 12.78 and counts["graded_decisions"] == 64
     assert counts["unit"] == dr.DRIVE_UNIT and counts["lower_bound"] is True
     assert sum(1 + d.repeats for d in decisions) == 856, "every row belongs to exactly one decision"
     for day, (n_rows, n_dec, w_all, w_dec) in PER_DAY.items():
@@ -260,6 +261,8 @@ PARITY_CONFIGS = {
     "a wide change and a narrow chart change": _cfg() | {"drive_refire_min_move_change": 0.006,
                                                          "drive_refire_min_move_change_when_chart_agrees": 0.0005},
     "no chart speed-up": _cfg() | {"drive_refire_min_move_change_when_chart_agrees": 0.003, "drive_refire_gap_chart_agrees_min": 60.0},
+    "a base change under the chart's": _cfg() | {"drive_refire_min_move_change": 0.001,
+                                                  "drive_refire_min_move_change_when_chart_agrees": 0.002},
 }
 
 
@@ -349,6 +352,7 @@ GRID = [
     {"drive_refire_directional": "yes"},                                        # only a real True is on
     {"opening_drive_max_fires_per_day": None},
     {"drive_refire_min_move_change": 0.005, "drive_refire_min_move_change_when_chart_agrees": 0.002},
+    {"drive_refire_min_move_change": 0.001, "drive_refire_min_move_change_when_chart_agrees": 0.002},   # the chart's is the larger
 ]
 
 
@@ -570,6 +574,13 @@ def test_a_macd_rsi_row_with_no_bar_stamp_was_merged_with_another():
     rows, feats = _macd(ids={3015, 3019, 3110})
     feats[(rows[1].cycle_at.astimezone(UTC).isoformat(), rows[1].occ_symbol)]["mr_bar_ts"] = ""
     assert [d.first.id for d in dr.macd_rsi_decisions(rows, feats)] == [3015, 3019, 3110]
+
+
+def test_two_macd_rsi_rows_with_no_bar_stamp_were_merged_into_one_decision():
+    """Unknown is not a repeat: two rows that each lack a bar stamp are two decisions, not one bar called "none"."""
+    rows, feats = _macd(ids={1175, 3015}, drop_features={3015})
+    assert len(feats) == 0 and [d.first.id for d in dr.macd_rsi_decisions(rows, feats)] == [1175, 3015]
+    assert [d.repeats for d in dr.macd_rsi_decisions(rows, feats)] == [0, 0]
 
 
 def test_a_macd_rsi_bar_stamp_in_another_offset_split_one_bar():
