@@ -173,9 +173,39 @@ def test_the_evidence_was_written_without_its_limits():
 def test_the_rollback_was_not_both_rows_to_zero():
     assert "set both rows to 0 (or clear them: the default IS the rollback" in ENTRY
     assert "never run a bare `--apply`, name rows" in ENTRY
-    assert "git revert --no-commit 875f8134 42abdd04 67026b45 cada710d" in ENTRY
+    assert "git revert --no-commit fda89cd7 875f8134 42abdd04 67026b45 cada710d" in ENTRY
     assert "Do not roll back by commit after a rule has been registered under the new keys" in ENTRY
     assert "Go-live check" in ENTRY and "long_term stop gate: OFF." in ENTRY
+
+
+def test_the_entry_said_a_bad_value_restrains_when_every_real_door_leaves_the_halt_off():
+    """Review fix round, note 4: a bad value reads as the tight value only in a mapping handed straight to the reader. Through every real
+    door it leaves 0 = OFF, and the entry says exactly that, door by door, and that an `.env` typo switches the halt off with one ERROR."""
+    assert "unknown restrains" not in ENTRY
+    for needle in ("a backstop for a hand-built or frozen mapping (a test, a replay), not what a real door does",
+                   "each real door leaves OFF, not tight", "the settings table refuses a bad row with a WARNING",
+                   "refused with ONE ERROR and the default 0 is used", "is a ConfigError and the bot does not start",
+                   "switches the halt OFF with one ERROR (or WARNING) line; it never makes it tighter"):
+        assert needle in ENTRY, needle
+
+
+def test_the_entry_hid_that_the_gate_sits_before_the_lost_order_checks():
+    """Review fix round, note 5: a halt that refuses a candidate before `_lost_order_on` and `_lost_fresh_retry` keeps a lost fresh-priced
+    entry's own re-read from being triggered; the entry says so, with the narrow precondition and who shares it. The order in the code is
+    what the sentence says."""
+    for needle in ("sits BEFORE `_lost_order_on` and `_lost_fresh_retry`", "is not triggered", "0 `submission_unknown` events exist in the ledger",
+                   "the profit floor's pause and the last-entry buffer share the same position in the loop"):
+        assert needle in ENTRY, needle
+    engine = (ROOT / "src" / "tbot" / "engine.py").read_text()
+    gate = engine.index("stop_hold = self._long_term_stop_hold(now)")
+    assert gate < engine.index("lost = self._lost_order_on(intent, key)") < engine.index("retry = self._lost_fresh_retry(intent, offered_this_tick)")
+
+
+def test_the_entry_said_the_seed_keyed_a_stop_by_the_purchase():
+    """Review fix round, note 3: the seed is keyed by the position's clock, the live path's key."""
+    assert "`position_opened_at` of the round trip, which is `Position.opened_at`" in ENTRY
+    assert "bought in two pieces and stopped once is one stop" in ENTRY
+    assert 'getattr(trip, "position_opened_at", None)' in (ROOT / "src" / "tbot" / "app.py").read_text()
 
 
 def test_the_files_named_in_the_entry_exist():
@@ -210,7 +240,7 @@ def test_the_commits_named_in_the_entry_exist_and_the_revert_applied(tmp_path):
     hashes = re.findall(r"git revert --no-commit ((?:[0-9a-f]{8} ?)+)", ENTRY)
     assert len(hashes) == 1, ENTRY
     commits = hashes[0].split()
-    assert len(commits) == 4
+    assert len(commits) == 5
     if _git(ROOT, "rev-parse", "--git-dir").returncode != 0 or _git(ROOT, "cat-file", "-e", f"{BASE}^{{commit}}").returncode != 0:
         pytest.skip("no git history here (an export): the commits cannot be looked up")
     for commit in commits:
