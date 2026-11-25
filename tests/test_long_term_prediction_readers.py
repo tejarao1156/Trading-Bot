@@ -361,6 +361,21 @@ REVIEWED_READERS: dict[str, tuple[str, str, dict[str, int]]] = {
         "and a recorded version number only; it decides nothing from any outcome.",
         {"uses compute_eligibility": 2},
     ),
+    "scripts/what_if_regrade.py": (
+        DISPLAY,
+        "The what-if re-grade command (25 Nov 2026) reads the table's risk-allowed rows from 19 Nov 2026 on (its default "
+        "--from is the same-day regime's boot) to print a second grade (wl1, the strategy's own exit replayed on the "
+        "recorded book) beside the one-hour grade (wl0) and, only when asked, to write it to a side file that nothing "
+        "reads yet. It never adds the two grades, decides nothing, and grades no row of the overnight regime.",
+        {"uses LONG_TERM_PREDICTION_TABLE": 2, "uses PREDICTION_TABLES": 1},
+    ),
+    "src/tbot/research/what_if_ladder.py": (
+        DISPLAY,
+        "The grader behind that command: it routes a row to the long_term ladder by the table it came from and returns "
+        "'unknown, another regime' for a long_term row from before the 19 Nov 2026 06:18 ET boot (the overnight hold), so "
+        "no row across the break is graded by the same-day exit. Record only; nothing on the trading path reads it.",
+        {"uses LONG_TERM_PREDICTION_TABLE": 1},
+    ),
     "src/tbot/web/trades_view.py": (
         DISPLAY,
         "Shows every row with its own gate. A window that spans 19 Nov 2026 mixes the two meanings "

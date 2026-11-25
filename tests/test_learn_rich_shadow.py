@@ -788,6 +788,18 @@ KNOWN_READERS = {
         "(reported apart, never counted), the drive's experiment arms and rich-lifted rows (by name) and "
         "rows graded by the old window (graded_before_hold_ended), and never adds own and what-if rows. "
         "It writes no learning state: a day file and change-ledger rows in the data folder"),
+    "scripts/what_if_regrade.py": (
+        "the what-if re-grade's command (25 Nov 2026): reads load_shadow_predictions of BOTH prediction tables, read only, "
+        "and prints a second grade (wl1: the strategy's own exit replayed on the recorded book) beside the one-hour grade "
+        "(wl0). It decides every counterfactual by NAME (tbot.research.what_if_ladder.stream_kind, from "
+        "COUNTERFACTUAL_SIGNALS and the desk's _inverted_ mirror) and prints each (table, signal) stream apart: a "
+        "counterfactual row is a what-if stream, never the strategy's own record, and the streams are never added. It "
+        "writes only a side file of its own (what_if_grades.sqlite3) and only when asked; no learner reads it yet"),
+    "src/tbot/research/what_if_ladder.py": (
+        "the re-grade's grader: takes rows the command loaded, never queries the ledger for rows itself (the one SELECT is "
+        "the real lots' fills). Every row keeps its own table, signal and risk_allowed in the grade; counterfactual signals "
+        "and the mirror are labelled by name (stream_kind) and summarised per (table, signal), so a re-grade can never "
+        "stand for the bot's own record of a strategy"),
     "src/tbot/learning/tier_promotion.py": (
         "the promotion gate: filters on the EXACT real strategy tags "
         "(opening_drive/macd_rsi/long_term/strategy_space/the five signal_desk sub-signals) -- "

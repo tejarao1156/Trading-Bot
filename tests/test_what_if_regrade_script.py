@@ -198,3 +198,15 @@ def test_the_regrade_never_names_a_write_to_the_ledger():
     assert "open_readonly" in text
     for banned in ("INSERT", "UPDATE ", "DELETE", "DROP ", "ALTER ", "CREATE ", "executescript", "sqlite3.connect"):
         assert banned not in text, banned
+
+
+def test_the_regrade_wrote_a_file_it_did_not_read_back(data_dir, tmp_path, monkeypatch, capsys):
+    """The file is read back after it is written (as a settings write is): a store that kept nothing is an error, not a
+    sentence that says it wrote the rows."""
+    script = _script()
+    monkeypatch.setattr(script.store, "write_grades", lambda *a, **k: 2)
+    out = tmp_path / "g.sqlite3"
+    code = script.main(["--data-dir", str(data_dir), "--from", "2026-11-19", "--to", "2026-11-24", "--out", str(out)],
+                       now=AFTER_CLOSE)
+    assert code == 2
+    assert "not read back" in capsys.readouterr().out

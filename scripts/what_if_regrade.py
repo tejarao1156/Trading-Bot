@@ -167,7 +167,13 @@ def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -
             print("\n".join(report))
             print(f"ERROR: {exc}")
             return EXIT_ERROR
-        report.append(f"wrote {written} row(s) of grader version {wl.GRADER_VERSION} to {target}")
+        held = {(r["source_table"], r["prediction_id"]) for r in store.read_grades(target, grader_version=wl.GRADER_VERSION)}
+        missing = {(g.source_table, g.prediction_id) for _r, g in graded} - held
+        if missing:                                             # the file is read back, as a settings write is
+            print("\n".join(report))
+            print(f"ERROR: {len(missing)} row(s) written to {target} were not read back; treat the file as unwritten")
+            return EXIT_ERROR
+        report.append(f"wrote {written} row(s) of grader version {wl.GRADER_VERSION} to {target} (read back: all present)")
     text = "\n".join(report)
     print(text)
     if args.report:
