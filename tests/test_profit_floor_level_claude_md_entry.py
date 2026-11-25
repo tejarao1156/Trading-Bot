@@ -143,6 +143,20 @@ def test_the_floor_amendment_said_nothing_of_the_break_or_the_grader():
         assert words in AMENDMENT, words
 
 
+MODEL_LAYER_PATHS = re.compile(r"^(src/tbot/llm/|src/tbot/agents/|scripts/llm_shadow\.py$)")
+
+
+def test_the_floor_amendment_named_a_path_the_model_layer_removal_deletes():
+    """D12 (``ll/p25e-remove-llm``) deletes ``src/tbot/llm/``, ``src/tbot/agents/`` and ``scripts/llm_shadow.py`` the night E2 joins. The
+    test below asserts that every backticked path of the amendment exists, so an amendment that names a file of the model layer (the
+    sidecar's rulebook, named once) would fail the build right after that join. Neither amendment names a path under those folders."""
+    for name, text in (("the floor amendment", AMENDMENT), ("the list amendment", SET_AMENDMENT)):
+        paths = re.findall(r"`((?:src|tests|docs|scripts|rules)/[A-Za-z0-9_./@-]+)`", text)
+        assert paths, name
+        gone = [p for p in paths if MODEL_LAYER_PATHS.match(p)]
+        assert not gone, f"{name} names a path the removal of the model layer deletes: {gone}"
+
+
 def test_the_floor_amendment_named_a_test_or_file_that_does_not_exist():
     defined = _defined_tests()
     named = set(re.findall(r"`(test_[a-z0-9_]+)`", AMENDMENT))
