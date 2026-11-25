@@ -117,7 +117,7 @@ def test_the_entry_named_a_flag_or_an_exit_code_the_script_does_not_have():
     have = _flags_of(script)
     named = set(re.findall(r"(--[a-z][a-z-]*)", entry))
     named -= {"--no-commit", "--oneline", "--shared", "--format", "--detach"}      # git's, not the script's
-    assert {"--date", "--edges", "--out", "--strict"} <= named, named
+    assert {"--date", "--edges", "--out", "--strict", "--require-stages"} <= named, named
     assert named <= have, f"the entry names flags the script does not define: {sorted(named - have)}"
     source = script.read_text()
     for name, value in (("EXIT_DIFFERENT", 1), ("EXIT_USAGE", 2), ("EXIT_MISSING", 3)):
@@ -125,6 +125,7 @@ def test_the_entry_named_a_flag_or_an_exit_code_the_script_does_not_have():
     for words in ("0 every row as expected", "1 a row differs", "2 usage", "3 the date is not an early close"):
         assert words in entry, words
     assert "PASS: 0 row(s) differ from the calendar's expectation; 3 known defect row(s)" in entry
+    assert "N stage cell(s) ABSENT, not rehearsed: S8, S8d, S9" in entry, "the entry does not say what the verdict line says about absent stages"
     assert "row(s) differ from the calendar's expectation" in source and "known defect row(s)" in source, "the script prints another last line"
 
 
@@ -138,7 +139,7 @@ def test_the_entry_counted_a_cell_the_tool_does_not_print(tmp_path):
     entry = _entry()
     assert len(CLOCKS) == len(rh.DEFAULT_TIMES) + len(rh.EDGE_TIMES) == 13
     assert len(w.STAGES) == 14 and len(rh.readers()) == 14 and len(rh.THURSDAY_TIMES) == 5
-    for words in ("182 stage cells", "182 reader cells", "5 closed-day cells", "4 calendar rows", "35 defects put back"):
+    for words in ("182 stage cells", "182 reader cells", "5 closed-day cells", "4 calendar rows", "54 defects put back"):
         assert words in entry, words
     world = w.make_world(rh.dt.date(2026, 11, 27), tmp_path / "cache.json", tmp_path / "scratch")
     assert len(rh.calendar_rows(world)) == 4
@@ -179,6 +180,62 @@ def test_the_entry_called_a_defect_fixed_that_is_not_or_the_other_way_round():
 
 
 # ---------------------------------------------------------------------------------------------- the rollback order
+def test_the_entry_called_the_verdict_line_the_last_line():
+    """The first text said "the last line of a good run is PASS". It is not: a log summary follows the verdict line, and the log lines
+    are the engine's own text (a build with the close-sale branch prints two ERROR lines of its rung under PASS). The entry says what the
+    verdict line is, that it is not last, and that the ERROR lines are normal."""
+    entry = _entry()
+    assert "The last line of a good" not in entry and "the last line of a good" not in entry
+    assert "is the line that starts `PASS:` or `FAIL:`" in entry and "is not the last line" in entry
+    assert "long_term session end on an OLD print" in entry and "the rung's own normal text" in entry
+    assert entry.count("--require-stages --out") >= 2, "both `run` commands of the evening carry --require-stages"
+    assert "N stage cell(s) ABSENT, not rehearsed" in entry and "(--require-stages)" in entry
+
+
+def test_the_entry_gave_a_git_ceiling_that_stops_nothing():
+    """``GIT_CEILING_DIRECTORIES=/`` stops git from going up into ``/``, and the home folder (itself a repository) is found long before
+    it. The ceiling that stops the search is the export's PARENT."""
+    entry = _entry()
+    assert "GIT_CEILING_DIRECTORIES=/ " not in entry and "GIT_CEILING_DIRECTORIES=/\n" not in entry
+    assert 'GIT_CEILING_DIRECTORIES="$(dirname "$PWD")"' in entry
+
+
+def test_the_entry_ran_a_market_hours_check_without_nice_or_the_rule():
+    """The first text said to run ``check`` on Friday at 12:35, in the market hours, with no ``nice``: the rule of Working practice keeps
+    builds, reviews and runs out of 09:30 to 16:00 ET unless he allows one named item."""
+    entry = _entry()
+    assert "at 12:35" not in entry
+    assert "before 09:20 ET" in entry and "`nice -n 19`" in entry and "unless he allows that run by name" in entry
+
+
+def test_the_entry_said_the_tool_reads_the_live_folder_only_as_a_copy():
+    """The tool reads the settings cache as a COPY. It also opens the live ledger read-only (through ``live_config``) and its helper loads
+    the adapter as a MODULE (``tbot.app`` is imported for one constant). The entry says both, and the code still has those lines."""
+    entry = _entry()
+    for words in ("`mode=ro`", "`query_only`", "tbot.sqlite3`", "`rehearse_config.py`", "imports `tbot.app` for one constant",
+                  "`tbot.broker.webull`, `tbot.llm.*` and `tbot.storage.postgres` as modules", "nothing is built, connected or written",
+                  "also in the in-process tests"):
+        assert words in entry, words
+    assert "from tbot.app import WEBULL_ENTRY_MAX_AGE_S" in (ROOT / "scripts" / "rehearsal" / "rehearse_config.py").read_text()
+    sync = (ROOT / "src" / "tbot" / "storage" / "config_sync.py").read_text()
+    assert '?mode=ro' in sync and "PRAGMA query_only=1" in sync and "def read_auto_promotions" in sync
+
+
+def test_the_entry_called_box_90_built():
+    """Box #90 (F11) is the window of ``read_drive`` (shadow compute), which this branch does not touch; D2 is the page's label only. The
+    header said "boxes #97 and #90"."""
+    entry = _entry()
+    assert "boxes #97 and #90" not in entry and "box #97" in entry
+    assert "box #90 (F11) stays open" in entry.replace("**", "") and "read_drive" in entry and "outside the 09:31-15:30 ET window" in entry
+    assert "boxes #97 and #90" not in pathlib.Path(ROOT / "tests" / "test_rehearse_half_day_script.py").read_text()
+
+
+def test_the_entry_said_the_only_independent_calendar_row_was_one_of_four():
+    """Of the four S1 rows only "session seconds" can differ from the calendar's close by an independent reading; the entry says so."""
+    entry = _entry()
+    assert 'the only independent reading of the close is "session seconds"' in entry
+
+
 def _clean_env():
     return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 
@@ -217,6 +274,37 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
         assert not (clone / path).exists(), f"{path} is still there after the revert order"
 
 
+def test_the_stated_d2_only_revert_did_not_apply(tmp_path):
+    """"D2 alone is `<sha> <sha>`": the two commits of the label (its test of the configured cycle, then the fix), applied newest first in
+    a scratch clone at the commit that last edited this test. Clean; ``src`` is the base's again, the D2 test file is gone, the scripts
+    and the rest stay. A sha that is not a commit FAILS here when a ``.git`` exists (skip: an export with no ``.git``)."""
+    entry = _entry()
+    found = re.search(r"D2 alone is `((?:[0-9a-f]{8} ?)+)`", entry)
+    assert found, "the entry states no D2-only order"
+    shas = found.group(1).split()
+    assert len(shas) == 2 and len(set(shas)) == 2, shas
+    if not (ROOT / ".git").exists():
+        pytest.skip("not a git checkout (no .git)")
+    for sha in shas:
+        assert _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0, f"{sha} (named in the entry) is not a commit here"
+    last = _git(ROOT, "log", "-1", "--format=%H", "--", ENTRY_TEST)
+    assert last.returncode == 0 and last.stdout.strip(), f"git knows no commit that edited {ENTRY_TEST}: commit this test before running it"
+    entry_commit = last.stdout.strip()
+    clone = tmp_path / "clone"
+    made = _git(tmp_path, "clone", "--shared", "--no-checkout", "-q", str(ROOT), str(clone))
+    assert made.returncode == 0, f"git clone --shared failed: {made.stderr.strip()[:200]}"
+    assert _git(clone, "checkout", "--detach", "-q", entry_commit).returncode == 0, f"could not check out {entry_commit} in the clone"
+    done = _git(clone, "revert", "--no-commit", *shas)
+    assert done.returncode == 0, f"git revert --no-commit {' '.join(shas)} failed: {done.stdout[-300:]} {done.stderr[-300:]}"
+    assert _git(clone, "diff", "--quiet", BASE, "--", "src").returncode == 0, f"src is not the text of {BASE} after the D2-only order"
+    assert not (clone / "tests/test_the_drive_window_label_said_1530_on_a_1300_close.py").exists()
+    for path in ("scripts/rehearse_half_day.py", "scripts/rehearsal/half_day_world.py", "tests/test_rehearse_half_day_script.py"):
+        assert (clone / path).exists(), f"{path} went with the D2-only order"
+
+
+ORDER_TESTS = ("test_the_stated_revert_order_did_not_apply", "test_the_stated_d2_only_revert_did_not_apply")
+
+
 def _git_calls_of(test) -> list[list]:
     """The constant arguments of every ``_git(...)`` call in a test function's source, the first argument (the folder) left out; a
     name or an expression in an argument position reads as ``None``. This reads the CALLS, not the text of this file: a search of this
@@ -229,18 +317,21 @@ def _git_calls_of(test) -> list[list]:
 def test_the_revert_order_was_tried_at_head_and_not_at_the_commit_that_last_edited_the_test():
     """The order test must not use HEAD: at the join HEAD holds other items' commits, which this order does not revert. A check of that
     test's own calls, since the harm shows only after the join."""
-    calls = _git_calls_of(test_the_stated_revert_order_did_not_apply)
-    assert ["log", "-1", "--format=%H", "--", None] in calls, "the order is not applied at the commit that last edited this test"
-    assert ["checkout", "--detach", "-q", None] in calls, "the clone is not checked out at that commit"
-    assert not [c for c in calls if "HEAD" in c], "the order was tried at HEAD"
+    for name in ORDER_TESTS:
+        calls = _git_calls_of(globals()[name])
+        assert ["log", "-1", "--format=%H", "--", None] in calls, f"{name}: the order is not applied at the commit that last edited this test"
+        assert ["checkout", "--detach", "-q", None] in calls, f"{name}: the clone is not checked out at that commit"
+        assert not [c for c in calls if "HEAD" in c], f"{name}: the order was tried at HEAD"
 
 
 def test_a_sha_that_was_not_in_the_repository_was_skipped_instead_of_failing():
     """A sha that is not a commit FAILS the order test when a ``.git`` exists. The one ``pytest.skip`` of that test answers a tree with
     no ``.git`` at all (an export) and nothing else: a skip anywhere else would let a missing sha pass as a skipped test."""
-    tree = ast.parse(inspect.getsource(test_the_stated_revert_order_did_not_apply))
-    skips = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "skip"]
-    assert len(skips) == 1, f"the order test has {len(skips)} skips, not one"
-    guards = [n for n in ast.walk(tree) if isinstance(n, ast.If) and skips[0] in list(ast.walk(n))]
-    assert [ast.unparse(g.test) for g in guards] == ["not (ROOT / '.git').exists()"], [ast.unparse(g.test) for g in guards]
-    assert any(isinstance(n, ast.Assert) and "is not a commit here" in ast.unparse(n) for n in ast.walk(tree)), "a missing sha is not a failure"
+    for name in ORDER_TESTS:
+        tree = ast.parse(inspect.getsource(globals()[name]))
+        skips = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "skip"]
+        assert len(skips) == 1, f"{name} has {len(skips)} skips, not one"
+        guards = [n for n in ast.walk(tree) if isinstance(n, ast.If) and skips[0] in list(ast.walk(n))]
+        assert [ast.unparse(g.test) for g in guards] == ["not (ROOT / '.git').exists()"], [ast.unparse(g.test) for g in guards]
+        assert any(isinstance(n, ast.Assert) and "is not a commit here" in ast.unparse(n) for n in ast.walk(tree)), (
+            f"{name}: a missing sha is not a failure")
