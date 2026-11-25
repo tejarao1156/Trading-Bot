@@ -61,7 +61,7 @@ def test_a_money_figure_of_the_review_was_printed_without_its_se():
                         unit="window")
     text = rr.money_text(sample)
     assert ps.se_text(want) in text, text
-    assert "SE $" in text and "lower bound" in text and "(one-sided 95%, t, 5 df)" in text, text
+    assert "SE $" in text and "lower bound" in text and "per window (one-sided 95%, t, 5 df)" in text, text
     assert "by session: SE" in text, "the lots of one session are not independent: the clustered SE is printed beside it"
     assert "what-if windows (modelled): n=6 independent, 4 wins, net +$35.00 before fees" in text, "the old words were changed"
 
@@ -110,7 +110,10 @@ def test_the_basis_figure_gave_the_ledger_new_keys():
 def test_the_money_json_had_no_se():
     _practice, sample = _sample(WINDOW[-3:])
     j = rec._sample_json(sample)
-    assert j["se"] is not None and j["lower"] is not None and j["summary"]["sessions"] == 3, j
+    want = ps.summarize([20.0, -10.0, 30.0, 40.0, -50.0, 5.0], session_keys=[WINDOW[-3]] * 2 + [WINDOW[-2]] * 2 + [WINDOW[-1]] * 2,
+                        unit="window")
+    assert j["se"] == round(want.se, 2) and j["lower"] == round(want.lower, 2) and j["summary"]["sessions"] == 3, j
+    assert j["se"] != round(want.sd, 2), "the SE served is the SD"
     assert j["clean_sessions"] == 10 and len(j["sessions"]) == 10, "the existing session keys moved"
     assert j["what_if"]["summary"]["n"] == 6 and j["what_if"]["summary"]["se_sessions"] is not None
     assert j["own"]["summary"] is None or j["own"]["summary"]["n"] == 0
@@ -133,7 +136,7 @@ def _record(**kw):
 
 def test_the_day_file_had_no_kill3_section():
     lines = ("Kill 3 (the operator's rule, #150): a report: it stops nothing, sets nothing:",
-             "  - Same-day era: n=25 lots on 4 sessions; lower bound -$54.88 (one-sided 95%, t, 24 df)")
+             "  - Same-day era: n=25 lots on 4 sessions; lower bound -$54.88 per lot (one-sided 95%, t, 24 df)")
     md = rec.render_markdown(_record(kill3_lines=lines))
     section = md[md.index("## 5. Paper"):md.index("## 5b.")]
     assert "Kill 3 (the operator's rule" in section and "lower bound -$54.88" in section, section

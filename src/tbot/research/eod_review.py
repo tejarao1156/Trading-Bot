@@ -2357,9 +2357,9 @@ def kill3_lines(trips: Sequence[Any] | None, day: dt.date, *, version: tuple[int
         else:
             out.append(base + "Kill 3 has NOT fired (the bound is at or above zero).")
         works = bound is not None and bound > 0 and era_windows >= pnl.FLOOR
+        where = "unknown" if bound is None else ("above zero" if bound > 0 else "under zero" if bound < 0 else "at zero")
         out.append(f"  - H4's \"working\" test (#105: {pnl.FLOOR} independent windows and a lower bound above zero; not adopted, his "
-                   f"word): same-day era, {era_windows} of {pnl.FLOOR} windows, bound "
-                   f"{'unknown' if bound is None else ('above' if bound > 0 else 'under')} zero: "
+                   f"word): same-day era, {era_windows} of {pnl.FLOOR} windows, bound {where}: "
                    f"{'working' if works else 'not working'} by that test. A reading, not a finding.")
     out.append("  - Moving long_term off paper trading is a paper change and needs your word. Not claimed: that a bound under zero "
                "means a loss (it says the data cannot exclude a mean under zero); that 60 lots is the right n; any edge.")
@@ -3588,14 +3588,16 @@ def _money(value: float | None) -> str:
 
 
 def _se_cell(summary: pnl.PnlSummary | None) -> str:
-    """The SE beside a stream's net (MONEY-FIGURES): the SE, or why a day's windows have none. Never a bare net."""
+    """The SE beside a stream's net (MONEY-FIGURES): the mean of one window and the SE of that mean, or why a day's windows have
+    none. The net beside it is a sum, so the cell says which figure the SE belongs to. Never a bare net."""
     if summary is None:
         return "SE not computed"
     if summary.n == 0:
         return "no window"
+    mean = f"mean {_money(summary.mean)} a {summary.unit}"
     if summary.se is None:
-        return f"SE n/a: {(summary.se_why or '').split(':')[0]}"
-    return f"SE {_money(summary.se)}"
+        return f"{mean}, SE n/a: {(summary.se_why or '').split(':')[0]}"
+    return f"{mean}, SE {_money(summary.se)}"
 
 
 def _stage_line(f: Funnel) -> str:

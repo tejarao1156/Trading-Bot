@@ -121,8 +121,8 @@ def test_two_documents_gave_two_lower_bounds_for_one_sample():
     +74.17). The new bound is -27.99 (one-sided 95%, t). Every figure names its method so the page never shows two bounds
     that look alike."""
     text = ps.summary_text(_all(), fees="after fees")
-    assert "-$27.99 (one-sided 95%, t, 38 df)" in text, text
-    assert "-$56.94 (one-sided 95%, t, 11 df)" in text, text
+    assert "-$27.99 per lot (one-sided 95%, t, 38 df)" in text, text
+    assert "-$56.94 per lot (one-sided 95%, t, 11 df)" in text, text
     assert "-37.70" not in text
     assert ps.METHOD_WORDS == "one-sided 95%, t"
     assert "t" in ps.summary_json(_all())["method"] and "one-sided" in ps.summary_json(_all())["method"]

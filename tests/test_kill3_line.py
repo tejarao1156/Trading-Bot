@@ -54,12 +54,12 @@ def test_the_kill3_line_gave_the_wrong_bound_for_the_39_lots():
     text = _text(lines)
     era = _row(lines, "Same-day era")
     assert "n=25 lots on 4 sessions" in era and "net -$285.28 after fees" in era and "mean -$11.41 a lot" in era, era
-    assert "SE $25.41" in era and "lower bound -$54.88 (one-sided 95%, t, 24 df)" in era, era
-    assert "by session: SE $48.51, lower bound -$125.57 (one-sided 95%, t, 3 df, 4 sessions: too few to trust)" in era, era
+    assert "SE $25.41" in era and "lower bound -$54.88 per lot (one-sided 95%, t, 24 df)" in era, era
+    assert "by session: SE $48.51, lower bound -$125.57 per lot (one-sided 95%, t, 3 df, 4 sessions: too few to trust)" in era, era
     allrows = _row(lines, "Every lot since")
     assert "n=39 lots on 12 sessions" in allrows and "net +$782.83 after fees" in allrows, allrows
-    assert "SE $28.51" in allrows and "lower bound -$27.99 (one-sided 95%, t, 38 df)" in allrows, allrows
-    assert "by session: SE $42.88, lower bound -$56.94 (one-sided 95%, t, 11 df)" in allrows, allrows
+    assert "SE $28.51" in allrows and "lower bound -$27.99 per lot (one-sided 95%, t, 38 df)" in allrows, allrows
+    assert "by session: SE $42.88, lower bound -$56.94 per lot (one-sided 95%, t, 11 df)" in allrows, allrows
     assert "-$28.10" not in text and "-$54.35" not in text, "the fixes file's wrong multiplier came back"
 
 

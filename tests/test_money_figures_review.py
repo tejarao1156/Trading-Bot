@@ -34,7 +34,7 @@ def test_a_stream_net_was_printed_without_its_se_or_the_reason():
     s = _stream([30.0, -20.0, 10.0])
     assert s.summary is not None and s.summary.n == 3 and s.summary.total == pytest.approx(20.0)
     assert s.summary.se is None and "one session" in (s.summary.se_why or "")
-    assert er._se_cell(s.summary) == "SE n/a: one session"
+    assert er._se_cell(s.summary) == "mean $6.67 a window, SE n/a: one session", "the SE stands with the mean it belongs to"
     assert s.independent_se is None and s.independent_lower is None, "a day's stream is one session: no SE, no bound"
     assert er._se_cell(None) == "SE not computed" and er._se_cell(_stream([]).summary) == "no window"
 
@@ -54,7 +54,7 @@ def test_the_stream_table_carried_the_se_beside_the_net(tmp_path):
         ro.close()
     md = er.render_markdown(review)
     line = next(x for x in md.splitlines() if x.startswith("| opening_drive | what_if |"))
-    assert "$20.00 (SE n/a: one session)" in line, line
+    assert "$20.00 (mean $6.67 a window, SE n/a: one session)" in line, line
 
 
 def test_the_paper_line_printed_a_net_with_no_se():

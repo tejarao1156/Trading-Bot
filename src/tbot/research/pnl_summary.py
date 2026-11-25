@@ -232,7 +232,12 @@ def _plural(unit: str, n: int) -> str:
 
 def se_text(s: PnlSummary) -> str:
     """The standard-error part of the sentence, for a line that already says the count and the net: the mean, the SE (or why there
-    is none), the lower bound with its method, and the session-clustered figures. The same words on every surface."""
+    is none), the lower bound with its method, and the session-clustered figures. The same words on every surface.
+
+    **One reading, said on every surface (the review of 25 Nov 2026).** The net beside this text is a SUM; the SE and the bounds
+    are of the MEAN of one :attr:`PnlSummary.unit`. So the mean is "a lot", the SE follows it, and every bound says "per lot":
+    a bound of -$54.88 per lot beside a net of -$285.28 is two figures of two things, and a bare number would read as a lower
+    bound above its own estimate."""
     if s.n == 0:
         return f"no {s.unit}: nothing to summarise (unknown, never read as zero)"
     parts = [f"mean {usd(s.mean, signed=True)} a {s.unit}"]
@@ -243,10 +248,10 @@ def se_text(s: PnlSummary) -> str:
     else:
         parts.append(f"SE {usd(s.se)} ({_plural(s.unit, 2)} counted as independent)")
     if s.lower is not None and s.df is not None:
-        parts.append(f"lower bound {usd(s.lower, signed=True)} ({METHOD_WORDS}, {s.df} df)")
+        parts.append(f"lower bound {usd(s.lower, signed=True)} per {s.unit} ({METHOD_WORDS}, {s.df} df)")
     if s.se_sessions is not None and s.lower_sessions is not None and s.df_sessions is not None:
         rough = f", {s.sessions} sessions: too few to trust" if (s.sessions or 0) < TOO_FEW_SESSIONS else ""
-        parts.append(f"by session: SE {usd(s.se_sessions)}, lower bound {usd(s.lower_sessions, signed=True)} "
+        parts.append(f"by session: SE {usd(s.se_sessions)}, lower bound {usd(s.lower_sessions, signed=True)} per {s.unit} "
                      f"({METHOD_WORDS}, {s.df_sessions} df{rough})")
     return "; ".join(parts)
 
