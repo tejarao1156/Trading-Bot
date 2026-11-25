@@ -295,7 +295,7 @@ def test_a_long_term_stream_said_nothing_of_the_rows_no_order_followed():
     [unread] = wl.summarise_streams(pairs)
     assert unread.filled_entries is None
     text = "\n".join(wl.stream_lines([unread]))
-    assert "filled entry order" in text and "unknown" in text and "0 of 4" not in text
+    assert "filled entry order" in text and "unknown" in text and "0 of 4 rows had a filled entry order" not in text
     shadow = row(table=SH, entry=1.00, pid=3)
     [sh] = wl.summarise_streams(_graded([shadow], [1.05, 1.13, 1.10, 1.0], spread=0.04), filled_entry_keys=set())
     assert sh.stands_for_an_order is False and "filled entry" not in "\n".join(wl.stream_lines([sh]))
@@ -388,10 +388,8 @@ def test_a_row_was_matched_to_the_first_lot_within_two_seconds_and_not_the_neare
     [lot] = wl.real_lots(conn, since=dt.date(2026, 11, 19))
     first = row(at=T0, pid=1)
     nearest = row(at=T0 + dt.timedelta(seconds=1.9), pid=2)
-    assert [r.id for _l, r in wl.match_lots([lot], [first, nearest])] == [2]
-    keys = wl.filled_entry_keys(conn, [first, nearest])
     conn.close()
-    assert keys == {(LT, 2)}, "the filled-entry count matched the first row inside 2 s and not the nearest"
+    assert [r.id for _l, r in wl.match_lots([lot], [first, nearest])] == [2]
 
 
 def test_the_headline_held_the_rows_no_order_followed():

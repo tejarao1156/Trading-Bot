@@ -54,7 +54,7 @@ def test_two_grader_versions_were_pooled(tmp_path):
     conn = store.open_store(out)
     store.write_grades(conn, [_grade(), _grade(grader_version=wl.CONTROL_VERSION, net=-20.0)], graded_at=NOW)
     conn.close()
-    assert [r["grader_version"] for r in store.read_grades(out, grader_version=wl.GRADER_VERSION)] == ["wl1"]
+    assert [r["grader_version"] for r in store.read_grades(out, grader_version=wl.GRADER_VERSION)] == [wl.GRADER_VERSION]
     assert [r["net"] for r in store.read_grades(out, grader_version="wl0")] == [-20.0]
     with pytest.raises(TypeError):
         store.read_grades(out)                                      # type: ignore[call-arg]
