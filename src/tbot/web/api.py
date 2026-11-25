@@ -1273,6 +1273,16 @@ class DashboardState:
     **Writer / cycle.** ``app.build`` assigns it once. **Reader / seen.** ``/api/resilience`` serves its ``status()`` as
     ``learning_archive`` and the resilience panel draws one line from it. Read only here: the page cannot write the archive."""
 
+    host_clock_status: dict | None = None
+    """The host clock's reading (HOST-CLOCK-ALARM, 25 Nov 2026): how far this machine's clock is from the venue's stamps, bounded from
+    the day's fills (``tbot.ops.clock_lead.ClockReading.as_status``), or ``None`` before the first published reading.
+
+    **Writer / cycle.** ``Application._run_host_clock_watch``, once a cycle that has room after the tick; never asked on the request
+    path (the page polls every five seconds). **Reader / seen.** ``/api/resilience`` serves it as ``host_clock`` and the resilience
+    panel draws one row. **Restart.** Lost on purpose: the first cycle of the next process rebuilds the day from the ledger. ``None`` is
+    "nobody published a reading", drawn as that and never as ok; an old ``as_of`` is drawn STALE. Display only: nothing that trades
+    reads it."""
+
     macd_rsi: dict | None = None
     """The MACD/RSI strategy's state as of its last cycle, or ``None`` before any cycle published.
 
@@ -3461,6 +3471,23 @@ def _learning_archive_status(state: Any) -> dict[str, Any] | None:
         out["last_restore"] = ({"name": last.get("name"), "at": last.get("at"), "by": last.get("by")}
                                if isinstance(last, dict) else None)
         return out
+    except Exception:
+        return None
+
+
+_HOST_CLOCK_SERVED = ("enabled", "state", "cause", "fills", "orders", "seen", "offset_lo_s", "offset_hi_s", "consistent",
+                      "newest_fill_at", "day", "as_of", "left_out", "note", "error")
+"""The keys of the host-clock reading the page may be given (``tbot.ops.clock_lead.ClockReading.as_status``). Nothing else is copied."""
+
+
+def _host_clock_status(state: Any) -> dict[str, Any] | None:
+    """What the page may be told about ``state.host_clock_status``, or ``None`` when no reading was published (or it is not a dict).
+    Never raises."""
+    raw = getattr(state, "host_clock_status", None)
+    if not isinstance(raw, dict):
+        return None
+    try:
+        return {k: raw[k] for k in _HOST_CLOCK_SERVED if k in raw}
     except Exception:
         return None
 
@@ -13353,6 +13380,10 @@ def create_app(state: DashboardState) -> FastAPI:
             # archive's in-memory manifest, with one `stat` of lessons.json; the manifest is read again only when its size changed
             # (another process appended to it).
             "learning_archive": _learning_archive_status(state),
+            # HOST-CLOCK-ALARM (25 Nov 2026): the host clock's offset from the venue's stamps, bounded from the day's fills, as the loop
+            # last published it. `None` is "nobody published a reading", never "ok"; `state` `unknown` is "no fill with a send time
+            # today", never "ok" either. No order id and no path is served.
+            "host_clock": _host_clock_status(state),
             "last_heartbeat": (state.last_heartbeat.isoformat()
                                if state.last_heartbeat else None),
             "idle_s": round(wd.idle_s, 1) if wd else None,

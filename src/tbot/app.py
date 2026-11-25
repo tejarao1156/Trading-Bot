@@ -212,6 +212,7 @@ from tbot.ops.cadence import (
     WakeWatcher,
     span_text,
 )
+from tbot.ops.clock_lead import HostClockWatch
 from tbot.ops.health import CadenceSource, CapabilityLadder, SourceRegistry
 from tbot.ops.held_keep_trying import apply_held_keep_trying, report_held_keep_trying
 from tbot.ops.hostclock import HostClock, gap_threshold_s, hidden_seconds, real_host_clock
@@ -1851,6 +1852,9 @@ class Application:
     state_archive: object | None = None
     """The learning archive (LEARNING-ARCHIVE, 22 Nov 2026), or ``None`` (a reporting process, or `learning_archive_enabled`
     off). Written only by the service: the sweep after the tick (`_run_state_archive`) and the bounded final sweep in `close`."""
+    host_clock_watch: object | None = None
+    """The host-clock alarm's watch (HOST-CLOCK-ALARM, 25 Nov 2026), or ``None`` (a reporting process). Reads the ledger once a cycle after the
+    tick (`_run_host_clock_watch`, a class-O tail step) and publishes its reading to the page; it writes a log line and nothing else."""
     webull_chain_armed: bool = False
     """Whether this host's environment armed the `webull_chain` switch --
     ``"chain" in webull_armed_for(env)`` at `build` time (N8, design §2.1).
@@ -2659,6 +2663,19 @@ class Application:
                     self._run_state_archive(at)
         except Exception:
             log.exception("the learning archive sweep failed; trading unaffected")
+
+        # HOST-CLOCK-ALARM (25 Nov 2026): the host clock's offset from the venue's stamps, bounded from the fills the ledger already holds
+        # (the host's send time and rest time against the venue's fill stamp). One read of the ledger a cycle (a `SELECT max(fill_id)` when
+        # no fill is new), a log line only when the state changes or hourly while it stays bad, and one dict for the page. A class-O step:
+        # skipped with less than 4 s of tail room, forced after 5 skips in a row (its cursor loses nothing, and an alarm that a starved loop
+        # never runs is not an alarm). No order, no setting, no request; nothing that trades reads what it writes.
+        try:
+            with self._step("clock_lead"):
+                if self._tail_may_run("clock_lead", tail_started, need=TAIL_LOCAL_MIN_ROOM_S, resumable=True,
+                                      present=getattr(self, "host_clock_watch", None) is not None):
+                    self._run_host_clock_watch(at)
+        except Exception:
+            log.exception("the host clock check failed; trading unaffected")
 
         if self.dashboard is not None:
             # LEARNING-LOOP T3.5, R3a-F4: the LIVE strategy tier for the page's global strip.
@@ -4323,6 +4340,17 @@ class Application:
         wrote = [*swept.written, *daily.written]
         if wrote:
             log.info("learning archive: %d new version(s): %s", len(wrote), ", ".join(wrote))
+
+    def _run_host_clock_watch(self, now: dt.datetime) -> None:
+        """HOST-CLOCK-ALARM (25 Nov 2026): step the host-clock watch once and publish its reading to the page. Skipped in a reporting
+        process and without a watch. The watch writes its own log line (on a state change, hourly while bad) and never raises; the
+        reading is a dict of plain values for ``/api/resilience``. Reads the cycle's clock and the watch; touches nothing else."""
+        watch = getattr(self, "host_clock_watch", None)
+        if watch is None or self.read_only:
+            return
+        reading = watch.step(now)
+        if self.dashboard is not None:
+            self.dashboard.host_clock_status = reading.as_status()
 
     def _run_big_moves_nightly(self, now: dt.datetime) -> None:
         """PD-2 (21 Nov 2026): once a trading day, after the close, record the day's big fast moves of the
@@ -13952,6 +13980,9 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         enabled=state_archive is not None,
         off_reason=("a reporting process" if read_only else "learning_archive_enabled is not true"))
     dashboard.learning_archive = state_archive
+    # HOST-CLOCK-ALARM (25 Nov 2026): the watch over this process's own ledger connection and the shared write lock (a reporting process
+    # runs no cycle and builds none). It reads; the loop calls it once a cycle after the tick.
+    host_clock_watch = None if read_only else HostClockWatch(conn, write_lock())
 
     # The per-contract record. Built here and called from `_record_history`,
     # which is the only thing that makes it a feature: `parquet_dir` has been
@@ -14010,7 +14041,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         webull_chain_armed=webull_chain_armed,
         bar_stage=bar_stage, cadence=cadence,
         checkpoint=ckpt, learning=learning, lab=lab, conn=conn, mirror=mirror,
-        state_archive=state_archive,
+        state_archive=state_archive, host_clock_watch=host_clock_watch,
         apply_shadow_auto_promotion_row=_apply_shadow_auto_promotion_row,
         option_book=option_book,
         market_detail_log=market_detail_log,
