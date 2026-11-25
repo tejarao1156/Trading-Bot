@@ -10,18 +10,27 @@ stage (box #122, R-F) is a paper change and is not here.
   missing or negative age is not fresh (unknown is not fresh). A run of 3 or more cycles in a row without a fresh bid is BROKEN: the
   exit stage was blind for the lot, and its stop, target and same-day sale act only on a fresh printed bid. Shorter runs are a WARN. A
   hole of more than 2.5 cycles between two rows of one lot is "cycles with no row": it ends the run on each side, is never counted as
-  fresh and keeps the line from saying ``held``. Judged from 19 Nov 2026 (the first session of the same-day regime) only.
+  fresh and keeps the line from saying ``held``. **What the check could not read is a finding, never a pass:** a row that no entry fill
+  names is left out and COUNTED, and a day with such rows is at least a WARN (``not checked`` when no row of the day matched a lot); a
+  lot that was held and has no row at all (found from the entry and exit fills, ``eod_review.SilentLot``) reads "no rows recorded for lot
+  X (held HH:MM-HH:MM ET)", a WARN. Rows that stop early, before a lot's sale or the close, are still not seen. Judged from 19 Nov 2026
+  (the first session of the same-day regime) only.
 * **INV-03, every stop sale is filled within 2 cycles of its verdict.** A stop sale is an exit order whose ``meta.reason`` is
   ``long_term_stop``. The verdict is the cycle clock (``order_events.occurred_at``) of the first stop order of the chain and the fill is
-  the cycle clock of the order that filled: both are the host's cycle clock, so the count is whole cycles. **The vendor's fill stamp is
-  never subtracted from a host stamp** (on 23 Nov 2026 the host clock ran about 7.9 s fast and fills were stamped before the sends);
-  the seconds are printed as information only. One or two cycles late is "late" (a WARN, inside the invariant); more than 2, or never
-  filled, is BROKEN. **It sees a stop that was sent.** A verdict that made no order (no fresh bid) is not in the ledger: that is INV-01's.
+  the cycle clock of the order that filled: both are the host's cycle clock, so the count is whole cycle lengths (:func:`cycles_between`:
+  one rule, written down). **The vendor's fill stamp is never subtracted from a host stamp** (on 23 Nov 2026 the host clock ran about
+  7.9 s fast and fills were stamped before the sends); the seconds are printed as information only. One or two cycles late is "late" (a
+  WARN, inside the invariant); more than 2, or never filled, is BROKEN. A cancelled stop order names no contract, so two lots are told
+  apart by the PRICE PAID in the order's detail text (:func:`paid_of`); only when it is absent does the pairing fall back to cycle
+  order, and the line says so. **It sees a stop that was sent.** A verdict that made no order (no fresh bid) is not in the ledger: that is
+  INV-01's.
 * **INV-04, every entry order carries its why, its entry record, its quote stamp and its open.** Read from
   ``order_events.payload_json -> meta.long_term``. Each field has its OWN "live from" instant (:data:`LIVE_FROM`): an order sent before a
   field existed is never read as a failure. The open is ``entry_record.tape.open_px``; its SOURCE is not stored, so the line states it as
   a constant (:data:`OPEN_SOURCE_TEXT`), true while ``_long_term_direction`` reads the Webull 1-minute bar book and nothing else (a test
-  pins that premise). A stamp that is present and null is UNKNOWN, a WARN counted apart; an absent key is the defect.
+  pins that premise). A stamp that is present and null is UNKNOWN, a WARN counted apart; an absent key is the defect. An order that
+  carries no strategy tag is left out and COUNTED, and a day with such orders is at least a WARN (``not checked`` when no tagged order
+  was recorded).
 
 Every judge is a pure function of plain rows; the loaders read through the connection the caller gives (never a second one) and the
 entry point :func:`day_results` never raises: a table that cannot be read is "not checked", never "held". Nothing here is loaded by the
@@ -34,6 +43,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import math
+import re
 import sqlite3
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -44,8 +54,24 @@ from tbot.compute.repricer import tick_size
 from tbot.market_calendar import ET, session_for
 from tbot.research import eod_review as er
 
-__all__ = ["EntryOrder", "EntryOrders", "InvariantResult", "StopOrder", "day_results", "judge_entry_orders", "judge_held_lot_bids",
-           "judge_stop_sales", "load_entry_orders_raw", "load_stop_orders", "render_lines", "summary_line", "unbuilt_results"]
+__all__ = [
+    "EntryOrder",
+    "EntryOrders",
+    "InvariantResult",
+    "StopOrder",
+    "cycles_between",
+    "day_results",
+    "judge_entry_orders",
+    "judge_held_lot_bids",
+    "judge_stop_sales",
+    "load_entry_orders_raw",
+    "load_stop_orders",
+    "paid_of",
+    "pair_stop_sales",
+    "render_lines",
+    "summary_line",
+    "unbuilt_results",
+]
 
 STATUS_HELD = "held"
 STATUS_WARN = "WARN"
@@ -66,7 +92,16 @@ WINDOW_JOIN_CYCLES = 1.5
 STOP_LATE_LIMIT_CYCLES = 2
 """The invariant: a stop sale is filled within this many cycles of its verdict."""
 CHAIN_LINK_CYCLES = 3.5
-"""A later stop order belongs to the chain of an unfilled one when it comes within this many cycles of that chain's last order."""
+"""A later stop order with NO price paid belongs to the chain of an unfilled one when it comes within this many cycles of that chain's last
+order: nothing else says that the two belong together."""
+KEYED_CHAIN_LINK_CYCLES = 10.0
+"""The same window for a chain whose orders name the price paid (the key that tells two lots apart): a stall of the whole process (321 s on
+18 Nov 2026, 5.4 cycles) must not cut one stop sale in two, so the window is wider; 10 cycles is 600 s."""
+CYCLE_CLOCK_SLACK_S = 1.0
+"""The slack in the count of cycles: two real consecutive cycle clocks are 59.9994 s apart at the least (1,281 gaps, 19 to 24 Nov 2026), so a
+count of whole cycle lengths allows one second."""
+SILENT_GRACE_CYCLES = 2
+"""A lot held for less than this many cycles is not due a row of ``position_price_snapshot`` (it is written in the cycle after the fill)."""
 SAME_CYCLE_FRACTION = 0.5
 """Stop orders closer than this fraction of a cycle are one cycle."""
 DEFAULT_CYCLE_S = 60.0
@@ -131,6 +166,9 @@ class StopOrder:
     """The contract of the fill: a cancelled order names none."""
     event_id: int = 0
     """The ledger's own number of the order's first event, the tie-break inside one cycle."""
+    paid: float | None = None
+    """The price paid for the lot, read from the order's ``meta.detail`` ("... of the $9.45 paid ..."): the key that tells two lots apart,
+    because a cancelled stop order names no contract. ``None`` when the text does not carry it (unknown is not a key)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,13 +228,29 @@ def _clip(value: object, n: int = 90) -> str:
     return text if len(text) <= n else text[:n - 3] + "..."
 
 
+_PAID_TEXT = re.compile(r"\bof the \$([0-9]+(?:\.[0-9]+)?) paid\b")
+
+
+def paid_of(detail: object) -> float | None:
+    """The price paid out of the sentence the stop rule writes into ``meta.detail`` ("fresh printed bid $8.00 is -15.3% of the $9.45 paid, at
+    or below the -15% stop"). ``None`` when the text is not a string or does not say it, or when the price is not above zero. A test pins the
+    sentence in ``long_term_exits.decide``: a rewording there must fail here and not turn every pairing into a guess."""
+    if not isinstance(detail, str):
+        return None
+    found = _PAID_TEXT.search(detail)
+    if found is None:
+        return None
+    value = float(found.group(1))
+    return value if value > 0.0 else None
+
+
 def _result(code: str, status: str, checked: int | None, broken: int | None, lines: Sequence[str], short: str,
             **detail: Any) -> InvariantResult:
     return InvariantResult(code, status, checked, broken, tuple(lines), short, detail)
 
 
-def _not_checked(code: str, why: str) -> InvariantResult:
-    return _result(code, STATUS_NOT_CHECKED, None, None, [f"{code} not checked: {why}."], f"{code} not checked")
+def _not_checked(code: str, why: str, *, short: str | None = None, **detail: Any) -> InvariantResult:
+    return _result(code, STATUS_NOT_CHECKED, None, None, [f"{code} not checked: {why}."], short or f"{code} not checked", **detail)
 
 
 def _session_label(day: dt.date) -> str:
@@ -283,14 +337,40 @@ def judge_held_lot_bids(held: er.HeldLotCycles, *, cycle_seconds: float = DEFAUL
         else:
             windows.append([run.first, run.last])
     not_fresh = total - fresh
+    silent = tuple(s for s in held.silent_lots if (s.end - s.start).total_seconds() >= SILENT_GRACE_CYCLES * cycle_seconds)
     detail = dict(lots=len(lots), cycles=total, fresh=fresh, not_fresh=not_fresh, runs=len(broken_runs), windows=len(windows),
-                  longest=longest, missing_cycles=missing, unmatched=held.unmatched, warn_runs=len(short_runs), unknown_rows=unknown)
+                  longest=longest, missing_cycles=missing, unmatched=held.unmatched, warn_runs=len(short_runs), unknown_rows=unknown,
+                  silent_lots=len(silent))
     span = _session_label(day)
     tail = f" Left out: rows with no lot match: {held.unmatched}." if held.unmatched else ""
+    if silent:
+        tail += (f" {_count(len(silent), 'lot')} held in the session {'has' if len(silent) == 1 else 'have'} no row at all: "
+                 "the exit stage recorded nothing for it, so nothing about its bids can be judged.")
+    silent_lines = [f"  - no rows recorded for lot {s.occ_symbol} (held {s.start.astimezone(ET):%H:%M}-{s.end.astimezone(ET):%H:%M} ET)."
+                    for s in silent]
     hole = (f" {_count(missing, 'cycle')} with no row (a gap of more than {gap_s:.0f} s between two rows of one lot): never counted as "
             "fresh, and a hole ends a run on each side.") if missing else ""
+
+    def short_of(word: str, *own: str) -> str:
+        """``INV-01 WARN (1 run, 7 rows with no lot match, 1 lot with no rows)``: the numbers of what was left out are in the summary line."""
+        parts = [*own]
+        if held.unmatched:
+            parts.append(f"{_count(held.unmatched, 'row')} with no lot match")
+        if silent:
+            parts.append(f"{_count(len(silent), 'lot')} with no rows")
+        return f"INV-01 {word}" + (f" ({', '.join(parts)})" if parts else "")
+
     if total == 0:
-        return _result("INV-01", STATUS_NO_CASES, 0, 0, [f"INV-01 no cases: no held long_term lot-cycle was recorded between {span}.{tail}"],
+        if held.unmatched:
+            return _result("INV-01", STATUS_NOT_CHECKED, None, None,
+                           [f"INV-01 not checked: {_count(held.unmatched, 'row')} of the session {'was' if held.unmatched == 1 else 'were'} "
+                            f"recorded and none matches a long_term entry fill, so no lot was judged.{tail}"],
+                           short_of("not checked"), **detail)
+        if silent:
+            return _result("INV-01", STATUS_WARN, 0, 0,
+                           [f"INV-01 WARN: no held-lot cycle was recorded between {span}.{tail}", *silent_lines],
+                           short_of("WARN"), **detail)
+        return _result("INV-01", STATUS_NO_CASES, 0, 0, [f"INV-01 no cases: no held long_term lot-cycle was recorded between {span}."],
                        "INV-01 no cases", **detail)
     if broken_runs:
         lot_names = {r.occ for r in broken_runs}
@@ -306,8 +386,8 @@ def judge_held_lot_bids(held: er.HeldLotCycles, *, cycle_seconds: float = DEFAUL
                          f"{_age_text(run.cycles[0].quote_age_s)} to {_age_text(run.cycles[-1].quote_age_s)}.")
         if len(broken_runs) > MAX_RUN_LINES:
             lines.append(f"  - and {len(broken_runs) - MAX_RUN_LINES} more runs, not listed.")
-        return _result("INV-01", STATUS_BROKEN, total, len(broken_runs), lines,
-                       f"INV-01 BROKEN ({_count(len(broken_runs), 'run')})", **detail)
+        return _result("INV-01", STATUS_BROKEN, total, len(broken_runs), [*lines, *silent_lines],
+                       short_of("BROKEN", _count(len(broken_runs), "run")), **detail)
     if not_fresh or missing:
         if not_fresh:
             head = (f"INV-01 WARN: {not_fresh} of {total} held-lot cycles ({_count(len(lots), 'lot')}, {span}) had no printed bid at most "
@@ -316,9 +396,13 @@ def judge_held_lot_bids(held: er.HeldLotCycles, *, cycle_seconds: float = DEFAUL
         else:
             head = (f"INV-01 WARN: every one of the {total} held-lot cycles that has a row ({_count(len(lots), 'lot')}, {span}) had a "
                     f"printed bid at most {FRESH_AGE_S:.0f} s old, but" + hole + tail)
-        return _result("INV-01", STATUS_WARN, total, 0, [head], "INV-01 WARN", **detail)
+        return _result("INV-01", STATUS_WARN, total, 0, [head, *silent_lines], short_of("WARN"), **detail)
+    if held.unmatched or silent:
+        head = (f"INV-01 WARN: {total} of {total} held-lot cycles ({_count(len(lots), 'lot')}, {span}) had a printed bid at most "
+                f"{FRESH_AGE_S:.0f} s old, but the session is not fully read." + tail)
+        return _result("INV-01", STATUS_WARN, total, 0, [head, *silent_lines], short_of("WARN"), **detail)
     head = (f"INV-01 held: {total} of {total} held-lot cycles ({_count(len(lots), 'lot')}, {span}) had a printed bid at most "
-            f"{FRESH_AGE_S:.0f} s old. Longest stale run: 0." + tail)
+            f"{FRESH_AGE_S:.0f} s old. Longest stale run: 0.")
     return _result("INV-01", STATUS_HELD, total, 0, [head], "INV-01 held", **detail)
 
 
@@ -377,14 +461,27 @@ def load_stop_orders(conn: sqlite3.Connection, day: dt.date) -> list[StopOrder]:
             order_id=order_id, event=last_event[order_id], at=first_at[order_id], printed_bid=_number(meta.get("printed_bid")),
             limit_price=_number(payload.get("limit_price")), fill_price=price,
             fill_at=_aware(mine[0]["filled_at"]) if mine else None, occ_symbol=str(mine[0]["occ_symbol"]) if mine else None,
-            event_id=first_event_id[order_id]))
+            event_id=first_event_id[order_id], paid=paid_of(meta.get("detail"))))
     return sorted(out, key=lambda o: (o.at, o.event_id, o.order_id))
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, eq=False)
 class _Chain:
+    """The stop orders of one stop sale so far. ``paid`` is its key (the first price paid any of its orders named)."""
+
     orders: list[StopOrder] = field(default_factory=list)
     guessed: bool = False
+    paid: float | None = None
+
+    def add(self, order: StopOrder, guessed: bool) -> None:
+        self.orders.append(order)
+        self.guessed = self.guessed or guessed
+        if self.paid is None:
+            self.paid = order.paid
+
+    def link_s(self, cycle_s: float) -> float:
+        """How long after its last order the chain stays open for a later order."""
+        return (KEYED_CHAIN_LINK_CYCLES if self.paid is not None else CHAIN_LINK_CYCLES) * cycle_s
 
 
 @dataclass(frozen=True, slots=True)
@@ -395,27 +492,64 @@ class StopSale:
     filled: StopOrder | None
     cycles_late: int | None
     guessed: bool
-    """The orders were paired by cycle order because a cancelled stop order names no contract and more than one stop was in play."""
+    """The orders were paired by cycle order where the price paid could not tell the lots apart (a cancelled stop order names no contract)."""
 
     @property
     def first(self) -> StopOrder:
         return self.orders[0]
 
 
+def cycles_between(first: dt.datetime, last: dt.datetime, cycle_s: float) -> int:
+    """The cycles late of a stop sale: the WHOLE cycle lengths between the cycle clock of the verdict and the cycle clock of the fill, with
+    :data:`CYCLE_CLOCK_SLACK_S` of slack (two real consecutive cycle clocks are 59.9994 s apart at the least), and at least 1 for an order of a
+    later cycle. 0 for the same cycle (within :data:`SAME_CYCLE_FRACTION` of a cycle). So 59 s is 1, 90 s is 1 (one late cycle), 119 s is 2,
+    150 s is 2, 321 s (the stall of 18 Nov 2026) is 5. The earlier count, ``round()`` of the seconds over the cycle length, rounded half to
+    even: 90 s and 150 s both read 2."""
+    elapsed = (last - first).total_seconds()
+    if elapsed <= SAME_CYCLE_FRACTION * cycle_s:
+        return 0
+    return max(1, int((elapsed + CYCLE_CLOCK_SLACK_S) // cycle_s))
+
+
 def _sale(chain: _Chain, cycle_s: float) -> StopSale:
     last = chain.orders[-1]
     if last.event == "filled":
-        late = round((last.at - chain.orders[0].at).total_seconds() / cycle_s)
-        return StopSale(tuple(chain.orders), last, late, chain.guessed)
+        return StopSale(tuple(chain.orders), last, cycles_between(chain.orders[0].at, last.at, cycle_s), chain.guessed)
     return StopSale(tuple(chain.orders), None, None, chain.guessed)
 
 
+def _continue(order: StopOrder, free: Sequence[_Chain], n_cluster: int) -> tuple[_Chain | None, bool]:
+    """The open chain (from an EARLIER cycle) that ``order`` continues, and whether choosing it was a guess.
+
+    An order with a price paid goes to the chain with the same price paid (there is only one: an order with that price joins it and never
+    opens a second), a guess when a chain with no price paid is also open; with none of those it goes to a chain with no price paid (a
+    guess), and with none of those it is a new stop. An order with no price paid goes to the oldest open chain: a guess when another chain
+    is open, when a chain has a price paid (it may belong to that lot) or when another order is in its cycle."""
+    if order.paid is not None:
+        same = [c for c in free if c.paid == order.paid]
+        loose = [c for c in free if c.paid is None]
+        if same:
+            return same[0], bool(loose)
+        if loose:
+            return loose[0], True
+        return None, False
+    if not free:
+        return None, False
+    return free[0], any(c.paid is not None for c in free) or len(free) > 1 or n_cluster > 1
+
+
 def pair_stop_sales(orders: Sequence[StopOrder], cycle_s: float) -> list[StopSale]:
-    """Group stop orders into stop sales. An order that filled ends its chain; an order that did not fill leaves the chain open for the
-    next cycle's order. A cancelled stop order carries no contract, so when more than one stop is in play in a cycle the orders are paired
-    in cycle order (the oldest open chain first) and the sale says so (``guessed``)."""
+    """Group stop orders into stop sales, cycle by cycle. An order that filled ends its chain; an order that did not fill leaves the chain
+    open for a later cycle's order. A cancelled stop order carries no contract, so the PRICE PAID in its detail text is the key that tells
+    two lots apart (:func:`_continue`); only when it is absent does the pairing fall back to cycle order, and the sale says so (``guessed``).
+
+    **A cycle's orders are paired against the chains of EARLIER cycles** (the first build let an order join a chain that another order had
+    just opened in the same cycle, so the result depended on the order of two events in the ledger). The one exception is an order with a
+    price paid that meets another order with the same price paid in its own cycle: that is a retry of the lot inside the cycle (the engine
+    sends one when the first order is declined at its deadline), joined to the first, and flagged as a guess when another lot's order is
+    in the cycle too. Orders with no price paid never join a chain opened in their own cycle."""
     ordered = sorted({o.order_id: o for o in orders}.values(), key=lambda o: (o.at, o.event_id, o.order_id))
-    same, link = SAME_CYCLE_FRACTION * cycle_s, CHAIN_LINK_CYCLES * cycle_s
+    same = SAME_CYCLE_FRACTION * cycle_s
     sales: list[StopSale] = []
     open_chains: list[_Chain] = []
     i = 0
@@ -425,25 +559,37 @@ def pair_stop_sales(orders: Sequence[StopOrder], cycle_s: float) -> list[StopSal
             cluster.append(ordered[i + len(cluster)])
         i += len(cluster)
         now = cluster[0].at
-        keep: list[_Chain] = []
+        free: list[_Chain] = []
         for chain in open_chains:
-            if (now - chain.orders[-1].at).total_seconds() > link:
+            if (now - chain.orders[-1].at).total_seconds() > chain.link_s(cycle_s):
                 sales.append(_sale(chain, cycle_s))
             else:
-                keep.append(chain)
-        open_chains = keep
-        ambiguous = bool(open_chains) and (len(cluster) > 1 or len(open_chains) > 1)
-        for order in cluster:
-            if open_chains:
-                chain = open_chains.pop(0)
-                chain.orders.append(order)
-                chain.guessed = chain.guessed or ambiguous
+                free.append(chain)
+        touched: list[_Chain] = []
+        this_cycle: dict[float, _Chain] = {}
+        for order in [o for o in cluster if o.paid is not None] + [o for o in cluster if o.paid is None]:
+            chain: _Chain | None = None
+            guessed = False
+            if order.paid is not None and order.paid in this_cycle:
+                chain, guessed = this_cycle[order.paid], True
             else:
-                chain = _Chain([order])
+                chain, guessed = _continue(order, free, len(cluster))
+                if chain is not None:
+                    free.remove(chain)
+            if chain is None:
+                chain = _Chain()
+            chain.add(order, guessed)
             if order.event == "filled":
+                touched = [c for c in touched if c is not chain]
+                if order.paid is not None:
+                    this_cycle.pop(order.paid, None)
                 sales.append(_sale(chain, cycle_s))
             else:
-                open_chains.append(chain)
+                if all(c is not chain for c in touched):
+                    touched.append(chain)
+                if order.paid is not None:
+                    this_cycle[order.paid] = chain
+        open_chains = sorted([*free, *touched], key=lambda c: (c.orders[0].at, c.orders[0].event_id))
     sales.extend(_sale(chain, cycle_s) for chain in open_chains)
     return sorted(sales, key=lambda s: (s.first.at, s.first.event_id))
 
@@ -496,8 +642,8 @@ def judge_stop_sales(orders: Sequence[StopOrder], *, day: dt.date, cycle_seconds
                 "vendor's clock, and on a day the host clock ran fast it can be earlier than the cycle clock)")
     under = f"; {len(ticks)} sold under the decision bid ({', '.join(_ticks_text(t) for t in ticks)})" if ticks else ""
     norow = f" {_count(len(no_row), 'filled order')} had no fill row (price and ticks unknown)." if no_row else ""
-    pairing = (" The orders were paired by cycle order (a cancelled stop order names no contract, so two lots stopped in one window "
-               "may be mixed).") if detail["guessed"] else ""
+    pairing = (" The orders were paired by cycle order where the price paid could not tell the lots apart (a cancelled stop order names "
+               "no contract, so two lots stopped in one window may be mixed).") if detail["guessed"] else ""
 
     def sale_line(sale: StopSale) -> str:
         first, filled = sale.first, sale.filled
@@ -641,12 +787,23 @@ def judge_entry_orders(entries: EntryOrders, *, day: dt.date, settings: Mapping[
     instant (:data:`LIVE_FROM`); the entry record and the open are not checked while the switch ``long_term_entry_record_enabled`` is off."""
     record_on = (settings or {}).get(ENTRY_RECORD_SWITCH) is not False
     orders = sorted(entries.orders, key=lambda o: o.at)
-    tag = ""
-    if entries.untagged:
-        tag = f" {_count(entries.untagged, 'order')} with no strategy tag {'was' if entries.untagged == 1 else 'were'} left out."
+    left = entries.untagged
+    left_short = f"{_count(left, 'order')} with no strategy tag" if left else ""
+    tag = f" {left_short} {'was' if left == 1 else 'were'} left out." if left else ""
+
+    def short_of(word: str, *own: str) -> str:
+        """``INV-04 WARN (1 unknown stamp, 2 orders with no strategy tag)``: what was left out is in the summary line the command prints."""
+        parts = [p for p in (*own, left_short) if p]
+        return f"INV-04 {word}" + (f" ({', '.join(parts)})" if parts else "")
+
     if not orders:
-        return _result("INV-04", STATUS_NO_CASES, 0, 0, [f"INV-04 no cases: no long_term entry order was recorded on this day.{tag}"],
-                       "INV-04 no cases", unknown_stamps=0, left_out=entries.untagged)
+        if left:
+            return _result("INV-04", STATUS_NOT_CHECKED, None, None,
+                           [f"INV-04 not checked: no tagged long_term entry order was recorded on this day, and {left_short} "
+                            f"{'was' if left == 1 else 'were'} left out, so nothing was judged."],
+                           short_of("not checked"), unknown_stamps=0, left_out=left)
+        return _result("INV-04", STATUS_NO_CASES, 0, 0, ["INV-04 no cases: no long_term entry order was recorded on this day."],
+                       "INV-04 no cases", unknown_stamps=0, left_out=left)
     required_n = dict.fromkeys(("why", "quote_stamp", "entry_record", "open"), 0)
     passed_n = dict(required_n)
     broken: list[tuple[EntryOrder, list[str]]] = []
@@ -702,7 +859,7 @@ def judge_entry_orders(entries: EntryOrders, *, day: dt.date, settings: Mapping[
         when = "; ".join(f"{name} from {LIVE_FROM[name]:%d %b %Y %H:%M} ET" for name in LIVE_FROM)
         return _result("INV-04", STATUS_NOT_CHECKED, None, None,
                        [f"INV-04 not checked: none of the fields of an entry order existed yet for the {_count(n, 'order')} of this "
-                        f"day ({when}).{tag}"], "INV-04 not checked", left_out=entries.untagged)
+                        f"day ({when}).{tag}"], short_of("not checked"), left_out=left)
     switch_note = ("" if record_on else " (entry record: switch off, not checked; long_term_entry_record_enabled is false, so the open "
                                         "is not checked either)")
     unread_note = f" {_count(len(unread), 'group')} unread ({', '.join(sorted(unread))})." if unread else ""
@@ -716,7 +873,7 @@ def judge_entry_orders(entries: EntryOrders, *, day: dt.date, settings: Mapping[
                  f"{stamp_note}{unread_note}{switch_note}{tag}"]
         for order, problems in broken:
             lines.append(f"  - {_et(order.at)} ET ({order.event}): {'; '.join(problems)}.")
-        return _result("INV-04", STATUS_BROKEN, n, len(broken), lines, f"INV-04 BROKEN ({len(broken)} of {n})", **detail_out)
+        return _result("INV-04", STATUS_BROKEN, n, len(broken), lines, short_of("BROKEN", f"{len(broken)} of {n}"), **detail_out)
     open_text = "/".join(f"{v:g}" for v in sorted(opens))
     everything = required_n["why"] == n and required_n["quote_stamp"] == n and (not record_on or required_n["entry_record"] == n)
     if everything:
@@ -730,8 +887,12 @@ def judge_entry_orders(entries: EntryOrders, *, day: dt.date, settings: Mapping[
     if unknown:
         line = (f"INV-04 WARN: {body} {_count(unknown, 'unknown stamp')}: the key is on the order and its value is null (a carried warm "
                 f"row whose arrival is not known), counted apart, not a failure.{unread_note}{switch_note}{tag}")
-        return _result("INV-04", STATUS_WARN, n, 0, [line], "INV-04 WARN", **detail_out)
-    return _result("INV-04", STATUS_HELD, n, 0, [f"INV-04 held: {body}{stamp_note}{unread_note}{switch_note}{tag}"], "INV-04 held",
+        return _result("INV-04", STATUS_WARN, n, 0, [line], short_of("WARN", _count(unknown, "unknown stamp")), **detail_out)
+    if left:
+        return _result("INV-04", STATUS_WARN, n, 0, [f"INV-04 WARN: {body}{stamp_note}{unread_note}{switch_note}{tag} The day is not fully "
+                                                      "read: an order with no strategy tag is not judged."],
+                       short_of("WARN"), **detail_out)
+    return _result("INV-04", STATUS_HELD, n, 0, [f"INV-04 held: {body}{stamp_note}{unread_note}{switch_note}"], "INV-04 held",
                    **detail_out)
 
 

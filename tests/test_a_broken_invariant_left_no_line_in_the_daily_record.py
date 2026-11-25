@@ -190,3 +190,28 @@ def test_the_summary_line_hid_a_broken_invariant(tmp_path):
     line = di.summary_line([ok, bad])
     assert line == "invariants: INV-01 held, INV-03 BROKEN (1 of 4)"
     assert di.render_lines([ok, bad]) == ["INV-01 held: x", "INV-03 BROKEN: x"]
+
+
+def test_the_summary_line_carried_no_count_of_the_rows_it_left_out(tmp_path, capsys):
+    """Review S1, through the command: a lot blind for 20 cycles whose entry fill the join cannot name (its order carries no strategy tag, so
+    that order and the entry order beside it are two untagged orders). The report and the summary line both say not checked, with the numbers."""
+    def fill(c):
+        opened = at(10, 0)
+        lot(c, OCC_A, opened, strategy=None)
+        cycles(c, OCC_A, opened, at(10, 1), [300.0] * 20)
+        entry_order(c, when=at(10, 5), long_term=None, strategy=None)
+    rc, printed, report, _data, out = _run(tmp_path, fill, capsys)
+    assert rc == 0
+    section = report[report.index("## 1b."):report.index("## 2.")]
+    assert re.search(r"^- INV-01 not checked: .*rows with no lot match: 20", section, re.M), section
+    assert re.search(r"^- INV-04 not checked: .*2 orders with no strategy tag", section, re.M), section
+    summary = next(line for line in printed if line.startswith("invariants:"))
+    assert "INV-01 not checked (20 rows with no lot match)" in summary and "INV-04 not checked (2 orders with no strategy tag)" in summary, summary
+    assert printed[-1] == str(out / "2026-11-24.md")
+
+
+def test_the_script_docstring_said_it_prints_the_path_and_nothing_else():
+    """Review N3: the command prints one summary line of the invariants and, LAST, the path of the report; the docstring said it prints the path."""
+    doc = SCRIPT.read_text(encoding="utf-8").split('"""')[1]
+    assert "summary line" in doc and "invariants" in doc and "LAST, the path" in doc, doc
+    assert "It prints the path." not in doc

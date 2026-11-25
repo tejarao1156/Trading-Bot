@@ -6,7 +6,8 @@
 
 It reads the ledger ``mode=ro`` (``query_only``), the day's recorded bars and the option book, the bot's own
 log (``--log``, once, only the day's lines) and writes ONE file: ``docs/research/eod/<date>.md`` (or ``<out-dir>/<date>.md``), by a temporary file and
-a rename. It prints the path. It sets no value, writes no row and never touches the data directory.
+a rename. It prints one summary line of the daily invariants (``invariants: INV-01 held, INV-03 held, INV-04 held``) and, LAST, the path
+of the report. It sets no value, writes no row and never touches the data directory.
 The logic and the tests live in ``tbot.research.eod_review``; this file is the command.
 
 **Exit codes.** 0 the report was written; 2 a usage or data error (the report was not written);

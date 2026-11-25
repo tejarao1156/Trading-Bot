@@ -17,7 +17,7 @@ import pytest
 
 from tbot.research import daily_invariants as di
 from tbot.research import eod_review as er
-from tests._daily_invariants_support import DAY, OCC_A, OCC_B, at, cycles, lot
+from tests._daily_invariants_support import DAY, OCC_A, OCC_B, at, cycles, lot, stop_order
 from tests.eod_review_fixture import make_ledger, seed
 
 SETTINGS = {"cycle_seconds": 60}
@@ -268,10 +268,155 @@ def test_a_day_with_no_held_lot_was_called_a_pass():
 
 
 def test_rows_with_no_lot_match_were_dropped_without_a_number():
-    """The join is a match of the lot's key with an entry fill; a row it does not name is left out AND counted."""
+    """The join is a match of the lot's key with an entry fill; a row it does not name is left out AND counted, and the count is in the
+    line, in the result and in the summary the command prints."""
     result = judge(run(OCC_A, at(10, 0), [5.0] * 3), unmatched=7)
-    assert "7 rows with no lot match" in text(result) or "rows with no lot match: 7" in text(result), text(result)
-    assert result.detail["unmatched"] == 7
+    assert "rows with no lot match: 7" in text(result), text(result)
+    assert result.detail["unmatched"] == 7 and "7 rows with no lot match" in result.short
+
+
+def test_an_unmatched_row_never_changed_a_status():
+    """Review S1: a lot whose entry fill the join cannot name is blind for 20 cycles and every row is unmatched; the day read "no cases"
+    (or "held" beside a second, matched lot) and the summary line carried no number. Now: a matched day with rows left out is at least WARN;
+    a day where NO row matched is not checked; the number is in ``short``."""
+    fresh = run(OCC_A, at(10, 0), [5.0] * 6)
+    warn = judge(fresh, unmatched=7)
+    assert warn.status == di.STATUS_WARN and warn.broken == 0, text(warn)
+    assert warn.short == "INV-01 WARN (7 rows with no lot match)", warn.short
+    assert text(warn).startswith("INV-01 WARN:") and "6 held-lot cycles" in text(warn), text(warn)
+    broken = judge(run(OCC_A, at(10, 0), [60.0] * 4), unmatched=7)
+    assert broken.status == di.STATUS_BROKEN and broken.short == "INV-01 BROKEN (1 run, 7 rows with no lot match)", broken.short
+    nothing = judge([], unmatched=20)
+    assert nothing.status == di.STATUS_NOT_CHECKED and nothing.checked is None, text(nothing)
+    assert nothing.short == "INV-01 not checked (20 rows with no lot match)", nothing.short
+    assert text(nothing).startswith("INV-01 not checked:") and "rows with no lot match: 20" in text(nothing), text(nothing)
+    assert judge([]).status == di.STATUS_NO_CASES and judge([]).short == "INV-01 no cases", "no row and no unmatched row is still no cases"
+    assert judge(fresh).status == di.STATUS_HELD and judge(fresh).short == "INV-01 held", "nothing left out is still held"
+
+
+@pytest.mark.parametrize("how", ["naive stamp", "no strategy tag"])
+def test_a_lot_the_join_could_not_name_was_a_day_of_no_cases(tmp_path, how):
+    """A lot blind for 20 cycles whose entry fill carries a stamp with no zone, or whose entry order carries no strategy tag (a lot found at
+    the venue): every row is unmatched. The day was "no cases", or "held" beside a second lot that was matched."""
+    opened = at(10, 0)
+    blind = [300.0] * 20
+
+    def fill(c):
+        if how == "naive stamp":
+            lot(c, OCC_A, opened, stamp=opened.replace(tzinfo=None).isoformat())
+        else:
+            lot(c, OCC_A, opened, strategy=None)
+        cycles(c, OCC_A, opened, at(10, 1), blind)
+    ledger = seed(make_ledger(tmp_path / "a.sqlite3"), fill)
+    ro = er.open_readonly(ledger)
+    try:
+        alone = di.day_results(ro, DAY, SETTINGS)
+    finally:
+        ro.close()
+    one = alone[0]
+    assert one.status == di.STATUS_NOT_CHECKED, text(one)
+    assert one.short == "INV-01 not checked (20 rows with no lot match)", one.short
+    assert di.summary_line(alone).startswith("invariants: INV-01 not checked (20 rows with no lot match)"), di.summary_line(alone)
+
+    def beside(c):
+        fill(c)
+        second = at(10, 30)
+        lot(c, OCC_B, second)
+        cycles(c, OCC_B, second, at(10, 31), [4.0] * 5)
+    ledger2 = seed(make_ledger(tmp_path / "b.sqlite3"), beside)
+    ro = er.open_readonly(ledger2)
+    try:
+        two = di.day_results(ro, DAY, SETTINGS)[0]
+    finally:
+        ro.close()
+    assert two.status == di.STATUS_WARN and two.checked == 5, text(two)
+    assert two.short == "INV-01 WARN (20 rows with no lot match)", two.short
+
+
+def test_a_window_ended_before_the_longest_run_in_it_did():
+    """Mutant X06 of the review: a run that lies inside an earlier, longer run must not shorten the window. Lot A is blind from 10:00 to 10:10,
+    lot B from 10:02 to 10:04 (inside it), lot C from 10:08 to 10:10: one window, not two."""
+    third = "TSLA261218C00500000"
+    rows = (run(OCC_A, at(10, 0), [90.0] * 11, key="A") + run(OCC_B, at(10, 2), [90.0] * 3, key="B")
+            + run(third, at(10, 8), [90.0] * 3, key="C"))
+    result = judge(rows)
+    assert result.detail["runs"] == 3 and result.detail["windows"] == 1, result.detail
+    assert "1 window" in text(result) and "3 lots" in text(result), text(result)
+
+
+# ------------------------------------------------------------------------------------------ a lot with no rows (review N2)
+def _silent(tmp_path, fill, *, name="s", day=DAY):
+    ledger = seed(make_ledger(tmp_path / f"{name}.sqlite3"), fill)
+    ro = er.open_readonly(ledger)
+    try:
+        results = di.day_results(ro, day, SETTINGS)
+    finally:
+        ro.close()
+    return results[0]
+
+
+def test_a_lot_with_no_rows_for_its_held_time_was_a_day_that_held(tmp_path):
+    """Review N2: the lots are read from the entry fills, so a lot that was held and has no row at all is seen. It reads WARN, never "no cases"
+    and never "held": "no rows recorded for lot X (held HH:MM-HH:MM)"."""
+    def fill(c):
+        lot(c, OCC_A, at(9, 35, 53))                     # never sold, never recorded
+    one = _silent(tmp_path, fill)
+    assert one.status == di.STATUS_WARN and one.checked == 0, text(one)
+    assert f"no rows recorded for lot {OCC_A} (held 09:35-16:00 ET)" in text(one), text(one)
+    assert one.short == "INV-01 WARN (1 lot with no rows)", one.short
+    assert one.detail["silent_lots"] == 1
+
+
+def test_the_held_time_of_a_lot_with_no_rows_ended_at_its_sale_or_the_close(tmp_path):
+    def sold(c):
+        lot(c, OCC_A, at(10, 0))
+        stop_order(c, when=at(10, 30), reason="long_term_target", occ=OCC_A, fill_delay_s=0.0)
+    assert f"no rows recorded for lot {OCC_A} (held 10:00-10:30 ET)" in text(_silent(tmp_path, sold, name="sold"))
+
+    def overnight(c):
+        lot(c, OCC_B, at(15, 0, day=DAY - dt.timedelta(days=1)))
+    assert f"no rows recorded for lot {OCC_B} (held 09:30-16:00 ET)" in text(_silent(tmp_path, overnight, name="over"))
+
+    def second_of_two(c):                                 # the same contract bought twice: FIFO pairs each sale with its own lot
+        lot(c, OCC_A, at(9, 40))
+        stop_order(c, when=at(10, 0), reason="long_term_target", occ=OCC_A, fill_delay_s=0.0)
+        lot(c, OCC_A, at(12, 0))
+        stop_order(c, when=at(13, 0), reason="long_term_target", occ=OCC_A, fill_delay_s=0.0)
+    out = text(_silent(tmp_path, second_of_two, name="two"))
+    assert "(held 09:40-10:00 ET)" in out and "(held 12:00-13:00 ET)" in out, out
+
+    def overlapping(c):                                   # first in, first out: the first sale closes the OLDER lot
+        lot(c, OCC_A, at(9, 40))
+        lot(c, OCC_A, at(9, 50))
+        stop_order(c, when=at(10, 0), reason="long_term_target", occ=OCC_A, fill_delay_s=0.0)
+        stop_order(c, when=at(13, 0), reason="long_term_target", occ=OCC_A, fill_delay_s=0.0)
+    fifo = text(_silent(tmp_path, overlapping, name="fifo"))
+    assert "(held 09:40-10:00 ET)" in fifo and "(held 09:50-13:00 ET)" in fifo, fifo
+
+
+def test_a_simulator_lot_with_no_rows_was_called_silent(tmp_path):
+    """The cross-check reads the Webull paper venue's lots only: a lot of the simulator venue has no row in the table by design."""
+    def fill(c):
+        lot(c, OCC_A, at(9, 40), venue="simulator")
+    assert _silent(tmp_path, fill, name="sim").status == di.STATUS_NO_CASES
+
+
+def test_a_lot_with_rows_or_held_for_under_two_cycles_was_called_silent(tmp_path):
+    def fill(c):
+        opened = at(10, 0)
+        lot(c, OCC_A, opened)
+        cycles(c, OCC_A, opened, at(10, 1), [4.0] * 5)    # recorded: not silent
+        lot(c, OCC_B, at(11, 0))                          # bought and sold inside one and a half cycles: no row is due
+        stop_order(c, when=at(11, 1, 30), reason="long_term_target", occ=OCC_B, fill_delay_s=0.0)
+    one = _silent(tmp_path, fill)
+    assert one.status == di.STATUS_HELD and one.detail["silent_lots"] == 0, text(one)
+
+
+def test_rows_that_stopped_early_before_the_sale_were_seen():
+    """A LIMIT, pinned so that a change is noticed: rows that stop early BEFORE a lot's sale or the close are not seen (only a lot with no row
+    at all is). A lot held from 10:00 to 15:00 whose rows end at 10:05 reads held."""
+    result = judge(run(OCC_A, at(10, 0), [4.0] * 6))
+    assert result.status == di.STATUS_HELD, "the module does not know the lot was held to 15:00 (the entry says so)"
 
 
 def test_the_join_missed_a_lot_whose_stamp_was_written_in_another_form(tmp_path):

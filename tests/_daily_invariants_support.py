@@ -46,14 +46,15 @@ def _event(conn, order_id: str, seq: int, event_type: str, payload: Mapping[str,
 
 
 def lot(conn, occ: str, opened: dt.datetime, *, price: float = 8.0, order_id: str | None = None,
-        stamp: str | None = None, venue: str = "webull", complete: bool = True) -> str:
+        stamp: str | None = None, venue: str = "webull", complete: bool = True, strategy: str | None = "long_term") -> str:
     """A ``long_term`` lot: its entry order and its fill, so that ``long_term_fills`` names it. ``stamp`` overrides the text of
     ``fill.filled_at`` (a lot whose stamp is written in another form). ``complete`` writes a full ``meta.long_term`` (the fields
-    INV-04 asks for); ``False`` writes only a direction. Returns the lot's key text (``opened_at`` of its snapshots)."""
+    INV-04 asks for); ``False`` writes only a direction. ``strategy=None`` writes an entry order with no strategy tag (a lot the bot found
+    at the venue): the view ``long_term_fills`` does not name it. Returns the lot's key text (``opened_at`` of its snapshots)."""
     order_id = order_id or f"entry-{next(_ORDER_NUMBERS)}"
     detail = good_long_term() if complete else {"direction": "up"}
-    _event(conn, order_id, 0, "filled", {"quantity": 1, "limit_price": price, "venue": venue,
-                                          "meta": {"strategy": "long_term", "long_term": detail}}, opened, venue)
+    meta: dict[str, Any] = {"long_term": detail} if strategy is None else {"strategy": strategy, "long_term": detail}
+    _event(conn, order_id, 0, "filled", {"quantity": 1, "limit_price": price, "venue": venue, "meta": meta}, opened, venue)
     text = stamp if stamp is not None else _utc(opened)
     conn.execute(
         "INSERT INTO fill (order_id, contract_id, qty, price, fees, filled_at, idempotency_key, venue) VALUES (?, ?, 1, ?, 0.65, ?, ?, ?)",
@@ -84,12 +85,15 @@ def cycles(conn, occ: str, opened: dt.datetime, start: dt.datetime, ages: Iterab
 
 def stop_order(conn, *, when: dt.datetime, event: str = "filled", reason: str = "long_term_stop", printed_bid: float | None = 8.0,
                limit: float = 7.85, fill_price: float | None = None, fill_delay_s: float | None = 8.0, occ: str = OCC_B,
-               order_id: str | None = None, venue: str | None = "webull", with_fill: bool | None = None) -> str:
+               order_id: str | None = None, venue: str | None = "webull", with_fill: bool | None = None,
+               paid: float | None = None) -> str:
     """One exit order, the way the ledger keeps it: a single event (its end) with ``meta.exit`` and ``meta.reason``; a filled one
     has a ``fill`` row stamped ``fill_delay_s`` after the cycle clock ``when`` (a negative delay is a fill stamped BEFORE the cycle
     clock: a host clock that runs fast)."""
     order_id = order_id or f"exit-{next(_ORDER_NUMBERS)}"
-    meta: dict[str, Any] = {"exit": True, "reason": reason, "detail": "fresh printed bid", "book": "webull_chain 3s measured",
+    detail = ("fresh printed bid" if paid is None else
+              f"fresh printed bid ${printed_bid or 0:.2f} is -15.0% of the ${paid:.2f} paid, at or below the -15% stop")
+    meta: dict[str, Any] = {"exit": True, "reason": reason, "detail": detail, "book": "webull_chain 3s measured",
                             "concession_ticks": 3}
     if printed_bid is not None:
         meta["printed_bid"] = printed_bid

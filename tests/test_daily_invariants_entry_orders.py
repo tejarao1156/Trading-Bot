@@ -206,6 +206,43 @@ def test_an_entry_order_with_no_strategy_tag_was_left_out_silently():
     assert "1 order with no strategy tag was left out" in text(judge([eo(at(10, 0))], untagged=1))
 
 
+def test_untagged_orders_never_changed_a_status():
+    """Review S1: a discovered long_term entry carries no strategy tag, so it is left out and counted; the count did not change the status. A
+    day with a complete tagged order and untagged ones is at least WARN; a day with ONLY untagged orders is not checked, never "no cases"; the
+    count is in ``short`` (the summary the command prints). A broken day stays broken and carries the count."""
+    held = judge([eo(at(10, 0))], untagged=2)
+    assert held.status == di.STATUS_WARN and held.broken == 0, text(held)
+    assert held.short == "INV-04 WARN (2 orders with no strategy tag)", held.short
+    assert "2 orders with no strategy tag were left out" in text(held)
+    only = judge([], untagged=3)
+    assert only.status == di.STATUS_NOT_CHECKED and only.checked is None, text(only)
+    assert only.short == "INV-04 not checked (3 orders with no strategy tag)", only.short
+    assert text(only).startswith("INV-04 not checked:") and "3 orders with no strategy tag" in text(only), text(only)
+    broken = judge([eo(at(10, 0), why="")], untagged=1)
+    assert broken.status == di.STATUS_BROKEN and broken.short == "INV-04 BROKEN (1 of 1, 1 order with no strategy tag)", broken.short
+    unknown = judge([eo(at(10, 0), quote_stamp=None)], untagged=1)
+    assert unknown.status == di.STATUS_WARN and unknown.short == "INV-04 WARN (1 unknown stamp, 1 order with no strategy tag)", unknown.short
+    assert judge([eo(at(10, 0), quote_stamp=None)]).short == "INV-04 WARN (1 unknown stamp)"
+    assert judge([eo(at(10, 0))]).short == "INV-04 held" and judge([]).short == "INV-04 no cases"
+    before = judge([eo(at(10, 0, day=dt.date(2026, 11, 12)), why=..., quote_stamp=..., entry_record=...)], day=dt.date(2026, 11, 12), untagged=1)
+    assert before.status == di.STATUS_NOT_CHECKED and "1 order with no strategy tag was left out" in text(before)
+
+
+def test_a_day_with_only_untagged_orders_read_as_no_cases(tmp_path):
+    """Through the ledger: the one entry order of the day carries no strategy tag (found at the venue)."""
+    def fill(c):
+        entry_order(c, when=at(10, 0), long_term=None, strategy=None)
+    ledger = seed(make_ledger(tmp_path / "t.sqlite3"), fill)
+    ro = er.open_readonly(ledger)
+    try:
+        results = di.day_results(ro, DAY, SETTINGS)
+    finally:
+        ro.close()
+    result = next(r for r in results if r.code == "INV-04")
+    assert result.status == di.STATUS_NOT_CHECKED and result.short == "INV-04 not checked (1 order with no strategy tag)", text(result)
+    assert "INV-04 not checked (1 order with no strategy tag)" in di.summary_line(results)
+
+
 def test_a_day_with_no_entry_order_was_called_a_pass():
     result = judge([])
     assert result.status == di.STATUS_NO_CASES and text(result).startswith("INV-04 no cases:"), text(result)
