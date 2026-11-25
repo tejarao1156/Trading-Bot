@@ -49,9 +49,17 @@ def row(*, at: dt.datetime = T0, table: str = LT, signal: str | None = None, ent
 
 def path(start: dt.datetime, bids: list[float | None], *, step_s: float = 60.0, age: float | None = 2.0,
          spread: float = 0.30, ages: dict[int, float | None] | None = None,
-         first_s: float | None = None) -> list[wl.Observation]:
-    """One observation per `step_s` after `start`, k = 1 first. `ages` overrides the quote age of observation k."""
+         first_s: float | None = None, entry: bool = True, entry_age: float | None = 2.0) -> list[wl.Observation]:
+    """One observation per `step_s` after `start`, k = 1 first. `ages` overrides the quote age of observation k.
+
+    Observation 0 is the ENTRY's own snapshot, at `start` itself: the quote the row was struck on, which the walk skips and
+    the grade reads for its `entry_quote_age_s` (25 Nov 2026, the review's S2). `entry=False` leaves it out; `entry_age`
+    is its recorded quote age (`None`: a snapshot with no age)."""
     out = []
+    if entry and bids:
+        first = next((b for b in bids if b is not None), 10.0)
+        out.append(wl.Observation(at=start.astimezone(dt.UTC), bid=first, ask=round(first + spread, 2),
+                                  mid=round(first + spread / 2.0, 3), quote_age_s=entry_age, theta=None, carried=False))
     for k, bid in enumerate(bids, start=1):
         when = start + dt.timedelta(seconds=(first_s if (k == 1 and first_s is not None) else step_s * k))
         use_age = (ages or {}).get(k, age)
@@ -489,3 +497,221 @@ def test_a_stored_zero_theta_was_read_as_a_decay_of_nothing(tmp_path):
                            (t + dt.timedelta(minutes=2), OCC, 9.8, 10.1, 3.0, 0.0)])
     obs = wl.load_observations(tmp_path, [row()])[(OCC, dt.date(2026, 11, 20))]
     assert [o.theta for o in obs] == [-0.5, None]
+
+
+# --------------------------------------------------------------------- the version of a grade (the review, 25 Nov 2026)
+def test_a_changed_grade_kept_the_old_version_label():
+    """The store key has no code version, so a grader that changes what a grade SAYS and keeps its label mixes new rows with
+    old ones in a file that holds both. The second round (the entry quote in the basis, the stream kinds, a new field) is
+    `wl2`; `wl1` was never written to a file anyone reads."""
+    assert wl.GRADER_VERSION == "wl2" and wl.CONTROL_VERSION == "wl0"
+
+
+# ---------------------------------------------------------------------------- the entry quote (the review's S2)
+STOP_PATH = [9.9, 9.8, 7.6, 7.5, 7.5]
+
+
+def test_an_entry_on_a_stale_quote_was_called_measured():
+    """24 of the 51 allowed `long_term` rows of 19 to 24 Nov were struck on a chain quote older than 30 s (a warm-band copy
+    carried from cycle to cycle; 5 of the 23 `measured` rows among them). The replay assumes the entry filled at the row's
+    ask; on a quote that old the assumption is the model's, not the book's. The net does not move: the label does, and it
+    says why."""
+    fresh = wl.grade_row(row(), path(T0, STOP_PATH, entry_age=3.0), schedule=[])
+    stale = wl.grade_row(row(), path(T0, STOP_PATH, entry_age=125.0), schedule=[])
+    unaged = wl.grade_row(row(), path(T0, STOP_PATH, entry_age=None), schedule=[])
+    absent = wl.grade_row(row(), path(T0, STOP_PATH, entry=False), schedule=[])
+    assert fresh.basis == wl.BASIS_MEASURED, fresh
+    for name, grade in (("stale", stale), ("unaged", unaged), ("absent", absent)):
+        assert grade.basis == wl.BASIS_MODELLED, f"{name}: the entry rested on a quote the grade could not call fresh"
+        assert grade.exit_reason == "long_term_stop" and grade.net == pytest.approx(fresh.net), "only the label moves"
+        assert "entry" in (grade.note or ""), name
+    assert fresh.entry_quote_age_s == pytest.approx(3.0) and stale.entry_quote_age_s == pytest.approx(125.0)
+    assert unaged.entry_quote_age_s is None and absent.entry_quote_age_s is None
+    assert "125 s old" in stale.note and "unknown age" in unaged.note and "unknown age" in absent.note
+
+
+def test_a_shared_ladder_entry_on_a_stale_quote_was_called_measured():
+    r = row(table=SH, entry=1.00, pid=7)
+    bids = [1.02, 1.05, 1.13, 1.10, 1.00]
+    fresh = wl.grade_row(r, path(T0, bids, spread=0.04), schedule=[])
+    stale = wl.grade_row(r, path(T0, bids, spread=0.04, entry_age=90.0), schedule=[])
+    assert fresh.basis == wl.BASIS_MEASURED and stale.basis == wl.BASIS_MODELLED
+    assert stale.net == pytest.approx(fresh.net) and stale.entry_quote_age_s == pytest.approx(90.0)
+
+
+def test_a_later_snapshot_stood_for_the_entry_quote():
+    """The entry's own snapshot is the one recorded from `ENTRY_QUOTE_WINDOW_S` before the row to `ENTRY_SKIP_S` after it. A
+    snapshot the walk itself reads (any later one) is not the entry's quote: a fresh quote 20 s on must not make a stale
+    entry look fresh."""
+    stale_entry = _obs(T0, 10.0, 125.0)
+    fresh_later = _obs(T0 + dt.timedelta(seconds=wl.ENTRY_SKIP_S + 10.0), 9.95, 2.0)
+    grade = wl.grade_row(row(), [stale_entry, fresh_later, *path(T0, STOP_PATH, entry=False)], schedule=[])
+    assert grade.basis == wl.BASIS_MODELLED
+    assert grade.entry_quote_age_s == pytest.approx(125.0)
+
+
+def test_a_snapshot_from_the_cycle_before_stood_for_the_entry_quote():
+    """A snapshot more than `ENTRY_QUOTE_WINDOW_S` (30 s) before the row belongs to the cycle before: the entry has none, and
+    the nearest snapshot inside the window is the one read when there are two."""
+    old = _obs(T0 - dt.timedelta(seconds=wl.ENTRY_QUOTE_WINDOW_S + 5.0), 10.0, 3.0)
+    grade = wl.grade_row(row(), [old, *path(T0, STOP_PATH, entry=False)], schedule=[])
+    assert grade.basis == wl.BASIS_MODELLED and grade.entry_quote_age_s is None and "unknown age" in grade.note
+    far = _obs(T0 - dt.timedelta(seconds=20), 10.0, 100.0)
+    near = _obs(T0 + dt.timedelta(seconds=2), 10.0, 3.0)
+    both = wl.grade_row(row(), [far, near, *path(T0, STOP_PATH, entry=False)], schedule=[])
+    assert both.entry_quote_age_s == pytest.approx(3.0) and both.basis == wl.BASIS_MEASURED
+
+
+# ---------------------------------------------------------------- the review's surviving mutants (test gaps, 25 Nov 2026)
+def test_the_shared_ladder_flattened_at_the_normal_time_on_the_eve_of_a_release():
+    """M02. The shared ladder reads the same release-aware window as the `long_term` one: the day before a deliveries release
+    a flat book is sold from 15:30, not 15:40 (`event_aware_rules`, one calendar for the window and for the event)."""
+    from tbot.data.events import ScheduledEvent
+    release = dt.datetime(2026, 11, 24, 9, 1, tzinfo=ET)
+    sched = [ScheduledEvent(name="Q4 2026 deliveries", when=release, kind="deliveries", confirmed=True, source="test")]
+    start = dt.datetime(2026, 11, 23, 14, 45, 0, tzinfo=ET)
+    r = row(table=SH, at=start, entry=10.00, pid=9)
+    flat = path(start, [10.00] * 60, spread=0.04)
+    normal = wl.grade_row(r, flat, schedule=[])
+    eve = wl.grade_row(r, flat, schedule=sched)
+    assert normal.exit_reason == "session_end" and normal.decided_at == dt.datetime(2026, 11, 23, 15, 40, tzinfo=ET).astimezone(dt.UTC)
+    assert eve.exit_reason == "session_end", eve
+    assert eve.decided_at == dt.datetime(2026, 11, 23, 15, 30, tzinfo=ET).astimezone(dt.UTC), "the shared ladder ignored the window"
+
+
+def test_an_unknown_age_fill_quote_was_counted_fresh():
+    """M05. The deciding observation is fresh; the NEXT one, where the sale is struck, has no recorded age: an unknown age is
+    not fresh, so the number stays and the grade is `modelled`."""
+    grade = wl.grade_row(row(), path(T0, STOP_PATH, ages={4: None}), schedule=[])
+    assert grade.exit_reason == "long_term_stop" and grade.exit_price == pytest.approx(7.5)
+    assert grade.fill_quote_age_s is None
+    assert grade.basis == wl.BASIS_MODELLED and "unknown age" in grade.note
+
+
+def test_the_gap_from_the_entry_to_the_first_snapshot_was_not_counted_as_a_hole():
+    """M06. The entry counts as the first instant of the walk: the book's first snapshot 400 s after the entry is a hole of
+    400 s, whatever the gaps after it."""
+    book = [_obs(T0, 10.0, 3.0), _obs(T0 + dt.timedelta(seconds=400), 9.9), _obs(T0 + dt.timedelta(seconds=460), 7.6),
+            _obs(T0 + dt.timedelta(seconds=520), 7.5)]
+    grade = wl.grade_row(row(), book, schedule=[])
+    assert grade.exit_reason == "long_term_stop"
+    assert grade.max_gap_s == pytest.approx(400.0)
+    assert grade.basis == wl.BASIS_MODELLED and "400 s" in grade.note
+
+
+def test_the_profit_floor_armed_on_the_ask():
+    """M21. The floor's memory is the highest FRESH PRINTED BID: bids that never reach +10% leave it unarmed even when every
+    ask is over +10%, and a later bid at the price paid is then held, not sold."""
+    bids = [10.4, 10.6, 10.8, 10.7, 10.3, 10.0, 9.95, 9.9]
+    grade = wl.grade_row(row(at=T24), path(T24, bids, spread=1.0), schedule=[])
+    assert grade.exit_reason is None, f"the floor sold a lot whose bids never reached the arm: {grade.exit_reason}"
+    assert grade.basis == wl.BASIS_UNKNOWN and grade.net is None
+
+
+def test_the_profit_floor_armed_on_a_stale_bid():
+    """M35. A bid at +13% on a quote 120 s old arms nothing (`next_floor_peak` reads the very bid `decide` may sell on): the
+    fresh bids that follow never reach the arm, so the lot is held when they fall to the price paid."""
+    bids = [10.4, 11.3, 11.4, 10.3, 10.0, 9.95, 9.9]
+    grade = wl.grade_row(row(at=T24), path(T24, bids, ages={2: 120.0, 3: 120.0}), schedule=[])
+    assert grade.exit_reason is None, f"a stale bid armed the floor: {grade.exit_reason}"
+    assert grade.basis == wl.BASIS_UNKNOWN
+
+
+def test_a_one_sided_quote_was_sold_as_priced():
+    """M36. A sale is struck only on a two-sided quote (`ExitLadder`: no ask, no mid, no fill). Observation 4 prints a bid
+    and no ask: the lot is not sold on it, whatever the mid fallback would say."""
+    obs = path(T0, [9.9, 9.8, 7.6, 7.5, 7.4, 7.3])
+    one_sided_at = (T0 + dt.timedelta(minutes=4)).astimezone(dt.UTC)
+    obs = [dataclasses.replace(o, ask=None, mid=None) if o.at == one_sided_at else o for o in obs]
+    grade = wl.grade_row(row(), obs, schedule=[])
+    assert grade.exit_at != one_sided_at, "the sale was struck on a quote with no ask"
+    assert grade.exit_price != pytest.approx(7.5)
+    # the live rule reads a lot it cannot mark as `unpriceable` and sells it on the next two-sided bid: no price decision,
+    # so the grade is modelled (and says so)
+    assert grade.exit_reason == "unpriceable" and grade.basis == wl.BASIS_MODELLED and "unpriceable" in grade.note
+
+
+def test_a_window_ended_at_the_decision_and_not_at_the_sale():
+    """M01. Row A is stopped: decided at 10:05, sold at 10:06. Row B is bought at 10:05:30, between the two: the lot of A was
+    still held, so B overlaps it and is not a second window. A window that ended at the decision would count both."""
+    a = row(pid=1)
+    b_start = T0 + dt.timedelta(minutes=5, seconds=30)
+    b = row(pid=2, at=b_start, occ="TSLA261218C00410000")
+    ga = wl.grade_row(a, path(T0, [9.9, 9.5, 9.0, 8.5, 7.9, 7.8, 7.7]), schedule=[])
+    gb = wl.grade_row(b, path(b_start, [10.6, 11.6, 11.6, 11.7]), schedule=[])
+    assert ga.decided_at == (T0 + dt.timedelta(minutes=5)).astimezone(dt.UTC)
+    assert ga.exit_at == (T0 + dt.timedelta(minutes=6)).astimezone(dt.UTC)
+    assert gb.exit_reason == "long_term_target"
+    windows = wl.ladder_windows([(a, ga), (b, gb)])
+    assert [w.id for w in windows] == [1], "B was bought while A's lot was still held"
+
+
+# ---------------------------------------------------- the verifier's surviving mutants (test gaps, 25 Nov 2026)
+def test_the_floors_memory_was_shared_across_rows():
+    """The profit floor's memory belongs to one row's walk. Row A arms it and is sold at the price paid; row B, graded next in
+    the same process, falls to the price paid without ever reaching the arm: it is held. (Both orders, so that the test does not
+    depend on which row the suite grades first.)"""
+    arms = [10.4, 11.05, 10.6, 10.2, 9.95, 9.9]
+    never = [10.3, 10.2, 10.1, 10.0, 9.95, 9.9]
+
+    def a():
+        return wl.grade_row(row(at=T24, pid=1), path(T24, arms), schedule=[])
+
+    def b():
+        return wl.grade_row(row(at=T24, pid=2, occ="TSLA261218C00410000"), path(T24, never), schedule=[])
+
+    first_a, then_b = a(), b()
+    first_b, then_a = b(), a()
+    assert first_a.exit_reason == then_a.exit_reason == "long_term_profit_floor"
+    assert then_b.exit_reason is None and first_b.exit_reason is None, "row B was sold by a floor row A had armed"
+
+
+def test_the_observations_were_not_sorted_before_the_walk():
+    """The book's rows come in the order of the files; the walk is in time. A reversed or shuffled list is the same grade."""
+    obs = path(T0, [9.9, 9.8, 7.6, 7.5, 7.5, 7.4])
+    forward = wl.grade_row(row(), obs, schedule=[])
+    for order in (list(reversed(obs)), [obs[3], obs[0], obs[5], obs[2], obs[1], obs[4], obs[6]]):
+        other = wl.grade_row(row(), order, schedule=[])
+        assert (other.exit_at, other.exit_price, other.exit_reason, other.decided_at, other.max_gap_s) == (
+            forward.exit_at, forward.exit_price, forward.exit_reason, forward.decided_at, forward.max_gap_s)
+
+
+def test_an_unknown_quote_age_was_read_as_fresh_by_the_loader(tmp_path):
+    """A book row the recorder wrote with no vendor stamp has no age: the observation says `None`, never 0.0 (a quote of age
+    zero is the freshest there is, and every freshness rule would pass it)."""
+    t = T0.astimezone(dt.UTC)
+    _write_book(tmp_path, [(t + dt.timedelta(minutes=1), OCC, 9.9, 10.2, None), (t + dt.timedelta(minutes=2), OCC, 9.8, 10.1, 3.0)])
+    obs = wl.load_observations(tmp_path, [row()])[(OCC, dt.date(2026, 11, 20))]
+    assert [o.quote_age_s for o in obs] == [None, pytest.approx(3.0)]
+
+
+def test_the_shared_stop_was_a_fifth_and_not_a_quarter():
+    """The shared ladder's stop is 0.25 (PROFIT-TURN, 13 Oct). A bid at -23% holds; a bid at -26% stops, on the observation
+    that first reaches -25%. (A stop of 0.20 stops the first path at -22% and the second at -20%.)"""
+    r = row(table=SH, entry=1.00, pid=7)
+    held = wl.grade_row(r, path(T0, [0.95, 0.90, 0.85, 0.80, 0.78, 0.77, 0.77, 0.78], spread=0.04), schedule=[])
+    assert held.exit_reason is None and held.basis == wl.BASIS_UNKNOWN, held
+    stopped = wl.grade_row(r, path(T0, [0.95, 0.90, 0.85, 0.80, 0.76, 0.75, 0.74, 0.73], spread=0.04), schedule=[])
+    assert stopped.exit_reason == "stop"
+    assert stopped.decided_at == (T0 + dt.timedelta(minutes=6)).astimezone(dt.UTC)
+    assert stopped.exit_price == pytest.approx(0.74)
+
+
+def test_the_shared_quick_profit_lost_its_four_percent():
+    """Quick profit is max($12, 4% of the price paid): on a $5.00 contract the target is $20, not $12. A bid at +$15 holds; a
+    bid at +$22 sells."""
+    r = row(table=SH, entry=5.00, pid=8)
+    held = wl.grade_row(r, path(T0, [5.05, 5.10, 5.15, 5.14, 5.12, 5.10], spread=0.04), schedule=[])
+    assert held.exit_reason is None, f"a $15 gain sold a $5.00 contract whose target is $20: {held.exit_reason}"
+    sold = wl.grade_row(r, path(T0, [5.05, 5.10, 5.22, 5.20, 5.10], spread=0.04), schedule=[])
+    assert sold.exit_reason == "quick_profit" and sold.exit_price == pytest.approx(5.20)
+
+
+def test_the_shared_hold_was_read_as_two_hours():
+    """The shared ladder's hold is one hour on paper (QUICK-PROFIT, 5 Oct): a flat book is sold on the time rung at the first
+    observation an hour after the entry, not two."""
+    r = row(table=SH, entry=1.00, pid=9)
+    grade = wl.grade_row(r, path(T0, [1.00] * 75, spread=0.04), schedule=[])
+    assert grade.exit_reason == "time", grade
+    assert grade.decided_at == (T0 + dt.timedelta(minutes=60)).astimezone(dt.UTC)
+    assert grade.hold_min == pytest.approx(61.0)

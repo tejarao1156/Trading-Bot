@@ -14,6 +14,7 @@ import pytest
 
 from tbot.market_calendar import ET
 from tbot.research import what_if_grade_store as store
+from tbot.research import what_if_ladder as wl
 from tbot.storage import shadow as shadow_db
 from tbot.storage.db import connect, migrate
 from tests.test_what_if_ladder import OCC, T0, _write_book
@@ -92,7 +93,7 @@ def test_the_regrade_wrote_under_the_real_data_folder(data_dir, capsys):
     assert _tree(data_dir) == before
     assert not list(data_dir.rglob(store.FILE_NAME))
     assert "dry run" in out and "nothing was written" in out
-    assert "wl1" in out and "wl0" in out and "Fidelity" in out and "long_term_prediction / long_term" in out
+    assert wl.GRADER_VERSION in out and "wl0" in out and "Fidelity" in out and "long_term_prediction / long_term" in out
 
 
 def test_the_regrade_wrote_into_the_ledger(data_dir, capsys):
@@ -111,7 +112,7 @@ def test_the_regrade_changed_the_ledger_it_read(data_dir, tmp_path):
     assert _run("--data-dir", str(data_dir), "--from", "2026-11-19", "--to", "2026-11-24", "--out", str(out)) == 0
     assert _digest(ledger) == before
     assert not (data_dir / store.FILE_NAME).exists(), "--out put the file somewhere else; the default place stays empty"
-    rows = store.read_grades(out, grader_version="wl1")
+    rows = store.read_grades(out, grader_version=wl.GRADER_VERSION)
     by = {(r["source_table"], r["signal"]): r for r in rows}
     lt = by[("long_term_prediction", "long_term")]
     assert lt["exit_reason"] == "long_term_stop" and lt["net"] < -200.0 and lt["basis"] in ("measured", "modelled")
@@ -124,7 +125,7 @@ def test_a_refused_long_term_row_was_graded_without_being_asked(data_dir, tmp_pa
     out = tmp_path / "g.sqlite3"
     assert _run("--data-dir", str(data_dir), "--from", "2026-11-19", "--to", "2026-11-24", "--out", str(out),
                 "--include-refused-long-term") == 0
-    rows = store.read_grades(out, grader_version="wl1")
+    rows = store.read_grades(out, grader_version=wl.GRADER_VERSION)
     assert len(rows) == 3
     assert sum(1 for r in rows if r["risk_allowed"] == 0 and r["source_table"] == "long_term_prediction") == 1
 
@@ -132,7 +133,7 @@ def test_a_refused_long_term_row_was_graded_without_being_asked(data_dir, tmp_pa
 def test_apply_wrote_the_default_file_in_the_data_folder(data_dir):
     assert _run("--data-dir", str(data_dir), "--from", "2026-11-19", "--to", "2026-11-24", "--apply") == 0
     assert (data_dir / store.FILE_NAME).is_file()
-    assert len(store.read_grades(data_dir / store.FILE_NAME, grader_version="wl1")) == 2
+    assert len(store.read_grades(data_dir / store.FILE_NAME, grader_version=wl.GRADER_VERSION)) == 2
 
 
 def test_a_second_run_wrote_two_sets_of_rows(data_dir, tmp_path):
@@ -140,7 +141,7 @@ def test_a_second_run_wrote_two_sets_of_rows(data_dir, tmp_path):
     args = ("--data-dir", str(data_dir), "--from", "2026-11-19", "--to", "2026-11-24", "--out", str(out))
     assert _run(*args) == 0
     assert _run(*args) == 0
-    assert len(store.read_grades(out, grader_version="wl1")) == 2
+    assert len(store.read_grades(out, grader_version=wl.GRADER_VERSION)) == 2
 
 
 def test_the_regrade_ran_in_market_hours(data_dir, tmp_path, capsys):
@@ -178,7 +179,7 @@ def test_the_data_folder_came_from_the_configuration(data_dir, monkeypatch, caps
 def test_the_report_named_the_real_lot_and_the_dials_in_force(data_dir, capsys):
     assert _run("--data-dir", str(data_dir), "--from", "2026-11-19", "--to", "2026-11-24") == 0
     out = capsys.readouterr().out
-    assert "lots with a wl1 grade: 1" in out, out
+    assert f"lots with a {wl.GRADER_VERSION} grade: 1" in out, out
     assert "dials" in out.lower()
 
 
@@ -210,3 +211,78 @@ def test_the_regrade_wrote_a_file_it_did_not_read_back(data_dir, tmp_path, monke
                        now=AFTER_CLOSE)
     assert code == 2
     assert "not read back" in capsys.readouterr().out
+
+
+# ----------------------------------------------------------------- the report (the review's S1, S2, S3 and notes, 25 Nov 2026)
+def test_the_report_pooled_the_allowed_and_the_refused_long_term_rows(data_dir, capsys):
+    """`--include-refused-long-term` puts the refused rows beside the allowed ones: two streams, each with its own
+    filled-entry count (1 of 1 allowed rows had a filled entry order, 0 of 1 refused)."""
+    assert _run("--data-dir", str(data_dir), "--from", "2026-11-19", "--to", "2026-11-24", "--include-refused-long-term") == 0
+    out = capsys.readouterr().out
+    assert "long_term_prediction / long_term (what_if; risk_allowed true" in out, out
+    assert "long_term_prediction / long_term (what_if; risk_allowed false" in out, out
+    assert "1 of 1 rows had a filled entry order (LEARN-3)" in out and "0 of 1 rows had a filled entry order (LEARN-3)" in out
+
+
+def test_the_report_said_nothing_of_the_missing_rungs(data_dir, capsys):
+    """The report names what the shared-ladder replay leaves out, in the stream label and in the Not claimed paragraph: the
+    trend hold of 1 h to 4 h, the strategy's own target and indicator exit (`macd_rsi`), and that a long_term stream holds
+    rows no order followed and nets of overlapping rows."""
+    assert _run("--data-dir", str(data_dir), "--from", "2026-11-19", "--to", "2026-11-24") == 0
+    out = capsys.readouterr().out
+    claimed = out[out.index("Not claimed:"):]
+    for text in ("no trend hold", "1 h", "4 h", "$30 target", "indicator exit", "overlapping", "no order followed"):
+        assert text in claimed, f"{text!r} is not in the Not claimed paragraph"
+    assert "PARTIAL ladder" in out and "no trend hold" in out.split("Not claimed:")[0]
+
+
+def test_the_report_file_was_written_into_a_data_folder(data_dir, tmp_path, capsys, monkeypatch):
+    """`--report FILE` writes text to any path it is given, the ledger and the settings cache included. It refuses a path
+    inside the data folder in use and inside the configured one, before it reads anything, and writes nothing there."""
+    before = _tree(data_dir)
+    for target in (data_dir / "report.txt", data_dir / "tbot.sqlite3", data_dir / "sub" / "r.txt"):
+        assert _run("--data-dir", str(data_dir), "--from", "2026-11-19", "--to", "2026-11-24", "--report", str(target)) == 2
+        assert "--report" in capsys.readouterr().out
+    assert _tree(data_dir) == before and not (data_dir / "report.txt").exists()
+    live = tmp_path / "configured"
+    live.mkdir()
+    monkeypatch.setenv("TBOT_DATA_DIR", str(live))
+    assert _run("--data-dir", str(data_dir), "--from", "2026-11-19", "--to", "2026-11-24", "--report", str(live / "r.txt")) == 2
+    assert not (live / "r.txt").exists()
+    capsys.readouterr()
+    ok = tmp_path / "scratch" / "report.txt"
+    ok.parent.mkdir()
+    assert _run("--data-dir", str(data_dir), "--from", "2026-11-19", "--to", "2026-11-24", "--report", str(ok)) == 0
+    assert "What-if re-grade" in ok.read_text()
+    assert _tree(data_dir) == before
+
+
+def test_the_report_overwrote_the_ledger(data_dir, tmp_path, capsys):
+    """`--report FILE` wrote text over any file it was given: the verifier replaced a copy of the ledger (293,732,352 bytes)
+    with 7,813 bytes of text. The report is create-only: a path that exists (the ledger, a symlink or a hard link to it, a
+    file with text in it, a directory, a dangling link) or whose folder is missing is refused with exit 2, before anything
+    is read, and the file is left byte for byte."""
+    import os
+    import shutil
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    ledger_copy = scratch / "ledger_copy.sqlite3"
+    shutil.copy(data_dir / "tbot.sqlite3", ledger_copy)
+    symlink = scratch / "link.txt"
+    symlink.symlink_to(ledger_copy)
+    hardlink = scratch / "hard.txt"
+    os.link(ledger_copy, hardlink)
+    text_file = scratch / "notes.txt"
+    text_file.write_text("keep me")
+    empty_file = scratch / "empty.txt"
+    empty_file.write_text("")
+    dangling = scratch / "dangling.txt"
+    dangling.symlink_to(scratch / "nowhere")
+    before = {p: _digest(p) for p in (ledger_copy, text_file, empty_file)}
+    for target in (ledger_copy, symlink, hardlink, text_file, empty_file, dangling, scratch, scratch / "missing" / "r.txt"):
+        assert _run("--data-dir", str(data_dir), "--from", "2026-11-19", "--to", "2026-11-24", "--report", str(target)) == 2, target
+        assert "--report" in capsys.readouterr().out, target
+    assert {p: _digest(p) for p in before} == before
+    assert not (scratch / "missing").exists() and not (scratch / "nowhere").exists()
+    assert _digest(ledger_copy) == _digest(data_dir / "tbot.sqlite3")

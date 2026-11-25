@@ -222,3 +222,21 @@ def test_the_checks_can_fail(tmp_path):
     assert direct_importers(MODULES, sources()), "the direct check missed a planted import"
     assert transitive_importers(MODULES, sources()), "the transitive check missed a planted import"
     assert direct_importers(MODULES, [("tbot.app", chained)]) == []
+
+
+def test_a_run_of_the_re_grade_loads_the_review_and_with_it_the_engine():
+    """What "imports no engine" means, said exactly (the review of 25 Nov 2026): the two modules IMPORT none (the test above;
+    a fresh interpreter that imports them loads no order path). A CALL that sweeps windows or reads a stream kind imports
+    `tbot.research.eod_review` at run time, and the review loads `tbot.engine` and `tbot.learning.tier_promotion`: a read of
+    recorded rows, never an order path (no submit is called, no `OrderIntent` is built, nothing is written but the side file).
+    If this fails because the review stopped loading them, the entry's sentence about it is out of date: restate it."""
+    answer = _child("\n".join([
+        "import tbot, importlib",
+        "wl = importlib.import_module('tbot.research.what_if_ladder')",
+        "watch = ('tbot.engine', 'tbot.learning.tier_promotion')",
+        "before = sorted(m for m in watch if m in sys.modules)",
+        "wl.ladder_windows([])",
+        "after = sorted(m for m in watch if m in sys.modules)",
+        "print(json.dumps({'file': tbot.__file__, 'before': before, 'after': after}))"]))
+    assert answer["before"] == [], answer["before"]
+    assert answer["after"] == ["tbot.engine", "tbot.learning.tier_promotion"], answer["after"]
