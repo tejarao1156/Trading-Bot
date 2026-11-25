@@ -163,7 +163,7 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
     ``.git`` (a rebase or a squash renamed it); with no ``.git`` (an export) the test skips."""
     rollback = _paragraph("**Rollback.**")
     stated = [sha for sha in re.findall(r"`([0-9a-f]{8})`", rollback) if sha != BASE]
-    assert stated == ["6157456e", "bbe5eeb7"], f"the entry names the test commit and the code commit, newest first: {stated}"
+    assert stated == ["473bb5d8", "6157456e", "bbe5eeb7"], f"the entry names the guard commit, the test commit and the code commit, newest first: {stated}"
     if not (ROOT / ".git").exists():
         pytest.skip("not a git checkout (no .git)")
     log = _git(ROOT, "log", "--format=%H", "--", THIS)
