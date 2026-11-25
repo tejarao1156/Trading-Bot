@@ -23,13 +23,13 @@ import re
 import pytest
 
 import tbot.config as cfg
-from tbot.config import DEFAULTS, load_config, standing_rollback_rows
+from tbot.config import DEFAULTS, ENV_OVERRIDES, PROD_PINNED, load_config, standing_rollback_rows
 from tbot.storage import config_sync
 from tbot.storage.config_sync import apply_overlay, describe, drift
 from tbot.storage.config_table import BOUNDS, validate_overlay
 from tests.test_config_sync import _Rows
 from tests.test_config_sync import _Table as _SyncTable
-from tests.test_config_sync_set import _blank_this_machines_settings, _run
+from tests.test_config_sync_set import _blank_this_machines_settings, _Pg, _run
 
 KEY = "long_term_stop_fraction"
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -56,8 +56,8 @@ def _lines(caplog, level):
             if r.levelno == level and r.name.endswith("config_sync")]
 
 
-def _overlay(rows, tmp_path):
-    env = {"TBOT_DATA_DIR": str(tmp_path)}
+def _overlay(rows, tmp_path, env=None):
+    env = {**(env or {}), "TBOT_DATA_DIR": str(tmp_path)}
     base = load_config(env)
     accepted, _complaints = validate_overlay(dict(rows), base)
     return apply_overlay(base, accepted, env=env)
@@ -201,7 +201,36 @@ class _FloatLookalike(float):
     """Equal to 0.15 and a float by ``isinstance``, but not the type the settings table gave back."""
 
 
-@pytest.mark.parametrize("value", ["0.15", 15, True, [0.15], None, "15%", _FloatLookalike(0.15)])
+def test_the_stale_list_note_was_logged_on_every_gate_read(caplog, tmp_path):
+    """About 1,400 reads a day: the stale-list INFO is named once per boot and per value, like the row line. A second value is a
+    new row and is named again."""
+    with caplog.at_level(logging.DEBUG):
+        _overlay({KEY: 0.12}, tmp_path)
+        _overlay({KEY: 0.12}, tmp_path)
+        _overlay({KEY: 0.12}, tmp_path)
+        after_one_value = [ln for ln in _lines(caplog, logging.INFO) if "OPERATOR_SET_ROWS" in ln]
+        _overlay({KEY: 0.13}, tmp_path)
+        _overlay({KEY: 0.13}, tmp_path)
+    notes = [ln for ln in _lines(caplog, logging.INFO) if "OPERATOR_SET_ROWS" in ln]
+    assert len(after_one_value) == 1, f"the same stale-list note was logged on every read: {after_one_value}"
+    assert len(notes) == 2 and "0.13" in notes[1], notes
+
+
+def test_a_set_of_another_key_printed_the_operator_list_note(capsys):
+    """``--set capital=...`` while the table holds the stop at another value said "update OPERATOR_SET_ROWS": the note belongs to
+    a ``--set`` OF the listed key, not to every ``--set`` while some row is off the list."""
+    pg = _Pg({KEY: 0.12})
+    code, out, _pg = _run(capsys, "--set", "capital=1500", "--dry-run", pg=pg)
+    assert code == 0, out
+    assert "OPERATOR_SET_ROWS" not in out and "operator-set row" not in out, out
+    code, out, _pg = _run(capsys, "--set", f"{KEY}=0.12", "--dry-run", pg=_Pg({KEY: 0.12}))
+    assert "operator-set row" in out and "update OPERATOR_SET_ROWS" in out, out
+
+
+@pytest.mark.parametrize("value", [
+    pytest.param("0.15", id="text-0.15"), pytest.param(15, id="int-15"), pytest.param(True, id="bool-true"),
+    pytest.param([0.15], id="list"), pytest.param(None, id="none"), pytest.param("15%", id="text-15-percent"),
+    pytest.param(_FloatLookalike(0.15), id="float-subclass")])
 def test_a_value_of_another_type_was_kept_as_the_operators(value):
     """Same type and equal: a text, an int, a bool, a list or a float subclass is not the operator's 0.15."""
     assert cfg.operator_set_rows({KEY: value}) == {}
@@ -214,6 +243,37 @@ def test_the_listed_value_is_kept_and_says_why():
     assert cfg.operator_set_rows({}) == {}
     assert cfg.operator_set_notes({KEY: 0.15}) == {}, "a row at the listed value needs no note"
     assert cfg.operator_set_notes({"capital": 5000.0}) == {}, "a key with no row needs no note"
+
+
+# ----------------------------------------------------------------- another profile
+def test_a_bare_apply_on_a_prod_profile_deleted_the_operators_row(monkeypatch, capsys, caplog, tmp_path):
+    """The list is profile-blind on purpose (CLAUDE.md OPERATOR-SET-ROWS): a prod-host ``--apply`` must not delete the paper
+    host's row from the shared table. The pin still wins: a prod profile runs its own value for a pinned key whatever the row says."""
+    prod = {"TBOT_PROFILE": "prod"}
+    assert KEY in standing_rollback_rows(load_config(prod), {KEY: 0.15})
+    monkeypatch.setenv("TBOT_PROFILE", "prod")
+    code, out, mirror = _main(["--apply"], {KEY: 0.15}, capsys)
+    assert mirror.deleted == [] and code == 0, out
+    code, out, mirror = _main(["--apply"], {KEY: 0.15, "capital": 5000.0}, capsys)
+    assert mirror.deleted == ["capital"] and code == 0, out
+    assert "not cleared, on purpose" in out and KEY in out.split("not cleared, on purpose", 1)[1], out
+    with caplog.at_level(logging.DEBUG):
+        merged = _overlay({KEY: 0.15, "long_term_enabled": True}, tmp_path, env=prod)
+    assert merged["long_term_enabled"] is False, "the prod pin of long_term_enabled lost to a settings row"
+    assert merged[KEY] == 0.15, "the row still wins for the key that no pin names"
+    assert [ln for ln in _lines(caplog, logging.INFO) if ln.startswith(f"{KEY}:") and "Nothing to clear" in ln]
+    assert "long_term_enabled" in PROD_PINNED or cfg.LONG_TERM_PINNED["long_term_enabled"] is False
+
+
+def test_the_operators_clause_was_printed_for_a_row_equal_to_the_default(monkeypatch, capsys):
+    """If the environment sets the key to the row's own value there is no disagreement: the dry run must not say that the
+    operator's row stands as an exception to a table that agrees (it also must not call it a rollback row)."""
+    (name,) = [n for n, k in ENV_OVERRIDES.items() if k == KEY]
+    monkeypatch.setenv(name, "0.15")
+    code, out, mirror = _main([], {KEY: 0.15}, capsys)
+    assert code == 0 and mirror.deleted == [], out
+    assert "operator's own settings" not in out and KEY not in out, out
+    assert "documented rollback rows" not in out, out
 
 
 # ----------------------------------------------------------------- --set
