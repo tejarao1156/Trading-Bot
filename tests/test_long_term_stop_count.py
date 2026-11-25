@@ -209,6 +209,7 @@ def test_one_stop_was_counted_twice_by_the_exit_and_its_in_cycle_retry():
     flat = SimpleNamespace(occ_symbol=occ, opened_at=opened, is_open=False)
     assert desk.eng._note_long_term_stop(STOP, flat, at(10, 5)) is True
     assert desk.eng._note_long_term_stop(STOP, flat, at(10, 5)) is False, "the retry counted the same lot again"
+    assert desk.eng._note_long_term_stop(STOP, flat, at(10, 6)) is False, "the key was the cycle's clock, not the lot"
     assert stops_today(desk) == 1
     # another lot, or the same contract bought again, is another stop
     again = SimpleNamespace(occ_symbol=occ, opened_at=opened + dt.timedelta(minutes=30), is_open=False)
@@ -272,6 +273,7 @@ def test_a_restart_forgot_the_stops_of_the_day(monkeypatch):
     assert desk.eng._long_term_stop_hold(now) is None, "premise: a fresh process"
     _seed_long_term_stops(desk.eng, object(), now=now)
     assert stops_today(desk, now) == 3
+    assert len(desk.eng._long_term_stops) == 3, "a stop of another day, a hand Sell or a floor sale was seeded"
     held = desk.eng._long_term_stop_hold(now)
     assert held is not None and held[0] == "count", held
     desk.eng.config = {**desk.eng.config, COUNT: 4}
@@ -339,8 +341,18 @@ def test_a_stop_count_fault_stopped_the_exit_of_a_lot():
     desk = desk_with_lots((400.0,), **{COUNT: 1})
     desk.eng._long_term_stops = Broken()
     result = desk.tick(at(10, 5), LOW)
-    assert result.sold == [occ_of(400.0)], (result.sold, result.errors)
+    occ = occ_of(400.0)
+    assert result.sold == [occ], (result.sold, result.errors)
+    # the writer's fault was absorbed where it happened: it did not reach the exit's own handler, which would have called the sale
+    # "submit failed" and marked its outcome unknown (and held the next exit of the contract back)
+    assert occ not in desk.eng._exit_outcome_unknown and occ not in desk.eng._unsent_exit_cycles
+    assert not any("submit failed" in line for line in result.exits), result.exits
+    # the reader's fault: a memory that holds a stop and cannot be read holds nothing back, and says so rather than raising
+    dict.__setitem__(desk.eng._long_term_stops, (occ_of(405.0), at(9, 59)), at(10, 5))
+    assert len(dict.values(desk.eng._long_term_stops)) == 1, "the premise: the memory holds a stop the reader cannot read"
     assert desk.eng._long_term_stop_hold(at(10, 6)) is None, "a fault in the reader holds nothing"
+    after = desk.tick(at(10, 7), 1.0)
+    assert not halted(after.errors), after.errors
 
 
 # ===================================================================================== what the reader sees
