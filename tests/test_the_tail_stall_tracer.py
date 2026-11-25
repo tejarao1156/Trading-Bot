@@ -121,8 +121,9 @@ def test_a_cycle_that_never_finished_left_the_tracer_for_the_next_one(monkeypatc
 
 
 def test_the_tracer_wait_is_shorter_than_a_cycle():
-    """25 s: past a healthy tail (3 to 10 s), inside the 60 s cycle less its reserve."""
-    assert 10.0 < TAIL_TRACE_AFTER_S < 60.0 - TAIL_RESERVE_S
+    """Off (0.0) since 25 Nov 2026 (STALL-TRACER-OFF: a dump thread hung and wedged the live loop). Switched on, the
+    wait must still be 25 s or so: past a healthy tail (3 to 10 s), inside the 60 s cycle less its reserve."""
+    assert TAIL_TRACE_AFTER_S == 0.0 or 10.0 < TAIL_TRACE_AFTER_S < 60.0 - TAIL_RESERVE_S
 
 
 def test_the_tracer_methods_exist_on_the_application_class():

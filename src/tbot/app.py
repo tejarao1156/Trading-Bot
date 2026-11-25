@@ -1251,14 +1251,21 @@ optional step would be skipped for ever), so the budget is off below it. The liv
 LATE_LINE_TOLERANCE_S = 1.0
 """The smallest lateness (seconds beyond ``cycle_seconds``) that writes the ``cycle_late:`` line."""
 
-TAIL_TRACE_AFTER_S = 25.0
-"""N2b (21 Nov 2026): if the steps after the tick are still running this many seconds after the tick
-returned, ``faulthandler`` writes the stack of EVERY thread to stderr (the log). A healthy tail is 3 to
-10 s (``docs/audit/research/loop-after-tick-budget-2026-11-19.md`` section 7.2), the cycle is 60 s.
-It shows a wait in ``getaddrinfo``, on the shared write lock or in sqlite, and what the dashboard
-thread does at the same moment: the one thing ``cycle_late:`` cannot say about a step that never ends.
-Diagnostic only. A module constant, not a setting; nothing to pin on a prod profile (it places no
-order and changes no decision). Rollback: revert the commit."""
+TAIL_TRACE_AFTER_S = 0.0
+"""N2b (21 Nov 2026), OFF since 25 Nov 2026 (STALL-TRACER-OFF). ``0.0`` means off: nothing arms ``faulthandler`` and
+nothing calls its cancel. **Why it is off.** At 02:46 ET on 25 Nov 2026 ``faulthandler``'s dump thread hung inside
+CPython while it wrote the stack of the dashboard's thread (the log stops after ``fastapi/routing.py"`` with no line number;
+a native sample of the live process showed that thread at 100 percent in ``PyUnstable_InterpreterFrame_GetLine`` and every
+other thread waiting). ``faulthandler.cancel_dump_traceback_later()`` waits for the dump thread, so the loop blocked in the
+cancel at the end of its cycle ("loop stalled for 316s; forcing a restart"), and the new loop thread blocked in the next arm
+(an arm cancels the old timer first): the loop, the log and the dashboard stopped until the process was restarted. A
+diagnostic must never be able to stop the loop. **What it was.** If the steps after the tick were still running this many
+seconds (25.0) after the tick returned, ``faulthandler`` wrote the stack of EVERY thread to stderr (the log). A healthy tail
+is 3 to 10 s (``docs/audit/research/loop-after-tick-budget-2026-11-19.md`` section 7.2), the cycle is 60 s. It showed a wait
+in ``getaddrinfo``, on the shared write lock or in sqlite, and what the dashboard thread did at the same moment. A module
+constant, not a setting; nothing to pin on a prod profile (it places no order and changes no decision). To switch it back on
+(NOT recommended): set this to ``25.0`` and restart. A safe replacement would format ``sys._current_frames()`` from a Python
+thread (it holds the GIL, so no frame changes under it, and cancelling it never waits): not built."""
 
 MIN_FORCED_STAGE_S = 3.0
 """The floor under the Postgres mirror's stage budget when the cycle has little room left, so a
@@ -2128,8 +2135,13 @@ class Application:
             return False
 
     def _disarm_tail_tracer(self) -> None:
-        """Cancel the stall tracer (N2b). Never raises; a no-op when nothing is armed."""
+        """Cancel the stall tracer (N2b). Never raises; a no-op when nothing is armed. **A no-op when the tracer is off**
+        (:data:`TAIL_TRACE_AFTER_S` not a positive finite number): ``faulthandler``'s cancel waits for its dump thread, and a
+        dump thread that never finishes held the loop for good on 25 Nov 2026, so the loop calls it only when it armed one."""
         try:
+            after = float(TAIL_TRACE_AFTER_S)
+            if not (after > 0.0 and math.isfinite(after)):
+                return None
             faulthandler.cancel_dump_traceback_later()
         except Exception:
             return None
