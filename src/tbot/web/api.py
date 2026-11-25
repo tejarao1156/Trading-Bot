@@ -488,8 +488,6 @@ FEATURES: list[tuple[str, str, str | None, str]] = [
      "capability ladder, watchdog and supervised restart, computed from live health"),
     ("dashboard", "LIVE", "2026-09-04",
      "read-only, separate process, every panel stamped with the age of its data"),
-    ("LLM rotation", DERIVED, None, "read from the running process"),
-    ("LLM agent panel", DERIVED, None, "read from the running process"),
     ("strategy lab", DERIVED, None, "read from the running process"),
     # Derived rather than written down, because whether the halt is armed is a
     # property of *this* process and not of the code: it is live against a
@@ -1994,24 +1992,6 @@ def _derived_feature_rows(
             f"{'answering' if live else 'NOT ANSWERING'}. While it is "
             f"unreachable the desk sends nothing at all -- entries and exits "
             f"alike -- and an open position cannot be closed")
-
-    agents = getattr(state, "agents", None)
-    wired = "reached from app.build through _build_agents into state.agents"
-    if agents is None:
-        rows["LLM rotation"] = (
-            "OFF", today,
-            f"{wired}; no panel is attached to this process, so the layer is "
-            f"off and the deterministic path decides at its own ceiling")
-        rows["LLM agent panel"] = rows["LLM rotation"]
-    else:
-        rows["LLM rotation"] = (
-            "LIVE", today,
-            f"{wired}; FreeFirstRouter picks the model and the quota ledger "
-            f"bounds the spend")
-        rows["LLM agent panel"] = (
-            "LIVE", today,
-            f"{wired}; the proposer reads the panel's view each cycle and no "
-            f"number it emits is ever treated as a measurement")
     return rows
 
 
