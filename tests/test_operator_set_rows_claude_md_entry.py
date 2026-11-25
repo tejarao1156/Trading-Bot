@@ -19,6 +19,7 @@ import subprocess
 import pytest
 
 import tbot.config as cfg
+from tests._model_layer_removed import removed_path
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
@@ -132,7 +133,9 @@ def test_the_entry_named_a_file_that_does_not_exist():
         if path.startswith("docs/audit/") or path == "docs/PLAN-2026-11-24-NIGHT-BUILD.md" \
                 or path == "docs/research/fixes-to-be-done-2026-11-24.md":
             continue                                  # git-ignored or not yet joined: local files of the night
-        assert (ROOT / path).is_file() or path == "tests/test_operator_set_rows_claude_md_entry.py", path
+        # D12 (25 Nov 2026): a file removed with the model layer (for example `tests/test_strategy_rulebooks.py`) is on the list.
+        assert ((ROOT / path).is_file() or path == "tests/test_operator_set_rows_claude_md_entry.py"
+                or removed_path(path)), path
 
 
 def test_the_pointer_in_the_stop_entry_was_not_dated_or_was_missing():

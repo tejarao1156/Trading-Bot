@@ -266,10 +266,7 @@ def test_the_dashboard_grew_no_way_to_act_through_the_watch():
     paths = {getattr(r, "path", "") for r in app.routes}
     assert not [p for p in paths if "held" in p or p.rstrip("/").endswith("/watch")], (
         "the watch grew a route of its own")
-    pinned_write_paths = {"/api/long_term/council_proposals/{key}/apply",
-                           "/api/long_term/council_proposals/{key}/dismiss",
-                           "/api/manual_close/{occ_symbol}/request",
-                           "/api/run_now_request"}
+    pinned_write_paths = {"/api/manual_close/{occ_symbol}/request"}   # D12 (25 Nov 2026): Sell is the one write route left
     for route in app.routes:
         methods = getattr(route, "methods", set()) or set()
         if route.path in pinned_write_paths:

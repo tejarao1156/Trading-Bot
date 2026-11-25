@@ -257,7 +257,7 @@ def test_every_endpoint_answers_after_a_real_cycle(app):
                  "/api/market", "/api/news", "/api/contracts", "/api/signals",
                  "/api/confidence", "/api/learning", "/api/regime",
                  "/api/blockers", "/api/cycles", "/api/refusals",
-                 "/api/shadow", "/api/router", "/api/resilience",
+                 "/api/shadow", "/api/resilience",
                  "/api/watchlist"):
         assert client.get(path).status_code == 200, path
 
@@ -286,10 +286,7 @@ def test_the_dashboard_cannot_place_an_order(app):
 
     client = TestClient(create_app(app.dashboard))
     routes = create_app(app.dashboard).routes
-    pinned_write_paths = {"/api/long_term/council_proposals/{key}/apply",
-                           "/api/long_term/council_proposals/{key}/dismiss",
-                           "/api/manual_close/{occ_symbol}/request",
-                           "/api/run_now_request"}
+    pinned_write_paths = {"/api/manual_close/{occ_symbol}/request"}   # D12 (25 Nov 2026): Sell is the one write route left
     for r in routes:
         methods = getattr(r, "methods", set()) or set()
         if r.path in pinned_write_paths:

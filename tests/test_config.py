@@ -377,6 +377,13 @@ _PENDING_KEYS = frozenset({
     "source_alpaca_enabled",
     "source_x_syndication_enabled",
     "source_google_news_enabled",
+    # D12 (25 Nov 2026): four of the six RETIRED model-layer keys. The layer is gone and nothing reads them; they stay in
+    # DEFAULTS at their old values only because all eight registered rules froze them (``FrozenConfig`` raises for a
+    # stored key that DEFAULTS no longer has). ``tests/test_the_model_layer_is_gone.py`` pins that nothing reads them.
+    "llm_cycle_budget_s",
+    "llm_daily_call_cap",
+    "llm_spend_ceiling_usd",
+    "llm_timeout_s",
 })
 
 # ``data_dir`` is named by no module, yet setting TBOT_DATA_DIR really does move

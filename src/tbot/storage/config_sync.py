@@ -149,8 +149,8 @@ every settings row it writes (``schema.sql``). Read here, never written."""
 _LONG_TERM_PREFIX = "long_term_"
 """Every ``long_term_*`` setting is the long-term strategy's own. With the four ``<strategy>_mode``
 keys (:data:`STRATEGY_MODE_KEYS`), these are the rows a hand-typed ``--set`` could write that the
-dashboard's Apply (the rule loop's gate, LEARNING-LOOP T3.6) would have refused. A prefix, not a
-list of keys: :func:`_notes` may not spell a ``DEFAULTS`` key out
+dashboard's Apply (the rule loop's gate, LEARNING-LOOP T3.6) refused until D12 (25 Nov 2026) removed
+that button. A prefix, not a list of keys: :func:`_notes` may not spell a ``DEFAULTS`` key out
 (``tests/test_config_sync.py::test_the_helper_cannot_make_an_unread_key_look_wired_up``)."""
 
 _AUTO_PROMOTION_STRATEGIES = frozenset(TUNABLE_KEYS) - {"long_term"}
@@ -931,9 +931,10 @@ def _promotion_notes(new: Mapping[str, Any], config: Mapping[str, Any]) -> list[
     that the rule loop's database holds no approved promotion for (LEARNING-LOOP T3.6, review
     finding R3a-F15; plan section 4, T3.6).
 
-    The dashboard's Apply refuses such a change without an approved loop promotion. This command
-    is the operator's own hand-typed route and has never checked the loop; the note says so, and
-    why the loop does not approve this row, instead of leaving the difference unsaid. It is a
+    Until D12 (25 Nov 2026) the dashboard's Apply refused such a change without an approved loop
+    promotion; that button is gone. This command has never checked
+    the loop; the note says so, and why the loop does not approve this row, instead of leaving
+    the difference unsaid. It is a
     courtesy and never a refusal. It reads the loop database through
     :func:`tbot.learning.rule_loop_door.check_approved_promotion` (read-only; never creates the
     database file or writes it; on a write-ahead-log file SQLite may create ``-shm`` and
@@ -954,9 +955,9 @@ def _promotion_notes(new: Mapping[str, Any], config: Mapping[str, Any]) -> list[
                    else "holds no approved promotion")
         notes.append(
             f"  note: {key} is a strategy setting and is being set by hand: the rule loop "
-            f"{verdict} for {_show(new[key])} ({check.reason}). The dashboard's Apply refuses "
-            f"such a change; this command does not check the loop. A hand change is allowed, "
-            f"and it is not a promotion by the loop.")
+            f"{verdict} for {_show(new[key])} ({check.reason}). The dashboard's Apply button, which "
+            f"refused such a change, was removed on 25 Nov 2026; this command does not check the loop. "
+            f"A hand change is allowed, and it is not a promotion by the loop.")
     return notes
 
 

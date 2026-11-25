@@ -93,7 +93,7 @@ def quiet_build(monkeypatch, tmp_path):
 
     monkeypatch.setattr(app_module, "load_dotenv", lambda *a, **k: None)
     monkeypatch.setattr(PostgresMirror, "connect", lambda self: False)
-    monkeypatch.setattr("tbot.llm.catalog.fetch_free_models", lambda **kw: None)
+    # D12 (25 Nov 2026): the model-list request (``tbot.llm.catalog.fetch_free_models``) went with the model layer.
     built: list = []
 
     def build(env: dict[str, str]):
@@ -559,9 +559,10 @@ def test_importing_the_exit_rules_copy_loaded_the_order_path():
 @pytest.mark.parametrize("planted, expected", [
     ("import tbot.broker.webull", "tbot.broker.webull"),        # the venue adapter
     ("import tbot.broker.simulator", "tbot.broker.simulator"),
-    ("import tbot.llm.client", "tbot.llm.client"),              # the model layer
+    # D12 (25 Nov 2026): ("import tbot.llm.client", ...) was the model layer's case; the package is gone,
+    # so a planted import of it cannot load (``tests/test_the_model_layer_is_gone.py`` pins that it is gone).
 ])
-def test_an_isolation_check_missed_a_broker_or_model_import(planted, expected):
+def test_an_isolation_check_missed_a_broker_or_model_import(planted, expected):   # the model case was removed (D12)
     """The check above is only worth its name if a planted import fails it. A broker module
     other than ``base`` and ``fees``, or anything under ``tbot.llm``, is seen by name."""
     assert expected in _modules_the_copy_must_not_load(planted)

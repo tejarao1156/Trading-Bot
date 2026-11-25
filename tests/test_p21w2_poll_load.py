@@ -3,7 +3,8 @@
 Measured on the live bot (Sat 21 Nov, market closed, one pass of every route the page polls, median of 3; the table is in
 the commit message): the whole poll is about 7.3 s of server time, and the routes drawn on the Shadow and LLM Council
 tabs only are 3.7 s of it: `/api/lab` 2.1 s, `/api/llm_console` 0.65 s, `/api/drive_earn_back` 0.51 s,
-`/api/shadow_pnl` 0.46 s. The bot's own process serves the API, and a poll that outlasts its interval piles up on it.
+`/api/shadow_pnl` 0.46 s. (D12, 25 Nov 2026: the LLM Council tab and its three routes were removed; the
+Shadow tab's own routes keep this rule.) The bot's own process serves the API, and a poll that outlasts its interval piles up on it.
 
 F3 (as built): a tab's own routes are read every poll only while that tab is shown. While it is not, they are read once a
 minute and the last answer is kept. Opening a tab still sends nothing and draws at once from what is on hand (the page's
@@ -28,10 +29,9 @@ STATUS = {"live": True, "run_state": "live", "level": "L4", "market_open": True,
           "heartbeat_age_s": 3}
 PAGE = Path(__file__).resolve().parents[1] / "src" / "tbot" / "web" / "static" / "index.html"
 SHADOW_ONLY = ("/api/shadow_learning/lab", "/api/shadow_learning/drive_earn_back", "/api/shadow_learning/shadow_pnl",
-               "/api/shadow_learning/model_proposed_books", "/api/shadow_learning/shadow_auto_promotions",
+               "/api/shadow_learning/shadow_auto_promotions",
                "/api/shadow_learning/watch_macd_rsi", "/api/shadow_learning/signals", "/api/shadow_learning/shadow",
                "/api/shadow_learning/exit_arms", "/api/data/premarket", "/api/data/strategy_status")
-COUNCIL_ONLY = ("/api/data/llm_council", "/api/data/daily_review", "/api/data/llm_console")
 ALWAYS = ("/api/data/status", "/api/data/account", "/api/data/positions", "/api/data/market",
           "/api/data/parameter_proposals", "/api/shadow_learning/strategy_boxes", "/api/data/learning")
 
@@ -48,23 +48,21 @@ __out=Object.fromEntries({js(list(paths))}.map(p=>[p, __fetches[__legacyOf[p]||p
 
 
 # ============================================================ F3: a tab not shown is read once a minute
-def test_a_page_on_home_read_the_shadow_and_council_routes_every_poll(tmp_path):
-    counts = _counts_after(tmp_path, "paper", 4, SHADOW_ONLY + COUNCIL_ONLY + ALWAYS)
-    for path in SHADOW_ONLY + COUNCIL_ONLY:
+def test_a_page_on_home_read_the_shadow_routes_once_a_minute_and_the_always_routes_every_poll(tmp_path):
+    counts = _counts_after(tmp_path, "paper", 4, SHADOW_ONLY + ALWAYS)
+    for path in SHADOW_ONLY:
         assert counts[path] == 1, f"{path}: {counts[path]} reads in 4 polls with another tab shown (once a minute)"
     for path in ALWAYS:
         assert counts[path] >= 4, f"{path} (Home or the header reads it) was not read every poll"
 
 
-def test_the_shadow_tab_read_its_own_routes_every_poll_and_not_the_councils(tmp_path):
-    counts = _counts_after(tmp_path, "shadow", 4, SHADOW_ONLY + COUNCIL_ONLY)
+def test_the_shadow_tab_read_its_own_routes_every_poll(tmp_path):
+    counts = _counts_after(tmp_path, "shadow", 4, SHADOW_ONLY)
     assert all(counts[p] == 4 for p in SHADOW_ONLY), counts
-    assert all(counts[p] == 1 for p in COUNCIL_ONLY), counts
 
 
-def test_the_council_tab_read_its_own_routes_every_poll_and_not_the_shadows(tmp_path):
-    counts = _counts_after(tmp_path, "llm-council", 4, SHADOW_ONLY + COUNCIL_ONLY)
-    assert all(counts[p] == 4 for p in COUNCIL_ONLY), counts
+def test_the_data_tab_read_no_shadow_route_more_than_once_a_minute(tmp_path):
+    counts = _counts_after(tmp_path, "data", 4, SHADOW_ONLY)
     assert all(counts[p] == 1 for p in SHADOW_ONLY), counts
 
 
@@ -76,7 +74,7 @@ def test_a_tab_not_shown_was_never_read_again(tmp_path):
 
 def test_a_page_with_no_tab_still_read_every_route(tmp_path):
     """No window, no tab (the harness, a bare page): nothing is slowed: the old behaviour."""
-    counts = _counts_after(tmp_path, None, 3, SHADOW_ONLY + COUNCIL_ONLY)
+    counts = _counts_after(tmp_path, None, 3, SHADOW_ONLY)
     assert all(v == 3 for v in counts.values()), counts
 
 
@@ -90,7 +88,7 @@ await refresh();
 currentTab="shadow";
 paint(lastD);
 const opened=__els['lab'].innerHTML;
-renderLab(null,null,null);
+renderLab(null,null);
 __out={{opened, direct:__els['lab'].innerHTML, kept:TAB_READS.get("lab").value}};""", tmp_path=tmp_path)
     assert out["kept"] is None, "the failed read was kept as something else"
     assert out["opened"] == out["direct"], out
@@ -105,14 +103,12 @@ for(const c of TAB_READS.values()) c.readAt-=40000;       // read 40 s ago
 await refresh();                                       // a poll that did not read the tab again
 currentTab="shadow";
 paint(lastD);
-const shown={{text:__els['tab-age-shadow'].textContent, hidden:__els['tab-age-shadow'].hidden,
-              council:__els['tab-age-llm-council'].hidden}};
+const shown={{text:__els['tab-age-shadow'].textContent, hidden:__els['tab-age-shadow'].hidden}};
 await refresh();                                       // the shown tab is read again by the next poll
 paint(lastD);
 __out={{shown, after:{{hidden:__els['tab-age-shadow'].hidden}}, age:lastD.tabAgeMs}};""", tmp_path=tmp_path)
     shown = out["shown"]
     assert shown["hidden"] is False and "read 4" in shown["text"] and "ago" in shown["text"], shown
-    assert shown["council"] is True, "the council tab is not shown: its banner is not drawn"
     assert out["after"]["hidden"] is True, "the banner stayed after the tab was read again"
 
 
@@ -123,7 +119,7 @@ __responses={{'/api/status':{js(STATUS)}}};
 currentTab="paper";
 await refresh();
 const before=Object.values(__fetches).reduce((a,b)=>a+b,0);
-currentTab="shadow"; paint(lastD); currentTab="llm-council"; paint(lastD); currentTab="paper"; paint(lastD);
+currentTab="shadow"; paint(lastD); currentTab="data"; paint(lastD); currentTab="paper"; paint(lastD);
 __out={{before, after:Object.values(__fetches).reduce((a,b)=>a+b,0)}};""", tmp_path=tmp_path)
     assert out["after"] == out["before"], out
 

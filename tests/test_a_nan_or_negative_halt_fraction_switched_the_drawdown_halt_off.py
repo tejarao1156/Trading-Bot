@@ -29,6 +29,7 @@ from tbot.config import (
     DEFAULTS,
     NAN_REFUSED_DOWNSTREAM,
     PROD_CEILINGS,
+    RETIRED_MODEL_KEYS,
     enforce_profile,
     load_config,
 )
@@ -116,9 +117,12 @@ def test_float_state_read_an_invalid_fraction_as_no_halt(bad, caplog):
     assert prod.breached, "a prod reader fell back to the looser paper default"
 
 
+# D12 fix round (25 Nov 2026): the six RETIRED model-layer keys have no `TBOT_*` name any more (`ENV_OVERRIDES` leaves them out), so
+# a NaN in `TBOT_LLM_SPEND_CEILING_USD` or `TBOT_LLM_CYCLE_BUDGET_S` reaches nothing and logs nothing. Their value cannot become NaN
+# through the environment, which is the property this test guards; `tests/test_retired_model_keys_ignore_the_environment.py` pins it.
 @pytest.mark.parametrize("key", sorted(
     k for k, v in DEFAULTS.items()
-    if isinstance(v, float) and k not in NAN_REFUSED_DOWNSTREAM))
+    if isinstance(v, float) and k not in NAN_REFUSED_DOWNSTREAM and k not in RETIRED_MODEL_KEYS))
 def test_a_nan_in_any_float_setting_reached_the_bot_as_a_number(key, caplog):
     """The shared root cause. Every comparison against NaN is False, so a NaN
     limit is a limit nothing ever exceeds; no key has a use for one.

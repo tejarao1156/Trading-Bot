@@ -182,11 +182,10 @@ def test_the_half_day_readers_golden_table_moved(golden):
 
 
 def test_the_fixed_clocks_were_called_the_calendar(golden):
-    """Three clocks are not the calendar's close alone: the archive's daily set (fixed 16:30), the rule loop's start (fixed 16:20) and
-    the sidecar's review, due the close plus a delay read from the sidecar's source (13:15; the sidecar is never imported by this tool
-    because the model layer is imported only by the modules the boundary test names)."""
+    """Two clocks are not the calendar's close alone: the archive's daily set (fixed 16:30) and the rule loop's start (fixed 16:20).
+    (A third, the model sidecar's daily review due 13:15, went with the model layer on 25 Nov 2026, D12.)"""
     got = {r["id"]: r["actual"] for r in golden.doc["fixed_clocks"]}
-    assert got == {"F1": "16:30", "F2": "16:20", "F3": "13:15 (close + 15 min)"}, got
+    assert got == {"F1": "16:30", "F2": "16:20"}, got
 
 
 def test_the_half_day_rehearsal_imported_the_model_layer():

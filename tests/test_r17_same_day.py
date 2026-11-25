@@ -298,8 +298,9 @@ def test_the_proposer_hands_the_view_the_mode_r17_reads():
     mode of the SAME config the engine's rules read (a reader nobody calls is not a feature)."""
     app_src = (SRC / "tbot" / "app.py").read_text()
     assert "earnings_mode=earnings_blackout_mode(config)" in app_src
-    assert app_src.count("earnings_mode=earnings_blackout_mode(config)") >= 2, (
-        "the veto fallback re-asks the window and must read the same mode")
+    # D12 (25 Nov 2026): the news-thesis veto's fallback (the second caller) went with the model layer.
+    assert app_src.count("earnings_mode=earnings_blackout_mode(config)") >= 1, (
+        "the proposer must hand the view the mode R17 reads")
     api_src = (SRC / "tbot" / "web" / "api.py").read_text()
     assert "earnings_mode=earnings_blackout_mode(state.config)" in api_src
     mv_src = (SRC / "tbot" / "compute" / "marketview.py").read_text()

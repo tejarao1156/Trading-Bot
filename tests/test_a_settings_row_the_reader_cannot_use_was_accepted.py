@@ -266,11 +266,13 @@ def test_a_host_env_override_was_seeded_into_the_shared_table_as_the_default():
     Nothing is written for a key this host has overridden; the first boot
     without the override seeds the built-in value.
     """
-    env = {"TBOT_MAX_COST_PER_CONTRACT": "500", "TBOT_LLM_TIMEOUT_S": "25"}
+    # D12 (25 Nov 2026): the second variable was `TBOT_LLM_TIMEOUT_S`; that key is retired and has no environment name now.
+    env = {"TBOT_MAX_COST_PER_CONTRACT": "500", "TBOT_MAX_UNDERLYING_STALENESS_S": "300"}
     config, rows = _seeded(env)
     assert config["max_cost_per_contract"] == 500.0         # the host did speak
     assert "max_cost_per_contract" not in rows, rows.get("max_cost_per_contract")
-    assert "llm_timeout_s" not in rows, rows.get("llm_timeout_s")
+    assert config["max_underlying_staleness_s"] == 300
+    assert "max_underlying_staleness_s" not in rows, rows.get("max_underlying_staleness_s")
 
 
 def test_a_prod_ceiling_is_not_seeded_as_everyones_default():

@@ -313,9 +313,12 @@ def test_a_model_egress_list_kept_a_feed_whose_terms_are_unread():
     whose headlines may go to a third-party model, and it still lists `globe_newswire`, while the note now says its terms
     are unread. Inert (the feed is disabled and no new item arrives); to be changed if the feed is ever re-enabled. If a
     later change edits the list, this entry's sentence is stale."""
-    from tbot.llm.jev_inputs import FAIL_CLOSED_SOURCES
+    # D12 (25 Nov 2026): `src/tbot/llm/jev_inputs.py` was removed with the model layer, so the list is gone and the
+    # sentence is history; the entry carries a dated note that says so.
+    from tests._model_layer_removed import removed_path
 
-    assert "globe_newswire" in FAIL_CLOSED_SOURCES, "the list no longer names the feed: the entry's sentence is stale"
+    assert removed_path("src/tbot/llm/jev_inputs.py")
+    assert not (ROOT / "src/tbot/llm/jev_inputs.py").exists()
     entry = _entry()
     for needle in ("`FAIL_CLOSED_SOURCES`", "`src/tbot/llm/jev_inputs.py`", "still lists `globe_newswire`",
                    "inert", "change that list in the same commit"):

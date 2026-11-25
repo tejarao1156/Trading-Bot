@@ -28,7 +28,7 @@ SHOTS = Path(sys.argv[2]) if len(sys.argv) > 2 else None
 # System tab (as a collapsed trust strip) fold into "paper"; Learning, the
 # TSLA MACD/RSI watcher page, the Features tab and the Strategies tab (as a
 # collapsed drill-down) fold into "shadow".
-TABS = ("paper", "shadow", "llm-council", "data")
+TABS = ("paper", "shadow", "data")
 
 # (heading shown to the operator, element id it fills, may be legitimately empty)
 PANELS = [
@@ -95,9 +95,8 @@ PANELS = [
     ("Switches",            "switches",     False),
     # P-14 (RULES-13): the nine string modes under the boolean tables; it always writes a table or a sentence.
     ("Switch modes",        "switch-modes", False),
-    # P-16 F3 (21 Nov 2026): the age of a tab's figures, drawn only on the Shadow / LLM Council tab when they are old.
+    # P-16 F3 (21 Nov 2026): the age of a tab's figures, drawn only on the Shadow tab when they are old.
     ("Shadow tab age",      "tab-age-shadow", True),     # empty while the tab's figures are fresh
-    ("Council tab age",     "tab-age-llm-council", True),
     # DASH-PANELS. Each says "switched off", "not recorded", "could not be read" or
     # "did not answer" in words when it has nothing to draw, so none of them may be blank:
     # the pre-market call (PM-B) and the opening-drive chip, which says "stale Ns" when the
@@ -113,7 +112,6 @@ PANELS = [
     # or excused in the guard fails
     # tests/test_a_dashboard_panel_was_added_and_the_browser_check_never_looked_at_it.py.
     ("Ranked signals",      "signals",      False),   # rows, or one row saying why none
-    ("Model layer",         "router",       False),   # "off"/"denied" or the enabled rows
     ("Book freshness",      "freshness",    False),   # "no chain this cycle" or nine rows
     ("Strategy grading",    "learnpaths",   False),   # rows, "no path graded yet" or "did not answer"
     ("Readiness summary",   "readysummary", False),   # the verdict sentence, or "no verdict yet"
@@ -192,23 +190,6 @@ PANELS = [
     ("Paper losers",        "paper-losers", True),   # empty is legitimate: no losing trades yet
     ("Shadow stats",        "shadow-stats", False),
     ("Shadow stats tag",    "t-shadow-stats", False),
-    # LLM Council tab (TRADE-LEARNING-LOOP Phase 1, 8 Nov 2026): every nightly parameter-tuning
-    # proposal an OpenRouter model panel has reviewed, from /api/llm_council. Never blank: the
-    # table always writes a row, either real reviews or "no reviews on the board".
-    ("LLM Council rows",    "llm-rows",     False),
-    # LLM Council tab, daily review (9 Nov 2026): once-a-day, end-of-session per-strategy
-    # read-back, from /api/daily_review. Never blank: the table always writes a row, either
-    # real reviews or "no reviews on the board" (drawDrRows), mirroring LLM Council rows above.
-    ("Daily review rows",   "dr-rows",      False),
-    # LLM Council tab, LLM Console history (LLM-CONSOLE-HISTORY, 15 Nov 2026): the per-trading-day
-    # track record from /api/llm_console's new "history" field. Never blank: the table always
-    # writes a row, either real days or "no history recorded yet" (drawLcHistoryRows).
-    ("LLM Console history rows", "lc-history-rows", False),
-    # LLM Council tab, LLM Console (LLM-CONSOLE, 13 Nov 2026): the per-strategy, per-day merge
-    # of the two boards above plus the tuner's proposals/demotion verdict and auto-promotion
-    # history, from /api/llm_console. Never blank: always writes a row per strategy, either
-    # real days or "no review or discussion recorded yet" (drawLcRows).
-    ("LLM Console rows",    "lc-rows",      False),
     # Data tab (8 Nov 2026): GEX totals and option-flow detail /api/market already serves but no
     # panel drew before this. The GEX block may legitimately be empty when /api/market itself did
     # not answer or served no chain snapshot this cycle -- the sibling note says why. The flow

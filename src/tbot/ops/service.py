@@ -36,8 +36,10 @@ PLIST_MODE = 0o600
 """The job definition holds credentials, so only its owner may read it.
 
 launchd reads no shell profile, so `--install-service` copies every TBOT_,
-ALPACA_, OPENROUTER_ and SUPABASE_ variable into ``EnvironmentVariables`` --
-the Alpaca secret, the OpenRouter key and the Supabase password among them.
+ALPACA_ and SUPABASE_ variable into ``EnvironmentVariables`` -- the Alpaca
+secret and the Supabase password among them. (Until D12, 25 Nov 2026, it also
+copied every OPENROUTER_ variable, the model layer's key. The layer was
+removed, and a job definition made now carries no such key.)
 ``Path.write_text`` creates at 0644, so those sat readable by every account on
 the machine. `config_table.NEVER_SHARED` already states the rule for the same
 secrets: "they belong in .env at mode 600, never in a table that anyone with

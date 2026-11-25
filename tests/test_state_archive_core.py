@@ -210,7 +210,7 @@ def test_an_unusable_archive_folder_raised_in_the_save(data, caplog):
 
 
 def test_a_secret_file_was_archived(data):
-    for t in tracked_for(True):
+    for t in tracked_for():
         assert not sa.looks_secret(t.name), f"{t.name} looks like a credential file"
     (data / "rules").mkdir()
     (data / "rules" / "registry_log.jsonl").write_text('{"a": 1}\n')
@@ -293,36 +293,40 @@ def test_the_archive_copied_the_lab_journal_every_cycle(data):
 
 
 def test_a_sqlite_file_was_copied_with_the_live_file_open(data):
-    db = data / "llm_quota.sqlite3"
+    db = data / "rule_loop.sqlite3"
     con = sqlite3.connect(db)
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("CREATE TABLE t (x INTEGER)")
     con.executemany("INSERT INTO t VALUES (?)", [(i,) for i in range(50)])
-    con.commit()                                                   # left OPEN: the sidecar's connection
-    (data / "llm_council_paid.sqlite3").write_bytes(b"")           # a 0-byte file is not a database: skipped
+    con.commit()                                                   # left OPEN: the nightly loop's connection
     a = make(data)
     out = a.daily_set(dt.datetime(2026, 11, 22, 22, 0, tzinfo=dt.UTC))
-    assert "llm_quota.sqlite3" in out.written and "llm_council_paid.sqlite3" not in out.written
-    v = a.versions("llm_quota.sqlite3")[0]
+    assert "rule_loop.sqlite3" in out.written
+    v = a.versions("rule_loop.sqlite3")[0]
     copy = data / "copy.sqlite3"
-    copy.write_bytes((a.root / "versions" / "llm_quota.sqlite3" / v["file"]).read_bytes())
+    copy.write_bytes((a.root / "versions" / "rule_loop.sqlite3" / v["file"]).read_bytes())
     check = sqlite3.connect(copy)
     assert check.execute("SELECT COUNT(*) FROM t").fetchone()[0] == 50
     check.close()
     assert con.execute("SELECT COUNT(*) FROM t").fetchone()[0] == 50, "the source was changed"
     con.close()
+    # a 0-byte file is not a database: skipped (a second data folder, so the copy above stays unique)
+    zero = data / "zero"
+    zero.mkdir()
+    (zero / "rule_loop.sqlite3").write_bytes(b"")
+    assert "rule_loop.sqlite3" not in make(zero).daily_set(dt.datetime(2026, 11, 22, 22, 0, tzinfo=dt.UTC)).written
 
 
-def test_the_sidecar_files_follow_the_named_constant(data):
+def test_the_sidecar_files_left_the_allow_list_with_the_model_layer(data):
+    """D12 (25 Nov 2026): the twelve sidecar names, the policy flag and the constant that named them are gone."""
     (data / "llm_board.json").write_text("{}")
-    on = make(data, policy=ArchivePolicy(include_sidecar=True))
-    (data / "other").mkdir()
-    off = make(data / "other", policy=ArchivePolicy(include_sidecar=False))
-    assert on.tracked("llm_board.json") is not None
-    assert off.tracked("llm_board.json") is None
-    assert "llm_board.json" not in {t.name for t in tracked_for(False)}
-    assert sa.ARCHIVE_SIDECAR_FILES is True
-    assert sa.tracked_for(True)[-1].group == "sidecar"
+    a = make(data)
+    assert a.tracked("llm_board.json") is None
+    assert not hasattr(sa, "ARCHIVE_SIDECAR_FILES")
+    assert not hasattr(ArchivePolicy(), "include_sidecar")
+    assert all(t.group != "sidecar" for t in tracked_for())
+    assert not any(t.name.startswith("llm") or t.name in ("council_nightly.json", "daily_review_nightly.json")
+                   for t in tracked_for())
 
 
 def test_the_final_sweep_at_shutdown_blocked_the_exit(data, monkeypatch):
@@ -608,14 +612,16 @@ def test_the_lab_journal_was_restored_from_its_daily_copy(data):
     assert journal.read_text() == '{"e": 1}\n{"e": 2}\n' and [i.action for i in others(report)] == ["restored"]
 
 
-def test_the_sidecar_files_are_restored_by_command_only(data):
-    board = data / "llm_board.json"
+def test_a_command_only_file_is_restored_by_command_only(data):
+    """Was ``test_the_sidecar_files_are_restored_by_command_only`` (the model sidecar's boards, removed on 25 Nov 2026,
+    D12). The same rule holds for the settings copy: restored only by the operator's command."""
+    board = data / "config_cache.json"
     board.write_text('{"a": 1}')
     a = make(data)
     a.daily_set(dt.datetime(2026, 11, 22, 22, 0, tzinfo=dt.UTC))
     board.unlink()
-    assert others(make(data).restore_missing(now=at(600))) == [], "a sidecar file was restored by itself"
-    out = make(data).restore_version("llm_board.json", None, apply=True, now=at(601))
+    assert others(make(data).restore_missing(now=at(600))) == [], "a command-only file was restored by itself"
+    out = make(data).restore_version("config_cache.json", None, apply=True, now=at(601))
     assert out["applied"] and board.read_text() == '{"a": 1}'
 
 
@@ -670,7 +676,7 @@ def test_the_six_defaults_are_the_operators_and_each_is_one_constant():
     assert (sa.RETAIN_NEWEST_PER_NAME, sa.RETAIN_RECENT_EASTERN_DAYS, sa.RETAIN_DAILY_KEEP_DAYS, sa.RETAIN_DAILY_COPIES) == (30, 14, 120, 30)
     assert sa.LEDGER_WITNESS_FAILS_CLOSED is True
     assert sa.LOCK_VERSIONS_WITH_IMMUTABLE_FLAG is True
-    assert sa.ARCHIVE_SIDECAR_FILES is True
+    assert not hasattr(sa, "ARCHIVE_SIDECAR_FILES")     # D12 (25 Nov 2026)
     assert sa.RESTORE_DAMAGED_BUT_PARSEABLE_AUTOMATICALLY is False
     assert sa.DAILY_SET_FROM_ET.hour == 16 and sa.DAILY_SET_FROM_ET.minute == 30
     p = ArchivePolicy()
@@ -731,10 +737,10 @@ def test_daily_copies_keep_the_newest_thirty(data):
 def test_the_size_cap_stopped_lab_journal_copies_first(data):
     a = make(data, policy=ArchivePolicy(size_cap_bytes=10))
     (data / "lab_events.jsonl").write_text('{"e": 1}\n')
-    (data / "llm_board.json").write_text('{"a": 1}')
+    (data / "config_cache.json").write_text('{"a": 1}')              # D12: was the sidecar's llm_board.json
     a.on_save(LESSONS, lessons_bytes(2), now=at(0))                  # fills the cap
     out = a.daily_set(dt.datetime(2026, 11, 22, 22, 0, tzinfo=dt.UTC))
-    assert "lab_events.jsonl" not in out.written and "llm_board.json" in out.written
+    assert "lab_events.jsonl" not in out.written and "config_cache.json" in out.written
 
 
 def test_verify_finds_a_gap_a_change_and_a_missing_file(data):

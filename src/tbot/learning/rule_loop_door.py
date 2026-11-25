@@ -1,12 +1,19 @@
-"""A read-only door onto the rule loop's database, for the Apply gate (LEARNING-LOOP T3.6,
-17 Nov 2026; ``docs/LEARNING-LOOP-PLAN-2026-11-16.md`` section 4, T3.6; contract
-``CONTRACT-wave3`` section 2).
+"""A read-only door onto the rule loop's database (LEARNING-LOOP T3.6, 17 Nov 2026;
+``docs/LEARNING-LOOP-PLAN-2026-11-16.md`` section 4, T3.6; contract ``CONTRACT-wave3`` section 2).
 
 The nightly loop writes ``<data_dir>/rule_loop.sqlite3``. A rule that passes every test (S6) and
 has a ``paper_setting`` gets one ``promotion`` row. Only the operator's own command,
 ``scripts/rule_loop.py approve <rule_id> --words "..."``, sets ``approved`` to 1. This door answers
-one question: **does the loop hold an approved promotion for exactly this setting?** Apply
-(``tbot.learning.long_term_proposal_resolution.resolve_proposal``) refuses without a yes.
+one question: **does the loop hold an approved promotion for exactly this setting?**
+
+**Its one reader today is ``config_sync --set``.** ``tbot.storage.config_sync`` calls
+:func:`check_approved_promotion` to print a notice when the operator sets a ``long_term_*`` key or
+a ``<strategy>_mode`` row by hand and the loop holds no approved promotion for that value. The
+notice refuses nothing. Until 25 Nov 2026 this door was also the Apply gate of the dashboard's
+``long_term`` proposal table: Apply refused without a yes from it. D12 (25 Nov 2026) removed the
+model layer and with it the Apply and Reject buttons, their routes and their resolver, so nothing
+refuses on its answer now. The door stays because the notice reads it and the loop's approval
+record is the operator's own.
 
 **What it never does.** It never writes, never creates the database file, never waits long, and
 never guesses. (On a file in write-ahead-log mode, SQLite may create the ``-shm`` and ``-wal``
@@ -17,14 +24,12 @@ The door imports the standard library only: nothing from the rules package, the 
 or the order path, so it cannot reach any of them.
 
 **How it opens the file.** ``sqlite3.connect(<path>.resolve().as_uri() + "?mode=ro", uri=True,
-timeout=0.5)`` and ``PRAGMA query_only=ON``: the same read-only open
-``tbot.llm.run_now_inputs`` uses. ``mode=ro`` makes SQLite refuse to create a missing file. A
-busy writer is waited for half a second and then reported as "locked".
+timeout=0.5)`` and ``PRAGMA query_only=ON``. ``mode=ro`` makes SQLite refuse to create a missing
+file. A busy writer is waited for half a second and then reported as "locked".
 
 WRITER / CYCLE: ``scripts/rule_loop.py nightly`` writes the file after the close; ``approve`` is
-run by the operator by hand. READER / VISIBLE: ``resolve_proposal`` (the dashboard's Apply route
-answers with the reason) and the ``config_sync --set`` notice. RESTART: stateless; every call
-opens the file fresh.
+run by the operator by hand. READER / VISIBLE: ``config_sync --set`` prints the notice. RESTART:
+stateless; every call opens the file fresh.
 """
 from __future__ import annotations
 

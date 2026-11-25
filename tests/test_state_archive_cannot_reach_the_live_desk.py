@@ -116,8 +116,9 @@ def test_an_archive_with_no_data_dir_fell_back_to_the_real_home():
 
 
 def test_the_model_sidecar_imported_the_archive():
-    for path in sorted((SRC / "llm").rglob("*.py")):
-        assert "state_archive" not in path.read_text(encoding="utf-8"), f"{path.name} names the archive"
+    """D12 (25 Nov 2026): the model layer, the sidecar included, is gone, so nothing in it can name the archive.
+    The folder staying away is pinned by ``tests/test_the_model_layer_is_gone.py``; this keeps the old name."""
+    assert not (SRC / "llm").exists()
 
 
 def test_the_loop_imports_nothing_of_the_archive():

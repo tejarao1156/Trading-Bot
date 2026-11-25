@@ -53,11 +53,13 @@ def test_the_pin_discovery_in_the_code_found_every_dict_the_source_names():
 
 
 def test_the_review_deny_list_still_holds_the_keys_of_the_25_missed_ones():
+    # D12 (25 Nov 2026): `run_now_trigger_enabled` left the list with its pin when the trigger was removed; the
+    # key is a retired name that nothing reads.
     deny = er.deny_list()
     for key in ("chart_gate_mode", "chart_gate_enabled", "drive_refire_directional", "held_read_mode",
                 "manual_close_fast_lane", "manual_close_enabled", "paper_loss_halts_enabled",
                 "paper_friction_budget_enabled", "rule_loop_enabled", "rule_promotion_gate_enabled",
-                "run_now_trigger_enabled", "shadow_auto_promotion_enabled", "signal_desk_shadow_bar_enabled",
+                "shadow_auto_promotion_enabled", "signal_desk_shadow_bar_enabled",
                 "opening_drive_earn_back_override", "macd_rsi_watch_enabled", "exit_first_concession_ticks",
                 "exit_retry_max_in_cycle", "macd_rsi_indicator_exit_enabled",
                 "drive_refire_min_gap_min", "signal_desk_refire_min_gap_min"):

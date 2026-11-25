@@ -25,8 +25,8 @@
 # process is exactly what `writer-not-reached` says, and the reason must name that process.
 #
 # Nothing here is a verdict that the table is useless, and nothing here is a promise to wire it.
-# SIG-2 ("wire or delete") owns signal_reading_hold and reading_prior_verdict; the LLM sidecar
-# tables wait on the sidecar being started (audit LLM-JEV: partly wired).
+# SIG-2 ("wire or delete") owns signal_reading_hold and reading_prior_verdict. (The LLM sidecar's own tables
+# lived in the sidecar's separate database and went with the model layer on 25 Nov 2026, D12.)
 #
 # Source of the first nine: docs/audit/research/wiring-audit-2026-10-13.md, D3 (the audit's regex
 # over src/ and scripts/ found no INSERT, UPDATE, REPLACE or SELECT naming any of them). The
@@ -34,9 +34,9 @@
 
 # ---------------------------------------------------------------------------- no-writer
 flow_interval  # no-writer: never written or read (storage/history.py: "no writer anywhere in the repository"; schema.sql says it gets snapshot_key when it gets a writer); interval flow is computed per request for the dashboard (compute/flow.py interval_flow, web/api.py) and not stored. Audit 13 Oct D3.
-model_call  # no-writer: superseded; model-call accounting is tbot.llm.spend (llm_call) for the sidecar and tbot.llm.quota (the `quota` table) for the bot, never this table. Audit 13 Oct D3.
+model_call  # no-writer: superseded; model-call accounting lived in the model layer's own ledgers, removed on 25 Nov 2026 (D12), never in this table. Audit 13 Oct D3.
 position  # no-writer: never written or read; open positions are rebuilt from fill rows (storage/roundtrips.py, storage/ledger_join.py) and the venue's own position list at reconcile, not held in a table. storage/postgres.py lists it with "no writer yet". Audit 13 Oct D3.
-quota_ledger  # no-writer: superseded by the `quota` table tbot.llm.quota.QuotaLedger creates in its own file; this schema.sql copy is never written or read. Audit 13 Oct D3.
+quota_ledger  # no-writer: superseded by the model layer's own quota file, removed on 25 Nov 2026 (D12); this schema.sql copy was never written or read. Audit 13 Oct D3.
 reflection  # no-writer: the reflection LOG is wired but lives in lessons.json (ReflectionLog in learning/reflection.py, written by LearningLoop and persisted by LearningLoop.save, restored by learning.load()); this table is never written or read. storage/postgres.py already says "no writer yet". Audit 13 Oct D3.
 source_reliability  # no-writer: source weights live in tbot.data.news.SOURCE_RELIABILITY plus the calibrator's learned weights in lessons.json (set_learned_reliability); this SCD2 table is never written or read. Audit 13 Oct D3.
 strategy  # no-writer: the SCD2 strategy dimension was never populated and nothing in src reads it; mirrored empty only so a future writer does not break decision.strategy_version_id's key (storage/postgres.py LEDGER_TABLES comment). Audit 13 Oct D3.
@@ -45,13 +45,9 @@ strategy_version  # no-writer: as `strategy`: no row, no writer, and decision.st
 # ---------------------------------------------------------------------------- writer-not-reached
 capital_event  # writer-not-reached: written only by the operator CLI `python -m tbot.capital` (storage/capital.py insert_capital_events, called from tbot/capital.py); on purpose, since the bot and the dashboard never move money (CLAUDE.md section 7). The bot reads the table every cycle (app.py load_capital_events), so this one is read, not dead.
 databento_spend  # writer-not-reached: written only by DatabentoClient._reserve and _settle (data/databento.py), reachable from the operator CLI `python -m tbot.data.databento_cli fetch` and from nothing in the trading loop ("Nothing here runs on a cycle", databento_cli.py); the live chain is Webull-only (operator decision 2026-09-27).
-jev_story_member  # writer-not-reached: written only by JevStore.story_key_for (llm/jev_store.py), which only the LLM-JEV sidecar (llm/shadow.py, `scripts/llm_shadow.py --serve`) constructs; nothing starts the sidecar on this host. Audit 13 Oct, LLM-JEV "partly wired".
-jev_view  # writer-not-reached: written only by JevStore.begin, record_unasked and the answer, grade and sweep updates (llm/jev_store.py), constructed only by the LLM-JEV sidecar (llm/shadow.py, `scripts/llm_shadow.py --serve`), which nothing starts on this host. Audit 13 Oct, LLM-JEV "partly wired".
-llm_budget_day  # writer-not-reached: written by llm/budget.write_plan from the LLM sidecar's 08:30 ET plan writer (llm/shadow.py); the sidecar is not started on this host (dead_symbols_baseline: "pending G-L2 LLM-SHADOW").
-llm_call  # writer-not-reached: written by tbot.llm.spend.SpendLedger (reserve, record_refusal, release, sweep_orphans), which only the LLM sidecar constructs; the bot's own model calls are accounted in the `quota` table instead.
-llm_gate_state  # writer-not-reached: written by SpendLedger.set_state (llm/spend.py), sidecar only; see llm_call.
-llm_refusal_tally  # writer-not-reached: written by SpendLedger.record_refusal (llm/spend.py), sidecar only; see llm_call.
 promotion_verdict  # writer-not-reached: record_promotion_verdict (storage/promotion.py) has no caller; learning/promotion.evaluate and PromotionBook are built ahead of RM-H, which has not landed (dead_symbols_baseline: "RM-B ... called by RM-H"); nothing arms the real-money gate.
 reading_prior_verdict  # writer-not-reached: reading_prior.evaluate (learning/reading_prior.py, INSERT in _write) has no caller; the study is built and not wired (wiring audit D2, SIG-2 "wire or delete"), and its arming key learning_tag_eligibility_enabled is not in DEFAULTS.
 signal_reading_hold  # writer-not-reached: record_reading_hold and its siblings (storage/signal_reading_hold.py) have no caller; Application._record_signal_readings writes signal_reading only (wiring audit D2; dead_symbols_baseline "pending G-L4"; SIG-2 "wire or delete").
-model_proposed_book  # writer-not-reached: record_proposal (shadow_learning/learning/model_proposed_books.py) has no caller; it validates a model's proposed Strategy Lab book (CLAUDE.md section 3, the shadow-only override of 6 Nov 2026) into a real BookSpec and stores it, but nothing supplies a proposal to validate yet -- the only thing that could is the LLM sidecar (llm/shadow.py, `scripts/llm_shadow.py --serve`), which nothing starts on this host (same reason as jev_view/llm_call above). Also deliberately not wired into app.py:10343's `StrategyLab.build(...)` yet -- a one-line change to the live bot's main entry point that this build left for a dedicated follow-up rather than making as a one-shot edit.
+model_proposed_book  # no-writer: its only writer, record_proposal (the model-proposed Strategy Lab books, CLAUDE.md section 3), was removed on 25 Nov 2026 with the model layer (D12). The table stays, empty: the schema version cannot go down and the shared Postgres keeps it.
+run_now_request  # no-writer: its only writer was the dashboard's "Run Council Now" route (storage/run_now_request.py), removed on 25 Nov 2026 with the model layer (D12). The table stays, empty: the schema version cannot go down and the shared Postgres keeps it.
+long_term_proposal_resolution  # no-writer: its only writer was the dashboard's Apply and Reject buttons for long_term proposals (learning/long_term_proposal_resolution.py), removed on 25 Nov 2026 with the model layer (D12). The table stays, empty, for the same reason as run_now_request.

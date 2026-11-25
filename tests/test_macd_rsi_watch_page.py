@@ -407,7 +407,7 @@ def test_the_macd_rsi_panel_is_drawn_from_the_page_refresh():
         assert f'mw-body-{low}' not in paint, f"{low} should no longer be drawn"
     # UI-8's own two-tab cut stands; 8 Nov added two more, deliberately, on top of it
     # (LLM Council, Data) -- not a regrowth of the twelve this cut removed.
-    assert 'const TABS=["paper","shadow","llm-council","data"]' in code
+    assert 'const TABS=["paper","shadow","data"]' in code
 
 
 # ------------------------------------------------------------------ N13 (20 Nov 2026): TSLA only
@@ -435,7 +435,7 @@ def test_the_page_said_spy_and_qqq_are_shadow_only_after_they_left_the_watcher(t
     assert "PAPER EXPERIMENT, NOT A MEASURED EDGE" in _text(sec) and "No profit is promised" in _text(sec)
 
     code = script_code()
-    renderers = code[code.index("function mwLiveHtml"):code.index("let llmCouncilData")]
+    renderers = code[code.index("function mwLiveHtml"):code.index("async function lcActClick")]
     assert not re.search(r"\b(SPY|QQQ)\b", renderers), "a MACD/RSI renderer still names SPY or QQQ"
 
     drawn = _draw(_tsla_only_payload(), tmp_path, "TSLA")

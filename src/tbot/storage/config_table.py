@@ -248,27 +248,18 @@ NEVER_SHARED: frozenset[str] = frozenset({
     # Credentials. They belong in .env at mode 600, never in a table that
     # anyone with read access to the project's database can select from.
     "supabase_url", "supabase_db_url", "supabase_service_key",
-    "openrouter_api_key", "alpaca_api_key", "alpaca_api_secret", "fred_api_key",
+    "alpaca_api_key", "alpaca_api_secret", "fred_api_key",
+    # `openrouter_api_key` is the model layer's credential. The layer was removed on 25 Nov 2026 (D12) and no code reads this
+    # name, but it stays HERE: a name on this list is refused on the way in and purged from the table, whatever reads it. A
+    # credential must never sit in the shared table, and a stray row for it should be called what it is (a credential), not
+    # "no such setting".
+    "openrouter_api_key",
     # Identity and mode. Changing what the bot trades, or whether it is in
     # learning mode, from a row is a bigger decision than a settings table
     # should be able to make on its own.
     "symbol", "dry_run",
     # Exposure is a host decision, never a row in a shared table.
     "bind_host", "learning_mode",
-    # The gated model layer. A row that could arm paid model use, switch one of
-    # the two pinned models on, loosen a budget or move the window's end would be
-    # a second path to spend; every one of these is a host decision, set in the
-    # environment and read once at boot by `tbot.llm.budget.LlmSettings`.
-    "llm_shadow_enabled", "llm_window_start_et", "llm_preopen_enabled", "llm_mimo_enabled", "llm_jev_enabled", "llm_decision_path",
-    "llm_day_ceiling_usd", "llm_day_ceiling_tokens", "llm_day_ceiling_calls",
-    "llm_month_ceiling_usd", "llm_cap_news", "llm_cap_drive", "llm_cap_canary",
-    "llm_news_per_hour_cap", "llm_window_end_margin_min", "llm_call_timeout_s",
-    "llm_max_completion_tokens",
-    # The decision hook. A settings row that could arm a model's power to refuse an
-    # entry, or loosen how old its word may be, is a second path into the risk
-    # rules; both are host decisions, read from the configuration this process
-    # runs with and set in the environment.
-    "llm_jev_lower_enabled", "llm_jev_raise_enabled", "llm_jev_board_max_age_min",
 })
 """Keys that never travel through the settings table, in either direction.
 

@@ -297,13 +297,8 @@ INVENTORY: dict[str, tuple[str, bool, str]] = {
     "app.py": ("reader", False,
                "_measured_chain_gap_s: in-session rows chosen by session_for(...).contains on snapshot_ts; "
                "a calendar window, not session_phase"),
-    "llm/jev_inputs.py": ("reader", False,
-                          "spots(): the chain's spot readings inside a caller's [since, until] window"),
-    "llm/daily_review_inputs.py": ("reader", False,
-                                   "earliest and latest chain_summary rows RECORDED inside the regular "
-                                   "session window; price_action reads min/max of spot over the day"),
-    "llm/gex_greeks_summary.py": ("reader", False,
-                                  "the gex_levels row nearest before a moment, within a lookback"),
+    # D12 (25 Nov 2026): three readers in the model layer (llm/jev_inputs.py, llm/daily_review_inputs.py,
+    # llm/gex_greeks_summary.py) were removed with it.
     "storage/premarket_call.py": ("reader", False,
                                   "gex_candidates(): the newest gex_levels rows of one source, newest "
                                   "first -- the last row before 09:25 is a pre-market partial book"),

@@ -34,7 +34,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from tbot.agents.panel import AgentPanel
 from tbot.broker.base import (
     VENUE_UNKNOWN,
     Broker,
@@ -89,9 +88,7 @@ from tbot.compute.freshmark import (
 from tbot.compute.marketview import (
     EntryLimit,
     build_view,
-    chart_only_reading,
     entry_limit,
-    structural_reading,
 )
 from tbot.compute.money_gate import real_money_refusal
 from tbot.compute.premarket import BarsRead, NewsFeedState, gap_quote_from_extended
@@ -125,7 +122,6 @@ from tbot.data.events import (
     MACRO_SCHEDULE,
     TSLA_SCHEDULE,
     earnings_blackout_mode,
-    is_in_event_window,
 )
 from tbot.data.fetch import Fetcher
 from tbot.data.held_read import MAX_STAMP_AHEAD_S
@@ -202,10 +198,6 @@ from tbot.learning.premarket import boot_line as premarket_boot_line
 from tbot.learning.rule_loop_boot import report_rule_loop_switches
 from tbot.learning.state_archive_boot import report_learning_archive
 from tbot.learning.tier_promotion import STRATEGY_MODE_KEYS, promoted_strategies
-from tbot.llm.catalog import ModelCatalog
-from tbot.llm.client import OpenRouterClient
-from tbot.llm.quota import QuotaLedger
-from tbot.llm.router import DEFAULT_MODELS, DEFAULT_QUOTAS, FreeFirstRouter
 from tbot.market_calendar import ET, session_for
 from tbot.ops.cadence import (
     HOST_CADENCE_SOURCE_NAME,
@@ -306,7 +298,6 @@ from tbot.shadow_learning.compute.signal_desk import LIVE_SIGNALS, propose_signa
 from tbot.shadow_learning.learning.drive_earn_back import (
     maybe_run_nightly as _maybe_run_drive_earn_back,
 )
-from tbot.shadow_learning.learning.model_proposed_books import active_books
 from tbot.shadow_learning.learning.shadow_auto_promotion import (
     maybe_run_nightly as _maybe_run_shadow_auto_promotion,
 )
@@ -7117,200 +7108,6 @@ def describe_empty_universe(*, near: int, affordable: int, quoted: int,
             f"(min premium ${config['min_premium']:.2f}, max spread "
             f"{config['max_spread_fraction']:.0%}, min open interest "
             f"{config.get('min_open_interest', 0)})")
-PROMPT_SCRUBBED_ENV: tuple[str, ...] = (
-    "ALPACA_API_KEY", "ALPACA_API_SECRET",
-    "SUPABASE_SERVICE_KEY", "SUPABASE_DB_URL",
-    # The venue this desk trades at, and its market-data pair. These were
-    # missing while the comment at the call site said "every configured
-    # credential is scrubbed".
-    "WEBULL_APP_KEY", "WEBULL_APP_SECRET", "WEBULL_ACCOUNT_ID",
-    "WEBULL_APP_KEY_PAPER", "WEBULL_APP_SECRET_PAPER", "WEBULL_ACCOUNT_ID_PAPER",
-    "WEBULL_DATA_APP_KEY", "WEBULL_DATA_APP_SECRET",
-)
-"""Environment variables whose VALUES are scrubbed from every model prompt."""
-
-_CREDENTIAL_PREFIXES = ("WEBULL_", "ALPACA_", "HOOD_", "ROBINHOOD_")
-_CREDENTIAL_WORDS = ("KEY", "SECRET", "TOKEN", "PASSWORD", "ACCOUNT")
-_MIN_SCRUBBED_LEN = 6
-"""A shorter value is not a credential, and scrubbing it -- a region code like
-``us`` -- out of every prompt would mangle the text the model is asked about."""
-
-
-def _prompt_secrets(environ: Mapping[str, str], api_key: str) -> tuple[str, ...]:
-    """Every credential value in ``environ``, for the exact-value prompt scrub.
-
-    The named list, plus any variable under a venue's prefix whose name says it
-    is a credential, so a venue credential added later is scrubbed without
-    anyone remembering this list. Every prompt is public: free tiers train on
-    their inputs.
-    """
-    names = set(PROMPT_SCRUBBED_ENV)
-    names.update(n for n in environ
-                 if n.startswith(_CREDENTIAL_PREFIXES)
-                 and any(w in n for w in _CREDENTIAL_WORDS))
-    out: list[str] = []
-    for value in [*(environ.get(n) for n in sorted(names)), api_key]:
-        for v in (value, (value or "").strip()):
-            if v and len(v) >= _MIN_SCRUBBED_LEN and v not in out:
-                out.append(v)
-    return tuple(out)
-
-
-def _build_agents(config: dict, env: Mapping[str, str] | None = None
-                  ) -> tuple[AgentPanel | None, list]:
-    """Assemble the model layer, or return nothing and say why.
-
-    This function is the whole point of the change it arrived with. Every piece
-    below -- the ledger, the router, the client, the panel -- was written,
-    tested and had **no caller**: forty-one passing tests and not one line in
-    ``build``. A component that is built, tested and never called is not a
-    feature, so the call path now starts here and is traced in
-    ``tests/test_app.py``.
-
-    Returns ``(panel, closers)``. ``None`` when the layer is switched off or has
-    no key, which is a supported configuration rather than an error: the
-    deterministic path is the floor and it does not need a model.
-
-    ``env`` is the environment ``build`` was given (``None``: the process's own,
-    which is what the service passes). The key and the prompt scrub list are
-    read from it and from nowhere else: a scratch build handed a blank env used
-    to find the operator's OpenRouter key in ``os.environ`` (filled from
-    ``.env`` by ``load_dotenv``) and fetched the live model list (AC-1, C2-F3).
-    """
-    if not config.get("llm_enabled", True):
-        log.info("agent layer disabled by config; the deterministic path decides")
-        return None, []
-    env = os.environ if env is None else env
-    api_key = str(env.get("OPENROUTER_API_KEY", "") or "").strip()
-    if not api_key:
-        log.info("no OPENROUTER_API_KEY; the agent layer stays off and the "
-                 "deterministic path decides")
-        return None, []
-
-    ledger = QuotaLedger(Path(config["data_dir"]) / "llm_quota.sqlite3",
-                         quotas=DEFAULT_QUOTAS)
-    # The roster is fetched from OpenRouter at startup, off the trading loop.
-    # The seed is a measurement dated 2026-09-08 and nothing more: on that day
-    # zero of the five models the router previously shipped with produced a
-    # usable answer, and two of them no longer existed.
-    catalog = ModelCatalog(api_key=api_key, seed=list(DEFAULT_MODELS),
-                           timeout_s=float(config["llm_timeout_s"]))
-    catalog.refresh(dt.datetime.now(dt.UTC))
-    status = catalog.status(dt.datetime.now(dt.UTC))
-    log.info("free model roster: %d models, %s", status["count"],
-             "live from OpenRouter" if status["live"]
-             else f"seed only ({status['error']})")
-
-    router = FreeFirstRouter(
-        ledger=ledger,
-        models=list(catalog.models),
-        spend_ceiling_usd=float(config["llm_spend_ceiling_usd"]),
-        # Off, not last. The operator asked for free models only, and the
-        # ceiling exists so that a switch flipped later still cannot run away.
-        allow_paid=False,
-    )
-    # The old layer is built with a gate that refuses everything. Every request
-    # now passes a gate, the gate is a required argument, and this construction
-    # site may only ever hold `DenyAll`: the live gate belongs to the sidecar.
-    from tbot.llm.gate import DenyAll
-
-    client = OpenRouterClient(
-        api_key=api_key,
-        gate=DenyAll(),
-        timeout_s=float(config["llm_timeout_s"]),
-        # Every configured credential is scrubbed from every prompt by exact
-        # value as well as by pattern. An Alpaca secret, a Supabase service key
-        # and a Webull app key have no recognisable shape, so the patterns
-        # alone would miss them. See `_prompt_secrets`.
-        secrets=_prompt_secrets(env, api_key),
-    )
-    panel = AgentPanel(
-        router=router,
-        call=client.as_callable(need_json=True),
-        catalog=catalog,
-        max_calls_per_day=int(config["llm_daily_call_cap"]),
-        budget_s=float(config["llm_cycle_budget_s"]),
-    )
-    return panel, [client.close, ledger.close]
-
-
-def _refresh_agent_catalog(panel, now: dt.datetime) -> None:
-    """Keep ``panel.router``'s roster in step with the catalogue it reads.
-
-    ``catalog.refresh`` used to run exactly once, inside ``_build_agents`` at
-    boot, and ``FreeFirstRouter`` was handed ``list(catalog.models)`` -- a
-    COPY, taken once, that nothing ever reassigned. A model OpenRouter drops
-    after boot, or a process that simply outlives ``refresh_interval_s``
-    (6h), kept routing to the boot-time roster for the rest of the process's
-    life, however long that runs.
-
-    Called every cycle. ``ModelCatalog.refresh`` is itself a no-op, with no
-    network call, unless ``due(now)`` -- so this costs nothing on the 6h
-    cadence's off-cycles and is cheap even when due: one request already
-    budgeted at boot, now repeated on the roster's own schedule instead of
-    never again.
-    """
-    catalog = getattr(panel, "catalog", None)
-    router = getattr(panel, "router", None)
-    if catalog is None or router is None:
-        return
-    catalog.refresh(now)
-    router.models = list(catalog.models)
-
-
-def _agent_read(panel, cluster, direction: str, now: dt.datetime,
-                ceiling: float, context: dict) -> tuple[bool, dict]:
-    """Ask the model about the strongest cluster. Returns ``(veto, record)``.
-
-    **The model may remove a thesis and may never originate one.** That is the
-    only wiring this layer is entitled to at the moment, and the reason is the
-    sample floor: nothing in this repository has yet graded a single model call
-    against an outcome, and thirty observations is the minimum before a
-    statistic is a finding rather than a story. Letting an ungraded classifier
-    supply a direction would be adapting on a sample of zero.
-
-    So agreement changes nothing, disagreement drops the news thesis, and every
-    verdict is recorded on the intent. That record is how the thirty
-    observations get collected; until they exist, this can only ever make the
-    bot trade less, which is the safe direction for an unmeasured input.
-
-    A degraded panel, an unclear answer and a REVIEW sentinel all leave the
-    deterministic read exactly as it was. Absence of a model is not evidence
-    against a cluster, and the trading loop never waits on one.
-    """
-    result = panel.evaluate(cluster, now, ceiling=ceiling, context=context)
-    record = {
-        "direction": str(result.direction),
-        "confidence": round(result.confidence, 3),
-        "calls": result.model_calls,
-        "degraded": result.degraded,
-        "notes": list(result.notes),
-    }
-    if result.model_calls == 0:
-        # No model was reached at all. ``PanelResult.degraded`` is not the test:
-        # it is also set when the *panel* stage was unavailable after a
-        # successful triage, and the first live run threw away a parsed,
-        # high-conviction triage verdict for exactly that reason.
-        record["verdict"] = "unavailable"
-        return False, record
-    verdict_direction = str(result.direction)
-    if result.view.needs_review or verdict_direction == "review":
-        # A parse failure is never a trade, and it is never a veto either: it
-        # says nothing about the cluster, only about the response. Read off
-        # ``result.direction`` as well as the triage view, because the panel
-        # stage has its own REVIEW path and it is the one that speaks last.
-        record["verdict"] = "review"
-        return False, record
-    if verdict_direction not in ("up", "down"):
-        record["verdict"] = "unclear"
-        return False, record
-    agrees = verdict_direction == direction
-    record["verdict"] = "agrees" if agrees else "contradicts"
-    log.info("agent read %s: keywords say %s, the model says %s (%d call(s))",
-             record["verdict"], direction, verdict_direction, result.model_calls)
-    return not agrees, record
-
-
 def measured_quote_candidates(
     snapshot: ChainSnapshot, *, config: dict, cap: float, asof: dt.date,
     held: Iterable[str] = (), limit: int = MAX_SYMBOLS_PER_REQUEST,
@@ -10546,85 +10343,6 @@ def _make_proposer(config: dict, state: DashboardState,
         accuracy, regime, vols = view.accuracy, view.chart, view.vols
         best_reading, best_cluster = view.reading, view.cluster
 
-        # 5b. One model call on the strongest cluster, and only that one.
-        #
-        # The free tier allows fifty requests a day and the loop runs every
-        # sixty seconds, so a call per cluster per cycle would exhaust the
-        # budget before the opening bell. One cluster, the strongest, and the
-        # panel's own thresholds decide whether even that is worth spending.
-        #
-        # It runs here rather than after the drive because it can only ever
-        # *remove* the news thesis, and the drive does not depend on one: a
-        # veto leaves the drive's intent to be returned below, exactly as an
-        # absent thesis does.
-        #
-        # Guarded, because a failing stage is recorded and the loop continues.
-        # There is no version of "the model errored" that should stop the bot
-        # trading on evidence it already has.
-        if state.agents is not None:
-            _refresh_agent_catalog(state.agents, now)
-        agent_record: dict | None = None
-        # Only when news is what carried the reading. The model is shown a
-        # headline; it is not shown the volatility surface or the chart, and it
-        # has no standing to withdraw a thesis it was never given.
-        if (state.agents is not None and best_reading is not None
-                and best_cluster and view.carried_by == "news"):
-            try:
-                veto, agent_record = _agent_read(
-                    state.agents, best_cluster, best_reading.direction, now,
-                    result.level.confidence_ceiling,
-                    # Market structure only. The spot and the gamma regime are
-                    # public within seconds and are what a reader needs to judge
-                    # a headline; nothing about the account, the book or the
-                    # size goes anywhere near a prompt. "unknown" rather than a
-                    # number when the reading is absent -- unknown is not zero,
-                    # and it is certainly not a made-up level.
-                    {"gex": str(getattr(view.gamma, "regime", "unknown")),
-                     "spot": snapshot.spot,
-                     "iv": getattr(next(iter(vols.values()), None),
-                                   "implied", None) or "unknown"},
-                )
-                if veto:
-                    result.errors.append(
-                        f"agent contradicts the keyword read on "
-                        f"{best_cluster.event_class}; news thesis dropped")
-                    # Dropped back to the paths the model did not see, not to
-                    # nothing. `build_view` resolves news, then structure, then
-                    # the chart, and it stops at the first that answers -- so
-                    # removing the news read has to re-ask the others rather
-                    # than discard them along with it. Letting one veto on a
-                    # headline also cancel an independent chart thesis would
-                    # give an ungraded classifier a say over evidence it was
-                    # never shown, which is the opposite of "a model may remove
-                    # a thesis and may never originate one".
-                    #
-                    # And with the same two arguments `build_view` gives them:
-                    # the ladder's ceiling and the blackout. Asked bare, both
-                    # default to a ceiling of 1.0 and no blackout, which on an
-                    # L3 cycle re-opened here the gap `build_view` closed.
-                    best_cluster = None
-                    window = is_in_event_window(
-                        now, deliveries_intraday=bool(
-                            config.get("deliveries_blackout_intraday", True)),
-                        earnings_mode=earnings_blackout_mode(config))
-                    blackout = window.name if window else None
-                    ceiling = float(result.level.confidence_ceiling)
-                    best_reading = (
-                        structural_reading(vols, view.chart, accuracy,
-                                           ceiling=ceiling,
-                                           in_event_window=blackout)
-                        or chart_only_reading(view.chart, accuracy,
-                                              ceiling=ceiling,
-                                              in_event_window=blackout))
-                    if best_reading is None:
-                        result.errors.append(
-                            "no structural thesis and no chart direction behind "
-                            "the vetoed news read")
-            except Exception as exc:
-                log.exception("agent read failed; the cycle continues without it")
-                agent_record = {"verdict": "error",
-                                "error": f"{type(exc).__name__}: {exc}"}
-
         # The Opening Drive (F23), read before anything below it can return.
         #
         # It is the one path that depends on nothing else: it fires on a clock,
@@ -11120,14 +10838,6 @@ def _make_proposer(config: dict, state: DashboardState,
                       # measurement.
                       "carried_by": sig.carried_by,
                       "agreement": sig.agreement,
-                      # The model's verdict on the cluster that carried this
-                      # trade, recorded at the moment the belief was formed.
-                      # It changed nothing here -- agreement is not a bonus --
-                      # and it exists so that the reflection can eventually grade
-                      # the classifier against outcomes. Thirty resolved trades
-                      # is the floor before that is a finding; there are none
-                      # yet, so this is collection, not evidence.
-                      "agent": agent_record,
                       # The greeks the decision was made on, carried so the
                       # reflection can say *why* the trade won or lost rather
                       # than only whether it did. Measured on this chain, decay
@@ -13603,11 +13313,6 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # `spot_disagreement` and the whole-book mark correction was off on every
     # live cycle, while the panel printed a reason the loop never had.
     dashboard.spot_rotation = spot_rotation
-    # The agent layer. Reached from the proposer through ``state.agents``; there
-    # is no dashboard route that touches it, because an interface that could act
-    # on the bot is a second path into the risk engine.
-    agents, agent_closers = _build_agents(config, _merged_env)
-    dashboard.agents = agents
     # The ledger, for the profit-and-loss and per-trade panels. Read
     # only: the dashboard has no route that writes, and that is enforced
     # by test, because an interface that can act on the bot is a second
@@ -13642,15 +13347,11 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # and its money is invented. Capping the chart here would stop the one
         # component that is supposed to collect chart-carried observations from
         # collecting them, which is the same defect in the other direction.
-        # SHADOW-LLM-OVERRIDE (6 Nov 2026): a model may propose a book's own
-        # declarative rules (tbot.shadow_learning.learning.model_proposed_books), never a
-        # price or a size -- `active_books` re-validates every row against
-        # today's bounds/signal/gates registries before it is trusted, so a
-        # row written under looser rules before a tightening restart cannot
-        # silently survive. Added to the hand-authored 24, never in place of
-        # them.
+        # D12 (25 Nov 2026): a model could once add books to the hand-authored ones
+        # (SHADOW-LLM-OVERRIDE, 6 Nov 2026); that path and its table reader were removed with
+        # the model layer, so the lab is the declared `BOOKS` and nothing else.
         lab = StrategyLab.build(
-            config, specs=BOOKS + active_books(conn),
+            config, specs=BOOKS,
             journal_path=Path(config["data_dir"]) / "lab_events.jsonl",
             registry=trials,
             chart_cap=1.0 if config.get("learning_mode", True) else CHART_CAP_WHEN_LIVE)
@@ -14195,7 +13896,6 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                                  intraday_client.close, daily_client.close,
                                  quote_client.close,
                                  mirror.close, option_book.flush,
-                                 *agent_closers,
                                  *spot_closers])
     # N16: hand the engine its re-read hook and tell the page whether the Sell fast lane is on and
     # wired, at boot (and again when `run` starts). Never raises.
@@ -14328,7 +14028,7 @@ def main(argv: list[str] | None = None) -> int:
         path = service.install(port=args.port, env={
             k: v for k, v in os.environ.items()
             if k.startswith("TBOT_") or k.startswith("ALPACA_")
-            or k.startswith("OPENROUTER_") or k.startswith("SUPABASE_")
+            or k.startswith("SUPABASE_")
         })
         print(f"installed {path}")
         print("  starts at login, restarts after any crash, throttled to 30s")

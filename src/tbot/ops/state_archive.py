@@ -34,7 +34,7 @@ Q1    :data:`OFF_MACHINE_COPY`                          None: not built now (lat
 Q2    :data:`RETAIN_NEWEST_PER_NAME`, ...               newest 30 + every version of 14 days + a daily one for 120 days
 Q3    :data:`LEDGER_WITNESS_FAILS_CLOSED`               True: nothing but the ledger shows real fills: the drive is held
 Q4    :data:`LOCK_VERSIONS_WITH_IMMUTABLE_FLAG`         True: 0444 + ``uchg`` (only when ``dry_run`` is false)
-Q5    :data:`ARCHIVE_SIDECAR_FILES`                     True: the sidecar's boards and spend ledgers, daily, by command
+Q5    (retired, D12, 25 Nov 2026)                       the model sidecar's boards and spend ledgers left the daily set
 Q6    :data:`RESTORE_DAMAGED_BUT_PARSEABLE_AUTOMATICALLY`  False: ERROR, drive held, wait for the restore command
 ====  ================================================  =====================================================
 
@@ -81,7 +81,6 @@ log = logging.getLogger(__name__)
 
 __all__ = [
     "ARCHIVE_DIRNAME",
-    "ARCHIVE_SIDECAR_FILES",
     "CYCLE_SWEEP_BUDGET_S",
     "DAILY_SET_FROM_ET",
     "FINAL_SWEEP_BUDGET_S",
@@ -96,6 +95,7 @@ __all__ = [
     "RETAIN_DAILY_KEEP_DAYS",
     "RETAIN_NEWEST_PER_NAME",
     "RETAIN_RECENT_EASTERN_DAYS",
+    "RETIRED_NAMES",
     "SIZE_CAP_BYTES",
     "TRACKED",
     "ArchivePolicy",
@@ -130,7 +130,7 @@ on a Monday must still find a version from before it)."""
 RETAIN_DAILY_KEEP_DAYS = 120
 """Q2. The LAST good version of each Eastern day is kept for this many days."""
 RETAIN_DAILY_COPIES = 30
-"""Q2. A name that is copied once a day (the lab journal, SQLite files, the sidecar's boards) keeps this many daily copies."""
+"""Q2. A name that is copied once a day (the lab journal, SQLite files) keeps this many daily copies."""
 
 LEDGER_WITNESS_FAILS_CLOSED = True
 """Q3. ``lessons.json``, its ``.bak`` and the archive are all missing but the ledger shows real fills tagged with a
@@ -140,9 +140,30 @@ LOCK_VERSIONS_WITH_IMMUTABLE_FLAG = True
 """Q4. Version files get mode 0444 AND the user-immutable flag ``uchg`` (the manifest ``uappnd``). Set only while the run's
 ``dry_run`` is false (a blue-green candidate, a ``--once`` and the suite leave no immutable litter in a scratch folder)."""
 
-ARCHIVE_SIDECAR_FILES = True
-"""Q5. The model sidecar's boards and spend ledgers go in the daily set and are restored by command only. The sidecar does
-not import this module: the service reads its files (whole-file atomic replaces; SQLite through the backup API, ``mode=ro``)."""
+# Q5 (retired, D12, 25 Nov 2026): the model sidecar's twelve boards and spend ledgers were once copied into the daily set
+# (a constant named for them). The model layer was removed, so the set does not name them any more. The versions of them that
+# the archive already holds stay as history, locked and never deleted by this change. They are RETIRED names (below), not
+# unknown ones: ``verify`` lists them apart and does not fail on them, and ``forget <name> --apply`` (with the bot stopped)
+# accepts them. Nothing else touches them: the sweep, the daily set, the boot restore and the retention ignore a retired name.
+
+RETIRED_NAMES: frozenset[str] = frozenset({
+    "council_nightly.json",
+    "daily_review_nightly.json",
+    "llm_board.json",
+    "llm_trade_board.json",
+    "llm_daily_review_board.json",
+    "llm_daily_discussion_board.json",
+    "llm_console_history.json",
+    "llm.sqlite3",
+    "llm_daily_review_paid.sqlite3",
+    "llm_council_paid.sqlite3",
+    "llm_quota.sqlite3",
+    "llm_council_quota.sqlite3",
+})
+"""The twelve names of the removed model sidecar (D12, 25 Nov 2026), exactly the ones that left the allow-list that day. The live
+archive holds locked versions of them. A name on this list is never on the allow-list (a test pins both); it is not an unknown
+name, so ``verify`` does not count it as a problem and ``forget`` accepts it. A name that is neither tracked nor retired is
+still unknown and still refused."""
 
 RESTORE_DAMAGED_BUT_PARSEABLE_AUTOMATICALLY = False
 """Q6. A ``lessons.json`` that parses but holds FEWER resolved lessons than the newest good version (for example an emptied
@@ -150,7 +171,7 @@ file): False means ERROR, the drive held (``lock_unreadable``) and NO overwrite 
 
 # --------------------------------------------------------------------------- other named limits
 DAILY_SET_FROM_ET = dt.time(16, 30)
-"""The daily set (lab journal, SQLite files, sidecar boards) is taken once per Eastern date from this time, trading day or not."""
+"""The daily set (lab journal, SQLite files) is taken once per Eastern date from this time, trading day or not."""
 FINAL_SWEEP_BUDGET_S = 1.0
 """The sweep at ``close()`` stops after this many seconds (a shutdown is never held by the archive)."""
 CYCLE_SWEEP_BUDGET_S = 2.0
@@ -224,20 +245,6 @@ _SERVICE_DAILY: tuple[Tracked, ...] = (
     Tracked("rule_loop.sqlite3", "sqlite", "daily", "command"),
     Tracked("config_cache.json", "json", "daily", "command"),
 )
-_SIDECAR_DAILY: tuple[Tracked, ...] = (
-    Tracked("council_nightly.json", "json", "daily", "command", group="sidecar"),
-    Tracked("daily_review_nightly.json", "json", "daily", "command", group="sidecar"),
-    Tracked("llm_board.json", "json", "daily", "command", group="sidecar"),
-    Tracked("llm_trade_board.json", "json", "daily", "command", group="sidecar"),
-    Tracked("llm_daily_review_board.json", "json", "daily", "command", group="sidecar"),
-    Tracked("llm_daily_discussion_board.json", "json", "daily", "command", group="sidecar"),
-    Tracked("llm_console_history.json", "json", "daily", "command", group="sidecar"),
-    Tracked("llm.sqlite3", "sqlite", "daily", "command", group="sidecar"),
-    Tracked("llm_daily_review_paid.sqlite3", "sqlite", "daily", "command", group="sidecar"),
-    Tracked("llm_council_paid.sqlite3", "sqlite", "daily", "command", group="sidecar"),
-    Tracked("llm_quota.sqlite3", "sqlite", "daily", "command", group="sidecar"),
-    Tracked("llm_council_quota.sqlite3", "sqlite", "daily", "command", group="sidecar"),
-)
 
 FOLDER_ENTRIES: tuple[tuple[str, tuple[str, ...]], ...] = (("rules", (".json", ".jsonl")), ("rules/registered", (".json",)))
 """The two bounded folders the archive enumerates (each NOT recursive): the rule registry (``rules/registry_log.jsonl``,
@@ -246,9 +253,9 @@ by its checksum, so a lost file is a ``RegistryDamaged`` at the next nightly run
 the same secret-name guard."""
 
 
-def tracked_for(include_sidecar: bool = ARCHIVE_SIDECAR_FILES) -> tuple[Tracked, ...]:
-    """The allow-list, with or without the sidecar's files (Q5)."""
-    return _SERVICE_SWEPT + _SERVICE_DAILY + (_SIDECAR_DAILY if include_sidecar else ())
+def tracked_for() -> tuple[Tracked, ...]:
+    """The allow-list: the files the service sweeps each cycle and the ones it copies once a day."""
+    return _SERVICE_SWEPT + _SERVICE_DAILY
 
 
 TRACKED: tuple[Tracked, ...] = tracked_for()
@@ -303,7 +310,6 @@ def _user_flags_of(path: str | os.PathLike[str]) -> int:
 class ArchivePolicy:
     """The six answers as values of one object, read from the named constants when the object is made."""
 
-    include_sidecar: bool = dataclasses.field(default_factory=lambda: ARCHIVE_SIDECAR_FILES)
     ledger_witness_fails_closed: bool = dataclasses.field(default_factory=lambda: LEDGER_WITNESS_FAILS_CLOSED)
     lock_with_immutable_flag: bool = dataclasses.field(default_factory=lambda: LOCK_VERSIONS_WITH_IMMUTABLE_FLAG)
     restore_parseable_automatically: bool = dataclasses.field(
@@ -391,7 +397,7 @@ class StateArchive:
         self._clock = clock or (lambda: dt.datetime.now(_UTC))
         self._lessons_path = Path(lessons_path) if lessons_path is not None else self.data_dir / LESSONS
         self._writer = writer
-        self._tracked = tracked_for(self.policy.include_sidecar)
+        self._tracked = tracked_for()
         self._by_name = {t.name: t for t in self._tracked}
         # the manifest, replayed lazily: version lines per name, quarantine lines per name, the pruned files, the rest
         self._records: list[dict] | None = None
@@ -895,7 +901,7 @@ class StateArchive:
 
     def daily_set(self, now: dt.datetime | None = None) -> SweepResult:
         """Once per Eastern date from :data:`DAILY_SET_FROM_ET` (trading day or not): the lab journal as ``.jsonl.gz``, the
-        SQLite files through the backup API, the sidecar's boards. Then the day's retention. Never raises."""
+        SQLite files through the backup API. Then the day's retention. Never raises."""
         result = SweepResult()
         try:
             at = self._aware(now, self._clock())
@@ -1476,8 +1482,10 @@ class StateArchive:
     def verify(self, *, check_flags: bool = False) -> dict[str, Any]:
         """Check every version: file present, checksum, parse; the manifest's ``seq`` without a gap. With ``check_flags`` also that
         each version carries the immutable flag (only an archive written while ``dry_run`` was false has them). Read only.
-        Returns {problems: [...], versions: n}."""
+        Returns {problems: [...], versions: n, retired: {name: versions held}}: the retired names of
+        :data:`RETIRED_NAMES` are listed apart, never as a problem, and are not counted in ``versions``."""
         problems: list[str] = []
+        retired: dict[str, int] = {}
         self._load_manifest(force=True)
         seqs = [r.get("seq") for r in (self._records or []) if isinstance(r.get("seq"), int)]
         if seqs != list(range(1, len(seqs) + 1)):
@@ -1486,6 +1494,13 @@ class StateArchive:
         for name in sorted(self._versions):
             tracked = self.tracked(name)
             if tracked is None:
+                if name in RETIRED_NAMES:
+                    # D12 (25 Nov 2026): the removed sidecar's names. Their locked versions stay as history; they are
+                    # reported apart and are not a problem. (They were: the command exited 1 for ever.)
+                    held = len(self._good_versions(name))
+                    if held:
+                        retired[name] = held
+                    continue
                 problems.append(f"{name}: not on the allow-list")
                 continue
             for line in self._good_versions(name):
@@ -1496,7 +1511,7 @@ class StateArchive:
                 elif check_flags and _flags_supported() \
                         and not _user_flags_of(self._version_path(name, str(line.get("file")))) & stat.UF_IMMUTABLE:
                     problems.append(f"{name}/{line.get('file')}: the immutable flag is not set")
-        return {"problems": problems, "versions": count}
+        return {"problems": problems, "versions": count, "retired": retired}
 
     # ------------------------------------------------------------------ the operator's commands
     def restore_version(self, name: str, version: str | None = None, *, apply: bool = False,
@@ -1506,6 +1521,9 @@ class StateArchive:
         at = self._aware(now, self._clock())
         tracked = self.tracked(name)
         if tracked is None:
+            if name in RETIRED_NAMES:
+                return {"ok": False, "message": f"{name} is a retired name (the removed model sidecar's): its versions stay as "
+                        "history and nothing writes it back"}
             return {"ok": False, "message": f"{name} is not on the archive's allow-list"}
         self._load_manifest(force=True)
         good = self._good_versions(name)
@@ -1553,14 +1571,21 @@ class StateArchive:
         """Tell the boot restore to ignore the versions of ``name`` captured so far (so a deliberate deletion stays deleted).
         A newer version, captured after this line, is restorable again."""
         tracked = self.tracked(name)
-        if tracked is None:
+        retired = tracked is None and name in RETIRED_NAMES
+        if tracked is None and not retired:
             return {"ok": False, "message": f"{name} is not on the archive's allow-list"}
         if not apply:
+            if retired:
+                return {"ok": True, "applied": False, "message": f"{name} is a retired name (the removed model sidecar's): "
+                        "nothing restores it, so this would only record that you set its versions aside"}
             return {"ok": True, "applied": False, "message": f"would stop the boot from restoring {name} from the versions held now"}
         with self._exclusive() as got:
             if not got:
                 return {"ok": False, "message": "the archive is held by another writer; nothing was changed"}
             self._append({"kind": "forget", "name": name, "forgotten_at": self._clock().isoformat()})
+        if retired:
+            return {"ok": True, "applied": True, "message": f"{name} is a retired name: nothing restores it, and the line that records "
+                    "your decision is in the manifest. Its locked versions are untouched"}
         return {"ok": True, "applied": True, "message": f"the boot will not restore {name} from versions captured before now"}
 
     def set_locks(self, *, lock: bool) -> int:
@@ -1738,8 +1763,8 @@ def main(argv: list[str] | None = None) -> int:
     p_restore.add_argument("name")
     p_restore.add_argument("--version", default=None)
     p_restore.add_argument("--apply", action="store_true")
-    p_restore.add_argument("--sidecar-stopped", action="store_true",
-                           help="needed for the model sidecar's files: you stopped the sidecar")
+    p_restore.add_argument("--writers-stopped", action="store_true",
+                           help="needed for a SQLite file: you stopped every other process that writes it (the nightly rule loop)")
     p_prune = sub.add_parser("prune")
     p_prune.add_argument("--apply", action="store_true")
     p_prune.add_argument("--dry-run", action="store_true")
@@ -1767,6 +1792,9 @@ def main(argv: list[str] | None = None) -> int:
         for problem in out["problems"]:
             print("PROBLEM:", problem)
         print(f"{out['versions']} version(s) checked, {len(out['problems'])} problem(s)")
+        if out.get("retired"):
+            print(f"{sum(out['retired'].values())} retired version(s) of {len(out['retired'])} retired name(s) are kept as history "
+                  "and were not checked (the removed model sidecar's files; not a problem)")
         return 1 if out["problems"] else 0
 
     needs_lock = args.command in ("restore", "prune", "lock", "unlock", "forget") and getattr(args, "apply", False)
@@ -1787,10 +1815,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "restore":
             tracked = archive.tracked(args.name)
-            if (tracked is not None and (tracked.kind == "sqlite" or tracked.group == "sidecar") and args.apply
-                    and not args.sidecar_stopped):
-                print("REFUSED: this file belongs to the model sidecar (or is a SQLite file). Stop the sidecar, then add "
-                      "--sidecar-stopped. Nothing was changed.")
+            if tracked is not None and tracked.kind == "sqlite" and args.apply and not args.writers_stopped:
+                print("REFUSED: this is a SQLite file, and another process (the nightly rule loop) may be writing it. Stop "
+                      "every writer, then add --writers-stopped. Nothing was changed.")
                 return 1
             out = archive.restore_version(args.name, args.version, apply=args.apply)
             print(out["message"])

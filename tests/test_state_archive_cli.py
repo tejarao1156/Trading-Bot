@@ -95,8 +95,11 @@ def test_a_restore_of_an_unknown_name_is_refused(seeded, capsys):
     assert "no version" in capsys.readouterr().out
 
 
-def test_a_sidecar_restore_needs_the_sidecar_stopped(tmp_path, capsys):
-    db = tmp_path / "llm_quota.sqlite3"
+def test_a_sqlite_restore_needs_the_writers_stopped(tmp_path, capsys):
+    """D12 (25 Nov 2026): the flag was ``--sidecar-stopped`` for the model sidecar's files. The model layer is gone;
+    the one SQLite file left in the daily set (the nightly rule loop's database) keeps the same protection under a
+    name that says what it is."""
+    db = tmp_path / "rule_loop.sqlite3"
     con = sqlite3.connect(db)
     con.execute("CREATE TABLE t (x)")
     con.execute("INSERT INTO t VALUES (1)")
@@ -105,9 +108,12 @@ def test_a_sidecar_restore_needs_the_sidecar_stopped(tmp_path, capsys):
     a = StateArchive(tmp_path, flags_enabled=lambda: False)
     a.daily_set(dt.datetime(2026, 11, 22, 22, 0, tzinfo=dt.UTC))
     db.unlink()
-    assert run(tmp_path, "restore", "llm_quota.sqlite3", "--apply") == 1
-    assert "sidecar" in capsys.readouterr().out and not db.exists()
-    assert run(tmp_path, "restore", "llm_quota.sqlite3", "--apply", "--sidecar-stopped") == 0
+    assert run(tmp_path, "restore", "rule_loop.sqlite3", "--apply") == 1
+    assert "writer" in capsys.readouterr().out and not db.exists()
+    with pytest.raises(SystemExit):                                  # the old flag is not accepted
+        run(tmp_path, "restore", "rule_loop.sqlite3", "--apply", "--sidecar-stopped")
+    assert not db.exists()
+    assert run(tmp_path, "restore", "rule_loop.sqlite3", "--apply", "--writers-stopped") == 0
     assert sqlite3.connect(db).execute("SELECT x FROM t").fetchone() == (1,)
 
 

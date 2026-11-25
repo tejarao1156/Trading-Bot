@@ -413,7 +413,7 @@ REPO = SRC.parent.parent
 UNFILTERED_READS = {
     "src/tbot/research/eod_review.py": 2,                      # load_paper_cards, load_paper_closed
     "src/tbot/shadow_learning/rules/research/parity.py": 1,    # ledger_long_term_lots
-    "src/tbot/llm/daily_review_inputs.py": 1,                  # ReviewInputsDoor._closed_trade_rows
+    # "src/tbot/llm/daily_review_inputs.py" (ReviewInputsDoor._closed_trade_rows) was removed on 25 Nov 2026 (D12) with the model layer.
     "src/tbot/storage/db.py": 2,                               # the long_term_trades view, an EXISTS in long_term_fills
 }
 """Every SQL read of ``trade_postmortem`` outside its own module that does NOT name ``method_version``: five of
@@ -485,7 +485,8 @@ def test_the_unfiltered_readers_were_counted_as_three():
 
     assert "at least five reads" in reason, reason
     assert "three readers" not in reason and "three reads" not in reason, reason
-    assert sum(1 for reads in UNFILTERED_READS.values() for _ in range(reads)) == 6   # 5 row-returning + 1 existence
+    # D12 (25 Nov 2026): the model layer's `daily_review_inputs` reader was removed, so 4 row-returning reads + 1 existence test.
+    assert sum(1 for reads in UNFILTERED_READS.values() for _ in range(reads)) == 5
 
 
 # ------------------------------------------------------------ display only

@@ -9,7 +9,8 @@ operator's address was in the User-Agent of the stockanalysis quote client
 (every cycle), Pyth, Treasury, both stockanalysis bar clients, sec.gov, the
 Tesla IR feed and the backfill script; the operator's GitHub repository URL
 was in the agent sent to about sixteen news publishers and in the
-``HTTP-Referer`` sent to OpenRouter.
+``HTTP-Referer`` sent to OpenRouter. (D12, 25 Nov 2026: the model layer's two clients, and the tests
+that held them to this rule, went with that layer.)
 
 Every request below is made by a client built exactly as the code builds it,
 through a fake transport that records the request, so the headers asserted on
@@ -44,14 +45,12 @@ run time inside ``StockAnalysisQuoteClient.fetch`` passed 109 tests before the
 second kind existed.
 """
 import contextlib
-import json
 import re
 import runpy
 from pathlib import Path
 
 import httpx
 import pytest
-from _permissive_gate import PermissiveTestGate
 
 from tbot.data import fetch as fetch_module
 from tbot.data.fetch import (
@@ -214,29 +213,6 @@ def test_a_per_request_agent_overrides_the_clients_default_on_the_wire(wire):
         f.close()
 
 
-def test_the_llm_client_sends_no_personal_referer_and_no_project_name(wire):
-    """OpenRouter's ``X-Title`` and ``HTTP-Referer`` are optional attribution
-    headers for its public rankings. The title used to be sent on every call as the
-    project's name; it, the referer and a ``user`` field are all absent now, and
-    the transport's header allow-list is why."""
-    from tbot.llm.client import OpenRouterClient
-    from tbot.llm.router import ModelSpec
-
-    c = OpenRouterClient(api_key="test-key", gate=PermissiveTestGate())
-    try:
-        c.call(ModelSpec("m/x:free", "openrouter"), "hi")
-    finally:
-        c.close()
-    assert wire, "the request did not reach the transport"
-    request = wire[0]
-    sent = {k: v for k, v in request.headers.items() if k.lower() != "authorization"}
-    _assert_anonymous("openrouter", sent)
-    assert "x-title" not in request.headers
-    assert "http-referer" not in request.headers
-    assert "user" not in json.loads(request.content), "no user field in the body"
-    _assert_anonymous("openrouter body", {"body": request.content.decode()})
-
-
 def _assert_request_anonymous(label: str, request: httpx.Request) -> None:
     """Header, URL and body of one recorded request."""
     from urllib.parse import unquote_plus
@@ -269,12 +245,6 @@ def _drive_every_client_method(wire) -> dict[str, list[httpx.Request]]:
     from tbot.data.quote import StockAnalysisQuoteClient
     from tbot.data.rates import TreasuryRates
     from tbot.data.spot import PythSpotClient
-    from tbot.llm.catalog import fetch_free_models
-    from tbot.llm.client import OpenRouterClient
-    from tbot.llm.decision import Choice, DecisionClient, DecisionRequest
-    from tbot.llm.hours import Use
-    from tbot.llm.pinned import PINNED
-    from tbot.llm.router import ModelSpec
 
     now = dt.datetime(2026, 10, 5, 14, 0, tzinfo=dt.UTC)
     seen: dict[str, list[httpx.Request]] = {}
@@ -305,20 +275,6 @@ def _drive_every_client_method(wire) -> dict[str, list[httpx.Request]]:
     run("spot (pyth) fetch", lambda: pyth.fetch(now), pyth.close)
     rates = TreasuryRates()
     run("rates (treasury) refresh", lambda: rates.refresh(year=2026), rates.close)
-    llm = OpenRouterClient(api_key="fake-key-for-the-wire-test", gate=PermissiveTestGate())
-    run("llm (openrouter) call",
-        lambda: llm.call(ModelSpec("m/x:free", "openrouter"), "hello"), llm.close)
-    run("llm (openrouter) catalogue", lambda: fetch_free_models(api_key="fake-key"))
-    # The decision model has its own client and its own body; it gets the same scan.
-    decision = DecisionClient(api_key="fake-key-for-the-wire-test",
-                              gate=PermissiveTestGate())
-    run("llm (decision) send",
-        lambda: decision.send(DecisionRequest(
-            PINNED["typesafe/jev-1.13-20260917"], Use.NEWS, "wire-test",
-            "TSLA headline: deliveries beat expectations",
-            {"direction": Choice("which way", {"up": "rises", "down": "falls"})})),
-        decision.close)
-
     fetcher = Fetcher(registry=SourceRegistry())
     try:
         for spec in NEWS_SOURCES:
@@ -351,15 +307,15 @@ def test_a_header_built_inside_a_client_method_slipped_past_the_wire_test(wire):
     # second request would shrink this.
     assert len(seen["spot (pyth) fetch"]) == 2, seen["spot (pyth) fetch"]
     assert len(seen["rates (treasury) refresh"]) >= 2
-    assert total >= 8 + len(NEWS_SOURCES) + 2
+    assert total >= 7 + len(NEWS_SOURCES)
 
 
 def test_a_client_method_sends_the_shared_agent_not_a_private_copy(wire):
     """Anonymity is also true of a method that invents its own agent string."""
     seen = _drive_every_client_method(wire)
     for label, requests in seen.items():
-        if label.startswith(("llm", "news")):
-            continue  # OpenRouter sends the library default; news pins per source
+        if label.startswith("news"):
+            continue  # news pins its agent per source
         for request in requests:
             assert request.headers["User-Agent"] == BOT_USER_AGENT, label
 

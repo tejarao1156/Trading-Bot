@@ -128,10 +128,7 @@ def test_the_trades_contract_broke_the_page_it_was_built_against(tmp_path):
     assert not [p for p in paths if "capital" in p], "a capital route was added: the page reads /api/trades"
     # The 3 routes LLM-CONSOLE pinned (long_term apply/dismiss, manual_close request) are the
     # only ones allowed a write method; every other route stays GET/HEAD only.
-    pinned_write_paths = {"/api/long_term/council_proposals/{key}/apply",
-                           "/api/long_term/council_proposals/{key}/dismiss",
-                           "/api/manual_close/{occ_symbol}/request",
-                           "/api/run_now_request"}
+    pinned_write_paths = {"/api/manual_close/{occ_symbol}/request"}   # D12 (25 Nov 2026): Sell is the one write route left
     for route in app.routes:
         methods = getattr(route, "methods", None) or set()
         if route.path in pinned_write_paths:

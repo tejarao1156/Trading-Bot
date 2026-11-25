@@ -128,7 +128,6 @@ from tbot.market_calendar import ET, session_for
 from tbot.research.metrics import TradeResult, compute_metrics
 from tbot.research.strategy import Verdict, eliminate
 from tbot.storage.db import write_lock
-from tbot.storage.run_now_request import latest_request_id, strategy_for_request
 
 log = logging.getLogger(__name__)
 
@@ -202,14 +201,11 @@ NIGHTLY_STATE_FILENAME = "shadow_auto_promotion_nightly.json"
 """Lives beside `parameter_tuner_nightly.json` in `config['data_dir']` -- same directory,
 same one-file-per-feature convention. A third copy of the exact atomic-write once-a-day
 gate idiom `tbot.learning.parameter_tuner.NIGHTLY_STATE_FILENAME`/`last_nightly_run_date`
-already uses (itself mirrored a second time by `tbot.llm.shadow`'s own `_ask_council` gate,
-`COUNCIL_STATE_FILENAME`, for the identical reason: that module's own docstring explains it
-could not import `parameter_tuner`'s file at the time it was written, since the two modules
-landed through separate merges). A fourth copy here, rather than an import of either
-existing one, for the SAME reason `parameter_candidates` is not imported for its grading
-pipeline: `tbot.llm.shadow` is not reachable from this module's own import list today, but
-guaranteeing it NEVER becomes reachable is not this module's job to take on, and
-`parameter_tuner`'s own state-file helpers are private (`_mark_nightly_run`,
+already uses. (Until D12, 25 Nov 2026, the model sidecar's own once-a-day council gate,
+`tbot.llm.shadow`'s `_ask_council`, was a second copy of it, for the identical reason: it could
+not import `parameter_tuner`'s file. The sidecar was removed with the model layer.) A copy
+here, rather than an import, for the SAME reason `parameter_candidates` is not imported for its
+grading pipeline: `parameter_tuner`'s own state-file helpers are private (`_mark_nightly_run`,
 `_nightly_state_path`) -- reaching into another module's private names to save twenty lines
 is a worse coupling than one more copy of an already-proven, already-tested pattern."""
 
@@ -271,52 +267,20 @@ def last_nightly_run_date(data_dir: str | Path) -> dt.date | None:
         return None
 
 
-def last_consumed_run_now_id(data_dir: str | Path) -> int | None:
-    """The highest ``run_now_request.id`` this gate has already acted on, or ``None``
-    (RUN-NOW-TRIGGER, 15 Nov 2026). Mirrors ``parameter_tuner.last_consumed_run_now_id``'s
-    own pattern exactly, over this module's own state file."""
-    path = _nightly_state_path(data_dir)
-    if not path.exists():
-        return None
-    try:
-        raw = json.loads(path.read_text())
-        value = raw.get("last_run_now_request_id")
-        return None if value is None else int(value)
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        log.warning("shadow-auto-promotion nightly state at %s unreadable (%s); "
-                   "treating no run-now request as consumed", path, exc)
-        return None
-
-
-def _mark_nightly_run(data_dir: str | Path, day: dt.date | None, *,
-                      run_now_request_id: int | None = None) -> None:
+def _mark_nightly_run(data_dir: str | Path, day: dt.date) -> None:
     """Atomic write: a temp file in the same directory, then a rename -- the same durability
     `opening_drive.FiredLog.save` and `parameter_tuner._mark_nightly_run` both use.
 
-    ``run_now_request_id`` (RUN-NOW-TRIGGER, 15 Nov 2026): a ``None`` here does NOT reset
-    the stored cursor -- the existing one is read and carried forward, mirroring
-    `parameter_tuner._mark_nightly_run`'s own fix for the identical mistake (an ordinary
-    pass must never un-consume an id a bypass already recorded).
-
-    ``day`` ``None`` (G11, 17 Nov 2026) means "do not stamp a day": the stored
-    ``last_run_date`` is carried forward as it was and only the cursor moves. A bypass that
-    runs before that session's close passes ``None``, so the after-close pass still runs the
-    same day -- the identical fix `parameter_tuner._mark_nightly_run` carries.
+    D12 (25 Nov 2026): the on-demand trigger's consumed-id cursor is gone, so the file holds
+    the day and nothing else; a ``last_run_now_request_id`` an earlier write left is read by
+    nothing and the next write drops it.
     """
     path = _nightly_state_path(data_dir)
-    if run_now_request_id is None:
-        run_now_request_id = last_consumed_run_now_id(data_dir)
-    if day is None:
-        kept = last_nightly_run_date(data_dir)
-        stamped = None if kept is None else kept.isoformat()
-    else:
-        stamped = day.isoformat()
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
     try:
         with os.fdopen(fd, "w") as fh:
-            json.dump({"last_run_date": stamped,
-                      "last_run_now_request_id": run_now_request_id}, fh)
+            json.dump({"last_run_date": day.isoformat()}, fh)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
@@ -493,8 +457,7 @@ def _current_value(row: Mapping[str, Any] | None) -> float | None:
 
 def evaluate_candidates(conn: sqlite3.Connection, config: Mapping[str, Any], *,
                         now: dt.datetime,
-                        apply_row: ApplyRowFn,
-                        strategy: str | None = None) -> list[Applied | NotApplied]:
+                        apply_row: ApplyRowFn) -> list[Applied | NotApplied]:
     """For every `status='proposed'` row belonging to a `SHADOW_STRATEGIES` strategy, grade
     its tested candidate at the operator's 5-trade floor and auto-apply it when, and only
     when, every one of these holds:
@@ -519,11 +482,6 @@ def evaluate_candidates(conn: sqlite3.Connection, config: Mapping[str, Any], *,
     its learning window, the A4 fix every HUMAN promotion already gets), records a permanent
     `strategy_parameter_auto_promotion` row, and logs a `log.warning` line naming the
     strategy, the key, the old and new values and the trade count -- never silent.
-
-    ``strategy`` (RUN-NOW-TRIGGER-PER-STRATEGY, 16 Nov 2026), when given, narrows the outer
-    loop to just that one strategy. Naming a strategy that is not in `SHADOW_STRATEGIES`
-    (`long_term`, or any typo) yields zero outcomes here -- the SAME exclusion this function
-    already enforces unconditionally, never a special case for the scoped click.
     """
     if now.tzinfo is None:
         raise ValueError("evaluate_candidates: now must be tz-aware")
@@ -532,10 +490,8 @@ def evaluate_candidates(conn: sqlite3.Connection, config: Mapping[str, Any], *,
         if row["status"] == "proposed":
             proposals_by_key[(row["strategy"], row["key"])] = row
 
-    strategies = sorted(SHADOW_STRATEGIES) if strategy is None else (
-        [strategy] if strategy in SHADOW_STRATEGIES else [])
     outcomes: list[Applied | NotApplied] = []
-    for strategy_name in strategies:
+    for strategy_name in sorted(SHADOW_STRATEGIES):
         for key in sorted(tier_promotion.TUNABLE_KEYS.get(strategy_name, ())):
             row = proposals_by_key.get((strategy_name, key))
             if row is None:
@@ -599,9 +555,8 @@ def evaluate_candidates(conn: sqlite3.Connection, config: Mapping[str, Any], *,
             # Defence in depth, belt and braces over `SHADOW_STRATEGIES` itself: this must
             # never fire for `long_term`, by construction AND by assertion (module docstring,
             # "the long_term exclusion"). `strategy_name` can only be a `SHADOW_STRATEGIES`
-            # member at this point -- the outer loop already guarantees it, whether scoped by
-            # the caller's own `strategy` or not -- so this can only ever trip if a future
-            # edit widens the loop by mistake.
+            # member at this point -- the outer loop already guarantees it -- so this can only
+            # ever trip if a future edit widens the loop by mistake.
             if strategy_name == "long_term":
                 raise AssertionError(
                     "SHADOW-AUTO-PROMOTE must never apply to long_term; this strategy places "
@@ -651,12 +606,12 @@ def maybe_run_nightly(conn: sqlite3.Connection, config: Mapping[str, Any], *,
     pins this false on a prod profile or any real-money venue's credentials;
     `SHADOW_AUTO_PROMOTION_PINNED`).
 
-    Mirrors `tbot.learning.parameter_tuner.maybe_run_nightly`'s own gate exactly -- the
-    same pattern `tbot.llm.shadow`'s `_ask_council` once-a-day gate uses too (module
-    docstring; `_ask_council` itself lacked the actual non-trading-day check until the
-    WEEKEND-GATE fix, 14 Nov 2026 -- this function's own check was correct from the
-    start). Returns the outcomes on a run, `None` otherwise, including on a non-trading
-    day or before today's close, which are not failures, just not yet time.
+    Mirrors `tbot.learning.parameter_tuner.maybe_run_nightly`'s own gate exactly. (The model
+    sidecar's `_ask_council` once-a-day gate, removed with the model layer on 25 Nov 2026,
+    used the same pattern and lacked the non-trading-day check until the WEEKEND-GATE fix,
+    14 Nov 2026 -- this function's own check was correct from the start.) Returns the
+    outcomes on a run, `None` otherwise, including on a non-trading day or before today's
+    close, which are not failures, just not yet time.
 
     Called from `tbot.app.Application._run_shadow_auto_promotion`, right after
     `_run_parameter_tuner_nightly` in the SAME cycle -- so by construction this pass always
@@ -664,20 +619,10 @@ def maybe_run_nightly(conn: sqlite3.Connection, config: Mapping[str, Any], *,
     shadow/learning pipeline's own nightly pass has run" procedurally rather than through a
     second, separate scheduler this bot would need to keep alive across a restart.
 
-    **On-demand bypass (RUN-NOW-TRIGGER, 15 Nov 2026).** This module's own docstring states
-    "shadow only, end-of-day cadence (never real-time, never per-trade)" -- a dated operator
-    scope commitment this one trigger deliberately, explicitly supersedes: a pending,
-    not-yet-consumed ``run_now_request`` lets the "wait for the close" and "already ran
-    today" checks be bypassed for exactly one pass. It never bypasses "is this a trading day
-    at all", the `shadow_auto_promotion_enabled` switch (checked first, unconditionally,
-    above), or :func:`candidate_auto_promotion_verdict`'s own 5-trade floor, which this
-    function calls exactly the same way either way.
-
-    **A bypass before the close does not use up the day (G11, 17 Nov 2026).** It records the
-    consumed request id and leaves ``last_run_date`` as it was, so the ordinary after-close
-    pass, the one that sees the whole session's outcomes, still runs that day. Only an
-    unscoped bypass at or after the close, and every ordinary pass, stamp the date as today:
-    a bypass that named one strategy never does, because it covered that strategy only.
+    D12 (25 Nov 2026): the on-demand "Run Council Now" bypass this gate once had (RUN-NOW-TRIGGER,
+    15 Nov 2026) is gone with the model layer; the pass runs once a day after the close, as it
+    did before that trigger existed, and this module's "end-of-day cadence (never real-time, never
+    per-trade)" scope commitment stands again.
     """
     if now.tzinfo is None:
         raise ValueError("maybe_run_nightly: now must be tz-aware")
@@ -690,23 +635,10 @@ def maybe_run_nightly(conn: sqlite3.Connection, config: Mapping[str, Any], *,
     data_dir = _configured_data_dir(config)
     if data_dir is None:
         return None
-    pending_id = (latest_request_id(conn)
-                 if config.get("run_now_trigger_enabled", True) else None)
-    run_now_pending = (pending_id is not None
-                       and pending_id != last_consumed_run_now_id(data_dir))
-    if not run_now_pending:
-        if now < session.close:
-            return None
-        if last_nightly_run_date(data_dir) == local.date():
-            return None
-    scope = strategy_for_request(conn, pending_id) if run_now_pending else None
-    outcomes = evaluate_candidates(conn, config, now=now, apply_row=apply_row, strategy=scope)
-    # G11 (17 Nov 2026): a bypass pass before this session's close records the consumed id
-    # but does NOT stamp the day, so the after-close pass still runs. A pass that NAMED one
-    # strategy never stamps the day either, even after the close (G11 review F1): it covered
-    # one strategy only, and the bot's first cycle after the close can come after the click
-    # (or the bot was down at the close). An ordinary pass, and an unscoped bypass at or after
-    # the close, cover every strategy, so they stamp today.
-    stamp = None if (now < session.close or scope is not None) else local.date()
-    _mark_nightly_run(data_dir, stamp, run_now_request_id=pending_id)
+    if now < session.close:
+        return None
+    if last_nightly_run_date(data_dir) == local.date():
+        return None
+    outcomes = evaluate_candidates(conn, config, now=now, apply_row=apply_row)
+    _mark_nightly_run(data_dir, local.date())
     return outcomes

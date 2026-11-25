@@ -58,8 +58,7 @@ NEW_HOME = SRC / "tbot" / "shadow_learning"
 MOVED: dict[str, str] = {
     "tbot.learning.drive_earn_back":
         "tbot.shadow_learning.learning.drive_earn_back",
-    "tbot.learning.model_proposed_books":
-        "tbot.shadow_learning.learning.model_proposed_books",
+    # "tbot.learning.model_proposed_books" was removed on 25 Nov 2026 (D12) with the model layer.
     "tbot.learning.shadow_auto_promotion":
         "tbot.shadow_learning.learning.shadow_auto_promotion",
     "tbot.compute.macd_rsi":

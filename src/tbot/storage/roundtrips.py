@@ -577,7 +577,6 @@ def _why_bought(meta: dict) -> dict:
         "greeks": meta.get("greeks") or {},
         "repriced": meta.get("repriced") or {},
         "drive": meta.get("drive"),
-        "agent": meta.get("agent"),
     }
 
 

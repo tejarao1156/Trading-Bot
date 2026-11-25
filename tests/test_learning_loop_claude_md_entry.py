@@ -14,6 +14,8 @@ from __future__ import annotations
 import pathlib
 import re
 
+from tests._model_layer_removed import removed_path
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
 PLAN = (ROOT / "docs" / "LEARNING-LOOP-PLAN-2026-11-16.md").read_text()
@@ -181,8 +183,8 @@ def test_the_decision_entry_for_d4_and_d5_left_out_a_part_the_file_demands():
 
 def test_a_text_said_p27_or_p28_was_open_after_he_decided_them():
     """The decision text was updated in every place that said each waited for him."""
-    for name in ("src/tbot/config.py", "src/tbot/learning/long_term_proposal_resolution.py",
-                 "CLAUDE.md"):
+    # D12 (25 Nov 2026): `long_term_proposal_resolution.py` was removed with the Apply and Reject routes.
+    for name in ("src/tbot/config.py", "CLAUDE.md"):
         text = _flat((ROOT / name).read_text())
         assert "decision P27, open" not in text, name
         assert "(open as decision P28)" not in text, name
@@ -237,7 +239,8 @@ def test_the_entry_named_a_file_that_is_not_on_this_branch():
     named = set(re.findall(r"`((?:src|tests|scripts|docs)/[A-Za-z0-9_./-]+\.[a-z]+)`",
                            LOOP + " " + DASHBOARD))
     assert len(named) >= 20, named
-    missing = sorted(path for path in named if not (ROOT / path).exists())
+    # D12 (25 Nov 2026): the Apply gate's files were removed on purpose with the model layer.
+    missing = sorted(path for path in named if not (ROOT / path).exists() and not removed_path(path))
     assert not missing, f"the entries name files that do not exist: {missing}"
     script = (ROOT / "scripts" / "rule_loop.py").read_text()
     assert "nightly" in script and "approve" in script

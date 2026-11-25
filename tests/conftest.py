@@ -409,23 +409,6 @@ def _no_test_could_see_an_openrouter_key(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _the_listing_breaker_starts_closed():
-    """The old roster fetch keeps a module-level breaker under the listing key.
-    Three failures in a row open it for five minutes of the real clock, so a test
-    that simulates an outage must not leave it open for the tests that follow."""
-    import sys
-
-    def close() -> None:
-        module = sys.modules.get("tbot.llm.catalog")
-        if module is not None:
-            module.LISTING_BREAKER.record_success(module.LISTING_KEY)
-
-    close()
-    yield
-    close()
-
-
-@pytest.fixture(autouse=True)
 def _the_once_per_boot_memory_of_the_settings_overlay_lasts_one_test():
     """`tbot.storage.config_sync._NAMED_ONCE` is one process's memory of which deliberate settings
     rows `apply_overlay` has already named at INFO (S-C11: once per boot, not once per cycle). The

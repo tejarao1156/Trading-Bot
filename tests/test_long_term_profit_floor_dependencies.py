@@ -143,12 +143,8 @@ def test_the_loop_filed_a_break_even_sale_as_a_profit_sale():
     assert lte.LongTermExitReason.PROFIT_FLOOR.value != "long_term_floor"
 
 
-def test_the_rulebook_text_omitted_the_floor():
-    from tbot.llm.strategy_rulebooks import STRATEGY_RULEBOOKS
-
-    text = STRATEGY_RULEBOOKS["long_term"]
-    assert "long_term_profit_floor_enabled" in text and "price paid" in text, text
-    assert len(text) <= 1600, len(text)
+# Removed on 25 Nov 2026 (D12): `test_the_rulebook_text_omitted_the_floor` read the model layer's rulebook text
+# (`tbot.llm.strategy_rulebooks`), which went with the model layer.
 
 
 def test_the_enumeration_of_long_term_exit_reasons_missed_the_floor():

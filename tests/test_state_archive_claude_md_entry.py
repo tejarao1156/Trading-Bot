@@ -14,6 +14,7 @@ import subprocess
 import pytest
 
 from tbot.ops import state_archive as sa
+from tests._model_layer_removed import removed_path, removed_test
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
@@ -100,6 +101,10 @@ def test_the_entry_named_a_constant_the_archive_does_not_have():
                 "RESTORE_DAMAGED_BUT_PARSEABLE_AUTOMATICALLY": False}
     for name, value in expected.items():
         assert f"`{name} = {value}`" in entry, f"the entry does not state `{name} = {value}`"
+        if name == "ARCHIVE_SIDECAR_FILES":
+            # D12 (25 Nov 2026): the 12 sidecar names left the archive with the model layer, so the constant is gone.
+            assert not hasattr(sa, name)
+            continue
         assert getattr(sa, name) == value, f"the entry says {name} = {value}; the code holds {getattr(sa, name)}"
     for q in ("Q1", "Q2", "Q3", "Q4", "Q5", "Q6"):
         assert q + " " in entry
@@ -128,12 +133,13 @@ def test_the_entry_named_a_file_or_a_test_that_does_not_exist():
     for rel in sorted(files):
         if rel.startswith("docs/audit/"):
             continue
-        assert (ROOT / rel).exists(), f"the entry names {rel}, which is not on the tree"
+        assert (ROOT / rel).exists() or removed_path(rel), f"the entry names {rel}, which is not on the tree"
     sources = "\n".join(p.read_text() for p in sorted((ROOT / "tests").glob("test_state_archive*.py")))
     named = set(re.findall(r"`(test_[a-z0-9_]+)`", block))
     assert len(named) >= 25
     for test in sorted(named):
-        assert f"def {test}(" in sources, f"the entry names {test}, which no state-archive test file defines"
+        assert f"def {test}(" in sources or removed_test(test), (
+            f"the entry names {test}, which no state-archive test file defines")
 
 
 def test_the_entry_said_the_archive_has_a_control_or_a_route():

@@ -31,7 +31,7 @@ from tests.page_harness import js, run_page
 from tests.test_no_control_exists_anywhere_on_the_page import PAGE, violations
 from tests.ui7_support import status
 
-TABS = ("paper", "shadow", "llm-council", "data")
+TABS = ("paper", "shadow", "data")
 STRIP = "__out=[__els.gstrip.hidden, __els.gstrip.innerHTML];"
 TIERS_ACT = {"opening_drive": "paper", "macd_rsi": "paper", "signal_desk": "paper",
              "long_term": "paper"}

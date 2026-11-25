@@ -100,22 +100,12 @@ def test_the_lab_table_drew_a_server_string_unescaped(tmp_path):
         assert not raw(html), f"{field} reached the Lab table as a tag"
 
 
-def test_a_model_proposed_book_id_reached_the_lab_as_markup():
-    """The premise first: a model-proposed id with markup in it is ACCEPTED by `validate_proposal` as a `BookSpec`.
-    Nothing checks the id as text, so the page is the only place it can be made safe (CLAUDE.md section 3)."""
-    from tbot.shadow_learning.learning.model_proposed_books import BookProposal, validate_proposal
-    spec = validate_proposal(BookProposal(
-        book_id=H + "id", name=H + "name", dte_min=2, dte_max=10, max_cost_per_contract=500.0, max_hold_hours=1.0,
-        target_fraction=0.3, signal="conviction", gates="explore", hypothesis=H))
-    assert not hasattr(spec, "reason"), f"the premise failed: the proposal was rejected ({spec})"
-    assert spec.book_id.startswith(H) and spec.origin == "model"
-
-
-def test_a_model_proposed_book_id_was_drawn_as_markup_in_the_lab_row(tmp_path):
-    html = _draw(tmp_path, f"renderLab({js(_lab_payload({'book': H + 'id', 'origin': 'model'}))}, null, "
+def test_a_book_id_was_drawn_as_markup_in_the_lab_row(tmp_path):
+    """D12 (25 Nov 2026): a model-proposed book can no longer reach the Lab (the origin tag and the module went
+    with the model layer), but a book id is still server text and goes through ``esc()``."""
+    html = _draw(tmp_path, f"renderLab({js(_lab_payload({'book': H + 'id'}))}, "
                            f"{{lab_books:{{}}}}); __out=__els['lab'].innerHTML;")
     assert not raw(html) and shown_as_text(html), html
-    assert "model</span>" in html, "the row must still say a model proposed it"
 
 
 # ========================================================================= the other sinks the hostile run found
@@ -179,8 +169,7 @@ def test_a_proposal_row_drew_a_setting_value_unescaped(tmp_path):
     out = _draw(tmp_path, f"""__out={{
       proposals: parameterProposalsHtml({js({"available": True, "proposals": [proposal]})}),
       promotions: shadowAutoPromotionsHtml({js({"available": True, "promotions": [promo]})}),
-      change: changeRowHtml({js(proposal)}),
-      council: lcProposalRowHtml({js({**proposal, "strategy": "macd_rsi"})})}};""")
+      change: changeRowHtml({js(proposal)})}};""")
     for where, html in out.items():
         assert not raw(html), f"{where}: a setting value reached the markup as a tag"
         assert shown_as_text(html), f"{where}: the value is not on the page as text"
