@@ -504,8 +504,8 @@ def judge_stop_sales(orders: Sequence[StopOrder], *, day: dt.date, cycle_seconds
         lot = filled.occ_symbol if filled is not None and filled.occ_symbol else "a lot"
         ends = ", ".join(o.event for o in sale.orders)
         if filled is None:
-            return (f"  - {lot}: verdict {_et(first.at)} ET, never filled ({_count(len(sale.orders), 'order')}: {ends}); the loss ran on "
-                    "past the stop.")
+            return (f"  - {lot}: verdict {_et(first.at)} ET, never filled ({_count(len(sale.orders), 'order')}: {ends}); what became of the "
+                    "lot afterwards is not read here.")
         sold = ""
         t = _ticks_under(filled)
         if filled.fill_price is not None and filled.printed_bid is not None:
@@ -523,8 +523,8 @@ def judge_stop_sales(orders: Sequence[StopOrder], *, day: dt.date, cycle_seconds
         if unfilled:
             parts.append(f"{len(unfilled)} never filled")
         lines = [f"INV-03 BROKEN: {broken} of {_count(n, 'stop sale')} broke the invariant of {STOP_LATE_LIMIT_CYCLES} cycles ("
-                 + "; ".join(parts) + "). The stop line was crossed and the order did not fill in time, so the loss ran past the stop; "
-                 f"box #30 names this as the trigger to make the stop must-fill.{info}{under}.{norow}{pairing} {covers}"]
+                 + "; ".join(parts) + "). The stop line was crossed and the order did not fill in time; box #30 names this as the trigger to make the stop "
+                 f"must-fill. An exposure, not a measured loss.{info}{under}.{norow}{pairing} {covers}"]
         lines += [sale_line(s) for s in sales if s in over or s in unfilled or s in late]
         return _result("INV-03", STATUS_BROKEN, n, broken, lines, f"INV-03 BROKEN ({broken} of {n})", **detail)
     if late:

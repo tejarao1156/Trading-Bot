@@ -138,7 +138,7 @@ def test_the_entry_numbers_were_not_the_codes():
     assert di.GAP_CYCLES * 60 == 150 and "more than 2.5 cycles (150 s)" in entry
     assert di.STOP_LATE_LIMIT_CYCLES == 2 and "more than 2 or never filled is BROKEN" in entry
     assert di.FRESH_AGE_S == 30.0 and "from 0 to 30 s inclusive" in entry
-    assert di.INV01_SCOPE_START == dt.date(2026, 11, 19) and "from 19 Nov 2026" in entry
+    assert dt.date(2026, 11, 19) == di.INV01_SCOPE_START and "from 19 Nov 2026" in entry
     assert di.OPEN_SOURCE_TEXT == "Webull 1-minute bar book, the 09:30 bar" and f'"{di.OPEN_SOURCE_TEXT}"' in entry
     assert "`why` 13 Nov 2026" in entry and "`quote_stamp` 21 Nov 2026 15:37:12" in entry and "`entry_record` 24 Nov 2026 07:03:24" in entry
     assert di.LIVE_FROM["why"] == dt.datetime(2026, 11, 13, 0, 0, tzinfo=di.ET)
@@ -162,7 +162,9 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
     and ``tests`` equal the head this build was made from afterwards, with every new file gone. A sha that is missing fails when there is a
     ``.git`` (a rebase or a squash renamed it); with no ``.git`` (an export) the test skips."""
     rollback = _paragraph("**Rollback.**")
-    stated = [sha for sha in re.findall(r"`([0-9a-f]{8})`", rollback) if sha != BASE]
+    order = rollback.split("`tests/test_daily_invariants_claude_md_entry.py` applies it")[0]
+    assert order != rollback, "the entry no longer says that its test applies the order"
+    stated = re.findall(r"`([0-9a-f]{8})`", order)          # only the order: later sentences name other commits (the base, `c349e90f`)
     assert stated == ["473bb5d8", "6157456e", "bbe5eeb7"], f"the entry names the guard commit, the test commit and the code commit, newest first: {stated}"
     if not (ROOT / ".git").exists():
         pytest.skip("not a git checkout (no .git)")
