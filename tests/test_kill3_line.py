@@ -74,6 +74,18 @@ def test_the_review_and_the_page_gave_different_se_for_the_same_lots():
     line = _row(er.kill3_lines(lots, DAY_24, version=V4), "Every lot since")
     assert f"SE ${flat['se']:.2f}" in line and f"lower bound -${abs(flat['lower']):.2f}" in line, line
     assert f"SE ${flat['se_sessions']:.2f}" in line, line
+    # one day of the same lots (Fri 20 Nov: 8 lots, +$768.94) through the page's paper block and the review's day line: a day is one
+    # session, so both give the same mean and spread and neither gives an SE
+    from tbot.web import trades_view
+
+    day20 = dt.date(2026, 11, 20)
+    day_lots = [t for t in lots if t.closed_on == day20]
+    want = ps.summarize([t.net for t in day_lots], session_keys=[day20] * len(day_lots), unit="lot")
+    block = trades_view._paper_block(lots, "long_term", day20)["counts"]["lots_summary"]
+    assert block["n"] == want.n == 8 and block["total"] == 768.94 and block["mean"] == round(want.mean, 2) == 96.12, block
+    assert block["sd"] == round(want.sd, 2) and block["se"] is None and "one session" in block["se_why"], block
+    today = next(x for x in er.break_even_lines(lots, day20) if "Today" in x)
+    assert f"mean {ps.usd(want.mean, signed=True)} a lot" in today and "SE n/a (one session" in today, today
 
 
 def test_the_kill_counted_overlapping_lots_as_independent():
