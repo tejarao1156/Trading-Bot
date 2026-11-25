@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import ast
 import datetime as dt
-import hashlib
 import inspect
 import itertools
 import json
@@ -253,10 +252,6 @@ def test_the_replay_and_the_live_engine_disagreed_about_which_buys_keep_r7():
 
 
 # ------------------------------------------------------------------------ no key, no hash, no new producer
-GOLDEN_DEFAULTS_DIGEST = "a0daf4671300c073f90c20696ffb0391bf6d91196b71ed6196d4fab670e6d4e8"
-"""sha256 of the sorted ``DEFAULTS`` key names joined by a newline, 231 keys, taken on ``20529576`` (24 Nov 2026) before this
-fix. A new key moves every freeze (wave 5 learned it); if one is added on purpose, say why in the commit and replace the digest."""
-
 GOLDEN_RULE_HASHES = {
     "seed/long_term@base": "a28970e932bb411058120202019479b3f0cd1fe84b20ce77ed12c9e4d7f1063c",
     "seed/long_term@dte21": "b0aaedc4ed869e04008b9d89e81e0c765bba0156f15ec0bb591f74bdeb833efd",
@@ -289,11 +284,11 @@ GOLDEN_RULE_HASHES = {
 
 
 def test_a_replay_r7_change_moved_a_registered_rules_hash_or_the_freeze():
-    """No ``DEFAULTS`` key was added (so no freeze moves) and no seed's registered hash under the sealed freeze moved. The fix
-    reads three keys the freeze already holds; a 'replay R7' setting of its own would move every pin of every pre-registration."""
-    digest = hashlib.sha256("\n".join(sorted(DEFAULTS)).encode()).hexdigest()
-    assert digest == GOLDEN_DEFAULTS_DIGEST, (
-        "the set of DEFAULTS keys moved: a new key moves every freeze and every pin (the replay needs none)")
+    """No seed's or version file's registered hash under the SEALED freeze fixture moved: the fix is in the replay, which no hash covers.
+    The check is per file (``all(seen[k] == v for k, v in GOLDEN_RULE_HASHES.items())``), not an exact set: a seed or a ``DEFAULTS`` key added
+    ELSEWHERE (a build that joins later) must not turn this red, and it does not, because the freeze is the fixture's own values and the hash
+    covers the rule body and that freeze only. What it guards: an edit of a sealed rule file, or of the freeze fixture, in this build."""
+    assert len(GOLDEN_RULE_HASHES) == 25
     record = json.loads((ROOT / "tests" / "fixtures" / "od_arms_freeze_2026_11_22.json").read_text(encoding="utf-8"))
     record["values"]["long_term_stop_fraction"] = 0.15
     frozen = FrozenConfig.from_record(record)
@@ -304,7 +299,47 @@ def test_a_replay_r7_change_moved_a_registered_rules_hash_or_the_freeze():
         for path in sorted((ROOT / "rules" / folder).glob("*.json")):
             out = sc.validate_rule(intake.read_rule_file(path), frozen=frozen, dead_families=real_dead_families())
             seen[f"{folder}/{path.stem}"] = out.rule_hash if isinstance(out, sc.Rule) else "REFUSED"
-    assert seen == GOLDEN_RULE_HASHES
+    moved = {k: (v, seen.get(k)) for k, v in GOLDEN_RULE_HASHES.items() if seen.get(k) != v}
+    assert not moved, f"a sealed rule file's registered hash moved (expected, seen): {moved}"
+    assert all(seen[k] == v for k, v in GOLDEN_RULE_HASHES.items())
+
+
+class _SpyConfig(dict):
+    """A config that records every key asked of it."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.read: set = set()
+
+    def get(self, key, default=None):
+        self.read.add(key)
+        return super().get(key, default)
+
+    def __getitem__(self, key):
+        self.read.add(key)
+        return super().__getitem__(key)
+
+    def __contains__(self, key):
+        self.read.add(key)
+        return super().__contains__(key)
+
+
+def test_the_replay_predicate_read_a_default_that_a_freeze_may_not_hold():
+    """The predicate reads exactly the three keys every freeze already holds (``profile``, ``paper_friction_budget_enabled``,
+    ``long_term_mode``) and no other, so it needs no ``DEFAULTS`` key and a key added elsewhere cannot move it. Read through a config
+    that records what it was asked, for the exempt case (all three) and for every case that stops early (a subset)."""
+    three = {R7, "profile", "long_term_mode"}
+    exempt = _SpyConfig(OFF_ON_PAPER)
+    assert _off(_buy(), exempt) is True
+    assert exempt.read == three, exempt.read
+    for config, intent in ((dict(OFF_ON_PAPER, profile="prod"), _buy()), (dict(OFF_ON_PAPER, **{R7: True}), _buy()),
+                           (dict(OFF_ON_PAPER, long_term_mode="shadow"), _buy()), (dict(OFF_ON_PAPER), _buy(strategy=None)),
+                           (dict(OFF_ON_PAPER), _buy(sides=(Side.SELL,)))):
+        spy = _SpyConfig(config)
+        _off(intent, spy)
+        assert spy.read <= three, spy.read
+    source = inspect.getsource(replay._r7_is_off_for)
+    assert "DEFAULTS" not in source and "long_term_enabled" not in source
 
 
 def test_the_replay_gate_table_said_r7_was_applied_when_the_engine_does_not():
@@ -327,20 +362,37 @@ def test_the_gate_table_said_nothing_of_four_live_long_term_rules_the_replay_lac
     for name in ("profit floor and its pause", "entry read and re-send", "last-entry buffer, 10 minutes"):
         assert table[name].status == "dropped", name
         assert table[name].note, name
+    assert "for a same-day rule" in table["last-entry buffer, 10 minutes"].note, (
+        "the replay stops entries with the whole-tick gate only for a same-day rule (replay.py: `if not plan.exit.overnight`)")
 
 
 def test_a_long_term_result_carried_no_label_for_what_the_replay_does_not_do():
     """``Plan.not_as_live`` reaches ``session_result.labels_json`` and the CLI. It was empty for a ``long_term`` plan, so a
     result row of the control said nothing about the floor, the entry read or the last-entry buffer. One line, for ``long_term``
-    plans only."""
+    plans only: the drive, MACD/RSI and the desk do not carry it (a review mutant put it on the drive's plans and survived)."""
     lt = interpret.plan_for(make_rule("long_term@base", make_frozen()), float_dollars=FLOAT)
     text = " | ".join(lt.not_as_live)
     assert lt.not_as_live and lt.not_as_live[0].startswith("long_term: not as live"), lt.not_as_live
     for words in ("profit floor", "entry read", "re-send", "last-entry buffer"):
         assert words in text, (words, text)
-    for seed in ("macd_rsi@base", "signal_desk_momentum@base"):
+    for seed in ("opening_drive@base", "macd_rsi@base", "signal_desk_momentum@base"):
         other = interpret.plan_for(make_rule(seed, make_frozen()), float_dollars=FLOAT)
         assert not any(line.startswith("long_term:") for line in other.not_as_live), seed
+
+
+def test_a_long_term_result_said_nothing_of_the_virtual_float():
+    """The replay's virtual float is the run's, not the live one: the nightly's default is $5,000 and the live float was $2,000 on
+    24 Nov 2026. R14, R15 and R21 bind on the float (about 270 refusals each on 20 Nov at $2,000 once R7 was off), so a result at
+    another float is not comparable. The label says the float of THIS run and the two others, for ``long_term`` plans only."""
+    assert replay.ReplayParams().float_dollars == 5000.0, "the label says the nightly's default is $5,000: read it again"
+    rule = make_rule("long_term@base", make_frozen())
+    at_2000 = " | ".join(interpret.plan_for(rule, float_dollars=2000.0).not_as_live)
+    at_5000 = " | ".join(interpret.plan_for(rule, float_dollars=5000.0).not_as_live)
+    for words in ("virtual float $2,000", "default is $5,000", "live float was $2,000", "R14, R15 and R21", "not comparable"):
+        assert words in at_2000, (words, at_2000)
+    assert "virtual float $5,000" in at_5000 and "virtual float $2,000" not in at_5000, at_5000
+    other = interpret.plan_for(make_rule("macd_rsi@base", make_frozen()), float_dollars=2000.0)
+    assert not any("virtual float" in line for line in other.not_as_live)
 
 
 def test_the_replay_set_r7_enforced_somewhere_other_than_the_one_derived_call():
@@ -372,23 +424,33 @@ def test_the_replay_read_the_hosts_config_for_r7():
 # ------------------------------------------------------------------------ the texts that said the replay keeps R7
 def test_the_boot_line_said_the_replays_keep_r7(real_paper_loss_switches):
     """The boot line of ``paper_loss_halts_boot`` (a bot-loaded text, shown after the next restart) said "the Strategy Lab
-    and the replays keep R7". The nightly rule loop's replay no longer does for a ``long_term`` rule. The pinned words
-    ("keep R7") stay for the Lab and the older exit replay."""
+    and the replays keep R7". The nightly rule loop's replay no longer does for a ``long_term`` rule, and the line says how it
+    differs from the engine (a review note: "follows each rule's own frozen config, as the engine does" was vague, because the
+    engine follows the LIVE config). The pinned words ("keep R7") stay for the Lab and the older exit replay."""
     config = load_config(env={})
     _halts, budget = report_paper_loss_switches(config, dict(config), {}, {})
     assert "the Strategy Lab and the replays keep R7" not in budget, budget
     assert "the Strategy Lab and the older exit replay keep R7" in budget, budget
     assert "nightly rule loop" in budget and "frozen config" in budget, budget
+    assert "only for a long_term rule" in budget and "the live engine follows the live config" in budget, budget
+    assert "as the engine does" not in budget, budget
 
 
 def test_the_config_comment_said_the_replays_keep_r7():
     """The comment beside the two switches in ``config.py`` said "the Lab and the replays keep R7 (... set only by
-    ``Engine._rule_context``)". It names the second producer now. CLAUDE.md's sentence of 18 Nov stays as the record and a
-    dated amendment follows it (``tests/test_evening_18_nov_claude_md_entries.py`` pins the old sentence)."""
+    ``Engine._rule_context``)", and so did the comment on ``RuleContext.r7_enforced`` in ``risk/rules.py`` ("ONLY
+    ``Engine._rule_context`` ever sets it": a review finding, S1). Both name the second producer now. CLAUDE.md's sentence of
+    18 Nov stays as the record and a dated amendment follows it (``tests/test_evening_18_nov_claude_md_entries.py`` pins the old sentence)."""
     cfg = re.sub(r"[\s#]+", " ", (ROOT / "src" / "tbot" / "config.py").read_text(encoding="utf-8"))
     assert "Strategy Lab and the replays keep R7" not in cfg
     assert "Strategy Lab and the older exit replay keep R7" in cfg
     assert "replay._r7_is_off_for" in cfg and "REPLAY-R7" in cfg
+    rules = re.sub(r"[\s#]+", " ", (ROOT / "src" / "tbot" / "risk" / "rules.py").read_text(encoding="utf-8"))
+    assert "and ONLY `Engine._rule_context` ever sets it" not in rules
+    assert "the Strategy Lab, the replays and every hand-built context keep the default" not in rules
+    for words in ("REPLAY-R7", "`replay._r7_is_off_for`", "the nightly rule loop's replay", "from the rule's own frozen config",
+                  "the Strategy Lab, the older exit replay and every hand-built context keep the default True"):
+        assert words in rules, words
 
 
 def test_the_pre_registration_note_said_nothing_of_r7_in_the_replay():
