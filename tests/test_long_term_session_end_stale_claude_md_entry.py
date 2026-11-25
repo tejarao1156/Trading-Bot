@@ -169,13 +169,58 @@ def test_the_entry_order_sites_were_not_the_counts_the_code_has():
     assert (app.count("broker.submit("), app.count("OrderIntent(")) == (0, 4)
 
 
+def test_the_worst_price_in_the_entry_was_not_the_engines():
+    """The entry states the worst declined ladder in numbers, said before he says yes. They are the engine's own, from ten real cycles with every
+    offer declined (the helper of the main test file): nine first offers and the last, and the cap the in-cycle retry of the 15:59 cycle reaches."""
+    from tests.test_long_term_session_end_stale import declined_ladder
+
+    ladder = declined_ladder()
+    firsts = ", ".join(f"{first:.2f}" for first, _ in ladder[:-1]) + f" and {ladder[-1][0]:.2f}"
+    assert "The worst price, said plainly so that he sees it before he says yes" in ENTRY
+    assert firsts in ENTRY, firsts
+    assert f"reaches {ladder[-1][1]:.2f}, the 50% cap of the print" in ENTRY
+    assert "The limit sets only how low the bot is WILLING to sell" in ENTRY and "The fill is always the venue's" in ENTRY
+
+
+def test_the_entry_kept_the_false_wording_about_a_lot_held_at_the_lead():
+    """The review of 24 Nov found two false sentences: "a lot still held at 15:50 had no fresh bid in any cycle since 15:40" (a lot can be held because its
+    fresh-bid offers were declined) and "fires only in a SOLID blind spell". The entry says the first is false, drops the second, and says that declined stale
+    offers carry into the next fresh cycle's ladder, with the numbers a test builds (9.85 on the base, 9.10 after two declined stale offers)."""
+    assert "It is NOT true that a lot still held at 15:50 had no fresh bid in any cycle since 15:40" in ENTRY
+    assert "SOLID blind spell" not in ENTRY
+    assert "Declined offers in stale cycles carry into the next fresh cycle's ladder" in ENTRY
+    assert "a FRESH bid of 10.15 is offered at 9.10, where the base (no stale offers declined) offered 9.85" in ENTRY
+    source = " ".join(pathlib.Path(lte.__file__).read_text().split())
+    assert "no fresh bid in any cycle since 15:40" not in source.replace("did not necessarily have no fresh bid since 15:40", ""), "the constant's docstring still says it"
+    assert "did not necessarily have no fresh bid since 15:40" in source
+
+
+def test_the_entry_said_the_error_line_proved_an_order_was_sent_when_it_did_not():
+    """The ERROR line is written before the exit loop's own checks, so it says the lot is "due to be offered" and that those checks still apply. The entry
+    says so and names the probe that found the first wording false."""
+    assert 'it says the lot is "due to be offered" and that those checks still apply, never that an order was sent' in ENTRY
+    assert 'under the first wording "is offered for sale"' in ENTRY
+    assert "the key is the contract AND the date, so a second lot has its own line" in ENTRY
+
+
+def test_the_four_texts_were_not_named_in_the_entry():
+    for words in ("Four texts that said a due lot with no fresh bid always holds now name the exception",
+                  "the Switches text of `long_term_same_day_only`, the same-day boot line, the docstring of `long_term_exits.py` and `docs/long-term.md` section 4b"):
+        assert words in ENTRY, words
+
+
 # ---------------------------------------------------------------------------------------------- the rollback order
-def _clean_env():
-    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+def _clean_env(ceiling=None):
+    """The environment without any inherited ``GIT_*`` variable, and, for a scratch clone, ``GIT_CEILING_DIRECTORIES`` set to the folder above it: this
+    machine's home folder is itself a git repository, and a git command that cannot find its own repository must not walk up into that one."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    if ceiling is not None:
+        env["GIT_CEILING_DIRECTORIES"] = str(ceiling)
+    return env
 
 
-def _git(cwd, *args, timeout=300):
-    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=timeout, env=_clean_env())
+def _git(cwd, *args, timeout=300, ceiling=None):
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=timeout, env=_clean_env(ceiling))
 
 
 def test_the_stated_revert_order_did_not_apply(tmp_path):
@@ -195,15 +240,17 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
         if _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}").returncode != 0:
             pytest.skip(f"{sha} is not a commit in this repository (a rebased or squashed history)")
     clone = tmp_path / "clone"
-    made = _git(tmp_path, "clone", "--shared", "--no-checkout", "-q", str(ROOT), str(clone))
+    ceiling = tmp_path.parent
+    made = _git(tmp_path, "clone", "--shared", "--no-checkout", "-q", str(ROOT), str(clone), ceiling=ceiling)
     if made.returncode != 0:
         pytest.skip(f"git clone --shared failed: {made.stderr.strip()[:120]}")
-    if _git(clone, "checkout", "--detach", "-q", item_head).returncode != 0:
+    if _git(clone, "checkout", "--detach", "-q", item_head, ceiling=ceiling).returncode != 0:
         pytest.skip("could not check out the entry commit in the clone")
-    done = _git(clone, "revert", "--no-commit", item_head, *shas)
+    done = _git(clone, "revert", "--no-commit", item_head, *shas, ceiling=ceiling)
     assert done.returncode == 0, f"git revert --no-commit {item_head} {' '.join(shas)} failed: {done.stdout[-200:]} {done.stderr[-200:]}"
-    same = _git(clone, "diff", "--quiet", BASE)
-    assert same.returncode == 0, f"the tree is not the text of {BASE} after the revert order: {_git(clone, 'diff', '--stat', BASE).stdout[-400:]}"
+    same = _git(clone, "diff", "--quiet", BASE, ceiling=ceiling)
+    assert same.returncode == 0, (f"the tree is not the text of {BASE} after the revert order: "
+                                  f"{_git(clone, 'diff', '--stat', BASE, ceiling=ceiling).stdout[-400:]}")
     for path in ("tests/test_long_term_session_end_stale.py", "tests/test_long_term_session_end_stale_config.py", THIS,
                  "src/tbot/learning/long_term_session_end_stale_boot.py"):
         assert not (clone / path).exists(), f"{path} is still there after the revert order"
