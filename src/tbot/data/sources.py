@@ -1467,6 +1467,14 @@ class SourceSpec:
 #   Nothing has been read that either permits or forbids these, so none is
 #   built. That is the same treatment `nasdaq_halts` already carries.
 #
+#   * www.globenewswire.com   HTTP/2 403 "Access Denied" from AkamaiGHost on
+#     /robots.txt itself (one request, 24 Nov 2026, 23:53 ET, neutral agent),
+#     and 403 on the feed since 9 Oct 2026. Unlike the hosts above it WAS built
+#     and enabled (the list held it by 8 Sep 2026, before this standard was
+#     written down on 20 Sep), so the same treatment is applied late:
+#     `globe_newswire` is `enabled=False` below (CAPABILITY-LEVEL-SRC, 25 Nov
+#     2026).
+#
 #   PERMITTED BUT MEASURED AND NOT WORTH BUILDING
 #
 #   * federalregister.gov   robots.txt allows everything except /documents/
@@ -1625,7 +1633,25 @@ NEWS_SOURCES: list[SourceSpec] = [
                "https://www.globenewswire.com/RssFeed/orgclass/1/feedTitle/"
                "GlobeNewswire%20-%20News%20about%20Public%20Companies",
                parse_rss, expected_gap_s=3600,
-               note="primary wire for public-company releases"),
+               enabled=False,
+               note=("DISABLED, with the reason in code: HTTP 403 to every "
+                     "request since 9 Oct 2026, and its robots.txt cannot be "
+                     "read from here either (24 Nov 2026, 23:53 ET: HTTP/2 403 "
+                     "'Access Denied' from AkamaiGHost). Its terms are unread, "
+                     "which is neither permission nor prohibition: the 'CANNOT "
+                     "BE CLEARED' standard of the first-party block above, and "
+                     "an unknown ships off, as ir_tesla does. It was one cause "
+                     "of the capability ladder reading L3 for 46 days, not the "
+                     "only one (CAPABILITY-LEVEL-SRC, 25 Nov 2026). Nothing is "
+                     "lost: it has delivered no item since 9 Oct, no news "
+                     "cluster reached a decision or an order in the 30 days to "
+                     "20 Nov, and `news_cluster_enabled` is false on paper. "
+                     "Re-enable only after a person has read the terms in a "
+                     "browser and a measurement shows the host answering this "
+                     "bot with a 200 and items; a browser-like agent is not the "
+                     "way (it evades a refusal). The spec stays in its place: "
+                     "`WIRE_SOURCES`, `SOURCE_RELIABILITY` and the index of "
+                     "`tests/test_fetch.py` name it.")),
     SourceSpec("inside_evs",
                "https://insideevs.com/rss/make/tesla/",
                parse_rss, expected_gap_s=603600, sparse=True,

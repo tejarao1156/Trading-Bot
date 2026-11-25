@@ -214,7 +214,7 @@ from tbot.ops.cadence import (
     WakeWatcher,
     span_text,
 )
-from tbot.ops.health import CadenceSource, CapabilityLadder, SourceRegistry
+from tbot.ops.health import CadenceSource, CapabilityLadder, Level, SourceRegistry
 from tbot.ops.held_keep_trying import apply_held_keep_trying, report_held_keep_trying
 from tbot.ops.hostclock import HostClock, gap_threshold_s, hidden_seconds, real_host_clock
 from tbot.ops.instance_lock import LOCK_WAIT_S, acquire_for_process
@@ -5241,12 +5241,17 @@ class Application:
         try:
             if result is not None and result.signal_readings and spot:
                 md = market_date(result.at)
+                # The level the cycle ran at (CAPABILITY-LEVEL-SRC, F3, 25 Nov 2026): the column
+                # existed since schema v9 and no caller filled it, so every row read NULL. Record
+                # only; nothing reads it, and an unreadable level is NULL, never a guess.
+                level = _level_label(getattr(result, "level", None))
                 for tag, direction, confidence, cleared in result.signal_readings:
                     signal_reading.record_reading(
                         self.conn, cycle_at=result.at, market_date=md, tag=tag,
                         direction=direction, confidence=confidence,
                         spot_at=float(spot), spot_source=source,
-                        horizon_min=horizon, acted_on=bool(cleared))
+                        horizon_min=horizon, acted_on=bool(cleared),
+                        capability_level=level)
         except Exception:
             log.exception("signal grading: recording failed; cycle unaffected")
 
@@ -6077,6 +6082,23 @@ def bars_mode(env: Mapping[str, str] | None = None) -> str:
 
 def _aware(ts: object) -> bool:
     return isinstance(ts, dt.datetime) and ts.tzinfo is not None
+
+
+_LEVEL_LABELS = frozenset(level.value for level in Level)
+"""The five short labels the ledger stores for a capability level: "L0" to "L4"."""
+
+
+def _level_label(level: object) -> str | None:
+    """The cycle's capability level as the short label the ledger stores ("L3"), or ``None``.
+
+    Unknown is not a level and not the text "None": a value that is not one of the five
+    labels is ``None``, which the column stores as NULL ("unknown = never counted"). That
+    includes a level NAME such as "L3_REDUCED": a ``Level`` carries its label as its value,
+    and any other text is not cut into one. ``str(None).split("_")[0]``, the idiom of the
+    other call sites, would write "None".
+    """
+    label = str(getattr(level, "value", level))
+    return label if label in _LEVEL_LABELS else None
 
 
 def _in_session(at: dt.datetime) -> bool:
