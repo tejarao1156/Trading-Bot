@@ -743,7 +743,8 @@ def test_the_same_day_texts_said_a_due_lot_with_no_fresh_bid_always_holds():
     assert clause_key in line and "last 10 minutes before the close" in line, line
     doc = " ".join((lte.__doc__ or "").split())
     assert "(no fresh printed bid) means \"no sale this cycle\"" in doc
-    assert clause_key in doc.split("(no fresh printed bid) means \"no sale this cycle\"")[1][:400], "the docstring's no-sale sentence has no exception"
+    tail = doc.split("(no fresh printed bid) means \"no sale this cycle\"")[1][:400]
+    assert "except" in tail and clause_key in tail, "the docstring's no-sale sentence has no exception"
     docs = (pathlib.Path(__file__).resolve().parents[1] / "docs" / "long-term.md").read_text()
     section = " ".join(docs[docs.index("## 4b."):].split("\n## ")[0].split())
     assert "printed bid HOLDS" in section and clause_key in section.split("printed bid HOLDS")[1][:500], "section 4b says HOLDS with no exception"
