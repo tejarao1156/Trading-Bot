@@ -62,14 +62,16 @@ def test_the_money_summary_reached_a_decision():
 
 
 def test_the_decision_modules_loaded_the_money_summary_in_a_fresh_interpreter():
-    """The engine, the risk rules, the paper strategy and the broker are imported in a child process: the summary is not loaded."""
+    """The engine, the risk rules, the paper strategy and the broker are imported in a child process: the summary is not loaded.
+    The source folder goes in through ``sys.path`` and not ``PYTHONPATH``: the main checkout's path holds a colon, which splits it."""
     code = (
         "import sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
         "import tbot.engine, tbot.risk.rules, tbot.risk.exits, tbot.paper_trading.compute.long_term, "
         "tbot.paper_trading.risk.long_term_exits, tbot.broker.webull\n"
         "print('tbot.research.pnl_summary' in sys.modules)\n")
-    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120,
-                          env={"PYTHONPATH": str(SRC.parent), "PATH": "/usr/bin:/bin", "HOME": str(Path.home())})
+    proc = subprocess.run([sys.executable, "-c", code, str(SRC.parent)], capture_output=True, text=True, timeout=120,
+                          env={"PATH": "/usr/bin:/bin", "HOME": str(Path.home())})
     assert proc.returncode == 0, proc.stderr[-2000:]
     assert proc.stdout.strip().splitlines()[-1] == "False", "importing the engine path loaded the money summary"
 
