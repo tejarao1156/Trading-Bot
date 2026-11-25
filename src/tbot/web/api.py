@@ -106,6 +106,7 @@ from tbot.risk.drawdown import CLEAR_COMMAND, float_state
 from tbot.risk.exits import (
     EDGE_TOLERANCE,
     ExitRules,
+    event_aware_rules,
     quick_profit_target,
     trading_hours_between,
 )
@@ -534,9 +535,18 @@ def _drive_window(config: Mapping[str, Any] | None,
 
     The start is ``opening_drive_first_entry_min`` minutes after the OFFICIAL open and
     the end ``opening_drive_end_min`` after it (``shadow_learning.compute.opening_drive``'s own
-    arithmetic), so a 13:00 half day and a changed key are both right. ``None`` when
-    either value is not a real number or no session is found: an unreadable window is
-    said to be unreadable, never replaced by a typed time.
+    arithmetic), so a changed key is right. ``None`` when either value is not a real number or
+    no session is found: an unreadable window is said to be unreadable, never replaced by a
+    typed time.
+
+    **The end never passes the minute the engine stops opening (D2 of the half-day rehearsal,
+    25 Nov 2026).** The configured end is 360 minutes after the open, 15:30 on a full day, and on
+    a 13:00 close that is 150 minutes after the bell: the label said "09:31-15:30 ET" for a drive
+    that cannot fire after 12:38. The engine refuses every new position from the flatten window
+    plus one cycle before the close (``too_late_to_open``: 12:39:00 on a 13:00 close, 15:39:00 on
+    a full day, 15:29:00 on the eve of a Tesla report), so the end is the earlier of the two,
+    taken from the same release-aware ``ExitRules`` the engine reads. DISPLAY ONLY: the engine's
+    own gate was always right. A full day is unchanged (15:30 is before 15:39).
     """
     cfg = config or {}
     try:
@@ -566,10 +576,35 @@ def _drive_window(config: Mapping[str, Any] | None,
     try:
         start = (session.open + dt.timedelta(minutes=first)).astimezone(ET)
         stop = (session.open + dt.timedelta(minutes=end)).astimezone(ET)
+        # The minute the engine stops opening, from its own rules: never a typed 12:39. A calendar or a
+        # rule that cannot answer leaves the configured end as it was (a label is not worth a 500).
+        stops_opening = _engine_stops_opening_at(cfg, session)
+        if stops_opening is not None and stops_opening < stop:
+            stop = stops_opening
+        if stop <= start:
+            return None
     except (OverflowError, ValueError):
         return None
     return {"start": f"{start:%H:%M}", "end": f"{stop:%H:%M}",
             "label": f"{start:%H:%M}-{stop:%H:%M} ET"}
+
+
+def _engine_stops_opening_at(cfg: Mapping[str, Any], session: Any) -> dt.datetime | None:
+    """The first instant ``tbot.risk.exits.too_late_to_open`` is True on ``session``'s day, in Eastern, or ``None``.
+
+    The flatten window plus one cycle before the close, read from the release-aware rules the engine itself builds
+    (``event_aware_rules``), with the cycle from the configuration (60 s when it is not a usable number). Display only; never raises.
+    """
+    try:
+        seconds = cfg.get("cycle_seconds")
+        usable = (isinstance(seconds, int | float) and not isinstance(seconds, bool)
+                  and math.isfinite(seconds) and seconds > 0)
+        rules = event_aware_rules(session.open, ExitRules(cycle_seconds=float(seconds)) if usable else ExitRules())
+        lead = dt.timedelta(minutes=rules.close_before_end_min + rules.cycle_seconds / 60.0)
+        return (session.close - lead).astimezone(ET)
+    except Exception:
+        log.exception("the drive window's end could not be read from the engine's own rules; the configured end stands")
+        return None
 
 
 def _fill_feature_text(why: str, config: Mapping[str, Any] | None) -> str:
