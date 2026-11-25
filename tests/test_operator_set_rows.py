@@ -193,7 +193,7 @@ def test_the_stop_row_at_another_value_was_also_protected(value, caplog, tmp_pat
     notes = [ln for ln in _lines(caplog, logging.INFO) if "OPERATOR_SET_ROWS" in ln]
     assert len(notes) == 1 and KEY in notes[0] and repr(value) in notes[0], notes
     assert "update OPERATOR_SET_ROWS in tbot.config in the same change" in notes[0]
-    code, out, mirror = _main(["--apply"], rows, capsys)
+    code, _out, mirror = _main(["--apply"], rows, capsys)
     assert mirror.deleted == [KEY] and code == 0, "a row at another value is cleared by a bare --apply, as before"
 
 
