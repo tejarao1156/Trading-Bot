@@ -83,6 +83,7 @@ def test_the_entry_left_out_a_part_of_the_file_style():
                  "**Gates still to run (the coordinator's):**"):
         assert text in entry, text
     assert "confident: yes" in entry and "tests written first" in entry
+    assert "34 planted defects" in entry and "Not the full suite." in entry, "the entry says what was run and what was not"
     assert "record only" in entry and "not locked to paper in code" in entry
 
 
