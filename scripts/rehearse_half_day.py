@@ -1,11 +1,17 @@
 #!/usr/bin/env python
 """The half-day rehearsal: every stage of a 13:00 early close, on the real ``Engine.tick``, before the day.
 
-READ-ONLY and PAPER-ONLY. It places no order at any venue and imports nothing that could: the engine is built with the
-in-process simulator as its only broker (``dry_run=False`` so that a SALE is shown; a sale here is a row in a Python list).
-It does not import ``tbot.broker.webull``, reads no ``.env`` and no credential, makes no network call, reads the live
-settings cache only as a COPY made into ``--out``, and writes only under ``--out``, which is refused inside this repository
-and inside the live data directory. ``tests/test_rehearse_half_day_script.py`` proves each of those by AST.
+READ-ONLY and PAPER-ONLY. It places no order at any venue: the engine is built with the in-process simulator as its only broker
+(``dry_run=False`` so that a SALE is shown; a sale here is a row in a Python list, and the run prints how many it made). Its two
+modules import no adapter, no network library, no environment reader, no dynamic import and nothing that starts a process; it reads no
+``.env`` and no credential and makes no network call. ``tests/test_rehearse_half_day_script.py`` proves each of those by AST.
+
+What it does read, said exactly. (1) The live settings cache, only as a COPY made into ``--out``. (2) The live ledger
+``~/.trading-bot/tbot.sqlite3``, READ-ONLY (``mode=ro`` and ``PRAGMA query_only``: ``config_sync.read_auto_promotions``, reached
+through ``rehearsal.rehearse_config.live_config``), only to name the rows that shadow auto-promotion wrote; nothing is written there.
+(3) ``rehearse_config.py`` (shared with ``rehearse_open.py``) imports ``tbot.app`` for one constant, and that loads
+``tbot.broker.webull``, ``tbot.llm.*`` and ``tbot.storage.postgres`` as MODULES: nothing is built, connected or written from them.
+It writes only under ``--out``, which is refused inside this repository and inside the live data directory.
 
 Why it exists: 2026 has two 13:00 closes, Fri 27 Nov and Thu 24 Dec. Every gate that decides on the close reads the exchange
 calendar, and the code was read for that (``docs/audit/research/friday-half-day-2026-11-27-rehearsal-2026-11-24.md``), but a
@@ -15,17 +21,31 @@ that matter (12:28 to 13:05, then 16:00 and 16:30, and a closed Thursday).
 **The commands** (from a colon-free export of the commit that goes live; the main checkout's path has a colon)::
 
     python scripts/rehearse_half_day.py check --date 2026-11-27                      # about 4 s: the pure readers only
-    python scripts/rehearse_half_day.py run   --date 2026-11-27 --edges --out "$HOME/tbot-wt/half-day-out"   # about 5 s
+    python scripts/rehearse_half_day.py run   --date 2026-11-27 --edges --require-stages --out "$HOME/tbot-wt/half-day-out"   # about 5 s
 
 ``check`` reads the calendar and asks every reader what it says at each clock; ``run`` does that and then builds the real
 engine for every (stage, clock) and prints what the engine DID. Every expected value is computed from the calendar's close
 (``session_for(date).close``), never typed: the flatten window, the cycle and the long-term buffer are subtracted from it.
-A reader that answers with a 16:00-based time differs from its expectation and is named.
+A reader that answers with a 16:00-based time differs from its expectation and is named. In the S1 rows the only INDEPENDENT reading
+of the close is "session seconds" (the calendar's second function against close minus open): "close (ET)" compares the calendar's
+close with itself, and "early close" cannot differ once ``execute`` has refused a date that is not an early close.
 
-**Exit codes.** 0 every row as expected; 1 a row differs from its expectation (the rows are named); 2 usage; 3 the date is not an
-early close, or an input is missing (the settings cache for ``run``). A stage that this build does not have (the stop-count gate
-and the close sale off an old print are branches of 24 Nov) prints ``ABSENT`` and is not a failure. ``--strict`` makes a known,
-unfixed defect (D1: three Lab books) a failure too.
+**The verdict line** is the one line that starts ``PASS:`` or ``FAIL:``. It is NOT the last line of the output (a summary of the log
+lines at WARNING or above follows it). It reads ``<verdict>: N row(s) differ from the calendar's expectation; M known defect row(s)``
+and then, only when they exist, ``; K settings row(s) refused`` (rows of the settings cache that the bot's own loader refuses; the
+bot runs without them and so does this tool, and the rows are printed above) and ``; N stage cell(s) ABSENT, not rehearsed:
+S8, S8d, S9``. An ABSENT stage is one this build does not have (the stop-count gate and the close sale off an old print are branches
+of 24 Nov): not a failure by itself, but NOT REHEARSED, and the line says so. ``--require-stages`` makes it a failure (exit 1,
+``FAIL:``): use it on the build that goes live. ``--strict`` is another question: it makes a known, unfixed defect (D1: three Lab
+books) a failure. The log lines are the engine's own text and are not judged: on a build with the close-sale branch the long-term
+exit rung writes two ERROR lines ("long_term session end on an OLD print ...") in the scene that has no fresh printed bid, and the
+run still reads PASS.
+
+**Exit codes.** 0 every row as expected; 1 a row differs from its expectation (the rows are named), or ``--require-stages`` and a
+stage was ABSENT, or ``--strict`` and a known defect is present; 2 usage; 3 the date is not an early close, or an input is missing
+or unusable: the settings cache (for ``run``: missing, empty, not valid JSON, not an object of rows, holding no row, or with no row
+accepted by the bot's own loader; for ``check`` a missing file or an empty object is the shipped defaults, said, but a file that is
+not valid JSON, not an object, or whose every row was refused is exit 3 too).
 
 **Known, unfixed defects are printed, not hidden.** ``D1``: the Lab's three ``K1230`` books are scheduled 180 minutes after the
 open; on a 13:00 close that is 12:30, ten minutes before the flatten, so each is a ten-minute trade labelled one hour. Record
@@ -119,7 +139,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="the settings cache to compose the configuration from, copied into --out first "
                              "(default ~/.trading-bot/config_cache.json; for check a missing file means the shipped defaults, "
                              "for run it is an error)")
-    common.add_argument("--strict", action="store_true", help="a known unfixed defect (D1) is also a failure")
+    common.add_argument("--strict", action="store_true", help="a known unfixed defect (D1: three Lab books) is a failure")
     common.add_argument("--verbose", action="store_true", help="print every distinct log line at WARNING or above, not the first eight")
     parser = argparse.ArgumentParser(prog="rehearse_half_day.py", description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -129,6 +149,9 @@ def build_parser() -> argparse.ArgumentParser:
                      help="the float of the synthetic book (default the float in force, 2000)")
     run.add_argument("--no-closed-day", action="store_true", dest="no_closed_day",
                      help="leave out the closed day next door (S17: Thu 26 Nov for Fri 27 Nov)")
+    run.add_argument("--require-stages", action="store_true", dest="require_stages",
+                     help="a stage this build does not have (ABSENT: the stop-count gate, the close sale) is a failure, exit 1; use it on "
+                          "the build that goes live. Without it the verdict line names the ABSENT stages and the run still passes")
     return parser
 
 
@@ -380,7 +403,10 @@ FIXED_CLOCKS = (
 
 # ----------------------------------------------------------------------------- the calendar rows (S1)
 def calendar_rows(world: W.World) -> list[dict]:
-    """S1: the day's own session, and the flatten window the engine reads for it."""
+    """S1: the day's own session, and the flatten window the engine reads for it. Said plainly, which rows can differ: "session seconds"
+    is the only independent reading of the close (a second calendar function against close minus open); "close (ET)" compares the
+    session's close with itself, "early close" cannot differ once ``execute`` has refused a date that is not an early close, and the
+    flatten row reads one rule twice (the event-aware reading at 12:00 against the plain one)."""
     from tbot.risk.exits import ExitRules
 
     s = world.session
@@ -434,6 +460,21 @@ class Result:
     lab: list[dict]
     thursday: list[dict]
     closed_day: dt.date | None = None
+    settings: dict = dataclasses.field(default_factory=lambda: {"source": "none", "file_rows": 0, "accepted": 0, "complaints": []})
+    orders_sent: int = 0
+
+    @property
+    def absent_cells(self) -> list[dict]:
+        """The stage cells that read ABSENT: a stage this build does not have, so it was NOT rehearsed."""
+        return [r for r in self.stage_rows if r["actual"] == W.ABSENT]
+
+    @property
+    def absent_stages(self) -> list[str]:
+        ids: list[str] = []
+        for r in self.absent_cells:
+            if r["stage"] not in ids:
+                ids.append(r["stage"])
+        return ids
 
     @property
     def failures(self) -> list[dict]:
@@ -451,7 +492,9 @@ class Result:
         return {"day": str(self.day), "clocks": self.clocks, "calendar": self.calendar, "readers": self.reader_rows,
                 "stages": self.stage_rows, "fixed_clocks": self.fixed, "lab": self.lab, "thursday": self.thursday,
                 "failures": [f"{r.get('stage', r.get('id'))} {r.get('name', '')} at {r.get('clock', '')}" for r in self.failures],
-                "known_defects": [r["book"] for r in self.known_defects]}
+                "known_defects": [r["book"] for r in self.known_defects],
+                "absent_stages": self.absent_stages, "absent_cells": len(self.absent_cells),
+                "settings": self.settings, "orders_sent": self.orders_sent}
 
 
 def _label(now: dt.datetime) -> str:
@@ -478,26 +521,42 @@ def run_stages(world: W.World, clocks: list[dt.datetime]) -> list[dict]:
     for stage in W.STAGES:
         for now in clocks:
             expected = stage.expect(world, now)
+            handed_before = W.RecordingBroker.handed
             try:
                 cell = stage.run(world, now)
             except Exception as exc:
                 cell = W.Cell("RAISED", f"{type(exc).__name__}: {exc}"[:110])
             ok = cell.code == expected or (expected == "N/A" and cell.code == "N/A")
             rows.append({"stage": stage.id, "name": stage.name, "clock": _label(now), "actual": cell.code, "expected": expected,
-                         "text": cell.text, "ok": ok})
+                         "text": cell.text, "ok": ok, "orders": W.RecordingBroker.handed - handed_before})
     return rows
 
 
 def run_thursday(world_thu: W.World, clocks: list[dt.datetime]) -> list[dict]:
     rows = []
     for now in clocks:
+        handed_before = W.RecordingBroker.handed
         try:
             cell = W.stage_thursday(world_thu, now)
         except Exception as exc:
             cell = W.Cell("RAISED", f"{type(exc).__name__}: {exc}"[:110])
         rows.append({"stage": "S17", "name": "a closed day: a held lot, a candidate", "clock": _label(now),
-                     "actual": cell.code, "expected": W.CODES_CLOSED, "text": cell.text, "ok": cell.code == W.CODES_CLOSED})
+                     "actual": cell.code, "expected": W.CODES_CLOSED, "text": cell.text, "ok": cell.code == W.CODES_CLOSED,
+                     "orders": W.RecordingBroker.handed - handed_before})
     return rows
+
+
+def read_settings_copy(copy: Path) -> tuple[dict, str | None]:
+    """``(rows, None)`` when the cache copy is a JSON object of settings rows, else ``({}, why)``. The loader the bot uses reads a cut file
+    as no file (one WARNING, the shipped defaults) and crashes on a JSON list; a rehearsal on either is not a rehearsal of the live
+    configuration, so this is read first and the run stops (exit 3) with a sentence."""
+    try:
+        raw = json.loads(copy.read_text())
+    except (OSError, ValueError) as exc:
+        return {}, f"is not valid JSON ({type(exc).__name__}: {str(exc)[:70]})"
+    if not isinstance(raw, dict):
+        return {}, f"is a JSON {type(raw).__name__}, not an object of settings rows"
+    return raw, None
 
 
 def execute(ns: argparse.Namespace) -> tuple[Result | None, int]:
@@ -518,12 +577,29 @@ def execute(ns: argparse.Namespace) -> tuple[Result | None, int]:
         print(f"rehearse_half_day: the settings cache {cache} is missing or empty; the run would not be the configuration "
               f"that is live (pass --config-cache)", file=sys.stderr)
         return None, EXIT_MISSING
+    rows: dict = {}
     if have_cache:
         shutil.copyfile(cache, copy)          # the original is only READ; everything below reads the copy
+        rows, why = read_settings_copy(copy)
+        if why is not None:
+            print(f"rehearse_half_day: the settings cache {cache} {why}; the rehearsal would not be the configuration that is live "
+                  f"(pass --config-cache with a good copy)", file=sys.stderr)
+            return None, EXIT_MISSING
+        if ns.command == "run" and not rows:
+            print(f"rehearse_half_day: the settings cache {cache} holds no row; the run would be the shipped defaults, not the "
+                  f"configuration that is live (pass --config-cache)", file=sys.stderr)
+            return None, EXIT_MISSING
     else:
         copy.write_text("{}")                 # check only: no cache to read, so the shipped defaults are the configuration
     float_cash = getattr(ns, "float_cash", W.FLOAT_IN_FORCE)
     world = W.make_world(ns.date, copy, ns.out / "scratch_state", float_cash=float_cash)
+    if rows and not world.settings_accepted:
+        print(f"rehearse_half_day: the settings cache {cache} holds {len(rows)} row(s) and none was accepted by the bot's own loader "
+              f"({world.settings_complaints[0] if world.settings_complaints else 'no reason given'}); the rehearsal would be the shipped "
+              f"defaults, not the configuration that is live", file=sys.stderr)
+        return None, EXIT_MISSING
+    settings = {"source": str(cache) if have_cache else "none (a missing file: the shipped defaults)", "file_rows": len(rows),
+                "accepted": world.settings_accepted, "complaints": list(world.settings_complaints)}
     labels = [_label(c) for c in ns.clocks]
     calendar = calendar_rows(world)
     reader_rows = run_readers(world, ns.clocks)
@@ -541,7 +617,9 @@ def execute(ns: argparse.Namespace) -> tuple[Result | None, int]:
             thu = closed_day = closed_neighbour(ns.date)
             world_thu = W.make_world(thu, copy, ns.out / "scratch_state_closed", float_cash=float_cash)
             thursday = run_thursday(world_thu, [parse_clock(thu, t) for t in THURSDAY_TIMES])
-    return Result(ns.date, labels, reader_rows, stage_rows, calendar, fixed, lab, thursday, closed_day=closed_day), 0
+    orders_sent = sum(r["orders"] for r in [*stage_rows, *thursday])
+    return Result(ns.date, labels, reader_rows, stage_rows, calendar, fixed, lab, thursday, closed_day=closed_day,
+                  settings=settings, orders_sent=orders_sent), 0
 
 
 def closed_neighbour(day: dt.date) -> dt.date:
@@ -573,8 +651,14 @@ def _matrix(title: str, rows: list[dict], key: str, clocks: list[str]) -> list[s
     return lines
 
 
-def render(result: Result, *, command: str, strict: bool) -> str:
+def render(result: Result, *, command: str, strict: bool, require_stages: bool = False) -> str:
     out = [f"Half-day rehearsal {result.day:%a %d %b %Y}, command {command}; tbot at {tbot.__file__}", ""]
+    s = result.settings
+    out.append(f"Settings cache copy: {s['file_rows']} row(s) in the file, {s['accepted']} accepted, {len(s['complaints'])} refused"
+               + (" (the shipped defaults)" if not s["accepted"] else "") + f"  [{s['source']}]")
+    for complaint in s["complaints"]:
+        out.append(f"  refused: {complaint}")
+    out.append("")
     out.append("S1 calendar")
     for r in result.calendar:
         out.append(f"  {r['name']:<24} {r['actual']:<10} expected {r['expected']:<10} {'ok' if r['ok'] else 'DIFFERS'}")
@@ -583,6 +667,7 @@ def render(result: Result, *, command: str, strict: bool) -> str:
     if result.stage_rows:
         out.append("")
         out.extend(_matrix("Engine stages: what the real Engine.tick did (a * marks a cell that differs)", result.stage_rows, "stage", result.clocks))
+        out.append(f"Orders handed to the in-process simulator: {result.orders_sent} (a list entry each; no venue was asked)")
     if result.thursday:
         out.append("")
         out.append(f"S17 the closed day next door, {result.closed_day:%a %d %b} (the real engine, a held lot and a long_term candidate)")
@@ -606,8 +691,15 @@ def render(result: Result, *, command: str, strict: bool) -> str:
         label = r.get("clock", "")
         out.append(f"DIFFERS {r.get('stage', r.get('id'))} {r.get('name', '')} at {label}: got {r.get('actual')!r}, expected {r.get('expected')!r}"
                    + (f"  [{r['text']}]" if r.get("text") else ""))
-    verdict = "FAIL" if bad or (strict and cut) else "PASS"
-    out.append(f"{verdict}: {len(bad)} row(s) differ from the calendar's expectation; {len(cut)} known defect row(s)")
+    absent = result.absent_cells
+    verdict = "FAIL" if bad or (strict and cut) or (require_stages and absent) else "PASS"
+    parts = [f"{len(bad)} row(s) differ from the calendar's expectation", f"{len(cut)} known defect row(s)"]
+    if s["complaints"]:
+        parts.append(f"{len(s['complaints'])} settings row(s) refused")
+    if absent:
+        parts.append(f"{len(absent)} stage cell(s) ABSENT, not rehearsed: {', '.join(result.absent_stages)}"
+                     + (" (--require-stages)" if require_stages else ""))
+    out.append(f"{verdict}: " + "; ".join(parts))
     return "\n".join(out)
 
 
@@ -657,12 +749,13 @@ def main(argv=None) -> int:
         result, code = execute(ns)
     if result is None:
         return code
-    print(render(result, command=ns.command, strict=ns.strict))
+    require_stages = bool(getattr(ns, "require_stages", False))
+    print(render(result, command=ns.command, strict=ns.strict, require_stages=require_stages))
     print(render_logs(handler, verbose=ns.verbose))
     if ns.json is not None:
         (ns.out / ns.json).write_text(json.dumps(result.as_json(), indent=1, default=str))
         print("wrote", ns.out / ns.json)
-    if result.failures or (ns.strict and result.known_defects):
+    if result.failures or (ns.strict and result.known_defects) or (require_stages and result.absent_cells):
         return EXIT_DIFFERENT
     return 0
 

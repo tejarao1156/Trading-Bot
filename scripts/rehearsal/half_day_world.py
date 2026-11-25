@@ -93,6 +93,8 @@ QUOTE_AGE_S = 60.0
 UNDERLYING_AGE_S = 5.0
 
 CODES_CLOSED = "CLOSED"
+ABSENT = "ABSENT"
+"""The code of a stage this build does not have (the stop-count gate and the close sale off an old print are branches of 24 Nov)."""
 
 
 # ----------------------------------------------------------------------------- the world
@@ -105,6 +107,10 @@ class World:
     cfg: dict
     scratch: pathlib.Path
     float_cash: float = FLOAT_IN_FORCE
+    settings_accepted: int = 0
+    """How many rows of the settings cache copy the loader accepted (the bot's own loader and the bot's own refusals)."""
+    settings_complaints: tuple[str, ...] = ()
+    """The rows it REFUSED, each with its reason. The loader returns them beside the configuration; the first build dropped them."""
 
     @property
     def close(self) -> dt.datetime | None:
@@ -124,12 +130,13 @@ def make_world(day: dt.date, cache: pathlib.Path, scratch: pathlib.Path, *, floa
     cannot run the baseline and look like a result."""
     scratch = pathlib.Path(scratch)
     scratch.mkdir(parents=True, exist_ok=True)
-    cfg, _base, _overlay, _complaints = live_config(cache)
+    cfg, _base, overlay, complaints = live_config(cache)
     bad = [k for k in (overrides or {}) if k not in DEFAULTS]
     if bad:
         raise ValueError(f"not a configuration key: {', '.join(sorted(bad))}")
     cfg = {**cfg, "data_dir": str(scratch), **(overrides or {})}
-    return World(day=day, session=session_for(day), cfg=cfg, scratch=scratch, float_cash=float(float_cash))
+    return World(day=day, session=session_for(day), cfg=cfg, scratch=scratch, float_cash=float(float_cash),
+                 settings_accepted=len(overlay), settings_complaints=tuple(str(c) for c in complaints))
 
 
 def at(day: dt.date, hour: int, minute: int, second: int = 0) -> dt.datetime:
@@ -208,7 +215,12 @@ def exit_rules_from(cfg: dict) -> ExitRules:
 
 # ----------------------------------------------------------------------------- the engine
 class RecordingBroker(SimulatedBroker):
-    """The in-process simulator, remembering every order it was handed. It is the only broker anywhere in this tool."""
+    """The in-process simulator, remembering every order it was handed. It is the only broker anywhere in this tool.
+
+    ``handed`` counts every order any scene's broker was handed in this process, so the run can say HOW MANY orders it sent (all of
+    them to this list, none to a venue) and each stage cell can say how many its scene sent."""
+
+    handed: int = 0
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -216,6 +228,7 @@ class RecordingBroker(SimulatedBroker):
 
     def submit(self, intent: OrderIntent, key: str):
         self.submitted.append(intent)
+        RecordingBroker.handed += 1
         return super().submit(intent, key)
 
 
@@ -510,7 +523,7 @@ def _stop_gate(world: World, now: dt.datetime, *, scratch_name: str, overrides: 
     through the 15% stop), then a ``long_term`` candidate in a DIFFERENT contract is proposed at ``now`` (the stopped contract has its
     own re-buy hold, which would refuse first). Both keys ship OFF, so the scenario SETS them; the row says it is a what-if."""
     if "long_term_pause_after_stop_min" not in DEFAULTS or "long_term_max_stops_per_day" not in DEFAULTS:
-        return Cell("ABSENT", "this build has no stop-count gate")
+        return Cell(ABSENT, "this build has no stop-count gate")
     day = now.astimezone(ET).date()
     stop_at = at(day, *STOP_AT)
     if now <= stop_at:
@@ -541,7 +554,7 @@ def stage_close_sale(world: World, now: dt.datetime) -> Cell:
     sale; the chain's quote of it is 5 minutes old (a print of TODAY, not a fresh one). Before the last
     ``STALE_SALE_LEAD_MIN`` minutes it holds; from them it offers the lot off that print."""
     if not hasattr(lte, "STALE_SALE_LEAD_MIN") or "long_term_session_end_stale_ok" not in DEFAULTS:
-        return Cell("ABSENT", "this build has no close sale off an old print")
+        return Cell(ABSENT, "this build has no close sale off an old print")
     day = now.astimezone(ET).date()
     scene = build_engine(world, now, lot=True, strategy=None, lot_bid=PAID, scratch_name="s9")
     old = lot_quote(scene.expiry, PAID)
@@ -673,7 +686,7 @@ def expect_floor_pause_reading(w: World, now: dt.datetime) -> str:
 
 def _expect_stop_gate(w: World, now: dt.datetime, *, held: str, until: dt.datetime | None) -> str:
     if "long_term_pause_after_stop_min" not in DEFAULTS or "long_term_max_stops_per_day" not in DEFAULTS:
-        return "ABSENT"
+        return ABSENT
     e = edges_of(w)
     stop_at = at(w.day, *STOP_AT)
     if now <= stop_at:
@@ -699,7 +712,7 @@ def expect_stop_day(w: World, now: dt.datetime) -> str:
 def expect_close_sale(w: World, now: dt.datetime) -> str:
     e = edges_of(w)
     if e.stale_from is None or "long_term_session_end_stale_ok" not in DEFAULTS:
-        return "ABSENT"
+        return ABSENT
     if not _in_session(e, now):
         return CODES_CLOSED
     if now >= e.stale_from:

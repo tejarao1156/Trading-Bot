@@ -1,6 +1,6 @@
 """``scripts/rehearse_half_day.py``: the rehearsal of a 13:00 early close (Fri 27 Nov 2026 and Thu 24 Dec 2026).
 
-Plan row 18 (boxes #97 and #90), brief ``docs/audit/research/friday-half-day-2026-11-27-rehearsal-2026-11-24.md``. The tool asks
+Plan row 18 (box #97; box #90, the drive's own reading, stays open), brief ``docs/audit/research/friday-half-day-2026-11-27-rehearsal-2026-11-24.md``. The tool asks
 every reader that decides on the close what it says at each clock (``check``), and builds the REAL ``Engine.tick`` on a synthetic
 half day with a fake clock and the in-process simulator (``run``). Every expected value is computed from ``session_for(date).close``;
 the golden table of 27 Nov is typed HERE, so that a change of a rule is a visible edit of the test as well as of the code.
@@ -227,6 +227,227 @@ def test_a_known_unfixed_defect_failed_the_default_run_or_passed_the_strict_one(
     assert code == 0, out[-1500:]
     code, out, _ = go(rh, tmp_path, "check", "--date", "2026-11-27", "--times", "12:28,13:05", "--strict", out="strict")
     assert code == 1 and "FAIL" in out, out[-1500:]
+
+
+# ============================================================================== the verdict says what was not rehearsed
+STOP_AND_CLOSE_STAGES = ("S8", "S8d", "S9")
+
+
+def verdict_line(out: str) -> str:
+    """The line the run's verdict is on: the one that starts ``PASS:`` or ``FAIL:`` (a log summary follows it)."""
+    lines = [ln for ln in out.splitlines() if ln.startswith(("PASS:", "FAIL:"))]
+    assert len(lines) == 1, lines
+    return lines[0]
+
+
+def stages_absent(monkeypatch, *ids: str) -> None:
+    """The world's stage table with the three stages of tonight's two branches CONTROLLED: those named in ``ids`` read ``ABSENT`` on both
+    sides (as on a build that lacks the feature), the others are left out. So the test holds on a build that has the branches and on
+    one that has not."""
+    from rehearsal import half_day_world as w
+
+    def run(_world, _now):
+        return w.Cell("ABSENT", "this build lacks the feature")
+
+    table = []
+    for s in w.STAGES:
+        if s.id in STOP_AND_CLOSE_STAGES:
+            if s.id in ids:
+                table.append(dataclasses.replace(s, run=run, expect=lambda _w, _n: "ABSENT"))
+            continue
+        table.append(s)
+    monkeypatch.setattr(w, "STAGES", tuple(table))
+
+
+def test_the_verdict_hid_the_stages_that_were_not_rehearsed(rh, tmp_path, monkeypatch):
+    """A build without the close-sale branch has no S9 to show, and its run read PASS with exit 0: the Friday case it cannot show (a
+    lot due for sale at 12:40 with no fresh printed bid, held to the bell and over the three-day weekend) was in no line. The
+    verdict line now says how many cells were ABSENT and which stages: 2 stages x 2 clocks = 4 cells."""
+    stages_absent(monkeypatch, "S8", "S9")
+    code, out, err = go(rh, tmp_path, "run", "--date", "2026-11-27", "--times", "12:28,12:40", "--no-closed-day", "--json", "r.json")
+    assert code == 0, out[-1500:] + err
+    line = verdict_line(out)
+    assert line == ("PASS: 0 row(s) differ from the calendar's expectation; 3 known defect row(s); "
+                    "4 stage cell(s) ABSENT, not rehearsed: S8, S9"), line
+    doc = json.loads((tmp_path / "out" / "r.json").read_text())
+    assert doc["absent_stages"] == ["S8", "S9"] and doc["absent_cells"] == 4, (doc["absent_stages"], doc["absent_cells"])
+
+
+def test_a_run_that_required_its_stages_passed_with_one_absent(rh, tmp_path, monkeypatch):
+    """``--require-stages`` (on ``run``; ``--strict`` is for the known defects and is unchanged) turns an ABSENT stage into a failure:
+    exit 1, ``FAIL:``, and the stage is named in the verdict line."""
+    stages_absent(monkeypatch, "S9")
+    code, out, _ = go(rh, tmp_path, "run", "--date", "2026-11-27", "--times", "12:28", "--no-closed-day", "--require-stages")
+    assert code == 1, out[-1500:]
+    line = verdict_line(out)
+    assert line.startswith("FAIL: 0 row(s) differ from the calendar's expectation;") and "1 stage cell(s) ABSENT, not rehearsed: S9" in line
+    assert "--require-stages" in line, line
+
+
+def test_a_run_that_required_its_stages_failed_with_none_absent(rh, tmp_path, monkeypatch):
+    """The other way: with every stage present the same flag changes nothing (exit 0, ``PASS:``, no ABSENT clause). The three
+    stages that are ABSENT on a build without tonight's branches are taken out of the table, so this holds on any build."""
+    stages_absent(monkeypatch)
+    code, out, err = go(rh, tmp_path, "run", "--date", "2026-11-27", "--times", "12:28,12:40", "--no-closed-day", "--require-stages")
+    assert code == 0, out[-1500:] + err
+    line = verdict_line(out)
+    assert line.startswith("PASS: ") and "ABSENT" not in line, line
+
+
+def test_the_strict_flag_failed_on_an_absent_stage_or_the_required_flag_on_a_defect(rh, tmp_path, monkeypatch):
+    """The two flags are two questions. ``--strict``: a known unfixed defect (D1) fails. ``--require-stages``: a stage that was not
+    rehearsed fails. Neither answers the other's question."""
+    stages_absent(monkeypatch, "S9")
+    code, out, _ = go(rh, tmp_path, "run", "--date", "2026-11-27", "--times", "12:28", "--no-closed-day", "--strict")
+    assert code == 1 and "FAIL" in verdict_line(out) and "3 known defect row(s)" in verdict_line(out), out[-1200:]
+    code, out, _ = go(rh, tmp_path, "run", "--date", "2026-11-27", "--times", "12:28", "--no-closed-day", "--require-stages", out="again")
+    assert code == 1 and "ABSENT, not rehearsed: S9" in verdict_line(out), "a defect is not what failed this run"
+    stages_absent(monkeypatch)
+    code, out, _ = go(rh, tmp_path, "run", "--date", "2026-11-27", "--times", "12:28", "--no-closed-day", "--require-stages", out="third")
+    assert code == 0 and "3 known defect row(s)" in verdict_line(out), "--require-stages failed a run on a known defect"
+
+
+def test_check_accepted_a_flag_about_stages_it_does_not_run(rh, tmp_path):
+    """``check`` builds no engine and has no stage, so a flag about stages is a usage error there, not a flag that is accepted and
+    ignored."""
+    code, _out, err = go(rh, tmp_path, "check", "--date", "2026-11-27", "--require-stages")
+    assert code == 2 and "require-stages" in err, err
+
+
+# ============================================================================== a closed day, and the calendar rows, can fail the run
+THURSDAY = dt.date(2026, 11, 26)
+
+
+def thursday_is_a_session(real):
+    """``session_for`` as an engine would see it if the exchange were open on Thanksgiving: Wednesday's session moved one day on."""
+    def fake(day):
+        if day == THURSDAY:
+            wed = real(dt.date(2026, 11, 25))
+            one_day = dt.timedelta(days=1)
+            return dataclasses.replace(wed, date=THURSDAY, open=wed.open + one_day, close=wed.close + one_day)
+        return real(day)
+    return fake
+
+
+def test_the_engine_acted_on_a_closed_day_and_the_run_passed(rh, tmp_path, monkeypatch):
+    """S17 asserts that on the closed day next door the engine reads nothing, decides nothing and sends nothing. If the engine's
+    calendar says the exchange is open on Thu 26 Nov (a 09:30 to 16:00 session), the held lot is looked at and the stage says ACTED at
+    the four clocks inside it (09:31, 12:00, 12:40, 15:45; 16:30 is after that session's close and still reads CLOSED): the run FAILS
+    (exit 1), and the four rows are named. The first build dropped the closed-day rows from the failures and a test could not tell,
+    and no test could make the engine act on a closed day (the code ACTED was never reached)."""
+    import tbot.engine as engine_mod
+
+    monkeypatch.setattr(engine_mod, "session_for", thursday_is_a_session(engine_mod.session_for))
+    code, out, err = go(rh, tmp_path, "run", "--date", "2026-11-27", "--times", "12:28", "--json", "r.json")
+    assert code == 1, out[-2500:] + err
+    assert out.count("DIFFERS S17 ") == 4, out[-2500:]
+    doc = json.loads((tmp_path / "out" / "r.json").read_text())
+    assert [r["actual"] for r in doc["thursday"]] == ["ACTED"] * 4 + ["CLOSED"], doc["thursday"]
+    assert all("market_open=True" in r["text"] for r in doc["thursday"][:4]), doc["thursday"]
+    assert len([f for f in doc["failures"] if f.startswith("S17")]) == 4, doc["failures"]
+
+
+def test_the_closed_day_stage_never_said_acted(tmp_path, monkeypatch):
+    """The stage's other half, called alone: an engine that is open on a day the tool calls closed is ACTED, and one that is shut is CLOSED."""
+    from rehearsal import half_day_world as w
+
+    import tbot.engine as engine_mod
+
+    world = w.make_world(THURSDAY, cache_file(tmp_path), tmp_path / "scratch")
+    now = w.at(THURSDAY, 12, 0)
+    assert w.stage_thursday(world, now).code == "CLOSED"
+    monkeypatch.setattr(engine_mod, "session_for", thursday_is_a_session(engine_mod.session_for))
+    cell = w.stage_thursday(world, now)
+    assert cell.code == "ACTED" and "market_open=True" in cell.text, cell
+
+
+def test_a_calendar_row_that_differed_passed_the_run(rh, tmp_path, monkeypatch):
+    """S1: the day's session seconds are read from the calendar by a second function and compared with the close minus the open. When
+    they disagree the row is named and the run fails. (The other S1 rows compare the calendar with itself, or with a refusal that
+    ``execute`` already made, so this is the only independent S1 reading; the first build dropped the S1 rows from the failures and no
+    test noticed.)"""
+    monkeypatch.setattr(rh, "regular_session_seconds", lambda _day: 23400.0)
+    code, out, err = go(rh, tmp_path, "check", "--date", "2026-11-27", "--times", "12:28")
+    assert code == 1, out[-1500:] + err
+    assert "DIFFERS S1 session seconds" in out and "got '23400'" in out and "expected '12600'" in out, out[-1500:]
+
+
+# ============================================================================== the settings cache is judged, not skipped
+def test_a_truncated_settings_cache_ran_on_the_shipped_defaults_and_passed(rh, tmp_path):
+    """A cache file cut in the middle (a copy that did not finish) read as no overlay at all: the run was the SHIPPED DEFAULTS, said by
+    one WARNING, with exit 0 and PASS. It is exit 3 now, in both commands, and names the file."""
+    cut = tmp_path / "cut.json"
+    cut.write_text('{"long_term_stop_fraction": 0.15, "long_term_prof')
+    for command in ("check", "run"):
+        code, out, err = go(rh, tmp_path, command, "--date", "2026-11-27", "--times", "12:28", cache=cut, out=f"o-{command}")
+        assert code == 3 and "cut.json" in err and "not valid JSON" in err and "Traceback" not in err, (command, err)
+        assert "PASS" not in out, out[-500:]
+
+
+def test_a_settings_cache_that_was_a_list_was_a_traceback_and_exit_1(rh, tmp_path):
+    """Valid JSON that is not an object of settings rows crashed in the loader (a traceback, exit 1: the code of "a row differs").
+    It is exit 3 with a sentence."""
+    bad = tmp_path / "list.json"
+    bad.write_text("[1, 2, 3]")
+    for command in ("check", "run"):
+        code, _out, err = go(rh, tmp_path, command, "--date", "2026-11-27", "--times", "12:28", cache=bad, out=f"o-{command}")
+        assert code == 3 and "list.json" in err and "not an object" in err and "Traceback" not in err, (command, code, err)
+
+
+def test_a_settings_cache_with_no_accepted_row_ran_the_shipped_defaults(rh, tmp_path):
+    """A cache whose every row was refused (or an empty object) is not the live configuration: for ``run`` it is exit 3, and the
+    sentence says how many rows were in the file. ``check`` stays lenient about a file with no row (the shipped defaults, said)."""
+    only_bad = tmp_path / "only-bad.json"
+    only_bad.write_text(json.dumps({"max_trades_per_day": "many"}))
+    code, _out, err = go(rh, tmp_path, "run", "--date", "2026-11-27", "--times", "12:28", cache=only_bad)
+    assert code == 3 and "1 row(s)" in err and "none was accepted" in err, err
+    empty = tmp_path / "empty-object.json"
+    empty.write_text("{}")
+    code, _out, err = go(rh, tmp_path, "run", "--date", "2026-11-27", "--times", "12:28", cache=empty, out="o2")
+    assert code == 3 and "holds no row" in err, err
+    code, out, err = go(rh, tmp_path, "check", "--date", "2026-11-27", "--times", "12:28", cache=empty, out="o3")
+    assert code == 0 and "Traceback" not in err, out[-800:] + err
+
+
+def test_a_refused_settings_row_was_not_said(rh, tmp_path):
+    """One row of the cache is refused by the loader (the bot refuses it the same way and runs the rest). The old tool dropped the
+    complaint: nothing in its output said that one setting of the rehearsal was the shipped default. The line, the refused row, the
+    count in the verdict line and the JSON now say it; the run is not a failure (the bot's own behaviour)."""
+    mixed = tmp_path / "mixed.json"
+    mixed.write_text(json.dumps({"long_term_stop_fraction": 0.15, "max_trades_per_day": "many"}))
+    code, out, err = go(rh, tmp_path, "check", "--date", "2026-11-27", "--times", "12:28", "--json", "r.json", cache=mixed)
+    assert code == 0, out[-1500:] + err
+    assert "Settings cache copy: 2 row(s) in the file, 1 accepted, 1 refused" in out, out[:800]
+    assert "refused: max_trades_per_day: expected a number" in out
+    assert "1 settings row(s) refused" in verdict_line(out), verdict_line(out)
+    doc = json.loads((tmp_path / "out" / "r.json").read_text())
+    assert doc["settings"]["file_rows"] == 2 and doc["settings"]["accepted"] == 1 and len(doc["settings"]["complaints"]) == 1, doc["settings"]
+
+
+def test_a_clean_settings_cache_said_nothing_about_itself(rh, tmp_path):
+    """The control of the test above: no refused row, no clause in the verdict line, the line still says what was read."""
+    code, out, _ = go(rh, tmp_path, "check", "--date", "2026-11-27", "--times", "12:28", rows={"long_term_stop_fraction": 0.15})
+    assert code == 0 and "Settings cache copy: 1 row(s) in the file, 1 accepted, 0 refused" in out
+    assert "settings row(s) refused" not in verdict_line(out)
+
+
+# ============================================================================== the orders are counted, not assumed
+def test_the_orders_the_scenes_sent_were_not_counted(golden):
+    """The only orders are the in-process simulator's. Each stage cell counts the orders its scene handed to it, and the run prints
+    the total: a number the subprocess test below checks against the table, so "no order was sent to a venue" is a count and not a
+    sentence. S2 is a shadow strategy's candidate (the tier holds the order): never an order. S3 sends one at ENTER; S4 one at SESSION_END;
+    S5 one at STOP; S6 one at the floor's sale or the same-day sale; a held lot and a closed market send none."""
+    doc = golden.doc
+    by_stage: dict[str, list[dict]] = {}
+    for r in doc["stages"]:
+        by_stage.setdefault(r["stage"], []).append(r)
+    assert all(r["orders"] == 0 for r in by_stage["S2"]), [r["orders"] for r in by_stage["S2"]]
+    sells = {"S3": {"ENTER"}, "S4": {"SESSION_END"}, "S5": {"STOP"}, "S6": {"PROFIT_FLOOR", "SESSION_END"}}
+    for stage, codes in sells.items():
+        got = [(r["actual"], r["orders"]) for r in by_stage[stage]]
+        assert got == [(code, 1 if code in codes else 0) for code, _n in got], (stage, got)
+    assert doc["orders_sent"] == sum(r["orders"] for r in doc["stages"] + doc["thursday"]) > 0
+    assert f"Orders handed to the in-process simulator: {doc['orders_sent']} " in golden.out
 
 
 # ============================================================================== a reader that keeps a 16:00 close
@@ -555,19 +776,156 @@ def _tree(path: pathlib.Path) -> ast.AST:
     return ast.parse(path.read_text(), filename=str(path))
 
 
+FORBIDDEN_MODULES = ("tbot.broker.webull", "tbot.broker.registry", "webull", "dotenv", "requests", "httpx", "urllib.request", "http.client",
+                     "socket", "aiohttp", "subprocess", "multiprocessing", "pty", "ctypes", "importlib")
+"""Modules the tool may not import by any spelling: the Webull adapter and registry, an SDK, a .env loader, a network library, and
+everything that starts a process or loads a module by a name given at run time."""
+FORBIDDEN_NAME_CALLS = {"__import__", "exec", "eval", "compile", "Popen"}
+FORBIDDEN_ATTRIBUTES = {"import_module", "system", "popen", "fork", "forkpty", "startfile", "posix_spawn", "posix_spawnp", "Popen",
+                        "check_output", "check_call", "getoutput", "getstatusoutput", *{f"spawn{x}" for x in ("l", "le", "lp", "lpe", "v", "ve", "vp", "vpe")},
+                        *{f"exec{x}" for x in ("l", "le", "lp", "lpe", "v", "ve", "vp", "vpe")}}
+"""A process started or a module loaded by name, however it is spelled: ``__import__("tbot.broker.webull")``, ``importlib.import_module``,
+``os.system``, ``os.popen``, ``os.exec*``, ``os.spawn*``, ``subprocess`` (its import is forbidden above)."""
+FORBIDDEN_STRINGS = {"tbot.broker.webull", "tbot.broker.registry", "webull", "subprocess", "importlib"}
+"""A string that names one of them, outside a docstring: ``getattr(tbot.broker, "webull")`` is an import by another name."""
+
+
+def _docstring_nodes(tree) -> set[int]:
+    ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Module | ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) and node.body:
+            first = node.body[0]
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+                ids.add(id(first.value))
+    return ids
+
+
+def venue_or_process_problems(tree) -> list[str]:
+    """Every way, in one parsed file, to reach a venue, a network library, an environment-chosen module or a started process. Docstrings
+    are prose and are not read as code; everything else, a lazy import inside a function included, is."""
+    problems: list[str] = []
+    for name in _imported_modules(tree):
+        for bad in FORBIDDEN_MODULES:
+            if name == bad or name.startswith(bad + "."):
+                problems.append(f"imports {name}")
+    docs = _docstring_nodes(tree)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in FORBIDDEN_NAME_CALLS:
+            problems.append(f"calls {node.func.id}()")
+        if isinstance(node, ast.Attribute) and node.attr in FORBIDDEN_ATTRIBUTES:
+            problems.append(f"reaches .{node.attr}")
+        named = (isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docs
+                 and (node.value in FORBIDDEN_STRINGS or any(node.value.startswith(s + ".") for s in FORBIDDEN_STRINGS)))
+        if named:
+            problems.append(f"names {node.value!r}")
+    return problems
+
+
 def test_the_half_day_rehearsal_could_import_a_module_that_places_an_order():
     """AST, over both files and anywhere in them (a lazy import inside a function counts): no Webull adapter, no SDK, no venue
-    registry, no .env loader, no network library. The only broker modules the tool may import are the simulator and the fill type."""
-    forbidden = ("tbot.broker.webull", "tbot.broker.registry", "webull", "dotenv", "requests", "httpx", "urllib.request", "http.client",
-                 "socket", "aiohttp")
+    registry, no .env loader, no network library, no dynamic import (``__import__``, ``importlib``) and no started process
+    (``subprocess``, ``os.system``). The only broker modules the tool may import are the simulator and the fill type."""
     for path in MODULES:
-        mods = _imported_modules(_tree(path))
-        for name in mods:
-            for bad in forbidden:
-                assert name != bad and not name.startswith(bad + "."), f"{path.name} imports {name}"
-        brokers = {m for m in mods if m.startswith("tbot.broker")}
+        tree = _tree(path)
+        assert venue_or_process_problems(tree) == [], (path.name, venue_or_process_problems(tree))
+        brokers = {m for m in _imported_modules(tree) if m.startswith("tbot.broker")}
         assert brokers <= {"tbot.broker", "tbot.broker.base", "tbot.broker.base.Fill", "tbot.broker.simulator",
                            "tbot.broker.simulator.SimulatedBroker"}, brokers
+
+
+HOSTILE = {
+    "a dynamic import of the adapter": '__import__("tbot.broker.webull")',
+    "importlib": 'import importlib\nimportlib.import_module("tbot.broker.webull")',
+    "an import by name through a variable": 'name = "tbot." + "broker"\nmod = __import__(name)',
+    "the adapter by getattr": 'getattr(tbot.broker, "webull")',
+    "from tbot.broker import webull": "from tbot.broker import webull",
+    "import tbot.broker.webull as w": "import tbot.broker.webull as w",
+    "a subprocess": 'import subprocess\nsubprocess.run(["true"])',
+    "os.system": 'import os\nos.system("true")',
+    "os.popen": 'import os\nos.popen("true")',
+    "os.execv": 'import os\nos.execv("/bin/true", ["true"])',
+    "os.spawnl": 'import os\nos.spawnl(os.P_NOWAIT, "/bin/true", "true")',
+    "multiprocessing": "import multiprocessing",
+    "exec of a string": 'exec("import socket")',
+    "eval of a string": 'eval("1 + 1")',
+    "a socket": "import socket",
+    "an http client": "import httpx",
+}
+
+
+@pytest.mark.parametrize("what", sorted(HOSTILE))
+def test_the_venue_guard_saw_a_dynamic_import_or_a_started_process(what):
+    """The guard above is worth something only if it SEES the ways round it. The first build's did not see ``__import__("tbot.broker.webull")``
+    (the adapter by a function call) or a subprocess started by the tool: each of these hostile sources must be flagged."""
+    assert venue_or_process_problems(ast.parse(HOSTILE[what])), what
+
+
+def test_the_venue_guard_flagged_prose_or_innocent_code():
+    """And the other way: a docstring that says the adapter is not imported, ``ast.literal_eval`` and a plain import are not flagged."""
+    source = ('"""This file does not import tbot.broker.webull, subprocess or importlib."""\n'
+              "import ast\nimport datetime as dt\nfrom tbot.broker.simulator import SimulatedBroker\n"
+              'def f(text):\n    """webull subprocess"""\n    return ast.literal_eval(text)\n')
+    assert venue_or_process_problems(ast.parse(source)) == []
+
+
+def exit_rules_sources(call: ast.Call, name: str) -> dict[str, set[str]]:
+    """``{ExitRules field: the settings keys its expression reads}`` of one ``ExitRules(...)`` call; ``name`` is the mapping's name
+    in that code (``config`` in ``app.build``, ``cfg`` in the world)."""
+    def keys(expr: ast.AST) -> set[str]:
+        out: set[str] = set()
+        for node in ast.walk(expr):
+            if (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == name
+                    and isinstance(node.slice, ast.Constant)):
+                out.add(node.slice.value)
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get"
+                    and isinstance(node.func.value, ast.Name) and node.func.value.id == name and node.args
+                    and isinstance(node.args[0], ast.Constant)):
+                out.add(node.args[0].value)
+        return out
+    return {kw.arg: keys(kw.value) for kw in call.keywords}
+
+
+def drift(live: dict[str, set[str]], mine: dict[str, set[str]]) -> str:
+    return (f"only in the live build: {sorted(set(live) - set(mine))}; only in the rehearsal's copy: {sorted(set(mine) - set(live))}; "
+            f"different keys: {sorted(f for f in set(live) & set(mine) if live[f] != mine[f])}")
+
+
+def test_the_rehearsals_exit_rules_drifted_from_the_exit_rules_the_bot_builds():
+    """``exit_rules_from`` in the world is a COPY of the ``ExitRules(...)`` call of ``app.build`` (the engine of this tool must be given
+    the rules the live engine is given, or every stage decides on other rules and the table says nothing about Friday). A copy drifts:
+    a field the bot starts to set and the copy does not, or a field read from another key, changes what the stages decide while every
+    test of the stages stays green. Read from the source of both: the same fields, each from the same settings keys."""
+    live_tree = ast.parse((ROOT / "src" / "tbot" / "app.py").read_text())
+    builds = [n for n in ast.walk(live_tree) if isinstance(n, ast.FunctionDef) and n.name == "build"]
+    assert len(builds) == 1, "app.py must hold exactly one function named build"
+    live_calls = [n.value for n in ast.walk(builds[0])
+                  if isinstance(n, ast.Assign) and isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Name)
+                  and n.value.func.id == "ExitRules" and any(isinstance(x, ast.Name) and x.id == "exit_rules" for x in n.targets)]
+    assert len(live_calls) == 1, "app.build must hold exactly one `exit_rules = ExitRules(...)`"
+    copies = [n for n in ast.walk(_tree(WORLD)) if isinstance(n, ast.FunctionDef) and n.name == "exit_rules_from"]
+    assert len(copies) == 1, "the world must hold exactly one exit_rules_from"
+    mine_calls = [n.value for n in ast.walk(copies[0])
+                  if isinstance(n, ast.Return) and isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Name)
+                  and n.value.func.id == "ExitRules"]
+    assert len(mine_calls) == 1, "exit_rules_from must return one ExitRules(...)"
+    live, mine = exit_rules_sources(live_calls[0], "config"), exit_rules_sources(mine_calls[0], "cfg")
+    assert len(live) >= 18, f"the live call sets {len(live)} fields: the reading of it is broken"
+    assert live == mine, drift(live, mine)
+
+
+def test_the_exit_rules_drift_guard_saw_a_dropped_field_or_a_changed_key():
+    """The guard compares fields AND the keys each one reads; each of these copies must differ from the original."""
+    base = 'ExitRules(a=float(cfg["x"]), b=bool(cfg["y"]), c=(cfg.get("p") is True and cfg.get("q") is True))'
+    variants = {
+        "a dropped field": 'ExitRules(a=float(cfg["x"]), c=(cfg.get("p") is True and cfg.get("q") is True))',
+        "a field read from another key": 'ExitRules(a=float(cfg["x"]), b=bool(cfg["z"]), c=(cfg.get("p") is True and cfg.get("q") is True))',
+        "a dropped half of a condition": 'ExitRules(a=float(cfg["x"]), b=bool(cfg["y"]), c=(cfg.get("p") is True))',
+        "an added field": 'ExitRules(a=float(cfg["x"]), b=bool(cfg["y"]), c=(cfg.get("p") is True and cfg.get("q") is True), d=1)',
+    }
+    original = exit_rules_sources(ast.parse(base, mode="eval").body, "cfg")
+    assert original == {"a": {"x"}, "b": {"y"}, "c": {"p", "q"}}
+    for what, source in variants.items():
+        assert exit_rules_sources(ast.parse(source, mode="eval").body, "cfg") != original, what
 
 
 def test_the_half_day_rehearsal_built_an_engine_that_could_reach_a_venue():
@@ -671,10 +1029,17 @@ def test_the_rehearsal_placed_an_order_or_wrote_the_live_folder(tmp_path):
                                  env={**os.environ, "GIT_CEILING_DIRECTORIES": str(ROOT.parent)}).stdout
     env = {"HOME": str(home), "PATH": os.environ.get("PATH", ""), "PYTHONPATH": f"{guard}{os.pathsep}{ROOT / 'src'}"}
     proc = subprocess.run([sys.executable, str(SCRIPT), "run", "--date", "2026-11-27", "--times", "12:28,12:40,13:05", "--no-closed-day",
-                           "--config-cache", str(cache), "--out", str(out)],
+                           "--config-cache", str(cache), "--out", str(out), "--json", "r.json"],
                           capture_output=True, text=True, timeout=300, check=False, env=env)
     assert proc.returncode == 0, proc.stdout[-2500:] + proc.stderr[-2500:]
-    assert "1 order(s) sent" not in proc.stdout or "ENTER" in proc.stdout
+    # the orders are COUNTED, and every one of them is the in-process simulator's: the table's sale at 12:40 is one order, the shadow
+    # strategy's candidate is none, and the printed total is the sum of the cells (the first build's check here could not fail)
+    doc = json.loads((out / "r.json").read_text())
+    assert doc["orders_sent"] > 0 and doc["orders_sent"] == sum(r["orders"] for r in doc["stages"] + doc["thursday"]), doc["orders_sent"]
+    assert f"Orders handed to the in-process simulator: {doc['orders_sent']} " in proc.stdout, proc.stdout[-800:]
+    sale = [r for r in doc["stages"] if r["stage"] == "S4" and r["clock"] == "12:40"]
+    assert len(sale) == 1 and sale[0]["actual"] == "SESSION_END" and sale[0]["orders"] == 1, sale
+    assert all(r["orders"] == 0 for r in doc["stages"] if r["stage"] == "S2"), "a shadow strategy's candidate sent an order"
     leftovers = sorted(p for p in home.rglob("*") if p.is_file())
     assert leftovers == [], f"files written under HOME: {leftovers}"
     written = {p.relative_to(tmp_path).parts[0] for p in tmp_path.rglob("*") if p.is_file()}
