@@ -103,7 +103,9 @@ def report_paper_loss_switches(config: Mapping[str, Any], built_in: Mapping[str,
                       f"({config.get('daily_friction_budget_fraction')!r} of capital), is not "
                       f"enforced for a real-tier long_term BUY. A promoted opening_drive or "
                       f"macd_rsi, the news path, a shadow-tier candidate, the Strategy Lab and the "
-                      f"replays keep R7. A prod profile keeps it on. To bring it back for "
+                      f"older exit replay keep R7. The nightly rule loop's replay follows the "
+                      f"rule's own frozen config, and only for a long_term rule; the live engine "
+                      f"follows the live config. A prod profile keeps it on. To bring it back for "
                       f"long_term, set {R7_KEY} to true and restart. {values[R7_KEY]}")
         else:
             budget = (f"paper_friction_budget ON: R7, the day's bid-ask budget "

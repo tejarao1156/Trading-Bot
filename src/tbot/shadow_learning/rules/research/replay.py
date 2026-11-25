@@ -9,7 +9,11 @@ parts, so a replayed lot is managed and charged as a live one is:
   a withdrawn exit; for a ``long_term`` rule the decision hook runs ``long_term_exits.decide``;
 * the **risk engine**, rule by rule, through ``_risk_verdict`` (the live rule list) with the order
   tagged ``long_term`` for a long_term rule, so R16's carve-out, R20, R21 and R22 act as live, and the
-  account recomputed for EVERY candidate from the rule's own virtual book across nights;
+  account recomputed for EVERY candidate from the rule's own virtual book across nights.
+  **R7 is not enforced for a ``long_term`` BUY when the rule's frozen config says paper,
+  ``paper_friction_budget_enabled`` false and ``long_term_mode`` act, as ``Engine._rule_context``
+  does** (PAPER-LOSS-HALTS-OFF, 18 Nov 2026; REPLAY-R7, 24 Nov 2026): the freeze is read, never the host.
+  Every other base, and every other case, keeps R7;
 * the **fee schedule** (``round_trip_fees``) and the pessimistic fill: buy at the next
   observation's ask (never above the limit), sell at the bid, one contract a lot, displayed size
   required.
@@ -56,6 +60,7 @@ from pathlib import Path
 from typing import Any
 
 from tbot.compute.timeto import market_date
+from tbot.config import paper_r7_off
 from tbot.market_calendar import ET, can_submit_order, session_for
 from tbot.research.intraday_exit_replay import (
     _RULE_NAMES_RUN,
@@ -80,8 +85,8 @@ from tbot.risk.exits import (
     sellable_mark,
     too_late_to_open,
 )
-from tbot.risk.order import UNKNOWN_RIGHT, AccountState
-from tbot.risk.rules import RULES, RuleContext, evaluate
+from tbot.risk.order import UNKNOWN_RIGHT, AccountState, Side
+from tbot.risk.rules import LONG_TERM, RULES, RuleContext, evaluate
 from tbot.shadow_learning.compute import macd_rsi as macd_rsi_strategy
 from tbot.shadow_learning.rules import adapters, interpret
 from tbot.shadow_learning.rules.frozen import apply_boot_derivations
@@ -846,8 +851,9 @@ def _observe_rule(run: _Run, obs: inputs.Observation, view: interpret.View, trai
     age = float("nan") if age is None else age
     intent = replace(intent, quote_age_s=age, underlying_age_s=age)
     account = _account(run, now, marks, plan)
-    ctx = RuleContext(account=account, config=run.cfg.rule_config(), now=now,
-                      asof=market_date(now))
+    config = run.cfg.rule_config()
+    ctx = RuleContext(account=account, config=config, now=now, asof=market_date(now),
+                      r7_enforced=not _r7_is_off_for(intent, config))
     verdict = _risk_verdict(intent, ctx) if r17_applies else evaluate(
         intent, ctx, rules=_RULES_WITHOUT_R17)
     if not verdict.allowed:
@@ -857,6 +863,30 @@ def _observe_rule(run: _Run, obs: inputs.Observation, view: interpret.View, trai
     run.pending = _Pending(occ=quote.occ_symbol, limit=quote.ask, decided_at=now,
                            signal_key=decision.signal_key, fire_move=decision.fire_move,
                            quote_dte=(quote.expiry - view.asof).days)
+
+
+def _r7_is_off_for(intent, config) -> bool:
+    """Whether R7 (the day's friction budget) is NOT enforced for this replayed order, as the live engine decides it.
+
+    ``Engine._r7_off_candidate`` plus the tier half of ``Engine._rule_context`` (PAPER-LOSS-HALTS-OFF, 18 Nov
+    2026), read from the RULE's own config (the freeze), never from the host's. Off only when ALL of these hold:
+    :func:`tbot.config.paper_r7_off` (``paper_friction_budget_enabled`` is exactly ``False`` AND ``profile`` is
+    exactly ``paper``), the order's ``meta["strategy"]`` is ``long_term``, every leg is a BUY, and
+    ``long_term_mode`` is exactly ``act`` (the paper tier, ``tier_promotion.tier_from_mode``). **Fail closed:** a
+    key that is absent or not exact keeps R7. A replayed rule that is shadow tier, another base, or a freeze made
+    by hand without the three keys is judged by R7 as before.
+
+    Two copies of one predicate can drift: the test file named after the mistake (REPLAY-R7) runs this against
+    ``Engine._rule_context`` over a grid of profile, switch, mode, strategy tag and legs."""
+    if not paper_r7_off(config):
+        return False
+    meta = getattr(intent, "meta", None) or {}
+    if meta.get("strategy") != LONG_TERM:
+        return False
+    legs = getattr(intent, "legs", None) or []
+    if not legs or not all(leg.side is Side.BUY for leg in legs):
+        return False
+    return config.get("long_term_mode") == "act"
 
 
 def _open_right(lot: Lot) -> str:

@@ -488,8 +488,16 @@ def test_a_sale_and_a_missing_meta_kept_r7():
 
 
 def test_r7_judged_a_context_nobody_built_through_the_engine():
-    """``RuleContext.r7_enforced`` defaults True, and the Strategy Lab, the replays and the exit
-    replay never set it: they keep the old gate. Read from the source, not trusted."""
+    """``RuleContext.r7_enforced`` defaults True, and the Strategy Lab and the older exit replay never set
+    it: they keep the old gate. Read from the source, not trusted.
+
+    Changed on 24 Nov 2026 (REPLAY-R7, with its reason): this test said "the replays never set it" and
+    "``engine.py`` is the only producer". The nightly rule loop's replay (``shadow_learning/rules/research/
+    replay.py``) now sets it, for a ``long_term`` rule only, from the RULE's own frozen config, with one
+    derived call (``not _r7_is_off_for(intent, config)``); it was judging ``long_term`` under a rule the
+    live bot does not run. ``tests/test_the_replay_refused_a_long_term_buy_by_r7_that_the_live_engine_
+    allows.py`` pins that one call and runs the replay's predicate against ``Engine._rule_context``. The Lab
+    and the exit replay stay forbidden."""
     ctx = RuleContext(account=account(), config=load_config(env={}), now=OPEN,
                       asof=OPEN.date())
     assert ctx.r7_enforced is True
@@ -503,8 +511,7 @@ def test_r7_judged_a_context_nobody_built_through_the_engine():
     assert r7_friction_budget(intent, loose).passed
     assert evaluate(intent, loose) is not None
     setters = []
-    for rel in ("shadow_learning/research/lab.py", "shadow_learning/rules/research/replay.py",
-                "research/intraday_exit_replay.py"):
+    for rel in ("shadow_learning/research/lab.py", "research/intraday_exit_replay.py"):
         text = (SRC / rel).read_text()
         if "r7_enforced" in text:
             setters.append(rel)
@@ -515,7 +522,7 @@ def test_r7_judged_a_context_nobody_built_through_the_engine():
         for node in ast.walk(tree):
             if isinstance(node, ast.keyword) and node.arg == "r7_enforced":
                 producers.append(str(path.relative_to(SRC)))
-    assert producers == ["engine.py"], producers
+    assert producers == ["engine.py", "shadow_learning/rules/research/replay.py"], producers
 
 
 # ============================= R7 off for long_term must not starve the OTHER strategies' R7 budget
