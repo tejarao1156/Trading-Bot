@@ -142,7 +142,9 @@ def test_apply_worked_with_a_locked_loop_database(loop_dir):
     finally:
         holder.execute("ROLLBACK")
         holder.close()
-    _refused(out, "rule loop", "locked", unreadable=True)
+    # the lock-specific sentence ("... the nightly run may be writing it. Try again in a few minutes"), not just the word "locked"
+    # that the generic could-not-be-read text also carries
+    _refused(out, "rule loop", "is locked", "nightly run may be writing it", "Try again", unreadable=True)
 
 
 def test_a_boolean_true_in_the_loop_row_was_read_as_the_number_one(loop_dir):
