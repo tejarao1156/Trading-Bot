@@ -166,7 +166,8 @@ def test_a_restart_forgot_the_last_stop(monkeypatch):
 
 
 def test_a_stop_pause_was_read_from_a_bad_row_as_no_pause(caplog):
-    """A bad value that got past the doors reads as the tight value (15): the pause binds, with one ERROR, rather than switching off."""
+    """The reader, handed a hand-built mapping with a bad value (no real door delivers one), reads the tight value (15): the pause
+    binds, with one ERROR. A backstop only; the real doors leave the default 0 = OFF."""
     desk = desk_with_lots((400.0,), **{PAUSE: float("nan")})
     stop_lot(desk, 405.0, at(10, 5))
     with caplog.at_level(logging.ERROR):

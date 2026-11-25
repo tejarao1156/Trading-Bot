@@ -128,6 +128,33 @@ def test_a_stop_count_environment_line_was_read_outside_its_range(caplog):
         load_config(env={"TBOT_LONG_TERM_MAX_STOPS_PER_DAY": "2.5"})
 
 
+def test_an_env_typo_switched_the_stop_halt_off_with_one_error_line(caplog):
+    """What each REAL door does with a bad value, said exactly (review fix round, note 4; the first text said a bad value "restrains"):
+    a `.env` line outside the range (33, -1, NaN) is refused with ONE ERROR line and the default 0 = OFF is used, so a typo switches the
+    halt OFF; a line that is not a number at all is a ConfigError at boot; the settings table refuses a bad row with a complaint and the
+    key stays at its default 0 = OFF. Only a hand-built mapping given to the reader gets the tight value."""
+    for name, raw, off in (("TBOT_LONG_TERM_MAX_STOPS_PER_DAY", "33", 0), ("TBOT_LONG_TERM_MAX_STOPS_PER_DAY", "-1", 0),
+                           ("TBOT_LONG_TERM_PAUSE_AFTER_STOP_MIN", "nan", 0.0), ("TBOT_LONG_TERM_PAUSE_AFTER_STOP_MIN", "99", 0.0)):
+        caplog.clear()
+        with caplog.at_level(logging.ERROR, logger="tbot.config"):
+            cfg = load_config(env={name: raw})
+        errors = [r for r in caplog.records if r.levelno >= logging.ERROR and name in r.getMessage()]
+        assert len(errors) == 1, (name, raw, caplog.text)
+        key = COUNT if "STOPS" in name else PAUSE
+        assert cfg[key] == off and (lte.max_stops_per_day(cfg), lte.pause_after_stop_min(cfg)) == (0, 0.0), (name, raw)
+    for name, raw in (("TBOT_LONG_TERM_MAX_STOPS_PER_DAY", "2.5"), ("TBOT_LONG_TERM_MAX_STOPS_PER_DAY", "abc"),
+                      ("TBOT_LONG_TERM_PAUSE_AFTER_STOP_MIN", "abc")):
+        with pytest.raises(ConfigError):
+            load_config(env={name: raw})
+    config = load_config(env={})
+    for key, bad in ((COUNT, 33), (COUNT, -1), (PAUSE, 99.0), (PAUSE, float("nan"))):
+        accepted, complaints = validate_overlay({key: bad}, dict(config))
+        assert key not in accepted and complaints, (key, bad)
+        assert (lte.max_stops_per_day({**config, **accepted}), lte.pause_after_stop_min({**config, **accepted})) == (0, 0.0)
+    # the reader alone, handed a bad value by hand, reads the tight one
+    assert lte.max_stops_per_day({COUNT: 33}) == 3 and lte.pause_after_stop_min({PAUSE: 99.0}) == 15.0
+
+
 def test_a_nan_pause_line_was_read_as_a_free_cost(caplog):
     """The zero-default guard (`test_every_zero_cost_default_is_refused_rather_than_assumed`) asks every float key whose default is 0.0
     to be a declared sentinel. The pause's 0.0 is OFF, a restraint that is not applied, not a cost: a NaN in the environment falls back
@@ -153,9 +180,10 @@ def test_a_frozen_config_without_the_key_raised():
 
 
 def test_a_bad_stop_count_row_switched_the_halt_off(caplog):
-    """A value that got past every door (a hand-built mapping) and is not a whole number from 0 to 10 reads as the TIGHT value of the
-    proposal (3), said once at ERROR: unknown restrains, as the floor pause's reader does. Reading it as 0 would switch the halt off
-    on a typo."""
+    """The READER, handed a mapping that holds a value that is not a whole number from 0 to 10 (a hand-built or frozen mapping: no real
+    door delivers one), reads it as the TIGHT value of the proposal (3), said once at ERROR, as the floor pause's reader does. This is a
+    backstop only: through the real doors a bad value leaves the default 0 = OFF (see
+    `test_an_env_typo_switched_the_stop_halt_off_with_one_error_line`)."""
     f = lte.max_stops_per_day
     assert (f({COUNT: 0}), f({COUNT: 3}), f({COUNT: 10}), f({COUNT: 4.0})) == (0, 3, 10, 4)
     with caplog.at_level(logging.ERROR):

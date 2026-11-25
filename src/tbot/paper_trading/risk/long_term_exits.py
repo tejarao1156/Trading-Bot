@@ -235,14 +235,20 @@ _PAUSE_REPORTED: set[str] = set()
 
 
 STOP_COUNT_TIGHT_VALUE = 3
-"""What ``long_term_max_stops_per_day`` reads as when its value is not a whole number from 0 to 10 (LONG-TERM-STOP-COUNT, 24 Nov 2026):
-the proposal's own limit, not 0. Unknown RESTRAINS: the gate only ever refuses an entry, and reading a typo as 0 would switch the
-halt off. Both doors (the settings table and the environment) refuse such a value, so this is a backstop for a hand-built mapping."""
+"""What the READER takes ``long_term_max_stops_per_day`` to be when the mapping it is handed holds a value that is not a whole number
+from 0 to 10 (LONG-TERM-STOP-COUNT, 24 Nov 2026): the proposal's own limit, not 0.
+
+**This is a backstop for a hand-built or frozen mapping, and it is NOT what a real door does.** The doors refuse a bad value BEFORE it
+gets here, and what they leave is the default, 0 = OFF: the settings table refuses a bad row with a WARNING (`config row refused`)
+and the key stays at its default; an environment line outside the range is refused with one ERROR and the default is used (NaN the
+same); a line that is not a number at all (`2.5` for a count, `abc`) is a ConfigError at boot. So a typo in the `.env` switches the
+halt OFF, with one ERROR line. The reader's tight value only reads what a test or a replay hands it."""
 
 STOP_PAUSE_TIGHT_VALUE_MIN = 15.0
-"""What ``long_term_pause_after_stop_min`` reads as when its value is not a number from 0 to 60: the proposal's own 15 trading
-minutes (the PROFIT-TURN re-buy hold's length, as the floor pause's shipped value is). Held equal to ``reentry_after_profit_cooloff_
-minutes`` by a test; a copy here because this module imports no configuration."""
+"""What the READER takes ``long_term_pause_after_stop_min`` to be when the mapping it is handed holds a value that is not a number from
+0 to 60: the proposal's own 15 trading minutes (the PROFIT-TURN re-buy hold's length, as the floor pause's shipped value is). Held
+equal to ``reentry_after_profit_cooloff_minutes`` by a test; a copy here because this module imports no configuration. A backstop for
+a hand-built or frozen mapping, as :data:`STOP_COUNT_TIGHT_VALUE` says: through the real doors a bad value leaves the default, 0."""
 
 _STOP_COUNT_KEY = "long_term_max_stops_per_day"
 _STOP_PAUSE_KEY = "long_term_pause_after_stop_min"
@@ -268,16 +274,18 @@ def _said_once(key: str, raw: object, text: str) -> None:
     mark = f"{key}={raw!r}"
     if mark not in _STOP_GATE_REPORTED:
         _STOP_GATE_REPORTED.add(mark)
-        log.error("%s=%r is not %s; the long-term stop gate reads the proposal's own %s instead (unknown restrains: the gate only "
-                  "ever refuses an entry)", key, raw, text, STOP_COUNT_TIGHT_VALUE if key == _STOP_COUNT_KEY else STOP_PAUSE_TIGHT_VALUE_MIN)
+        log.error("%s=%r is not %s; the long-term stop gate reads the proposal's own %s instead (this value did not come "
+                  "through the settings table or the environment, which refuse it)", key, raw, text,
+                  STOP_COUNT_TIGHT_VALUE if key == _STOP_COUNT_KEY else STOP_PAUSE_TIGHT_VALUE_MIN)
 
 
 def max_stops_per_day(config: object) -> int:
     """How many ``long_term_stop`` sales on one Eastern day halt new ``long_term`` entries for the rest of it; 0 is off.
 
     LONG-TERM-STOP-COUNT (24 Nov 2026). A configuration without the key (a rule frozen before it existed, a hand-built mapping) is OFF:
-    a replay places no live entry. A value that is not a whole number from 0 to 10 (a bool, a string, NaN, 2.5, a sign typo) reads as
-    :data:`STOP_COUNT_TIGHT_VALUE`, said once at ERROR. A float that is a whole number (``3.0``) is that number. Never raises."""
+    a replay places no live entry. A value that is not a whole number from 0 to 10 (a bool, a string, NaN, 2.5, a sign typo) in the
+    mapping it is handed reads as :data:`STOP_COUNT_TIGHT_VALUE`, said once at ERROR (see that constant: the real doors never hand
+    such a value over; they leave 0). A float that is a whole number (``3.0``) is that number. Never raises."""
     raw = _stop_gate_value(config, _STOP_COUNT_KEY)
     if raw is _ABSENT:
         return 0
@@ -290,8 +298,9 @@ def max_stops_per_day(config: object) -> int:
 def pause_after_stop_min(config: object) -> float:
     """Trading minutes of no new ``long_term`` entry after a ``long_term_stop`` sale; 0.0 is off.
 
-    A configuration without the key is OFF. A value that is not a number from 0 to 60 (a bool, a string, NaN, a sign typo) reads as
-    :data:`STOP_PAUSE_TIGHT_VALUE_MIN`, said once at ERROR: unknown RESTRAINS. Never raises."""
+    A configuration without the key is OFF. A value that is not a number from 0 to 60 (a bool, a string, NaN, a sign typo) in the
+    mapping it is handed reads as :data:`STOP_PAUSE_TIGHT_VALUE_MIN`, said once at ERROR (a backstop for a hand-built mapping: the real
+    doors leave the default, 0, as :data:`STOP_COUNT_TIGHT_VALUE` says). Never raises."""
     raw = _stop_gate_value(config, _STOP_PAUSE_KEY)
     if raw is _ABSENT:
         return 0.0

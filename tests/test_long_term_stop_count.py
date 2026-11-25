@@ -13,15 +13,18 @@ import ast
 import datetime as dt
 import logging
 import pathlib
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 
 import tbot.storage.roundtrips as roundtrips
 from tbot.app import _refusal_code, _seed_long_term_stops
+from tbot.broker.base import OrderStatus
 from tbot.engine import ROUTINE_CYCLE_NOTES, Engine, _is_routine_cycle_note
 from tbot.market_calendar import ET
 from tbot.paper_trading.risk import long_term_exits as lte
+from tbot.risk.exits import ExitRules
 from tbot.risk.order import Leg, OrderIntent, Side
 from tests.test_long_term_exit_isolation import bought
 from tests.test_long_term_profit_floor_rebuy import BASE, DAY, Desk, at, occ_of
@@ -236,6 +239,42 @@ def test_both_exit_sites_wrote_the_stop():
         "the first sale and the in-cycle retry must both write the stop count"
 
 
+def test_a_stop_filled_by_the_in_cycle_retry_was_not_counted(monkeypatch):
+    """The stop's first offer is declined at the venue (cancelled, no fill) and the in-cycle retry fills it: the lot is flat only after
+    the SECOND site, so that site must write the stop. With a source-text pin alone the retry's call could be `if False:` and every test
+    stayed green (review fix round, mutant M08). N = 1 here: the stop is counted, and the day is halted in the same cycle."""
+    desk = desk_with_lots((400.0,), **{COUNT: 1})
+    desk.eng.exit_rules = ExitRules(first_concession_ticks=3, retry_max_in_cycle=1)
+    broker_class = type(desk.eng.broker)
+    real_submit = broker_class.submit
+    sells: list[str] = []
+
+    def decline_the_first_sell(self, intent, key):
+        order = real_submit(self, intent, key)
+        if intent.legs[0].side is Side.SELL:
+            sells.append(key)
+            if len(sells) == 1:
+                return replace(order, fills=[], status=OrderStatus.CANCELLED)
+        return order
+
+    monkeypatch.setattr(broker_class, "submit", decline_the_first_sell)
+    calls: list[bool] = []
+    real_note = Engine._note_long_term_stop
+
+    def spy(self, reason, after, now):
+        counted = real_note(self, reason, after, now)
+        calls.append(counted)
+        return counted
+
+    monkeypatch.setattr(Engine, "_note_long_term_stop", spy)
+    result = desk.tick(at(10, 5), LOW)
+    assert len(sells) == 2, "the premise: the first offer was declined and the in-cycle retry went"
+    assert result.sold == [occ_of(400.0)], (result.sold, result.errors)
+    assert calls == [False, True], f"the first site saw an open lot, the retry site the flat one: {calls}"
+    assert stops_today(desk) == 1
+    assert halted(result.errors) and result.bought == [], result.errors
+
+
 def test_the_stop_count_used_the_utc_date_in_the_evening():
     """Eastern date, not UTC: a stop at 10:00 ET counts for an engine at 19:30 ET (00:30 UTC the next day), and a stop at 20:30 ET
     yesterday (01:30 UTC today) does not count today."""
@@ -288,6 +327,54 @@ def test_a_restart_seeded_a_stop_twice(monkeypatch):
     _seed_long_term_stops(desk.eng, object(), now=at(14, 0))
     _seed_long_term_stops(desk.eng, object(), now=at(14, 0))
     assert stops_today(desk, at(14, 0)) == 1
+
+
+def test_a_restart_counted_two_stops_of_one_contract_as_one(monkeypatch):
+    """The real ledger has this shape (C00420000 opened 09:38 and 10:04 on 23 Nov, C00415000 09:34 and 12:45 on 24 Nov): two LOTS of one
+    contract stopped on one day are two stops. A seed keyed by the contract and the day collapsed them (review fix round, mutant M29), so a
+    restart after the third stop counted 2 and reopened the day."""
+    trips = [_trip(420.0, "long_term_stop", at(10, 52), opened=at(9, 38)),
+             _trip(420.0, "long_term_stop", at(12, 49), opened=at(10, 4)),
+             _trip(415.0, "long_term_stop", at(13, 36), opened=at(10, 11))]
+    monkeypatch.setattr(roundtrips, "read_round_trips", lambda _conn: (trips, None))
+    desk = desk_with_lots((400.0,), **{COUNT: 3})
+    _seed_long_term_stops(desk.eng, object(), now=at(14, 0))
+    assert stops_today(desk, at(14, 0)) == 3, "two lots of one contract collapsed into one stop"
+    held = desk.eng._long_term_stop_hold(at(14, 0))
+    assert held is not None and held[0] == "count", held
+
+
+def test_a_restart_counted_one_stop_per_purchase_of_a_position_bought_in_two_pieces(monkeypatch):
+    """The live path keys a stop by the POSITION's open time (`Position.opened_at` stays the first purchase's), and the ledger splits a
+    position bought in two pieces into two round trips, one per purchase, each with its own `opened_at` and both with the position's
+    `position_opened_at`. A seed keyed by the purchase's own time counted that one stop twice after a restart (review fix round, note 3)."""
+    first_buy, second_buy, sold_at = at(9, 50), at(10, 20), at(10, 30)
+    occ = occ_of(400.0)
+    pieces = [SimpleNamespace(occ_symbol=occ, why_sold={"reason": "long_term_stop"}, closed_at=sold_at, opened_at=first_buy,
+                              position_opened_at=first_buy, entry_price=8.0, exit_price=6.3),
+              SimpleNamespace(occ_symbol=occ, why_sold={"reason": "long_term_stop"}, closed_at=sold_at, opened_at=second_buy,
+                              position_opened_at=first_buy, entry_price=7.8, exit_price=6.3)]
+    # what the live path keys the same stop by: the position's own clock, from a real book bought twice and sold flat
+    live = desk_with_lots((405.0,), **{COUNT: 3})
+    bought(live.pf, occ, 8.0, first_buy)
+    bought(live.pf, occ, 7.8, second_buy)
+    held_position = live.pf.positions[occ]
+    assert held_position.opened_at == first_buy, "the premise: a second purchase keeps the first purchase's clock"
+    flat = SimpleNamespace(occ_symbol=occ, opened_at=held_position.opened_at, is_open=False)
+    assert live.eng._note_long_term_stop(STOP, flat, sold_at) is True
+    live_keys = {key for key in live.eng._long_term_stops if key[0] == occ}
+    monkeypatch.setattr(roundtrips, "read_round_trips", lambda _conn: (pieces, None))
+    restarted = desk_with_lots((405.0,), **{COUNT: 3})
+    _seed_long_term_stops(restarted.eng, object(), now=at(14, 0))
+    assert set(restarted.eng._long_term_stops) == live_keys, "the seed and the live path keyed one stop differently"
+    assert stops_today(restarted, at(14, 0)) == 1, "a position bought in two pieces and stopped once counted twice"
+    # a trip with no position clock (an old row) falls back to its own `opened_at`, never to nothing
+    old = SimpleNamespace(occ_symbol=occ, why_sold={"reason": "long_term_stop"}, closed_at=sold_at, opened_at=first_buy,
+                          position_opened_at=None, entry_price=8.0, exit_price=6.3)
+    monkeypatch.setattr(roundtrips, "read_round_trips", lambda _conn: ([old], None))
+    fallback = desk_with_lots((405.0,), **{COUNT: 3})
+    _seed_long_term_stops(fallback.eng, object(), now=at(14, 0))
+    assert set(fallback.eng._long_term_stops) == {(occ, first_buy)}
 
 
 def test_a_restart_read_a_naive_stop_stamp(monkeypatch, caplog):

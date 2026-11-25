@@ -9985,7 +9985,11 @@ def _seed_long_term_stops(engine, conn, *, now: dt.datetime) -> None:
                 continue
             if market_date(closed) != today:
                 continue
-            opened = trip.opened_at if getattr(trip, "opened_at", None) is not None else closed
+            # The live path keys a stop by `Position.opened_at`, the clock of the position's FIRST purchase. The ledger splits a
+            # position bought in two pieces into one round trip per purchase, each with its own `opened_at` and all with the
+            # position's `position_opened_at`: keyed by the purchase, a restart would count one stop per piece. An old row with no
+            # position clock falls back to the purchase's own, then to the close.
+            opened = (getattr(trip, "position_opened_at", None) or getattr(trip, "opened_at", None) or closed)
             key = (trip.occ_symbol, opened)
             if key not in stops or stops[key] < closed:
                 stops[key] = closed
