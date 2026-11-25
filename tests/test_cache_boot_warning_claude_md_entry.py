@@ -51,8 +51,10 @@ TEST_FILES = ("tests/test_a_boot_on_the_settings_cache_looked_like_a_normal_boot
 
 
 def test_the_operators_words_were_paraphrased_inside_quote_marks():
-    """He gave no words about this feature, and the entry says so. The two sentences it does quote are the ones copied from the session
-    transcript (22:17:29 ET, 24 Nov 2026), and the rule of 22 Nov is quoted as CLAUDE.md quotes it elsewhere."""
+    """He gave no words about this feature, and the entry says so. The sentences it does quote are the ones copied from the session transcript
+    (22:17:29 ET on 24 Nov 2026, and the delegation typed at 01:47:18 ET on 25 Nov, a message he sent while a turn ran), and the rule of 22 Nov
+    is quoted as CLAUDE.md quotes it elsewhere. The approval is a delegation recorded in section 5b of the night plan, row 15 (review N8: the
+    first form of the entry pointed at row Q9, which is the build step, in the other plan file)."""
     assert "No words of his name this feature" in ENTRY
     assert "22:17:29 ET" in ENTRY
     assert '"add all these caps into that"' in ENTRY
@@ -61,7 +63,11 @@ def test_the_operators_words_were_paraphrased_inside_quote_marks():
     rule = '"dont make any changes doreclty tell me what changes you are planning to make once i apoiorve go ahead"'
     assert rule in ENTRY and "23:40:52 ET" in ENTRY
     assert _flat(CLAUDE).count(rule) >= 2, "the rule of 22 Nov is quoted in the entry as it is quoted in the DR-LEARN entry"
-    assert "Readings" in ENTRY and "coordinator, not he, approved building it" in ENTRY
+    assert "Readings" in ENTRY
+    assert '"i am sleeping auto intelligently approve items and complete by tmw mng"' in ENTRY and "01:47:18 ET" in ENTRY
+    assert "section 5b" in ENTRY and "row 15 of that section" in ENTRY and "approve if VERIFIED with extra care (boot path)" in ENTRY
+    assert "Q9 of `docs/PLAN-2026-11-24-NIGHT-BUILD-DONE.md`" in ENTRY and "the night's row Q9" not in ENTRY
+    assert "That is a delegation, not his word on this feature" in ENTRY
     assert "Q4" in ENTRY and "is NOT built" in ENTRY and "Not built, on purpose" in ENTRY
 
 
@@ -86,7 +92,7 @@ def test_the_entry_quoted_a_line_the_code_does_not_write():
     source = pathlib.Path(ct.__file__).read_text()
     for words in ("this process started on the LOCAL COPY of the settings (config_cache.json", "is NOT in force",
                   "the settings-source watch failed", "loading is unaffected and this note is written",
-                  "BUILT-IN defaults", "no row differs from what the copy served", "restart to apply the rows above"):
+                  "BUILT-IN defaults", "no row differs from what the copy served", "restart while flat to apply the rows above"):
         assert words in source, words
     for words in ("this process started on the LOCAL COPY of the settings (config_cache.json, N rows",
                   "the settings-source watch failed (Name); loading is unaffected and this note is written once"):
@@ -117,8 +123,31 @@ def test_the_page_limit_was_left_in_the_entry():
 
 
 def test_the_entry_claimed_a_review_that_has_not_run():
-    assert "no review and no independent verifier yet" in ENTRY
-    assert "has not" in ENTRY and "Nothing ran against the vendor, the live Postgres or the live bot" in ENTRY
+    assert "no independent verifier yet" in ENTRY and "no review and" not in ENTRY
+    assert "MERGE AFTER FIXES: 0 blocking, 2 should-fix, 9 notes" in ENTRY and "the reviewer's figures, not the builder's" in ENTRY
+    assert "it has not. An adversarial review has run" in ENTRY
+    assert "Nothing ran against the vendor, the live Postgres or the live bot" in ENTRY
+
+
+def test_the_entry_said_a_clock_step_was_the_only_thing_the_spell_clock_survives():
+    """S2 of the review: the entry said a host clock step cannot lengthen a spell and was silent about sleep. A spell is timed on the monotonic
+    clock, which does not count the host's sleep (macOS), and the entry says what that does to the line, the threshold and the re-warn, and why
+    the correction that exists in the repository was not imported."""
+    assert "a step of the wall clock cannot lengthen or shorten it, and the host's SLEEP is not counted" in ENTRY
+    assert "after a sleep the line says fewer minutes than the page's `since`" in ENTRY
+    assert "the 300 s threshold and the hourly re-warn count awake seconds only" in ENTRY
+    assert "`tbot.ops.hostclock.hidden_seconds`" in ENTRY and "imports `tbot.market_calendar` (pandas" in ENTRY
+    assert "so a host clock step cannot lengthen it" not in ENTRY, "the first form of the sentence is back"
+    hostclock = (ROOT / "src" / "tbot" / "ops" / "hostclock.py").read_text()
+    assert "from tbot.market_calendar import" in hostclock, "hostclock stopped importing the calendar (pandas): re-weigh S2"
+
+
+def test_the_entry_hid_what_a_flapping_mirror_writes_and_what_it_left_alone():
+    """N1 (two WARNINGs per flap) and N7 (a copy that is valid JSON and not an object) are said plainly, with the reading that leaves the second."""
+    assert "Flapping writes two WARNINGs per flap" in ENTRY and "a limit per spell, not per day" in ENTRY
+    assert "raises `AttributeError` out of `ConfigTable.load` at boot" in ENTRY
+    assert "It is left as it is on purpose" in ENTRY and "no code of this repository writes a non-object copy" in ENTRY
+    assert "its own row, with its own test and his word" in ENTRY
 
 
 # ---------------------------------------------------------------------------------------------- the rollback order
