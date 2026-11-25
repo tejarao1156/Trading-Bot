@@ -65,6 +65,22 @@ def test_the_label_ended_after_the_minute_the_engine_stops_opening():
         assert too_late_to_open(at_end - dt.timedelta(seconds=1), rules) is False, (day, end)
 
 
+def test_the_drive_label_ignored_the_configured_cycle():
+    """The engine refuses new positions from ``close - (flatten window + one cycle)``, and the cycle is a setting (``cycle_seconds``).
+    The label reads the cycle from the SAME configuration it is given: a 90 s cycle moves the first refused second to 12:38:30 and the
+    label to 12:38; 120 s gives 12:38:00; 30 s gives 12:39:30 and 60 s the 12:39:00 that every other test pins. A label that kept the
+    default 60 s whatever the configuration said was green on every test before this one."""
+    for cycle, end, first_refused in ((90, "12:38", (12, 38, 30)), (120, "12:38", (12, 38, 0)), (30, "12:39", (12, 39, 30)),
+                                      (60, "12:39", (12, 39, 0))):
+        got = window(HALF, cycle_seconds=float(cycle))
+        assert got is not None and got["end"] == end, (cycle, got)
+        assert got["label"] == f"09:31-{end} ET", (cycle, got)
+        rules = event_aware_rules(noon(HALF), ExitRules(cycle_seconds=float(cycle)))
+        refused = dt.datetime(2026, 11, 27, *first_refused, tzinfo=ET)
+        assert too_late_to_open(refused, rules) is True, (cycle, refused)
+        assert too_late_to_open(refused - dt.timedelta(seconds=1), rules) is False, (cycle, refused)
+
+
 def test_a_release_eve_label_ignored_the_longer_flatten_window():
     """On the eve of a Tesla report the flatten window is 30 minutes, so the engine stops opening at 15:29 and the label says
     so (it said 15:30)."""
