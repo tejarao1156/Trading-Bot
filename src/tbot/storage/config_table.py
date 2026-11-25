@@ -249,6 +249,11 @@ NEVER_SHARED: frozenset[str] = frozenset({
     # anyone with read access to the project's database can select from.
     "supabase_url", "supabase_db_url", "supabase_service_key",
     "alpaca_api_key", "alpaca_api_secret", "fred_api_key",
+    # `openrouter_api_key` is the model layer's credential. The layer was removed on 25 Nov 2026 (D12) and no code reads this
+    # name, but it stays HERE: a name on this list is refused on the way in and purged from the table, whatever reads it. A
+    # credential must never sit in the shared table, and a stray row for it should be called what it is (a credential), not
+    # "no such setting".
+    "openrouter_api_key",
     # Identity and mode. Changing what the bot trades, or whether it is in
     # learning mode, from a row is a bigger decision than a settings table
     # should be able to make on its own.

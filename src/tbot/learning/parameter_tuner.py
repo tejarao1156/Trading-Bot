@@ -778,11 +778,10 @@ def proposal_history_for(conn: sqlite3.Connection, strategy: str, key: str, *,
                          limit: int = 6) -> list[sqlite3.Row]:
     """Every value `strategy_parameter_proposal` has held for `(strategy, key)`, newest
     first, capped at `limit` -- read by `GET /api/parameter_proposals` so a human reviewing
-    a proposal on the dashboard sees the trend alongside it. The sidecar's own full-context
-    council prompt (Part C) reads the SAME table through its own independent door
-    (`tbot.llm.proposal_history_inputs.ProposalHistoryDoor`), never through this function --
-    `tbot.llm` may not import `tbot.learning` at all. Never read by anything that acts on a
-    trade or a setting."""
+    a proposal on the dashboard sees the trend alongside it. (Until D12, 25 Nov 2026, the model
+    sidecar's council prompt read the same table through a door of its own,
+    `tbot.llm.proposal_history_inputs.ProposalHistoryDoor`; the sidecar and that door were
+    removed with the model layer.) Never read by anything that acts on a trade or a setting."""
     return conn.execute(
         "SELECT * FROM strategy_parameter_proposal_history WHERE strategy = ? AND key = ? "
         "ORDER BY id DESC LIMIT ?", (strategy, key, limit)).fetchall()

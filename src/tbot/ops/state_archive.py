@@ -95,6 +95,7 @@ __all__ = [
     "RETAIN_DAILY_KEEP_DAYS",
     "RETAIN_NEWEST_PER_NAME",
     "RETAIN_RECENT_EASTERN_DAYS",
+    "RETIRED_NAMES",
     "SIZE_CAP_BYTES",
     "TRACKED",
     "ArchivePolicy",
@@ -141,8 +142,28 @@ LOCK_VERSIONS_WITH_IMMUTABLE_FLAG = True
 
 # Q5 (retired, D12, 25 Nov 2026): the model sidecar's twelve boards and spend ledgers were once copied into the daily set
 # (a constant named for them). The model layer was removed, so the set does not name them any more. The versions of them that
-# the archive already holds stay as history, locked and never deleted by this change: ``verify`` reports each as a name that is
-# not on the allow-list, and ``forget <name> --apply`` (with the bot stopped) is the operator's own way to set one aside.
+# the archive already holds stay as history, locked and never deleted by this change. They are RETIRED names (below), not
+# unknown ones: ``verify`` lists them apart and does not fail on them, and ``forget <name> --apply`` (with the bot stopped)
+# accepts them. Nothing else touches them: the sweep, the daily set, the boot restore and the retention ignore a retired name.
+
+RETIRED_NAMES: frozenset[str] = frozenset({
+    "council_nightly.json",
+    "daily_review_nightly.json",
+    "llm_board.json",
+    "llm_trade_board.json",
+    "llm_daily_review_board.json",
+    "llm_daily_discussion_board.json",
+    "llm_console_history.json",
+    "llm.sqlite3",
+    "llm_daily_review_paid.sqlite3",
+    "llm_council_paid.sqlite3",
+    "llm_quota.sqlite3",
+    "llm_council_quota.sqlite3",
+})
+"""The twelve names of the removed model sidecar (D12, 25 Nov 2026), exactly the ones that left the allow-list that day. The live
+archive holds locked versions of them. A name on this list is never on the allow-list (a test pins both); it is not an unknown
+name, so ``verify`` does not count it as a problem and ``forget`` accepts it. A name that is neither tracked nor retired is
+still unknown and still refused."""
 
 RESTORE_DAMAGED_BUT_PARSEABLE_AUTOMATICALLY = False
 """Q6. A ``lessons.json`` that parses but holds FEWER resolved lessons than the newest good version (for example an emptied
@@ -1461,8 +1482,10 @@ class StateArchive:
     def verify(self, *, check_flags: bool = False) -> dict[str, Any]:
         """Check every version: file present, checksum, parse; the manifest's ``seq`` without a gap. With ``check_flags`` also that
         each version carries the immutable flag (only an archive written while ``dry_run`` was false has them). Read only.
-        Returns {problems: [...], versions: n}."""
+        Returns {problems: [...], versions: n, retired: {name: versions held}}: the retired names of
+        :data:`RETIRED_NAMES` are listed apart, never as a problem, and are not counted in ``versions``."""
         problems: list[str] = []
+        retired: dict[str, int] = {}
         self._load_manifest(force=True)
         seqs = [r.get("seq") for r in (self._records or []) if isinstance(r.get("seq"), int)]
         if seqs != list(range(1, len(seqs) + 1)):
@@ -1471,6 +1494,13 @@ class StateArchive:
         for name in sorted(self._versions):
             tracked = self.tracked(name)
             if tracked is None:
+                if name in RETIRED_NAMES:
+                    # D12 (25 Nov 2026): the removed sidecar's names. Their locked versions stay as history; they are
+                    # reported apart and are not a problem. (They were: the command exited 1 for ever.)
+                    held = len(self._good_versions(name))
+                    if held:
+                        retired[name] = held
+                    continue
                 problems.append(f"{name}: not on the allow-list")
                 continue
             for line in self._good_versions(name):
@@ -1481,7 +1511,7 @@ class StateArchive:
                 elif check_flags and _flags_supported() \
                         and not _user_flags_of(self._version_path(name, str(line.get("file")))) & stat.UF_IMMUTABLE:
                     problems.append(f"{name}/{line.get('file')}: the immutable flag is not set")
-        return {"problems": problems, "versions": count}
+        return {"problems": problems, "versions": count, "retired": retired}
 
     # ------------------------------------------------------------------ the operator's commands
     def restore_version(self, name: str, version: str | None = None, *, apply: bool = False,
@@ -1491,6 +1521,9 @@ class StateArchive:
         at = self._aware(now, self._clock())
         tracked = self.tracked(name)
         if tracked is None:
+            if name in RETIRED_NAMES:
+                return {"ok": False, "message": f"{name} is a retired name (the removed model sidecar's): its versions stay as "
+                        "history and nothing writes it back"}
             return {"ok": False, "message": f"{name} is not on the archive's allow-list"}
         self._load_manifest(force=True)
         good = self._good_versions(name)
@@ -1538,14 +1571,21 @@ class StateArchive:
         """Tell the boot restore to ignore the versions of ``name`` captured so far (so a deliberate deletion stays deleted).
         A newer version, captured after this line, is restorable again."""
         tracked = self.tracked(name)
-        if tracked is None:
+        retired = tracked is None and name in RETIRED_NAMES
+        if tracked is None and not retired:
             return {"ok": False, "message": f"{name} is not on the archive's allow-list"}
         if not apply:
+            if retired:
+                return {"ok": True, "applied": False, "message": f"{name} is a retired name (the removed model sidecar's): "
+                        "nothing restores it, so this would only record that you set its versions aside"}
             return {"ok": True, "applied": False, "message": f"would stop the boot from restoring {name} from the versions held now"}
         with self._exclusive() as got:
             if not got:
                 return {"ok": False, "message": "the archive is held by another writer; nothing was changed"}
             self._append({"kind": "forget", "name": name, "forgotten_at": self._clock().isoformat()})
+        if retired:
+            return {"ok": True, "applied": True, "message": f"{name} is a retired name: nothing restores it, and the line that records "
+                    "your decision is in the manifest. Its locked versions are untouched"}
         return {"ok": True, "applied": True, "message": f"the boot will not restore {name} from versions captured before now"}
 
     def set_locks(self, *, lock: bool) -> int:
@@ -1752,6 +1792,9 @@ def main(argv: list[str] | None = None) -> int:
         for problem in out["problems"]:
             print("PROBLEM:", problem)
         print(f"{out['versions']} version(s) checked, {len(out['problems'])} problem(s)")
+        if out.get("retired"):
+            print(f"{sum(out['retired'].values())} retired version(s) of {len(out['retired'])} retired name(s) are kept as history "
+                  "and were not checked (the removed model sidecar's files; not a problem)")
         return 1 if out["problems"] else 0
 
     needs_lock = args.command in ("restore", "prune", "lock", "unlock", "forget") and getattr(args, "apply", False)

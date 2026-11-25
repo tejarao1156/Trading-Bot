@@ -110,6 +110,7 @@ __all__ = [
     "R17_PINNED",
     "R17_ROLLBACK",
     "REAL_MONEY_VENUES",
+    "RETIRED_MODEL_KEYS",
     "RULE_LOOP_PINNED",
     "RULE_LOOP_ROLLBACK",
     "RULE_LOOP_SWITCHES",
@@ -1714,7 +1715,7 @@ DEFAULTS: dict[str, Any] = {
     # buys a CALL on RSI(14) at or under `macd_rsi_rsi_low` with the MACD histogram under zero
     # and just turned up, a PUT on the mirror at `macd_rsi_rsi_high`, and ignores the reading
     # (recorded `flat-ignored`) when ADX(14) is under `macd_rsi_adx_flat`. Every order still
-    # goes through `risk.rules.evaluate` (R1-R19, R17 and R18 included).
+    # goes through `risk.rules.evaluate` (every rule in `risk.rules.RULES`, R17 and R18 included).
     #
     # **NOT A MEASURED EDGE, and nothing here claims one.** The repository's own study
     # (`docs/audit/research/entry-timing.md`, 2,014 sessions of 1-minute TSLA bars, run 5 Oct
@@ -2621,10 +2622,26 @@ DEFAULTS: dict[str, Any] = {
     "opening_drive_earn_back_override": False,
 }
 
+RETIRED_MODEL_KEYS: frozenset[str] = frozenset({
+    "llm_enabled",
+    "llm_daily_call_cap",
+    "llm_spend_ceiling_usd",
+    "llm_timeout_s",
+    "llm_cycle_budget_s",
+    "run_now_trigger_enabled",
+})
+"""The six settings of the removed model layer (D12, 25 Nov 2026) that stay in :data:`DEFAULTS`, read by nothing.
+
+All eight registered rule files froze them, and ``FrozenConfig`` raises for a stored key that ``DEFAULTS`` no longer has, so the keys
+cannot be deleted. They get no ``TBOT_*`` name (:data:`ENV_OVERRIDES` leaves them out): a host variable set for a layer that is gone
+must not pin a settings row, write a WARNING at every settings read, or reach a rule's freeze. A settings row for one of them is
+accepted and read by nothing. ``tests/test_the_model_layer_is_gone.py`` pins that nothing reads them and
+``tests/test_retired_model_keys_ignore_the_environment.py`` pins the environment half."""
+
 # Environment variable -> config key. Adding a row is the only step needed to
-# expose a new key for override.
+# expose a new key for override. A retired key (above) is left out on purpose.
 ENV_OVERRIDES: dict[str, str] = {
-    f"TBOT_{key.upper()}": key for key in DEFAULTS
+    f"TBOT_{key.upper()}": key for key in DEFAULTS if key not in RETIRED_MODEL_KEYS
 }
 
 PREVIOUS_CAPS: dict[str, Any] = {
@@ -3788,7 +3805,11 @@ RULE_PROMOTION_GATE_PINNED: dict[str, Any] = {"rule_promotion_gate_enabled": Tru
 """Keys a PROD profile runs at exactly this value, whatever any source says
 (LEARNING-LOOP T3.6, 17 Nov 2026).
 
-The Apply gate is a restriction: it makes ``long_term``'s Apply refuse without an approved loop
+RETIRED on 25 Nov 2026 (D12): the Apply gate and the dashboard's Apply and Reject buttons were
+removed with the model layer, so nothing reads this switch. The pin stays, inert, so a prod host
+holds the same value the eight registered rules froze. What follows is the record of what it was.
+
+The Apply gate was a restriction: it makes ``long_term``'s Apply refuse without an approved loop
 promotion. It is ON for every profile. Paper may lift it (off only removes a restriction); a prod
 profile, or any real-money venue's credentials, is held ON at every door. Unlike the paper-only
 pins above it, this one holds a switch ON and not OFF, because the safe state here is the
@@ -3799,8 +3820,10 @@ or ``None`` is replaced by the real boolean.
 """
 
 RULE_PROMOTION_GATE_ROLLBACK: dict[str, Any] = {"rule_promotion_gate_enabled": False}
-"""The one row that lifts the Apply gate (LEARNING-LOOP T3.6): the switch false, which puts
-Apply back to what it was before 17 Nov 2026 (a human click alone).
+"""The one row that lifted the Apply gate (LEARNING-LOOP T3.6): the switch false, which put
+Apply back to what it was before 17 Nov 2026 (a human click alone). RETIRED on 25 Nov 2026
+(D12): the gate and the Apply button are gone and nothing reads the switch; the row, if one
+exists, changes nothing, and a bare ``config_sync --apply`` still leaves it.
 
 A row to **keep**, not to clear: the built-in default (``True``) is the restricted state, so
 deleting the ``False`` row re-seeds ``True`` and silently undoes the rollback. The key is NEW,
@@ -4690,7 +4713,7 @@ def standing_rollback_rows(config: Mapping[str, Any],
     kept |= frozenset(k for k, v in SHADOW_AUTO_PROMOTION_ROLLBACK.items()
                       if k in rows and rows[k] is v)
     # LEARNING-LOOP (17 Nov 2026): the way back is one row per switch (the nightly loop off; the
-    # Apply gate lifted), both NEW keys with no stale seeded copy. A bare `--apply` would delete
+    # Apply gate lifted, a gate retired on 25 Nov 2026), both NEW keys with no stale seeded copy. A bare `--apply` would delete
     # either and re-seed the paper default (True) under the rollback. A bool only, judged with `is`.
     for rollback in (RULE_LOOP_ROLLBACK, RULE_PROMOTION_GATE_ROLLBACK, LEARNING_ARCHIVE_ROLLBACK):
         kept |= frozenset(k for k, v in rollback.items() if k in rows and rows[k] is v)
@@ -5232,13 +5255,14 @@ def enforce_profile(cfg: dict[str, Any],
                     "prod: %s=%r is the paper account's nightly rule loop; using %r. The "
                     "loop runs on paper only", key, cfg[key], pinned)
                 cfg[key] = pinned
-        # LEARNING-LOOP (17 Nov 2026): the Apply gate is a restriction, so prod holds it ON.
-        # Judged with `is not`: a `1`, a string or None is replaced by the real boolean.
+        # LEARNING-LOOP (17 Nov 2026): the Apply gate was a restriction, so prod held it ON. The gate and the Apply
+        # button were removed on 25 Nov 2026 (D12) and nothing reads the switch; the pin stays so a prod host holds the same
+        # value the eight registered rules froze. Judged with `is not`: a `1`, a string or None is replaced by the real boolean.
         for key, pinned in RULE_PROMOTION_GATE_PINNED.items():
             if key in cfg and cfg[key] is not pinned:
                 log.warning(
-                    "prod: %s=%r would lift the Apply gate; using %r. Only a paper profile may "
-                    "lift a restriction on Apply", key, cfg[key], pinned)
+                    "prod: %s=%r is the retired Apply-gate switch (nothing reads it since 25 Nov 2026); using "
+                    "%r, the value the registered rules froze", key, cfg[key], pinned)
                 cfg[key] = pinned
         # DESK-SHADOW-BAR (18 Nov 2026): the desk's what-if rows are the paper account's own
         # research record. A prod profile (or any real-money venue's credentials) runs the switch

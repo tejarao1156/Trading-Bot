@@ -201,14 +201,11 @@ NIGHTLY_STATE_FILENAME = "shadow_auto_promotion_nightly.json"
 """Lives beside `parameter_tuner_nightly.json` in `config['data_dir']` -- same directory,
 same one-file-per-feature convention. A third copy of the exact atomic-write once-a-day
 gate idiom `tbot.learning.parameter_tuner.NIGHTLY_STATE_FILENAME`/`last_nightly_run_date`
-already uses (itself mirrored a second time by `tbot.llm.shadow`'s own `_ask_council` gate,
-`COUNCIL_STATE_FILENAME`, for the identical reason: that module's own docstring explains it
-could not import `parameter_tuner`'s file at the time it was written, since the two modules
-landed through separate merges). A fourth copy here, rather than an import of either
-existing one, for the SAME reason `parameter_candidates` is not imported for its grading
-pipeline: `tbot.llm.shadow` is not reachable from this module's own import list today, but
-guaranteeing it NEVER becomes reachable is not this module's job to take on, and
-`parameter_tuner`'s own state-file helpers are private (`_mark_nightly_run`,
+already uses. (Until D12, 25 Nov 2026, the model sidecar's own once-a-day council gate,
+`tbot.llm.shadow`'s `_ask_council`, was a second copy of it, for the identical reason: it could
+not import `parameter_tuner`'s file. The sidecar was removed with the model layer.) A copy
+here, rather than an import, for the SAME reason `parameter_candidates` is not imported for its
+grading pipeline: `parameter_tuner`'s own state-file helpers are private (`_mark_nightly_run`,
 `_nightly_state_path`) -- reaching into another module's private names to save twenty lines
 is a worse coupling than one more copy of an already-proven, already-tested pattern."""
 
@@ -609,12 +606,12 @@ def maybe_run_nightly(conn: sqlite3.Connection, config: Mapping[str, Any], *,
     pins this false on a prod profile or any real-money venue's credentials;
     `SHADOW_AUTO_PROMOTION_PINNED`).
 
-    Mirrors `tbot.learning.parameter_tuner.maybe_run_nightly`'s own gate exactly -- the
-    same pattern `tbot.llm.shadow`'s `_ask_council` once-a-day gate uses too (module
-    docstring; `_ask_council` itself lacked the actual non-trading-day check until the
-    WEEKEND-GATE fix, 14 Nov 2026 -- this function's own check was correct from the
-    start). Returns the outcomes on a run, `None` otherwise, including on a non-trading
-    day or before today's close, which are not failures, just not yet time.
+    Mirrors `tbot.learning.parameter_tuner.maybe_run_nightly`'s own gate exactly. (The model
+    sidecar's `_ask_council` once-a-day gate, removed with the model layer on 25 Nov 2026,
+    used the same pattern and lacked the non-trading-day check until the WEEKEND-GATE fix,
+    14 Nov 2026 -- this function's own check was correct from the start.) Returns the
+    outcomes on a run, `None` otherwise, including on a non-trading day or before today's
+    close, which are not failures, just not yet time.
 
     Called from `tbot.app.Application._run_shadow_auto_promotion`, right after
     `_run_parameter_tuner_nightly` in the SAME cycle -- so by construction this pass always
