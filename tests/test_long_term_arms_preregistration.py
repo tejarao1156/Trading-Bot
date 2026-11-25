@@ -293,6 +293,19 @@ def test_the_control_was_refused_once_the_profit_floor_keys_joined_defaults(tmp_
     assert "has no profit floor" in _flat()
 
 
+def test_a_freeze_without_a_floor_level_row_did_not_read_the_built_in_level(tmp_path, monkeypatch):
+    """Review note 3 of E2 (25 Nov 2026). Since the live rows hold the floor's level 0.05, the test above reads the ROW and the built-in
+    value is masked: it no longer exercises the ``DEFAULTS`` path for the level key. With no settings row for the key the freeze takes
+    the built-in level (0.0, the price paid itself), and a patched built-in level shows through; with the row it takes the row."""
+    key = "long_term_profit_floor_level"
+    without = {k: v for k, v in live_seed_rows().items() if k != key}
+    assert key not in without and live_seed_rows()[key] == 0.05, "the premise: the live rows hold the level, this copy does not"
+    assert frozen_for_tests(tmp_path, without)[key] == DEFAULTS[key] == 0.0, "no row: the freeze must hold the built-in level"
+    monkeypatch.setitem(DEFAULTS, key, 0.03)
+    assert frozen_for_tests(tmp_path, without)[key] == 0.03, "a changed built-in level did not reach the freeze"
+    assert frozen_for_tests(tmp_path, live_seed_rows())[key] == 0.05, "a settings row must outrank the built-in level"
+
+
 # =============================================================================== the sitting, in a scratch registry
 def _submit(tmp_path, root, trials, raw: dict, frozen: FrozenConfig, name: str):
     path = tmp_path / f"{name}.json"

@@ -63,8 +63,8 @@ def test_the_floor_amendment_did_not_move_the_first_wave_5_pointer():
 
 
 def test_the_floor_amendment_misquoted_him():
-    """His words of 25 Nov 2026, 14:19:41 ET, exactly, and the reading said plainly (the reply before it said that the +5% level
-    needs his yes; he named no key)."""
+    """His words of 25 Nov 2026, 14:19:41 ET, exactly, and the reading said plainly (the bot's reply of 14:13:05 ET said that the +5%
+    level needs his yes; he named no key)."""
     assert f"\"{WORDS}\"" in AMENDMENT and "14:19:41 ET" in AMENDMENT
     assert "Reading, said plainly" in AMENDMENT and "needs his yes" in AMENDMENT and "He named no key" in AMENDMENT
     from tests.test_night_21_nov_claude_md_entries import _found_in_transcript, _transcript
@@ -76,14 +76,60 @@ def test_the_floor_amendment_misquoted_him():
         assert _found_in_transcript(mm, WORDS, "2026-11-25 14:19:41"), "not his message of 25 Nov 2026 at 14:19:41 ET"
 
 
+def test_the_floor_amendment_named_the_wrong_reply():
+    """Review S1 of E2 (25 Nov 2026). The reading said "the reply before it" said the +5% level needs his yes. The reply right before his
+    14:19:41 ET message is the one of 14:14:33 ET about a dip (nothing built or changed for it); the reply that said the level changes
+    paper trading and needs his yes is the one of 14:13:05 ET, two replies earlier; his message also asks for the dip research (E1) to be
+    added; the bot said at 14:21:45 ET that it read his Okay as the yes for this row and that one no from him drops it before the merge.
+    The amendment names the three replies by their times, calls the bot's words the bot's, and says it is a reading and not his sentence
+    about the key. No quotation mark holds a sentence of the bot's."""
+    assert "reply before it" not in AMENDMENT, "the permanent text names a reply that did not say it"
+    for words in ("the bot's reply of 14:13:05 ET about the floor level said that the +5% level changes paper trading and needs his yes",
+                  "the bot's words, not his", "a second reply, of 14:14:33 ET, about a dip right after a buy",
+                  "also asks to add that dip research (E1) to the evening build",
+                  "which the bot said at 14:21:45 ET (one no from him drops it before the merge)",
+                  "a reading, not his sentence about the key"):
+        assert words in AMENDMENT, words
+    for quoted in re.findall(r'"([^"]+)"', AMENDMENT):
+        for bot_words in ("needs your yes", "nothing is built or changed", "I'm reading your", "Say no and", "drop it before the merge"):
+            assert bot_words not in quoted, f"a sentence of the bot's sits inside quotation marks, as if it were his: {quoted!r}"
+
+
+LEVEL_VALUE = re.compile(r"`long_term_profit_floor_level` (\d+\.\d+)")
+
+
+def _level_values_the_code_does_not_hold(text: str) -> list[str]:
+    """Every value written after the level's key name that is not the listed row's value, and none counted when the key is not named."""
+    listed = str(cfg.OPERATOR_SET_ROWS["long_term_profit_floor_level"][0])
+    return [value for value in LEVEL_VALUE.findall(text) if value != listed]
+
+
 def test_the_floor_amendment_stated_a_value_the_code_does_not_hold():
-    """The numbers of the amendment are the code's: the shipped level 0.0, the listed row 0.05, the arm 0.10, the top of the range."""
+    """The numbers of the amendment are the code's: the shipped level 0.0, the listed row 0.05, the arm 0.10, the top of the range.
+    EVERY place that writes the level beside its key says 0.05 (the first form of this test looked for the phrase once, so one of two
+    occurrences changed to 0.04 passed: review mutant of 25 Nov 2026)."""
     assert cfg.DEFAULTS["long_term_profit_floor_level"] == 0.0 and cfg.DEFAULTS["long_term_profit_floor_arm"] == 0.10
     assert cfg.OPERATOR_SET_ROWS["long_term_profit_floor_level"][0] == 0.05
     assert cfg.LONG_TERM_RANGES["long_term_profit_floor_level"] == (0.0, 0.10)
     for words in ("`long_term_profit_floor_level` 0.05", "the built-in level stays 0.0", "`config_sync --set long_term_profit_floor_level=0.0`",
                   "29 real lots of 19 to 25 Nov", "+$120", "3 lots", "section 3 of the research brief"):
         assert words in AMENDMENT, words
+    for name, text in (("the floor amendment", AMENDMENT), ("the list amendment", SET_AMENDMENT)):
+        found = LEVEL_VALUE.findall(text)
+        assert found, f"{name} writes the level beside its key nowhere"
+        assert not _level_values_the_code_does_not_hold(text), f"{name}: a level the code does not hold: {found}"
+    assert len(LEVEL_VALUE.findall(AMENDMENT)) >= 2, "the floor amendment writes the level beside its key twice or more"
+
+
+def test_the_value_guard_saw_only_one_occurrence_of_the_level():
+    """The guard above must see a wrong value at ANY occurrence: each occurrence of the level, changed to 0.04 in turn, is caught. This is
+    the mutant of the review of 25 Nov 2026 (one of two occurrences changed) run inside the suite."""
+    for name, text in (("the floor amendment", AMENDMENT), ("the list amendment", SET_AMENDMENT)):
+        marks = [m.start(1) for m in LEVEL_VALUE.finditer(text)]
+        assert marks, name
+        for at in marks:
+            mutated = text[:at] + "0.04" + text[at + len("0.05"):]
+            assert _level_values_the_code_does_not_hold(mutated) == ["0.04"], (name, at)
 
 
 def test_the_floor_amendment_said_nothing_of_the_break_or_the_grader():

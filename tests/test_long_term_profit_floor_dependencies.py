@@ -199,8 +199,19 @@ def test_a_floor_sale_at_five_percent_was_described_as_back_at_the_price_paid():
     exit words, so the card names the level the lot was sold at."""
     text = _floor_card("+5%", 7.60)
     assert "came back to its price paid" not in text, text
-    assert "+5% of its price paid" in text, text
+    assert "its price paid plus 5%" in text, text
     assert "profit floor" in text and "$7.99" in text and "+10.2%" in text, "the peak and the gain stay in the clause"
+
+
+def test_a_floor_level_of_five_percent_was_worded_as_five_percent_of_the_price():
+    """Review note of E2 (25 Nov 2026). The clause said "fell back to its floor level, +5% of its price paid", which reads as 5% OF the
+    price (a price of 0.36 on a 7.25 lot). The level is a gain over the price paid: the clause says "its price paid plus 5%", and a
+    sale struck at a level below the price paid, if one were ever recorded, says "minus"."""
+    text = _floor_card("+5%", 7.60)
+    assert "% of its price paid" not in text, text
+    assert "fell back to its floor level, at its price paid plus 5%" in text, text
+    assert "fell back to its floor level, at its price paid minus 3%" in _floor_card("-3%", 7.00)
+    assert "came back to its price paid" in _floor_card("+0%", 7.20), "the level 0 keeps its words"
 
 
 def test_a_floor_sale_at_the_price_paid_lost_its_words_when_the_level_was_added():

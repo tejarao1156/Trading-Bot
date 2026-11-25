@@ -551,19 +551,40 @@ def test_a_set_of_the_floor_level_to_another_value_said_nothing(capsys):
 
 
 def test_the_floor_level_reason_misquoted_him_or_named_no_way_back():
-    """The reason holds his words of 25 Nov 2026 at 14:19:41 ET, the reading (his yes to this one row, after the bot said the
-    level needs it), the evidence pointer and the way back; and it names no clock time of the row's own write (the row is written
-    after the merge, so that time is not known when the list is edited)."""
+    """The reason holds his words of 25 Nov 2026 at 14:19:41 ET, the reading (his yes to this one row; the bot's three replies are
+    named by their times and are NOT quoted: the transcript check reads every quotation as his), the evidence pointer and the way
+    back; and it names no clock time of the row's own write (the row is written after the merge, so that time is not known when the
+    list is edited): the only clock times are his message and the bot's three replies."""
     value, reason = cfg.OPERATOR_SET_ROWS[FLOOR_KEY]
     assert value == 0.05 and type(value) is float
     assert "Wed 25 Nov 2026" in reason and "14:19:41 ET" in reason
     assert ("Okay, can you add to the evening build? And can you start working on it? So just like before you start, "
             "you have to do research, make sure you're 100% sure.") in reason
-    assert "read as his yes to this one row" in reason and "needs his yes" in reason
+    assert "read as his yes to this one row" in reason and "a reading and not his sentence about the key" in reason
     assert "research brief" in reason and "section 3" in reason
     assert "set it back" in reason and "0.0" in reason
-    assert len(re.findall(r"\b\d\d:\d\d:\d\d ET\b", reason)) == 1, "one clock time only: his words"
+    assert set(re.findall(r"\b\d\d:\d\d:\d\d ET\b", reason)) == {"14:19:41 ET", "14:13:05 ET", "14:14:33 ET", "14:21:45 ET"}, (
+        "his message and the bot's three replies are the only clock times: no time of the row's own write")
     assert reason.count('"') == 2, "one quotation only: the transcript check reads every quoted passage at one time"
+
+
+def test_the_floor_level_reading_named_the_wrong_reply():
+    """Review S1 of E2 (25 Nov 2026). The reading said that "the reply before it" said the +5% level needs his yes. The reply right
+    before his 14:19:41 ET message is the one of 14:14:33 ET about a dip right after a buy ("nothing is built or changed for this").
+    The reply that said the level changes paper trading and needs his yes is the one of 14:13:05 ET, two replies earlier, and his
+    message also asks for the dip research (E1) to be added: the bot said at 14:21:45 ET that it read his Okay as the yes for this
+    row and that one no from him drops it before the merge. The reading names those three replies by their times and keeps the bot's
+    words the bot's: no quotation mark holds a sentence of the bot's, and it never calls them his."""
+    _value, reason = cfg.OPERATOR_SET_ROWS[FLOOR_KEY]
+    assert "reply before it" not in reason, "the permanent text names a reply that did not say it"
+    assert "the bot's reply of 14:13:05 ET said that the +5% level changes paper trading and needs his yes" in reason, reason
+    assert "a second reply, 14:14:33 ET, about a dip right after a buy" in reason, reason
+    assert "also asks to add that dip research" in reason, reason
+    assert "the bot said at 14:21:45 ET that it read his Okay as the yes for this row" in reason, reason
+    assert "one no from him drops it before the merge" in reason, reason
+    quoted = re.findall(r'"([^"]+)"', reason)
+    assert len(quoted) == 1 and quoted[0].startswith("Okay, can you add to the evening build?"), (
+        f"a quotation that is not his: {quoted}")
 
 
 def test_the_describe_line_promised_a_learning_window_for_a_key_that_bumps_none():
