@@ -82,9 +82,11 @@ __all__ = [
     "LadderGrade",
     "Observation",
     "RealLot",
+    "StreamSummary",
     "dials_at",
     "dials_drift",
     "fidelity",
+    "fidelity_lines",
     "flat_net",
     "grade_row",
     "ladder_windows",
@@ -93,6 +95,8 @@ __all__ = [
     "one_hour_windows",
     "real_lots",
     "stream_kind",
+    "stream_lines",
+    "summarise_streams",
 ]
 
 GRADER_VERSION = "wl1"
@@ -745,4 +749,128 @@ def fidelity(triples: Iterable[tuple[RealLot, shadow_db.PredictionRow, LadderGra
         ladder_mean_abs_error_same_lots=statistics.fmean(same_errors) if same_errors else None,
         ladder_within_same_lots=sum(1 for e in same_errors if e <= PASS_USD),
         ladder_same_sign_same_lots=sum(1 for lot, _flat, g in both if _sign(g.net) == _sign(lot.net)))  # type: ignore[arg-type]
+
+
+# ----------------------------------------------------------------------------------------------- the stream summary
+@dataclass(frozen=True, slots=True)
+class StreamSummary:
+    """One stream (a prediction table and a signal) graded both ways. Streams are never added to each other."""
+
+    table: str
+    signal: str
+    kind: str
+    complete_ladder: bool
+    rows: int
+    one_hour_graded: int
+    one_hour_wins: int
+    one_hour_net: float
+    ladder_graded: int
+    measured: int
+    modelled: int
+    unknown: int
+    ladder_wins: int
+    ladder_net: float
+    both: int
+    """Rows graded both ways: the base of ``same_sign`` and ``mean_abs_diff``."""
+    same_sign: int
+    mean_abs_diff: float | None
+    median_hold_min: float | None
+    windows_one_hour: int
+    windows_ladder: int
+    reasons: tuple[tuple[str, int], ...]
+    unknown_whys: tuple[tuple[str, int], ...]
+
+
+def summarise_streams(pairs: Iterable[tuple[shadow_db.PredictionRow, LadderGrade]]) -> list[StreamSummary]:
+    """One :class:`StreamSummary` for each ``(table, signal)`` among ``pairs``, in that order. The one-hour columns are the
+    ledger's own grade after the fees the ladder pays (:func:`flat_net`); a row with no sale has no ladder net and adds
+    nothing to the ladder's money (it is counted as ``unknown``, never as a zero)."""
+    groups: dict[tuple[str, str], list[tuple[shadow_db.PredictionRow, LadderGrade]]] = {}
+    for pred, grade in pairs:
+        groups.setdefault((pred.table, pred.signal or ""), []).append((pred, grade))
+    out = []
+    for (table, signal), items in sorted(groups.items()):
+        graded = [(p, g) for p, g in items if g.net is not None]
+        flats = [(p, flat_net(p)) for p, _g in items]
+        flats_known = [(p, f) for p, f in flats if f is not None]
+        both = [(f, g.net) for (p, g), (_p2, f) in zip(items, flats, strict=True) if f is not None and g.net is not None]
+        diffs = [abs(g_net - f) for f, g_net in both]
+        holds = [g.hold_min for _p, g in graded if g.hold_min is not None]
+        reasons: dict[str, int] = {}
+        for _p, g in graded:
+            reasons[g.exit_reason or "?"] = reasons.get(g.exit_reason or "?", 0) + 1
+        whys: dict[str, int] = {}
+        for _p, g in items:
+            if g.net is None:
+                key = (g.unknown_why or "no reason given").split(" (")[0]
+                whys[key] = whys.get(key, 0) + 1
+        out.append(StreamSummary(
+            table=table, signal=signal, kind=stream_kind(items[0][0]), complete_ladder=items[0][1].complete_ladder,
+            rows=len(items), one_hour_graded=len(flats_known), one_hour_wins=sum(1 for _p, f in flats_known if f > 0),
+            one_hour_net=sum(f for _p, f in flats_known), ladder_graded=len(graded),
+            measured=sum(1 for _p, g in items if g.basis == BASIS_MEASURED),
+            modelled=sum(1 for _p, g in items if g.basis == BASIS_MODELLED),
+            unknown=sum(1 for _p, g in items if g.basis == BASIS_UNKNOWN),
+            ladder_wins=sum(1 for _p, g in graded if g.net > 0), ladder_net=sum(g.net for _p, g in graded),
+            both=len(both), same_sign=sum(1 for f, g_net in both if _sign(f) == _sign(g_net)),
+            mean_abs_diff=statistics.fmean(diffs) if diffs else None,
+            median_hold_min=statistics.median(holds) if holds else None,
+            windows_one_hour=len(one_hour_windows(p for p, _g in items)), windows_ladder=len(ladder_windows(items)),
+            reasons=tuple(sorted(reasons.items(), key=lambda kv: (-kv[1], kv[0]))),
+            unknown_whys=tuple(sorted(whys.items(), key=lambda kv: (-kv[1], kv[0])))))
+    return out
+
+
+def _usd(value: float | None) -> str:
+    return "unknown" if value is None else f"{'-' if value < 0 else '+'}${abs(value):,.2f}"
+
+
+def stream_lines(summaries: Sequence[StreamSummary]) -> list[str]:
+    """The streams as text: each graded both ways, side by side, never added. Every figure is hindsight on recorded rows."""
+    lines = [f"Streams: {CONTROL_VERSION} is the one-hour grade after the same fees, {GRADER_VERSION} is the strategy's own "
+             "exit replayed on the recorded book (decide on one observation, sell at the bid of the next). All of it is hindsight "
+             "on recorded rows, before the venue's own fills; the two grades and the streams are never added."]
+    for s in summaries:
+        ladder_note = ("complete ladder" if s.complete_ladder else
+                       "PARTIAL ladder (no give-back, chart-trend or trail rung): a direction, not a number")
+        lines += [
+            "",
+            f"{s.table} / {s.signal} ({s.kind}; {ladder_note})",
+            f"  rows {s.rows}; {CONTROL_VERSION}: graded {s.one_hour_graded}, wins {s.one_hour_wins}, net {_usd(s.one_hour_net)}"
+            f" | {GRADER_VERSION}: graded {s.ladder_graded} (measured {s.measured}, modelled {s.modelled}, unknown "
+            f"{s.unknown}), wins {s.ladder_wins}, net {_usd(s.ladder_net)}",
+            f"  same sign as {CONTROL_VERSION} on {s.same_sign} of {s.both} rows graded both ways; mean difference "
+            f"{_usd(s.mean_abs_diff).lstrip('+')}; median hold {'unknown' if s.median_hold_min is None else f'{s.median_hold_min:.1f} min'}",
+            f"  independent windows: {CONTROL_VERSION} {s.windows_one_hour}, {GRADER_VERSION} {s.windows_ladder}",
+            "  exits: " + (", ".join(f"{reason} {n}" for reason, n in s.reasons) or "none"),
+        ]
+        if s.unknown_whys:
+            lines.append("  no sale (unknown, not zero): " + "; ".join(f"{n} x {why}" for why, n in s.unknown_whys[:3]))
+    return lines
+
+
+def fidelity_lines(f: Fidelity) -> list[str]:
+    """The fidelity block as text. Counts, never a percentage: a few lots of one regime support no rate."""
+    head = ("Fidelity against the real long_term lots whose exit was the rule's own (hindsight; one regime, one vendor; "
+            "a small sample)")
+    if f.lots == 0:
+        return [head, f"  no lot to compare ({f.manual} sold by hand, {f.ungraded} the ladder could not grade)"]
+
+    def money(value: float | None) -> str:
+        return "unknown" if value is None else f"${value:,.2f}"
+
+    return [
+        head,
+        f"  lots with a {GRADER_VERSION} grade: {f.lots} (the operator sold {f.manual} by hand: left out; {f.ungraded} the "
+        "ladder could not grade)",
+        f"  {GRADER_VERSION} net against the real net: mean error {money(f.mean_abs_error)}, median "
+        f"{money(f.median_abs_error)}, largest {money(f.max_abs_error)}; within ${PASS_USD:.0f} on {f.within} of {f.lots}; "
+        f"same sign {f.same_sign} of {f.lots}; same exit reason {f.same_reason} of {f.lots}",
+        f"  sum of the real nets {_usd(f.sum_real)}, of the {GRADER_VERSION} nets {_usd(f.sum_ladder)}",
+        f"  on the {f.with_one_hour} lots that also have a {CONTROL_VERSION} grade: {GRADER_VERSION} mean error "
+        f"{money(f.ladder_mean_abs_error_same_lots)}, within ${PASS_USD:.0f} on {f.ladder_within_same_lots} of "
+        f"{f.with_one_hour}, same sign {f.ladder_same_sign_same_lots} of {f.with_one_hour}; {CONTROL_VERSION} mean error "
+        f"{money(f.one_hour_mean_abs_error)}, within ${PASS_USD:.0f} on {f.one_hour_within} of {f.with_one_hour}, same sign "
+        f"{f.one_hour_same_sign} of {f.with_one_hour}",
+    ]
 
