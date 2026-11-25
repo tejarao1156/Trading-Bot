@@ -156,7 +156,8 @@ GATE_TABLES: Mapping[str, tuple[GateNote, ...]] = {
            "replay fills at the next snapshot's ask if it is at or under the limit"),
         _g("last-entry buffer, 10 minutes", "dropped",
            "live, no new long_term entry from 10 minutes before the session-end flatten (15:29 on a normal "
-           "day); the replay stops entries with the whole-tick gate (the flatten window, one cycle wider), from about 15:39"),
+           "day) while the same-day sale is on; the replay stops entries only for a same-day rule, with the "
+           "whole-tick gate (the flatten window, one cycle wider), from about 15:39; an overnight rule has no such stop"),
         *_COMMON_GATES,
     ),
     "opening_drive": (
@@ -381,6 +382,13 @@ def _check_floor_ride(spec: ExitSpec, base: str, plain: Mapping[str, Any]) -> No
             "the profile another rule")
 
 
+def _float_words(value: object) -> str:
+    """The run's virtual float for a label: ``$5,000``, or ``unknown`` when the frozen setting is not a number."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return "unknown"
+    return f"${float(value):,.0f}"
+
+
 def plan_for(rule: Rule, *, float_dollars: float | None = None) -> Plan:
     """Resolve ``rule`` against its own frozen config, or raise :class:`NotReplayable`.
 
@@ -428,6 +436,9 @@ def plan_for(rule: Rule, *, float_dollars: float | None = None) -> Plan:
     if base == "long_term":
         labels.append("long_term: not as live: no profit floor or its pause, no entry read or re-send, no "
                       "10-minute last-entry buffer (see the gate table)")
+        labels.append(f"long_term: virtual float {_float_words(plain.get('capital'))} for this run (the nightly's "
+                      "default is $5,000; the live float was $2,000 on 24 Nov 2026); R14, R15 and R21 bind on "
+                      "the float, so a result at another float is not comparable")
     if base == "signal_desk":
         labels.append("signal_desk: 3 bar-only signals, accuracy approximated (a declared "
                       f"{DESK_ACCURACY_SCORE}, not measured); the picker is select_contract, "

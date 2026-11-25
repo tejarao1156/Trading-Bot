@@ -82,10 +82,12 @@ class RuleContext:
     # nobody can buy. See `Engine._term_structure`.
     iv_curve: tuple[tuple[dt.date, float], ...] | None = None
     # PAPER-LOSS-HALTS-OFF (18 Nov 2026): False only for a real-tier `long_term` BUY on a paper
-    # profile whose `paper_friction_budget_enabled` switch is off, and ONLY `Engine._rule_context`
-    # ever sets it (the Strategy Lab, the replays and every hand-built context keep the default
-    # True, so they keep the old gate: ``tests/test_paper_loss_halts_off.py``). R7 then passes
-    # with "not enforced on paper" instead of judging the day's spend.
+    # profile whose `paper_friction_budget_enabled` switch is off. `Engine._rule_context` sets it
+    # from the live config. Since REPLAY-R7 (24 Nov 2026) so does the nightly rule loop's replay,
+    # for a `long_term` rule only, from the rule's own frozen config (`replay._r7_is_off_for`, a
+    # copy of the engine's predicate). The Strategy Lab, the older exit replay and every hand-built
+    # context keep the default True, so they keep the old gate: ``tests/test_paper_loss_halts_off.py``.
+    # R7 then passes with "not enforced on paper" instead of judging the day's spend.
     r7_enforced: bool = True
 
 

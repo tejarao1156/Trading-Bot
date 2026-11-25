@@ -449,7 +449,7 @@ def test_the_config_comment_said_the_replays_keep_r7():
     assert "and ONLY `Engine._rule_context` ever sets it" not in rules
     assert "the Strategy Lab, the replays and every hand-built context keep the default" not in rules
     for words in ("REPLAY-R7", "`replay._r7_is_off_for`", "the nightly rule loop's replay", "from the rule's own frozen config",
-                  "the Strategy Lab, the older exit replay and every hand-built context keep the default True"):
+                  "Strategy Lab, the older exit replay and every hand-built context keep the default True"):
         assert words in rules, words
 
 
