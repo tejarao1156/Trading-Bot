@@ -32,11 +32,13 @@ from tbot.config import (
     LONG_TERM_GATE_FIRST_PINNED,
     LONG_TERM_ONE_SIDE_PINNED,
 )
+from tbot.paper_trading.risk.long_term_exits import max_stops_per_day, pause_after_stop_min
 from tbot.storage.config_sync import value_sources
 
 log = logging.getLogger(__name__)
 
-__all__ = ["report_long_term_entry_read", "report_long_term_gate_first", "report_long_term_one_side"]
+__all__ = ["report_long_term_entry_read", "report_long_term_gate_first", "report_long_term_one_side",
+           "report_long_term_stop_hold"]
 
 ONE_SIDE_KEY = next(iter(LONG_TERM_ONE_SIDE_PINNED))
 """``long_term_one_side_only``, read from the pin so this file does not spell the key a second time."""
@@ -203,4 +205,50 @@ def report_long_term_entry_read(config: Mapping[str, Any], built_in: Mapping[str
         return lines
     except Exception:
         log.exception("could not report the long_term entry read; trading is unaffected")
+        return []
+
+
+STOP_COUNT_KEY = "long_term_max_stops_per_day"
+STOP_PAUSE_KEY = "long_term_pause_after_stop_min"
+
+
+def report_long_term_stop_hold(config: Mapping[str, Any], built_in: Mapping[str, Any],
+                               rows: Mapping[str, Any],
+                               env: Mapping[str, str] | None) -> list[str]:
+    """Log, at INFO, one line: the stop gate's two numbers, where each came from and what each does (LONG-TERM-STOP-COUNT, 24 Nov 2026).
+
+    ``long_term_max_stops_per_day``: no new ``long_term`` entry once that many ``long_term_stop`` sales have closed lots on the Eastern
+    day. ``long_term_pause_after_stop_min``: no new entry for that many trading minutes after the latest stop. Both are 0 (off) as
+    shipped. Arguments are those of ``report_long_term_same_day``. Returns the lines it logged. Never raises: this runs in ``build``,
+    and a broken report must not stop the bot (it logs the failure and returns an empty list)."""
+    try:
+        limit = max_stops_per_day(config)
+        pause = pause_after_stop_min(config)
+        sources = value_sources((STOP_COUNT_KEY, STOP_PAUSE_KEY), built_in, rows, env=env)
+        values = (f"Values and sources: {STOP_COUNT_KEY}={config.get(STOP_COUNT_KEY)!r} [{sources[STOP_COUNT_KEY]}], "
+                  f"{STOP_PAUSE_KEY}={config.get(STOP_PAUSE_KEY)!r} [{sources[STOP_PAUSE_KEY]}]")
+        if limit <= 0 and pause <= 0.0:
+            line = (
+                "long_term stop gate: OFF. A new long_term entry is not held back by stops: no halt after a number of stops in a day "
+                f"({STOP_COUNT_KEY} is 0) and no pause after a stop ({STOP_PAUSE_KEY} is 0). Whatever the values, exits are never held "
+                "back by this gate: a held lot still stops, takes its target and is sold at the bell. To turn it on (paper; a value "
+                f"needs the operator's word, one setting at a time), set a settings row for {STOP_COUNT_KEY} (0 to 10) or "
+                f"{STOP_PAUSE_KEY} (0 to 60) and restart. {values}")
+        else:
+            halt = (f"No new long_term entry once {limit} stop(s) have closed lots on the Eastern day, until the next session. "
+                    if limit > 0 else f"There is no halt after a number of stops ({STOP_COUNT_KEY} is 0). ")
+            wait = (f"No new long_term entry (any contract, any side) for {pause:g} trading minutes after the latest stop, same "
+                    "session only. " if pause > 0.0 else f"There is no pause after a stop ({STOP_PAUSE_KEY} is 0). ")
+            line = (
+                f"long_term stop gate: ON. {halt}{wait}A stop is exactly the exit reason long_term_stop (never a manual Sell, the "
+                "same-day sale, the profit floor, the target, the max hold or the event flatten), counted once per lot. A refused "
+                "candidate leaves no prediction row (the long_term record of what each cycle would have bought). On a held lot, "
+                "exits are never held back by this gate: it still stops, takes its target and is sold at the bell. A restart "
+                "recovers today's stops from the ledger; a "
+                "ledger that cannot be read starts the count at 0. The numbers are read once at boot: a changed row needs a restart. "
+                f"To turn it off, set both rows to 0 (or clear them) and restart. {values}")
+        log.info("%s", line)
+        return [line]
+    except Exception:
+        log.exception("could not report the long_term stop gate; trading is unaffected")
         return []

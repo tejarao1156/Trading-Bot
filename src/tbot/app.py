@@ -185,6 +185,7 @@ from tbot.learning.long_term_entry_boot import (
     report_long_term_entry_read,
     report_long_term_gate_first,
     report_long_term_one_side,
+    report_long_term_stop_hold,
 )
 from tbot.learning.long_term_entry_readings import entry_record_for
 from tbot.learning.long_term_profit_floor_boot import report_long_term_profit_floor
@@ -9800,6 +9801,12 @@ def _refusal_code(err: str) -> str:
         return "LOSING_STREAK_HALT"
     if "forbids opening" in err:
         return "LEVEL_SHUT"
+    if err.startswith(("long_term: halted for the day, ", "long_term: paused, a lot was stopped out ")):
+        # LONG-TERM-STOP-COUNT (24 Nov 2026): a deliberate hold on new long_term entries after stops. Its own code, so a halted
+        # day does not read as "nothing worth buying" on the page (the mistake DRAWDOWN_HALT and LOSING_STREAK_HALT were given
+        # their own codes to avoid). Plain name: `web.api._SYNTHETIC_REFUSALS["LONG_TERM_STOP_HOLD"]`. The floor's pause keeps the
+        # code it has (out of scope here).
+        return "LONG_TERM_STOP_HOLD"
     if err.startswith("ENTRY READ FAILED"):
         # LONG-TERM-ENTRY-READ (wave 3): a fault in OUR code on the entry read's path (the read stage, or the
         # rules on the fresh quote). Not an exit finding: it must never start with a stuck-exit stem of the page
@@ -9948,6 +9955,57 @@ def _seed_profit_cooloff(engine, conn, *, now: dt.datetime) -> None:
     except Exception as exc:
         log.warning("could not recover the profit cooling-off from the ledger (%s); it "
                     "starts empty", type(exc).__name__)
+
+
+def _seed_long_term_stops(engine, conn, *, now: dt.datetime) -> None:
+    """Give the engine back its memory of the ``long_term_stop`` sales of this Eastern day (LONG-TERM-STOP-COUNT, 24 Nov 2026).
+
+    The engine keeps them in memory, so a restart after the third stop would reopen the day, and a restart inside a pause would end it.
+    The ledger's round trips carry each sale's reason, the lot's open time and the close time; this reads them, read-only, and seeds the
+    ones whose reason is exactly ``long_term_stop`` and whose close has TODAY'S Eastern date (not the UTC date: at 19:30 ET the UTC
+    date is already tomorrow). An unreadable ledger leaves the memory empty, which is where it was before this function existed: the
+    halt is OFF for the rest of the day (the fail-open direction of the floor pause's seed), and the WARNING says so in plain words.
+    Never raises.
+    """
+    try:
+        from tbot.storage.roundtrips import read_round_trips
+
+        read = read_round_trips(conn)
+        if read is None:
+            log.warning("cannot read the round trips; the stop count starts at 0 (a restart after the day's stops does not remember them)")
+            return
+        today = market_date(now)
+        stops: dict[tuple[str, dt.datetime], dt.datetime] = {}
+        for trip in read[0]:
+            # One row the seed cannot read skips only itself: a fault outside this `try` would drop every stop of the day and a
+            # restart would reopen it (the fail-open direction, but for one bad row instead of a bad ledger).
+            try:
+                reason = (trip.why_sold or {}).get("reason")
+                closed = trip.closed_at
+                if reason != "long_term_stop" or closed is None:
+                    continue
+                if closed.tzinfo is None:
+                    log.error("long_term stop of %s has a naive close time; not seeded", trip.occ_symbol)
+                    continue
+                if market_date(closed) != today:
+                    continue
+                # The live path keys a stop by `Position.opened_at`, the clock of the position's FIRST purchase. The ledger splits a
+                # position bought in two pieces into one round trip per purchase, each with its own `opened_at` and all with the
+                # position's `position_opened_at`: keyed by the purchase, a restart would count one stop per piece. An old row with no
+                # position clock falls back to the purchase's own, then to the close.
+                opened = (getattr(trip, "position_opened_at", None) or getattr(trip, "opened_at", None) or closed)
+                key = (trip.occ_symbol, opened)
+                if key not in stops or stops[key] < closed:
+                    stops[key] = closed
+            except Exception as row_exc:
+                log.warning("a round trip of %s could not be read (%s); it is skipped, the other stops are still recovered",
+                            getattr(trip, "occ_symbol", "?"), type(row_exc).__name__)
+        if stops:
+            engine.seed_long_term_stops(stops)
+            log.info("recovered %d long_term stop(s) of this session from the ledger; the stop count and the pause continue from there",
+                     len(stops))
+    except Exception as exc:
+        log.warning("could not recover the long_term stops from the ledger (%s); the stop count starts at 0", type(exc).__name__)
 
 
 def _seed_todays_spend(engine, conn, *, now: dt.datetime) -> None:
@@ -13742,6 +13800,9 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # LONG-TERM-SESSION-END-STALE (24 Nov 2026): the close sale off the last known bid, its switch and source, and that it prices a
     # limit off an old print. Never raises (it logs its own failure), like the reports around it.
     report_long_term_session_end_stale(config, _built_in, _settings_rows, _merged_env)
+    # LONG-TERM-STOP-COUNT (24 Nov 2026): the stop gate's two numbers (0 = off), where each came from, and that exits are never held
+    # back by it. Never raises, like the reports around it.
+    report_long_term_stop_hold(config, _built_in, _settings_rows, _merged_env)
     _report_shadow_auto_promotion(config, _built_in, _settings_rows, _merged_env)
     # LEARNING-LOOP (17 Nov 2026): the nightly loop's and the Apply gate's switches, each with its
     # value and its source. Never raises (it logs its own failure), like the reports around it.
@@ -13891,6 +13952,9 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     _seed_todays_spend(engine, conn, now=dt.datetime.now(dt.UTC))
     _seed_r7_exempt_friction(engine, conn, now=dt.datetime.now(dt.UTC))
     _seed_profit_cooloff(engine, conn, now=dt.datetime.now(dt.UTC))
+    # LONG-TERM-STOP-COUNT: a restart remembers today's stops (its own call, its own try: a failure of the floor's seed above cannot
+    # hide it, and the reverse). Never raises.
+    _seed_long_term_stops(engine, conn, now=dt.datetime.now(dt.UTC))
     dashboard.portfolio = engine.portfolio
     # `DashboardState.exit_rules`'s own docstring has named this exact line,
     # next to this exact assignment, since the field was added -- and it was

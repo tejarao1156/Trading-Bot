@@ -4555,6 +4555,136 @@ Each entry states its item's own order on the join head. **The join fixes** (eac
   `test_the_same_day_texts_said_a_due_lot_with_no_fresh_bid_always_holds`, `test_a_declined_ladder_reached_the_cap_by_the_bell`,
   `test_declined_stale_offers_changed_the_ladder_of_the_next_fresh_cycle` (and 0 and 0.0 added to `test_the_stale_switch_was_on_for_a_prod_profile`).
 
+- **No new `long_term` entry after N stops in a day, and a pause after a stop (LONG-TERM-STOP-COUNT, 24 Nov 2026); both OFF as shipped; paper account only in
+  effect; not locked to paper in code.** Two keys, `long_term_max_stops_per_day` (0 to 10) and `long_term_pause_after_stop_min` (0 to 60), both **0 = off on every
+  profile**. It only turns an entry into a refusal: exits are never held back. It sits beside the profit floor's pause and the same-day sale's last-entry buffer
+  (LONG-TERM-PROFIT-FLOOR and LONG-TERM-SAME-DAY, above). **Nothing changes in the live bot until a settings row is set, and no row is set by this build.**
+
+  **Night build of 24 to 25 Nov 2026.** Built on its own branch `ll/p25-stop-pause` from `20529576` (the live `base_tsla`), through the gates of Working practice: a research
+  brief that ends `confident: yes` (`docs/audit/research/long-term-stop-count-and-pause-2026-11-24.md`, local only), tests first, then the build. Its place in the night plan
+  (`docs/PLAN-2026-11-24-NIGHT-BUILD.md`, rows 2 and 3, local and untracked when this was written) and the boxes of `docs/research/fixes-to-be-done-2026-11-24.md`: #121 (R-E), #40
+  (C4), #3 (OD3), #38 (C2), #43 (C7). The adversarial review, the independent verifier and the join are NOT part of this entry: they follow, and the coordinator adds them.
+
+  **His words, and what they do not say (Eastern time, copied from the session transcript on 24 Nov 2026 and found there).** 24 Nov 2026, 22:17:29 ET, his request of that night
+  begins "If not, can you do a deep research on this?" and says: "By tomorrow morning, we have to fix most of the important issues, something like trading issues. So that we have
+  to make it profitable. That's the first thing." and "If you're picking something, we have to make sure you're 100% sure on what you're trying to fix, and you have to find all the
+  gaps before you start fixing it. Once fixing safely merged, that's the thing, right?" **Reading, said plainly:** that asks for the register of gaps (he wrote "caps", speech to text),
+  ordered by importance, and for the important trading issues to be fixed with research first. **It names neither R-E nor a pause after a stop, and I found no sentence of his that does**
+  (a search of his messages of 24 Nov for "stops per day", "R-E", "pause after" and "stop count" found only long pasted texts and the bot's own text). **His earlier words point the
+  other way.** 18 Nov 2026, 10:32:52 ET: "And other thing is that paper trading is just for trading, right? It shouldn't stop. When we can remove that particular rule saying that two
+  consecutive days something, right? Losing or some money,"; 12:00:54 ET: "I've told you in paper trading we don't need to write all these rules, but maybe for the real money we can
+  have these rules."; and, about earnings reports, 21 Nov 2026, 19:47:11 ET: "anyway we look at all the values right it shouldnt stop trading it have to trade whateevr it is"
+  (PAPER-LOSS-HALTS-OFF and R17-EVERY-REPORT quote them). A halt on paper is a halt: it reverses those words, so **it ships OFF**, and a value is his decision, one setting at a time.
+  The proposal comes from the register (a text with the author line `@wybe`, read in `docs/research/strategies-full-report-2026-11-24.md`, local and untracked): R-E, "3 stops in a day = done
+  for the day, paper included. Not for safety: for measurability (one 10-stop day swamps 30 sessions of evidence)", and the pause after a stop (items C2, C3, C7, R-D; the register asks 15 minutes
+  after ANY exit and its own section 11 says that is net negative, so the build narrows it to a STOP). The register's own rules: "Never two live changes in one restart" and one paper change a
+  week. **Coordinator's defaults of this build (not his words):** no prod pin; the halted candidates are not graded as what-if rows (option B, not built); the event flatten and the max hold are not
+  stops; both defaults 0. His questions still open: which value (3 and 15 are the register's numbers), whether R-E goes first and the pause waits for a separate word (my advice: yes), and what
+  to do if the 15% stop is put back to 20% after Fri 27 Nov (the count depends on the stop fraction).
+
+  **What changes.** (1) `Engine._long_term_stops`: a memory of the `long_term_stop` sales that closed a lot, keyed by the lot, `(contract, the lot's open time)` -> the time of the sale.
+  `Engine._note_long_term_stop` writes it at the two places a sale is remembered after the lot is flat (the exit loop and the in-cycle retry, the sites `_note_floor_sale` has), only for the
+  EXACT reason `long_term_stop`, only when the position is flat after the sale (a resting order or a partial fill counts when the last unit sells), and never raises. The key makes one lot one stop
+  however many times the exit and its retry write it, and two lots stopped in one cycle count 2. **Not a stop:** `operator_manual` (the Sell button, the fast lane), `long_term_session_end` (even at a
+  loss), `long_term_profit_floor`, the target, the max hold, the event flatten. The memory is written whatever the keys say (it records what was sold). (2) `Engine._long_term_stop_hold`: the day's
+  halt first (stops that closed lots on the Eastern date of `now` reach `long_term_max_stops_per_day`), then the pause (`long_term_pause_after_stop_min` TRADING minutes after the LATEST stop of
+  today, same session only, so a stop at 12:55 on a half day does not pause the next morning). It never raises and fails open. (3) The gate, in the entry candidate loop right after the floor's
+  pause: per intent, by the intent's own `long_term` tag; a refused candidate is dropped before `priced_candidates`, so it leaves **no `long_term_prediction` row**, no decision and no entry read
+  request, and is said in `result.errors` as a routine note. Exits run before this loop in the same cycle, so a stop counted in a cycle binds that cycle's entries. **A side effect, said plainly:** the gate sits BEFORE
+  `_lost_order_on` and `_lost_fresh_retry` (`engine.py`, about line 2933), so while it refuses, a `long_term` candidate no longer reaches them and the re-read of a lost, fresh-priced entry
+  (the lost decision's own retry, which a later candidate on that contract triggers: LONG-TERM-ENTRY-READ, item 5) is not triggered. The day's halt holds that for the rest of the day, the pause
+  for its minutes; the profit floor's pause and the last-entry buffer share the same position in the loop, for minutes. The precondition is narrow: an entry whose `submit` raised "outcome
+  unknown" (0 `submission_unknown` events exist in the ledger). (4) The readers
+  `long_term_exits.max_stops_per_day` and `pause_after_stop_min` ask `in` first (a frozen rule-loop configuration raises on a missing key; a missing key is off), and, handed a
+  mapping that holds a value that is not a whole number from 0 to 10, or a number from 0 to 60, read it as the TIGHT value of the proposal (3 and 15 minutes), said once at ERROR. **That is a
+  backstop for a hand-built or frozen mapping (a test, a replay), not what a real door does.** One range is declared in `LONG_TERM_RANGES` and held equal in `BOUNDS`, `ENV_RANGES` and the reader's
+  `_RANGES`, and **each real door leaves OFF, not tight:** the settings table refuses a bad row with a WARNING ("config row refused") and the key stays at its default 0; a `TBOT_*` line outside the
+  range (33 or -1 for the count, 99 or -1 for the pause) is refused with ONE ERROR and the default 0 is used, and so is a NaN for the PAUSE key only (a float key); **for the COUNT key
+  `nan` is "not an integer": a ConfigError and the bot does not start, like `2.5` and `abc` (and `abc` for the pause).** **So a typo in the `.env`, or a row at 33, switches the halt OFF with one ERROR
+  (or WARNING) line, or stops the boot; it never makes it tighter.** (5) `app._seed_long_term_stops` at boot: the ledger's round trips whose reason is `long_term_stop` and whose close has today's Eastern date, each keyed by the POSITION's own clock
+  (`position_opened_at` of the round trip, which is `Position.opened_at`, the first purchase's: the key the live path uses; an old row with none falls back to the purchase's own `opened_at`), so a
+  position bought in two pieces and stopped once is one stop and two lots of one contract stopped on one day (the real ledger has that shape on 23 and 24 Nov) are two. A restart
+  after the third stop does not reopen the day and a restart inside a pause continues it. A ledger that cannot be read seeds nothing and says "the stop count starts at 0" at WARNING: **fail-open
+  for a halt**, the same direction as the floor pause's seed. One round trip the seed cannot read (a naive close stamp, a missing field) skips only itself, with an ERROR or a WARNING that names it, and
+  the other stops are still recovered; the day is read by its EASTERN date at every hour, including a restart between 19:00 ET and midnight, when UTC is already the next day. (6) Texts: two routine stems on BOTH note lists (`ROUTINE_CYCLE_NOTES` and `NORMAL_CYCLE_NOTES`, the sixteenth and seventeenth, after
+  the floor's), each read off its producer by a test with `ast`; its own refusal code `LONG_TERM_STOP_HOLD` (with a plain name on the page's list) so a deliberate halt does not read as "nothing
+  worth buying" (the floor's pause keeps its code: out of scope); one INFO boot line (`report_long_term_stop_hold`, `long_term_entry_boot.py`, called in `app.build`) with both values, their sources, that exits
+  are never held back and the way back; and one review line (`eod_review.stop_hold_lines`): the day's stops with their times and, from the refusal rows, "halted after the Nth stop at HH:MM, M cycles
+  refused" with the sentence that the rest of that day is not the strategy's own record. The page and the Switches list are not touched (the Switches page lists boolean keys only).
+
+  **The evidence, with its limits (measured by the research brief on a read-only copy of the ledger, 24 Nov 2026 22:23 to 22:40 ET; after fees; the lots as they traded under the rules live that day:
+  the 20% stop to 23 Nov, the 15% stop and the profit floor from 24 Nov; hindsight; one regime; far under the floor of 30).** Stops a day: 4 Nov 1, 10 Nov 2, 18 Nov 2, 19 Nov 2, 20 Nov 0 (8 lots, all
+  won), 23 Nov 3, 24 Nov 4. **R-E, the lots opened after the Nth stop of the same Eastern day, removed (the change in net if they had not been bought).** N = 3: 23 Nov -$9.86 (lot 101), 24 Nov +$185.26
+  (lots 106 and 107), whole record **+$175.40, from two firing days**; **N = 3 was chosen after seeing those two days, with no out-of-sample day, so the label is "noisy", not "finding"**; N = 2 would have
+  removed a +$394.86 winner on 10 Nov and loses $282.21 over the record; N = 1 +$68.97; N = 4 +$40.13. The most the halt would have cost: lot 101 (+$9.86). **The pause:** the five buys that fell inside 15
+  minutes after a stop net -$35.68 (3 wins); inside 5 minutes two winners (+$109.72); only 30 minutes shows a gain (8 buys, -$336.06). **The pause mostly DELAYS an entry.** For the four buys the next
+  allowed `long_term_prediction` cycle after the pause came 7 to 34 minutes later and often in another contract (lots 84, 99, 103), and on 24 Nov it would have removed lot 106 (the next allowed cycle was 15:02:45,
+  2 hours 17 minutes on); allowed cycles are rare (7 of 260 on 24 Nov, 4 of 230 on 23 Nov, because R14, R15 and R6 refuse the rest). **So the night plan's sentence that the pause "removes lot 106 (-$145)" is true of
+  lot 106 only and is not a measure of the pause**; on 24 Nov R-E alone already halts lot 106 (the third stop was at 12:40). The path after a delay is not computable from hindsight (fewer lots held frees R14,
+  R15 and R21 for other candidates).
+
+  **Not claimed.** Any edge: both rules cap a bad day, they do not make a good one. That N = 3 is right, or that the pause helps. That the hindsight tables predict. That exits stop (they never do). That the
+  record stays measurable: a halted day is cut short and the tuner and the review see fewer rows. That a stop the engine did not see (a sale booked by `reconcile` or discovery, with no reason in memory) is counted
+  live: it is counted only at the next restart, and only if the order's own record carries `meta.reason` (0 `submission_unknown` events exist in the ledger). That anything here has run against the live bot or a
+  real session.
+
+  **What a reader of the data sees.** A halted candidate leaves no `long_term_prediction` row and no `risk_allowed` value, so **`risk_allowed` keeps its meaning and a halted day has fewer rows**: `tier_promotion`,
+  `param_council_inputs`, the daily review and the trade book never see the candidates the gate refused, and the count of "cycles with a candidate" falls on a halted day. The break is the go-live of a row, not
+  the build (with both keys at 0 nothing differs: `test_the_gate_changed_anything_with_both_keys_at_zero` runs one scripted session with the gate's two methods and with the base's nothing). The
+  parameter-candidate step re-derives the real pick and ignores this gate, as it ignores the floor's pause. The rule loop's replay, `RULES_APPLIED` and the frozen configuration do not know it, so a control
+  `long_term@base` is the strategy without the gate, as it is without the floor; an arm for either rule is a new pre-registration. Two new `DEFAULTS` keys move the freeze: run
+  `scripts/registration_pin_step.py` on the live freeze right before any registration (additive keys do not make a registered rule stale). A float key with default 0.0 trips the zero-cost guard, so
+  `long_term_pause_after_stop_min` is declared in `ZERO_IS_A_PRICE_LEVEL_NOT_A_COST` of `tests/test_a_nan_commission_fell_back_to_free_trading.py`, with the reason (0.0 is a restraint that is not applied;
+  a NaN in the environment falls back to it at ERROR, as for every float key).
+
+  **Not locked to paper in code, said plainly.** No pin, no `PROD_PINNED` or `PROD_CEILINGS` entry, no rollback row: `test_the_stop_keys_gained_a_pin_the_entry_says_they_do_not_have` fails if one appears. What
+  keeps it off real money is older: `long_term` is pinned off on a prod profile (`LONG_TERM_PINNED`), so the gate is unreachable there. The safe direction of a pin on a restraining rule would be ON (stops at
+  most 3, pause at least 15), not OFF; nothing is asked for and the floor pause's prod pin of 0 is the opposite direction and is not copied (open question, the coordinator's default is none). No order site was
+  added: `broker.submit(` 3 and `OrderIntent(` 2 in `engine.py`, 0 and 4 in `app.py`, as before.
+
+  **Rollback.** No deploy: set both rows to 0 (or clear them: the default IS the rollback, so `standing_rollback_rows` needs no entry), then restart; the numbers are read once at boot. To turn a part ON, one
+  row at a time with his word and a dry run first, `python -m tbot.storage.config_sync --set long_term_max_stops_per_day=3`; **a row that differs from the default makes `apply_overlay` log one WARNING per
+  settings refresh while it stands, and a bare `config_sync --apply` would clear it: never run a bare `--apply`, name rows.** Setting both at one restart breaks the register's "never two live changes in one
+  restart": advice, R-E first. By commit (the branch's own order, newest first; tried on a clean clone of the branch head by `tests/test_long_term_stop_claude_md_entry.py`,
+  which leaves `src/` equal to `20529576`): `git revert --no-commit 6b467f41 19e9011f fda89cd7 875f8134 42abdd04 67026b45 cada710d`. The commits that add or edit this entry and its text test
+  (`git log --oneline -- tests/test_long_term_stop_claude_md_entry.py`) stay in place under that order: the entry then stays as the record and its test fails against the old code, so take them out last. **Do not roll back by commit after a rule has been registered under the new keys**: a registered rule that froze them fails validation
+  (`FrozenConfigError`), as the vocabulary-4 and R22 precedents do. Roll back by the rows instead. **Deployment:** the bot loads it; restart while flat, outside 09:30 to 16:00 ET on a trading day and outside
+  05:45 to 06:15 ET; nothing to clear (the keys are new, so no stale row can outrank them). **Go-live check:** the boot line starts `long_term stop gate: OFF.` (or `ON.` with a row set).
+
+  Files: `src/tbot/engine.py`, `src/tbot/paper_trading/risk/long_term_exits.py`, `src/tbot/paper_trading/compute/long_term.py` (`_RANGES`), `src/tbot/config.py`, `src/tbot/storage/config_table.py`, `src/tbot/app.py`,
+  `src/tbot/web/api.py`, `src/tbot/learning/long_term_entry_boot.py`, `src/tbot/research/eod_review.py`. Tests: `tests/test_long_term_stop_count.py`, `tests/test_long_term_stop_pause.py`,
+  `tests/test_long_term_stop_gate_config.py`, `tests/test_long_term_stop_claude_md_entry.py`; changed with the reason: `tests/test_the_signal_desk_line_was_hidden.py` (the note-list pin, 15 to 17) and
+  `tests/test_a_nan_commission_fell_back_to_free_trading.py` (the zero-default allow-list). Tests named after the mistake: `test_a_long_term_buy_was_made_after_the_third_stop_of_the_day`,
+  `test_the_stop_limit_halted_the_day_one_stop_early`, `test_two_lots_stopped_in_one_cycle_were_counted_as_one`, `test_one_stop_was_counted_twice_by_the_exit_and_its_in_cycle_retry`,
+  `test_a_stop_that_did_not_fill_counted_as_a_stop`, `test_a_manual_sell_below_its_stop_counted_as_a_stop`, `test_a_session_end_sale_at_a_loss_counted_as_a_stop`,
+  `test_a_restart_forgot_the_stops_of_the_day`, `test_a_restart_forgot_the_last_stop`, `test_the_stop_count_used_the_utc_date_in_the_evening`, `test_the_stop_count_reached_into_the_next_session`,
+  `test_the_pause_after_a_stop_reached_into_the_next_session`, `test_a_half_day_stop_paused_the_next_morning`, `test_a_pause_after_a_stop_was_cut_by_a_target_sale`,
+  `test_the_pause_and_the_floor_pause_disagreed_about_who_refused`, `test_a_stop_count_blocked_an_exit`, `test_a_stop_count_fault_stopped_the_exit_of_a_lot`,
+  `test_a_halted_candidate_wrote_a_prediction_row_or_a_decision`, `test_the_stop_count_held_back_a_candidate_of_another_strategy`, `test_a_frozen_config_without_the_key_raised`,
+  `test_a_bad_stop_count_row_switched_the_halt_off`, `test_the_stop_keys_differed_between_the_three_doors`, `test_the_stop_note_was_drawn_red`, `test_a_halt_was_filed_as_nothing_worth_buying`,
+  `test_the_review_counted_a_halted_day_as_a_full_day`, `test_the_gate_changed_anything_with_both_keys_at_zero`, `test_the_stop_gate_build_added_an_order_site`, and, from the fix round,
+  `test_a_stop_filled_by_the_in_cycle_retry_was_not_counted`, `test_a_restart_counted_two_stops_of_one_contract_as_one`,
+  `test_a_restart_counted_one_stop_per_purchase_of_a_position_bought_in_two_pieces`, `test_an_env_typo_switched_the_stop_halt_off_with_one_error_line`, and, from the second fix round, `test_an_evening_restart_seeded_no_stops_of_the_day`,
+  `test_one_bad_round_trip_dropped_every_stop_of_the_day`. The first run of the mutants (21 defects put back,
+  each through the three test files) let four live: the lot key, a fault of the writer, a fault of the reader and the seed's date filter; the tests above that pin them were written for it, and one mutant
+  (the early return that is only an optimisation) is equivalent. The readers guard `tests/test_long_term_prediction_readers.py` caught one more: the boot line named the prediction table in a string, which
+  that guard counts as a new reader of the table; the line was reworded (`875f8134`) and no module reads the table because of this build.
+  **Fix round (25 Nov 2026), after the adversarial review (MERGE AFTER FIXES, no defect in the code: 68 cycles of base against head with both keys 0 were byte-identical; with the keys on it behaved as
+  claimed; the real ledger seeds 3 stops for 23 Nov and 4 for 24 Nov).** Two mutants of the review lived and are killed: the in-cycle retry's call written `if False:` (only a source-text pin held it;
+  now a retry that fills a declined stop is driven end to end, `fda89cd7`) and a seed keyed by the contract and the day (the real ledger has two lots of one contract stopped on one day on 23 and 24 Nov,
+  so a restart after the third stop would have counted 2 and reopened the day). One more difference between the seed and the live path was found and fixed: the seed keyed a stop by the
+  purchase's own time and the live path by the position's, so a position bought in two pieces and stopped once would have counted twice after a restart (see (5)). The reviewer's note that
+  the first text called a bad value a tighter one, which is true only for a hand-built mapping, is corrected in (4) and in the code's comments, and the lost-order side effect is in (3). The new tests kill these mutants (each
+  through the three test files): M08 (retry call `if False:`), M20 (retry call removed), M31 (first site `if False:`), M29 (seed key the contract and the day) and M30 (seed keyed by the purchase).
+  **Second fix round (25 Nov 2026), after the independent verifier (VERIFIED WITH NOTES: no money-path defect; a 10-session differential with both keys 0 was byte-identical; 25 of 31 mutants killed).**
+  Three small items. (1) Mutant M09, the seed's "today" taken as the UTC date, lived: a restart between 19:00 ET and midnight, when UTC is already the next day, seeded no stops of the day. The new
+  test restarts at 19:30 and 23:59 ET (and passes the same instants in UTC, as `app.build` does) over a ledger that holds a stop at 19:10 ET, whose UTC date is already the next day; the same ledger at
+  00:30 ET the next day seeds nothing. It kills M09 and its variant that reads the stop's own date in UTC. (2) Mutant M24, one bad round trip among good ones: a stop with a naive close stamp was skipped
+  alone, but a row with a field missing (an `AttributeError`) dropped every stop of the day through the outer `try`, and a restart then reopened the day. **The code is fixed, not only the test:** each
+  round trip has its own `try`, so a row the seed cannot read skips only itself (a WARNING naming it) and the others are seeded. The test kills the removal of the naive guard and the narrowing of that
+  `try`. (3) Wording: a NaN beside 33 and -1 was listed for both keys as "ONE ERROR and the default 0". That holds only for the PAUSE key (a float key). For the COUNT key (an int key) `TBOT_...=nan`
+  is "not an integer", a ConfigError at boot, like `2.5` and `abc`; the sentence in (4), the reader's docstring and the door-by-door test (it now asserts the ConfigError for the count's `nan`) say so.
+
 - **One give-back record and one trend record for each `long_term` lot, and no trend latch on an old mark (LONG-TERM-SHADOW-PER-LOT,
   feature F7, 24 Nov 2026), record only; paper account only in effect; not locked to paper in code.** It amends LONG-TERM-GIVEBACK-SHADOW
   and LONG-TERM-TREND-SHADOW (the dated pointers at the end of this entry) and closes the "Not built" sentence of W2-MONEY: "the give-back
