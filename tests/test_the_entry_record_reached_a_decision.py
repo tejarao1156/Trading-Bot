@@ -1,7 +1,8 @@
 """Nothing that decides reads the entry record of a ``long_term`` buy (LONG-TERM-ENTRY-RECORD, 24 Nov 2026).
 
 The record is record only, and the rule is structural: a module may name the key ``"entry_record"`` only if it is the
-proposer that writes it or one of the two review readers. A risk rule, the engine, the picker, the exit or a learner that
+proposer that writes it or one of the review readers (the trade card, the end-of-day review and, from 25 Nov 2026, the daily
+invariants, which read the record back after the close to check that it is present and whole). A risk rule, the engine, the picker, the exit or a learner that
 named it would be deciding on a copy of three shadow readings (SEGREGATION, 11 Nov 2026) and an IV rank under its sample
 floor. Adding a reader means adding it HERE, with a reviewer's eyes on it.
 
@@ -26,10 +27,11 @@ SRC = ROOT / "src" / "tbot"
 KEY = "entry_record"
 
 WRITER = "tbot.app"
-READERS = ("tbot.research.trade_book", "tbot.research.eod_review")
+READERS = ("tbot.research.trade_book", "tbot.research.eod_review", "tbot.research.daily_invariants")
 ALLOWED = {WRITER, *READERS}
-"""The proposer writes the key (and drops it from the gate-first alternatives); the trade card and the end-of-day review
-read it back for a human. Nothing else."""
+"""The proposer writes the key (and drops it from the gate-first alternatives); the trade card, the end-of-day review and the
+daily invariants (INV-04, 25 Nov 2026: offline, after the close, it checks that the record is on the order and whole) read it
+back for a human. Nothing else."""
 
 NEW_MODULES = (
     "tbot.paper_trading.compute.long_term_entry_record",
@@ -54,7 +56,7 @@ def _naming() -> dict[str, list[int]]:
 
 def test_the_entry_record_reached_a_decision():
     offenders = {m: lines for m, lines in _naming().items() if m not in ALLOWED}
-    assert not offenders, f"a module outside the proposer and the two readers names the entry record: {offenders}"
+    assert not offenders, f"a module outside the proposer and the readers names the entry record: {offenders}"
 
 
 def test_the_writer_and_the_readers_still_name_the_key():

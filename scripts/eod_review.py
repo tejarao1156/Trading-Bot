@@ -6,7 +6,8 @@
 
 It reads the ledger ``mode=ro`` (``query_only``), the day's recorded bars and the option book, the bot's own
 log (``--log``, once, only the day's lines) and writes ONE file: ``docs/research/eod/<date>.md`` (or ``<out-dir>/<date>.md``), by a temporary file and
-a rename. It prints the path. It sets no value, writes no row and never touches the data directory.
+a rename. It prints one summary line of the daily invariants (``invariants: INV-01 held, INV-03 held, INV-04 held``) and, LAST, the path
+of the report. It sets no value, writes no row and never touches the data directory.
 The logic and the tests live in ``tbot.research.eod_review``; this file is the command.
 
 **Exit codes.** 0 the report was written; 2 a usage or data error (the report was not written);
@@ -31,7 +32,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from tbot.market_calendar import ET, is_trading_day, session_for
-from tbot.research import desk_fates
+from tbot.research import daily_invariants, desk_fates
 from tbot.research import eod_review as er
 
 NICE = 19
@@ -93,6 +94,18 @@ def _write_atomic(path: Path, text: str) -> None:
     finally:
         with contextlib.suppress(OSError):
             tmp.unlink()
+
+
+def _unbuilt_invariants(exc: BaseException) -> tuple[tuple[str, ...], str]:
+    """The lines and the summary of section 1b when it could not be built: three "not checked" lines, never a missing section, and a fault
+    in the code that words them is caught too (the report is written and the command exits 0 either way)."""
+    try:
+        results = daily_invariants.unbuilt_results(exc)
+        return tuple(daily_invariants.render_lines(results)), daily_invariants.summary_line(results)
+    except Exception:
+        why = f"the section could not be built ({type(exc).__name__})"
+        return (tuple(f"{code} not checked: {why}." for code in ("INV-01", "INV-03", "INV-04")),
+                "invariants: INV-01 not checked, INV-03 not checked, INV-04 not checked")
 
 
 def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -> int:
@@ -192,6 +205,16 @@ def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -
         except Exception as exc:                            # one section must not take the report down
             fate_lines = desk_fates.unbuilt_line(exc)
         review = dataclasses.replace(review, desk_silence=(*review.desk_silence, "", *fate_lines))
+        # INV-01, INV-03 and INV-04 (25 Nov 2026, plan row 41): the daily checks of three invariants, section 1b of the report. A module
+        # of its own; it reads this connection, judges each invariant alone and never raises. A broken invariant is a finding: the exit
+        # code stays 0.
+        try:
+            invariant_results = daily_invariants.day_results(conn, day, settings)
+            invariant_lines = tuple(daily_invariants.render_lines(invariant_results))
+            invariant_summary = daily_invariants.summary_line(invariant_results)
+        except Exception as exc:                            # one section must not take the report down
+            invariant_lines, invariant_summary = _unbuilt_invariants(exc)
+        review = dataclasses.replace(review, invariants=invariant_lines)
     finally:
         conn.close()
 
@@ -201,6 +224,7 @@ def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -
     except OSError as exc:
         print(f"ERROR: the report could not be written: {exc}")
         return EXIT_ERROR
+    print(invariant_summary)
     print(target)
     return EXIT_OK
 

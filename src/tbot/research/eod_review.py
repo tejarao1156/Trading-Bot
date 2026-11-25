@@ -881,6 +881,130 @@ def load_lot_paths(conn: sqlite3.Connection, trips: Sequence[Any] | None) -> dic
     return out
 
 
+@dataclass(frozen=True, slots=True)
+class HeldLotCycle:
+    """One held-lot cycle: what the exit stage saw for one lot at one cycle (a row of `position_price_snapshot`)."""
+
+    cycle_at: dt.datetime
+    """The engine's own tick clock, aware."""
+    occ_symbol: str
+    opened_at: str
+    """The lot's key, as the table stores it (the text of the entry fill's stamp)."""
+    bid: float | None
+    quote_age_s: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class SilentLot:
+    """A ``long_term`` lot that was held inside the session and has NO row at all in ``position_price_snapshot`` for it (review N2): found
+    from the lot's own entry fill and its sale, not from the table that is silent about it."""
+
+    occ_symbol: str
+    start: dt.datetime
+    """When the lot began to be held inside the session: its entry fill, or the open for a lot bought on an earlier day. Aware."""
+    end: dt.datetime
+    """When it stopped being held inside the session: its sale (first in, first out, by quantity), or the close. Aware."""
+
+
+@dataclass(frozen=True, slots=True)
+class HeldLotCycles:
+    """The held ``long_term`` lot-cycles of one Eastern session (INV-01), and how many rows of the session no entry fill named."""
+
+    day: dt.date
+    rows: tuple[HeldLotCycle, ...] = ()
+    unmatched: int = 0
+    """Rows of the session whose lot no `long_term` entry fill names (a lot of another strategy, or a join that stopped matching):
+    left out of the judgement and counted, so a lot that is silently dropped shows up as a number."""
+    silent_lots: tuple[SilentLot, ...] = ()
+    """Lots held inside the session that have no row at all (the judge applies a grace of two cycles: a lot held for less is not due a row)."""
+
+
+def load_held_lot_cycles(conn: sqlite3.Connection, day: dt.date) -> HeldLotCycles:
+    """The held ``long_term`` lot-cycles of the Eastern session of ``day`` (INV-01, the daily invariants): every row of
+    `position_price_snapshot` of the Webull paper venue whose cycle clock lies inside the exchange's session (``[open, close)`` from the
+    calendar, so a 13:00 close is right and an evening row of the day before is in no session), matched to a lot by the lot's key.
+
+    **A reader of the lots themselves, not of round trips**: a lot that was never sold still has its cycles here (`load_lot_paths` is built
+    on closed round trips and would miss exactly the lot that is blind and never sells). The table has no strategy column, so a lot is named by an
+    ENTRY fill of the view `long_term_fills` for the same contract at the same INSTANT as the snapshot's ``opened_at`` (the two texts are
+    parsed and compared as instants, so a different spelling of one stamp does not drop a lot). A row that no entry fill names is left out of
+    ``rows`` and counted in ``unmatched``: it is never silently dropped and never judged.
+
+    **The cross-check (review N2).** The lots are also read from the fills: every Webull entry fill of the view, paired first in, first out
+    by quantity with the exit fills of the same contract, gives the time each lot was held. A lot held inside the session with no matched row
+    at all is a ``SilentLot``: the table that records what the exit stage saw is silent about exactly the lot it never saw. What this does NOT
+    see: rows that stop early, before the lot's sale or the close (a lot with any row is not silent). Raises ``sqlite3.Error`` when a table
+    cannot be read. This is the review's one reader of the table (`tests/test_nothing_reads_the_position_price_snapshot.py`)."""
+    session = session_for(day)
+    if session is None:
+        return HeldLotCycles(day)
+    lo, hi = session.open.astimezone(dt.UTC).isoformat(), session.close.astimezone(dt.UTC).isoformat()
+    snaps = conn.execute(
+        "SELECT cycle_at, occ_symbol, opened_at, bid, quote_age_s FROM position_price_snapshot "
+        "WHERE venue = 'webull' AND cycle_at >= ? AND cycle_at < ? ORDER BY occ_symbol, opened_at, cycle_at", (lo, hi)).fetchall()
+    lots: set[tuple[str, dt.datetime]] = set()
+    if snaps:
+        occs = sorted({str(r["occ_symbol"]) for r in snaps})
+        marks = ",".join("?" for _ in occs)
+        entries = conn.execute(
+            f"SELECT c.occ_symbol AS occ_symbol, f.filled_at AS filled_at FROM long_term_fills AS f "
+            f"JOIN option_contract AS c ON c.contract_id = f.contract_id WHERE f.leg = 'entry' AND c.occ_symbol IN ({marks})", occs).fetchall()
+        lots = {(str(r["occ_symbol"]), at) for r in entries if (at := _aware(r["filled_at"])) is not None}
+    rows: list[HeldLotCycle] = []
+    seen: set[tuple[str, dt.datetime]] = set()
+    unmatched = 0
+    for r in snaps:
+        cycle, opened = _aware(r["cycle_at"]), _aware(r["opened_at"])
+        if cycle is None or opened is None or (str(r["occ_symbol"]), opened) not in lots:
+            unmatched += 1
+            continue
+        seen.add((str(r["occ_symbol"]), opened))
+        bid, age = r["bid"], r["quote_age_s"]
+        rows.append(HeldLotCycle(cycle, str(r["occ_symbol"]), str(r["opened_at"]),
+                                 float(bid) if isinstance(bid, int | float) else None,
+                                 float(age) if isinstance(age, int | float) else None))
+    return HeldLotCycles(day, tuple(rows), unmatched, _silent_lots(conn, session.open, session.close, seen))
+
+
+def _silent_lots(conn: sqlite3.Connection, opens: dt.datetime, closes: dt.datetime,
+                 seen: set[tuple[str, dt.datetime]]) -> tuple[SilentLot, ...]:
+    """The Webull ``long_term`` lots held inside ``[opens, closes)`` that no row of ``seen`` names. A fill whose stamp cannot be read as an aware
+    instant cannot place its lot in time and is left out (its rows, if any, are counted as unmatched by the caller)."""
+    fills = conn.execute(
+        "SELECT c.occ_symbol AS occ_symbol, f.filled_at AS filled_at, f.qty AS qty FROM long_term_fills AS f "
+        "JOIN option_contract AS c ON c.contract_id = f.contract_id WHERE f.venue = 'webull' ORDER BY f.fill_id").fetchall()
+    events: dict[str, list[tuple[dt.datetime, int, int]]] = {}
+    for r in fills:
+        at, qty = _aware(r["filled_at"]), r["qty"]
+        if at is not None and isinstance(qty, int) and qty != 0:
+            events.setdefault(str(r["occ_symbol"]), []).append((at, 0 if qty > 0 else 1, qty))
+    out: list[SilentLot] = []
+    for occ, found in events.items():
+        found.sort(key=lambda e: (e[0], e[1]))
+        waiting: list[list[Any]] = []        # [entry instant, quantity not yet sold, sold-out instant]
+        for at, kind, qty in found:
+            if kind == 0:
+                waiting.append([at, qty, None])
+                continue
+            left = -qty
+            for lot in waiting:
+                if left <= 0:
+                    break
+                if lot[2] is None and lot[1] > 0:
+                    take = min(lot[1], left)
+                    lot[1] -= take
+                    left -= take
+                    if lot[1] <= 0:
+                        lot[2] = at
+        for entered, _remaining, sold in waiting:
+            if entered >= closes or (sold is not None and sold <= opens) or (occ, entered) in seen:
+                continue
+            start, end = max(entered, opens), closes if sold is None else min(sold, closes)
+            if start < end:
+                out.append(SilentLot(occ, start, end))
+    return tuple(sorted(out, key=lambda lot: (lot.start, lot.occ_symbol)))
+
+
 def _has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
     """Whether ``table`` has ``column`` in this ledger. A ledger migrated by an older build lacks the columns a later
     migration added, and the review (which opens it read-only and never migrates) reads such a column as absent, not
@@ -2827,6 +2951,9 @@ class DayReview:
     already loaded them, so no second reader of the tables exists)."""
     macd_bars: Sequence[Mapping[str, Any]] = ()
     """The day's usable `macd_rsi_bar` rows (outside every degraded window), as `load_macd_bars` read them."""
+    invariants: Sequence[str] = ()
+    """The lines of the daily invariants (INV-01, INV-03, INV-04; `tbot.research.daily_invariants`): one section, "1b", after the data
+    quality. Empty for a review built without them (every caller but the command)."""
 
 
 # ---------------------------------------------------------------------------- the bot's own log
@@ -3556,6 +3683,12 @@ def render_markdown(review: DayReview) -> str:
           "are excluded).")
     for note in review.notes:
         w(f"- Note: {note}")
+    if review.invariants:
+        w("")
+        w("## 1b. Invariants (INV-01, INV-03, INV-04: record only, judged from the ledger after the close)")
+        w("")
+        for line in review.invariants:
+            w(line if line.startswith("  ") else f"- {line}")
     w("")
     w("## 2. What each strategy did")
     w("")
