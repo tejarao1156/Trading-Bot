@@ -113,20 +113,76 @@ def test_the_entry_said_the_nightly_float_was_changed():
     assert "must join BEFORE" in entry and "first nightly run" in entry
 
 
+VERDICT_FACTS = ("VERIFIED WITH NOTES", "Wed 25 Nov 2026", "about 03:10 ET", "as the coordinator read it", "157,248 cells",
+                 "0 differences", "35 mutants killed", "13 by the differential alone", "48 golden-file tests",
+                 "8 registered rule hashes unchanged")
+"""What the entry may say about the independent verifier's verdict, as the coordinator relayed it (25 Nov 2026, about 03:10 ET). A text that
+says VERIFIED must carry every one of them; a text that claims a verdict with none of them (a verdict that is not there) fails."""
+
+
+def _verdict_is_backed(text: str) -> bool:
+    """True when ``text`` claims no verdict, or claims one with every fact of ``VERDICT_FACTS``."""
+    if "VERIFIED" not in text:
+        return True
+    return all(words in text for words in VERDICT_FACTS)
+
+
+def _claims() -> str:
+    return _entry().split("**Not claimed.**")[1].split("**Not locked")[0]
+
+
 def test_the_entry_said_the_review_had_not_run_or_that_the_verifier_had():
-    """The review has run (MERGE AFTER FIXES) and its findings are fixed; the verifier and the full suite have not run. The entry says so."""
+    """The review has run (MERGE AFTER FIXES) and its findings are fixed. The independent verifier's verdict is in (VERIFIED WITH NOTES, as the
+    coordinator read it, with its figures), and the full suite runs once on the frozen join head, not on this branch. The old sentences
+    ("the verifier has not yet", "the full suite has not been run on the exact commit") are gone: they were true on 25 Nov 2026 before 03:10 ET."""
+    entry, claims = _entry(), _claims()
+    assert "adversarial review has run" in claims and "MERGE AFTER FIXES" in claims
+    for words in VERDICT_FACTS:
+        assert words in claims, words
+    assert "the full suite runs once on the frozen join head, not on this branch" in claims
+    assert "the verifier has not yet" not in entry and "has not been run on the exact commit" not in entry
+    assert "have not" not in claims, "an old sentence says the review has not run"
+
+
+def test_a_verifier_verdict_was_claimed_that_the_text_does_not_hold():
+    """The pin must still fail when a text claims a verdict that is not there: the word VERIFIED needs every fact (the date and hour, who read
+    it, the differential, the mutants, the golden files, the hashes). Planted texts: the bare word, the word with half the facts, and the facts
+    with the word dropped from a changed verdict."""
+    assert _verdict_is_backed(_claims()) and "VERIFIED" in _claims()
+    assert _verdict_is_backed("The verifier has not run yet.")
+    assert not _verdict_is_backed("The independent verifier's verdict was VERIFIED.")
+    assert not _verdict_is_backed("The independent verifier's verdict was VERIFIED WITH NOTES (Wed 25 Nov 2026, about 03:10 ET, as the coordinator "
+                                  "read it): 35 mutants killed.")
+    assert not _verdict_is_backed(_claims().replace("157,248 cells", "9 cells"))
+    assert not _verdict_is_backed(_claims().replace("VERIFIED WITH NOTES", "VERIFIED").replace("as the coordinator read it", "as I read it"))
+
+
+def test_the_entry_contradicted_itself_about_the_defaults_key_set():
+    """What changes (5) said "a test pins the DEFAULTS key set" while Order and timing said the test does not pin the whole key set: the fix
+    round removed that pin (a key added by another build must not turn it red). One account only."""
     entry = _entry()
-    assert "adversarial review has run" in entry and "MERGE AFTER FIXES" in entry
-    assert "the verifier has not yet" in entry and "the full suite has not been run on the exact commit" in entry
-    assert "have not" not in entry.split("**Not claimed.**")[1].split("**Not locked")[0], "an old sentence says the review has not run"
+    assert "a test pins the `DEFAULTS` key set" not in entry
+    assert "does not pin the whole `DEFAULTS` key set" in entry
+    assert "a test pins the registered hash of every seed under the sealed freeze fixture and that the predicate reads no other key" in entry
 
 
-def test_a_sha_of_the_order_that_is_not_a_commit_was_skipped():
-    """S2: the stated order must name commits that exist whenever there is a ``.git``. Read from the test's own source: no ``skip`` on a missing sha."""
-    source = pathlib.Path(__file__).read_text()
-    body = source[source.rindex("def test_the_stated_revert_order_did_not_apply"):]    # the real one: the last
-    assert 'pytest.skip(f"{sha} is not a commit' not in body
-    assert "assert have.returncode == 0" in body
+def test_the_entry_said_r21_binds_on_the_float():
+    """Verifier note 4: R21 compares the open ``long_term`` cost with the fixed ``long_term_capital_dollars`` ($2,000), not with the float. R14
+    and R15 are judged against the float. The entry and the label say so."""
+    entry = _entry()
+    assert "R14, R15 and R21 bind on" not in entry and "R21 bind" not in entry
+    for words in ("R14 and R15 are judged against the float", "R21 against the fixed `long_term_capital_dollars`", "not comparable"):
+        assert words in entry, words
+
+
+def test_the_entry_hid_that_the_hash_table_goes_red_at_the_pin_step():
+    """The 25 static hashes of ``test_a_replay_r7_change_moved_a_registered_rules_hash_or_the_freeze`` are taken under the sealed freeze fixture
+    of 22 Nov. The planned pin step rewrites that fixture, and the test then goes red by design; the entry says to retire or re-pin it there."""
+    entry = _entry()
+    for words in ("test_a_replay_r7_change_moved_a_registered_rules_hash_or_the_freeze", "the 25 static hashes",
+                  "will go red when the planned pin step rewrites", "tests/fixtures/od_arms_freeze_2026_11_22.json",
+                  "retire or re-pin that table at the pin step"):
+        assert words in entry, words
 
 
 def test_the_entry_hid_that_it_reverses_a_documented_choice():
@@ -136,6 +192,12 @@ def test_the_entry_hid_that_it_reverses_a_documented_choice():
 
 
 # ---------------------------------------------------------------------------------------------- the rollback order
+TEST_PATH = "tests/test_replay_r7_claude_md_entry.py"
+PATHS = ("src/tbot/shadow_learning/rules/research/replay.py", "src/tbot/shadow_learning/rules/interpret.py",
+         "src/tbot/learning/paper_loss_halts_boot.py", "src/tbot/config.py", "src/tbot/risk/rules.py", "tests/test_paper_loss_halts_off.py",
+         "docs/research/long-term-arms-preregistration-2026-11-24.md")
+
+
 def _clean_env():
     return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")} | {"GIT_CEILING_DIRECTORIES": "/private/tmp"}
 
@@ -144,35 +206,100 @@ def _git(cwd, *args, timeout=300):
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=timeout, env=_clean_env())
 
 
-def test_the_stated_revert_order_did_not_apply(tmp_path):
-    """The order is applied in a throwaway clone at HEAD: it applies with no conflict, and the code files it names are the text of the
-    base (``20529576``) afterwards; the new test file of the fix is gone."""
-    entry = _entry()
-    found = re.search(r"`git revert --no-commit ((?:[0-9a-f]{8} ?)+)`", entry)
+def _no_git() -> bool:
+    return not (ROOT / ".git").exists() or shutil.which("git") is None
+
+
+def _order_shas() -> list[str]:
+    found = re.search(r"`git revert --no-commit ((?:[0-9a-f]{8} ?)+)`", _entry())
     assert found, "the entry states no `git revert --no-commit ...` order"
     shas = found.group(1).split()
-    assert len(shas) >= 4, shas
-    if not (ROOT / ".git").exists() or shutil.which("git") is None:
-        pytest.skip("no git here at all (an export, or no git binary): the order cannot be applied")
+    assert len(shas) >= 6, shas
+    return shas
+
+
+def _head_of_this_test(repo) -> str:
+    """The commit that last edited THIS test: the head for the scratch clone, never HEAD. At a join head other items have edited the files the
+    order names (``config.py``), so applying the order at HEAD can never give the base text there (the join's trial merges showed it red)."""
+    out = _git(repo, "log", "-1", "--no-merges", "--format=%H", "--", TEST_PATH)
+    sha = out.stdout.strip()
+    assert sha, f"no commit edits {TEST_PATH} yet: commit the test first (the order is applied at the commit that last edited it)"
+    return sha
+
+
+def _apply_order(work, repo, head, shas) -> tuple[list[str], bool]:
+    """Apply ``shas`` in a ``git clone --shared`` scratch clone of ``repo`` checked out at ``head``. Returns the paths of ``PATHS`` that differ
+    from ``BASE`` afterwards, and whether the new test file is gone. Every sha (and ``BASE``) must be in the history of ``head``: with a ``.git``
+    a squash, a rebase or a wrong sha FAILS here (it never skips)."""
+    work.mkdir(parents=True, exist_ok=True)
     for sha in (BASE, *shas):
-        have = _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}")
+        have = _git(repo, "merge-base", "--is-ancestor", sha, head)
         assert have.returncode == 0, (
-            f"{sha} is not a commit of this repository, and there is a .git: a squash, a rebase or a wrong sha in the stated order "
-            "(a skip here let that pass silently, review S2)")
-    head = _git(ROOT, "rev-parse", "HEAD")
-    if head.returncode != 0:
-        pytest.skip("no HEAD")
-    clone = tmp_path / "clone"
-    made = _git(tmp_path, "clone", "--shared", "--no-checkout", "-q", str(ROOT), str(clone))
-    if made.returncode != 0:
-        pytest.skip(f"git clone --shared failed: {made.stderr.strip()[:120]}")
-    if _git(clone, "checkout", "--detach", "-q", head.stdout.strip()).returncode != 0:
-        pytest.skip("could not check out HEAD in the clone")
+            f"{sha} is not in the history of {head[:8]}, and there is a .git: a squash, a rebase or a wrong sha in the stated order")
+    clone = work / "clone"
+    made = _git(work, "clone", "--shared", "--no-checkout", "-q", str(repo), str(clone))
+    assert made.returncode == 0, f"git clone --shared failed: {made.stderr.strip()[:200]}"
+    checked = _git(clone, "checkout", "--detach", "-q", head)
+    assert checked.returncode == 0, f"could not check out {head[:8]} in the clone: {checked.stderr.strip()[:200]}"
     done = _git(clone, "revert", "--no-commit", *shas)
     assert done.returncode == 0, f"git revert --no-commit {' '.join(shas)} failed: {done.stdout[-200:]} {done.stderr[-200:]}"
-    for path in ("src/tbot/shadow_learning/rules/research/replay.py", "src/tbot/shadow_learning/rules/interpret.py",
-                 "src/tbot/learning/paper_loss_halts_boot.py", "src/tbot/config.py", "src/tbot/risk/rules.py", "tests/test_paper_loss_halts_off.py",
-                 "docs/research/long-term-arms-preregistration-2026-11-24.md"):
-        same = _git(clone, "diff", "--quiet", BASE, "--", path)
-        assert same.returncode == 0, f"{path} is not the text of {BASE} after the revert order"
-    assert not (clone / TEST_FILES[0]).exists(), "the new test file is still there after the revert order"
+    differing = [path for path in PATHS if _git(clone, "diff", "--quiet", BASE, "--", path).returncode != 0]
+    return differing, not (clone / TEST_FILES[0]).exists()
+
+
+def test_the_stated_revert_order_did_not_apply(tmp_path):
+    """The order is applied in a ``git clone --shared`` scratch clone checked out at the commit that last edited this test (not at HEAD), with
+    ``GIT_CEILING_DIRECTORIES`` set: it applies with no conflict, the seven files it names are the text of the base (``20529576``) afterwards,
+    and the new test file of the fix is gone. A sha of the order that is not in the history FAILS when there is a ``.git``."""
+    shas = _order_shas()
+    if _no_git():
+        pytest.skip("no git here at all (an export, or no git binary): the order cannot be applied")
+    differing, gone = _apply_order(tmp_path, ROOT, _head_of_this_test(ROOT), shas)
+    assert differing == [], f"not the text of {BASE} after the revert order: {differing}"
+    assert gone, "the new test file is still there after the revert order"
+
+
+def _plant(tmp_path, shas):
+    """A scratch repo at the commit that last edited this test, plus a fake LATER commit that edits ``config.py`` (a later item at a join)."""
+    real = _head_of_this_test(ROOT)
+    repo = tmp_path / "join"
+    made = _git(tmp_path, "clone", "--shared", "--no-checkout", "-q", str(ROOT), str(repo))
+    assert made.returncode == 0, made.stderr
+    assert _git(repo, "checkout", "--detach", "-q", real).returncode == 0
+    config = repo / "src" / "tbot" / "config.py"
+    config.write_text(config.read_text() + "\n# a later item's edit, planted by the test\n")
+    committed = _git(repo, "-c", "user.name=planted", "-c", "user.email=planted@example.invalid", "commit", "-q", "-a", "-m",
+                     "planted: a later item edits config.py")
+    assert committed.returncode == 0, committed.stderr
+    return real, repo, _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+
+def test_the_order_was_applied_at_head_and_a_later_item_turned_it_red(tmp_path):
+    """The join-blocking defect: the order was applied at HEAD, and at a join head other items have edited the files it names. A planted later
+    commit that edits ``config.py`` proves the test does not look at HEAD: at that HEAD the order leaves ``config.py`` different from the base
+    (the control, what went red at every join head), while at the commit that last edited this test the order gives the base text."""
+    if _no_git():
+        pytest.skip("no git here at all")
+    shas = _order_shas()
+    real, repo, planted = _plant(tmp_path, shas)
+    assert planted != real
+    at_head, _ = _apply_order(tmp_path / "at-head", repo, planted, shas)
+    assert at_head == ["src/tbot/config.py"], f"the control: the planted later commit should make config.py differ at HEAD, not {at_head}"
+    assert _head_of_this_test(repo) == real, "the commit that last edited this test is not the planted HEAD"
+    differing, gone = _apply_order(tmp_path / "at-last-edit", repo, _head_of_this_test(repo), shas)
+    assert differing == [] and gone, differing
+
+
+def test_a_sha_of_the_order_that_is_not_in_the_history_was_skipped(tmp_path):
+    """S2, kept with the new head: a sha that is not a commit, or that is a commit but is not in the history of the head (planted later), FAILS
+    when there is a ``.git`` (it used to skip). Only a missing ``.git`` skips."""
+    if _no_git():
+        pytest.skip("no git here at all")
+    shas = _order_shas()
+    real, repo, planted = _plant(tmp_path, shas)
+    with pytest.raises(AssertionError, match="is not in the history"):
+        _apply_order(tmp_path / "wrong", repo, real, ["deadbeef", *shas[1:]])
+    with pytest.raises(AssertionError, match="is not in the history"):
+        _apply_order(tmp_path / "later", repo, real, [planted[:8], *shas])
+    source = pathlib.Path(__file__).read_text()
+    assert "pytest.skip(f\"{sha} is not a commit" not in source
