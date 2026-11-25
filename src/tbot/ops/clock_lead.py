@@ -380,16 +380,17 @@ def describe(reading: ClockReading) -> tuple[int, str] | None:
     when = f"{_plural(reading.fills, 'fill')} today, {_newest(reading)}"
     if reading.state == STATE_FAST and lo is not None:
         span = f"{lo:.2f} to {hi:.2f} s" if hi is not None else f"at least {lo:.2f} s"
-        text = (f"host clock: FAST by {span} ({when}). Quote ages read about {lo:.0f} s too old, the safe direction for entries. "
-                "Check System Settings > Date & Time. This alarm does not stop an order.")
+        text = (f"host clock: FAST by {span} against the venue's stamps ({when}). Quote ages read about {lo:.0f} s too old, the safe "
+                "direction for entries. Check System Settings > Date & Time; a venue clock that runs behind reads the same. "
+                "This alarm does not stop an order.")
         if lo >= CRITICAL_S:
             text += (f" At this offset the {FRESH_BID_LIMIT_S:.0f} s fresh-bid rule withholds a sale priced off any quote more than "
                      f"{max(0.0, FRESH_BID_LIMIT_S - lo):.0f} s old.")
         return logging.ERROR, text
     if reading.state == STATE_SLOW and lo is not None and hi is not None:
-        text = (f"host clock: SLOW by {-hi:.2f} to {-lo:.2f} s ({when}). A quote reads fresher than it is by up to this much (its age "
-                f"is clamped at zero), so a bid just past the {FRESH_BID_LIMIT_S:.0f} s limit can pass it. "
-                "Check System Settings > Date & Time. This alarm does not stop an order.")
+        text = (f"host clock: SLOW by {-hi:.2f} to {-lo:.2f} s against the venue's stamps ({when}). A quote reads fresher than it is by up "
+                f"to this much (its age is clamped at zero), so a bid just past the {FRESH_BID_LIMIT_S:.0f} s limit can pass it. "
+                "Check System Settings > Date & Time; a venue clock that runs ahead reads the same. This alarm does not stop an order.")
         if -hi >= CRITICAL_S:
             text += f" At this offset a bid as old as {FRESH_BID_LIMIT_S - hi:.0f} s can pass the {FRESH_BID_LIMIT_S:.0f} s fresh-bid rule."
         return logging.ERROR, text

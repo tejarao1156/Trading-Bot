@@ -109,6 +109,8 @@ def test_a_fast_host_clock_was_seen_only_in_the_post_mortem(capture):
     assert second.reading.state == "fast"
     assert [r.levelno for r in second.new] == [logging.ERROR], second.new
     assert "FAST by 6.81 to 7.80 s" in second.new[0].getMessage()
+    assert "against the venue's stamps" in second.new[0].getMessage(), "the line did not say what the offset is measured against"
+    assert "a venue clock that runs behind reads the same" in second.new[0].getMessage()
     assert "This alarm does not stop an order" in second.new[0].getMessage()
 
     sixth = steps[5].reading
