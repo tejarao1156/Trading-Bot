@@ -1943,6 +1943,20 @@ DEFAULTS: dict[str, Any] = {
     # `standing_rollback_rows`). Bounds 0 to 60 (`LONG_TERM_RANGES`). A prod profile runs 0 (`LONG_TERM_PROFIT_FLOOR_PAUSE_PINNED`:
     # moot, `long_term` is off there). The sold CONTRACT has its own re-buy hold, `reentry_after_profit_cooloff_minutes`, whatever this says.
     "long_term_profit_floor_pause_min": 15.0,
+    # --- LONG-TERM-STOP-COUNT (24 Nov 2026; brief docs/audit/research/long-term-stop-count-and-pause-2026-11-24.md) --- two numbers,
+    # BOTH OFF (0) as shipped, on every profile: nothing changes until a settings row is set (needs the operator's word, one setting at
+    # a time; he has written no word about either, and his 18 Nov words about paper trading point the other way). A "stop" is exactly
+    # the exit reason `long_term_stop` (never a manual Sell, the same-day sale, the profit floor, the target, the max hold or the event
+    # flatten), counted once per lot, only when the lot is flat after the sale, on the Eastern date of the sale.
+    # `long_term_max_stops_per_day`: no new `long_term` entry once this many stops have closed lots on the Eastern day (0 off; 0 to 10,
+    # R20's cap is 10). `long_term_pause_after_stop_min`: no new `long_term` entry (any contract, any side) for this many TRADING
+    # minutes after the latest stop, same session only (0 off; 0 to 60). Both only REFUSE an entry: exits are never held back. The
+    # engine's candidate loop refuses (beside the floor's pause), so a refused candidate leaves no `long_term_prediction` row; a routine
+    # note says why. Read once at boot: a row needs a restart. Rollback: both rows back to 0 (or cleared), then a restart: the default
+    # IS the rollback, so `standing_rollback_rows` needs no entry. Not locked to paper in code: `long_term` is pinned off on prod
+    # (`LONG_TERM_PINNED`), so the gate is unreachable there. A float 0.0 default is a restraint that is not applied, not a cost.
+    "long_term_max_stops_per_day": 0,
+    "long_term_pause_after_stop_min": 0.0,
     # --- LONG-TERM-ENTRY-READ (wave 3, plan row 16; L-C1 and L-C2) --- the price a `long_term` entry
     # is struck at. `off`: the chain row's ask, as before this feature. `shadow`: the contract is read
     # once before an entry and the fresh price is RECORDED (`meta.long_term.entry_read`), nothing is
@@ -3340,6 +3354,8 @@ LONG_TERM_RANGES: dict[str, tuple[float, float]] = {
     "long_term_profit_floor_arm": (0.03, 0.30),
     "long_term_profit_floor_level": (0.0, 0.10),
     "long_term_profit_floor_pause_min": (0.0, 60.0),
+    "long_term_max_stops_per_day": (0.0, 10.0),
+    "long_term_pause_after_stop_min": (0.0, 60.0),
 }
 """The closed range each long-term dial may take, from ANY source (LONG-TERM, 27 Oct 2026).
 

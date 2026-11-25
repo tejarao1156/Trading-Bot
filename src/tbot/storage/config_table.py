@@ -552,6 +552,9 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "long_term_profit_floor_arm": LONG_TERM_RANGES["long_term_profit_floor_arm"],
     "long_term_profit_floor_level": LONG_TERM_RANGES["long_term_profit_floor_level"],
     "long_term_profit_floor_pause_min": LONG_TERM_RANGES["long_term_profit_floor_pause_min"],
+    # LONG-TERM-STOP-COUNT (24 Nov 2026): both ship at 0 (off). The count is a whole number (the type of its default), the pause a number.
+    "long_term_max_stops_per_day": LONG_TERM_RANGES["long_term_max_stops_per_day"],
+    "long_term_pause_after_stop_min": LONG_TERM_RANGES["long_term_pause_after_stop_min"],
     # MACD/RSI pages (19 Oct 2026): the record-only watcher's numbers, declared once in
     # `config.MACD_RSI_WATCH_RANGES` and read by both doors. A per-symbol dial of 0 means "use
     # TSLA's"; see that dict's docstring.

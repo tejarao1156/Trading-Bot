@@ -236,6 +236,9 @@ def test_the_normal_cycle_notes_are_untouched():
                                          "long_term: re-send after a cancel with no fill",
                                          "long_term: re-send not sent")
     # 24 Nov 2026 (LONG-TERM-PROFIT-FLOOR fix round): the pause after a floor sale is a fifteenth routine note, after the fourteen.
-    assert NORMAL_CYCLE_NOTES[14:] == ("long_term: paused, a lot was sold by the profit floor",)
-    assert len(NORMAL_CYCLE_NOTES) == 15
+    assert NORMAL_CYCLE_NOTES[14] == "long_term: paused, a lot was sold by the profit floor"
+    # 24 Nov 2026 (LONG-TERM-STOP-COUNT): the two notes of the stop gate (the halt after N stops in a day, the pause after a stop) are
+    # the sixteenth and seventeenth routine notes, after the floor's. Both keys ship at 0 (off), so the notes appear only once a row is set.
+    assert NORMAL_CYCLE_NOTES[15:] == ("long_term: halted for the day, ", "long_term: paused, a lot was stopped out ")
+    assert len(NORMAL_CYCLE_NOTES) == 17
     assert not any(note.startswith("ENTRY READ FAILED") for note in NORMAL_CYCLE_NOTES)

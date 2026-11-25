@@ -368,6 +368,9 @@ NORMAL_CYCLE_NOTES = (
     "long_term: re-send not sent",
     # LONG-TERM-PROFIT-FLOOR (fix round, 24 Nov 2026): the pause after a floor sale, in the same order as tbot.engine.ROUTINE_CYCLE_NOTES.
     "long_term: paused, a lot was sold by the profit floor",
+    # LONG-TERM-STOP-COUNT (24 Nov 2026): the halt after N stops in a day and the pause after a stop, in the same order as the engine's list.
+    "long_term: halted for the day, ",
+    "long_term: paused, a lot was stopped out ",
 )
 """Entries the engine records on ``CycleResult.errors`` that are not failures.
 
@@ -6102,6 +6105,9 @@ _SYNTHETIC_REFUSALS: dict[str, str] = {
     # UIS-6 (20 Nov 2026): an entry order the venue finished with no fill. Written by
     # `app._refusal_code` (hunk H1); the line sat under NO_CANDIDATE, "nothing worth buying".
     "ENTRY_NOT_FILLED": "an entry order was sent and the venue filled nothing, so nothing was bought",
+    # LONG-TERM-STOP-COUNT (24 Nov 2026): written by `app._refusal_code` for the two notes of the stop gate.
+    "LONG_TERM_STOP_HOLD": ("a long_term entry was held back on purpose: the day's stop limit was reached, or a lot was "
+                            "stopped out a short while ago"),
     "STALE_BOOK": "a position was held on an old option chain",
     "CALENDAR_STALE": ("the event calendar ran out of dates; it refused nothing, "
                        "but the list needs refreshing"),

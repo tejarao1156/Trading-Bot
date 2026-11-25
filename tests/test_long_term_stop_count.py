@@ -231,7 +231,7 @@ def test_a_lot_with_no_open_time_was_counted_twice_by_the_retry():
 def test_both_exit_sites_wrote_the_stop():
     """The first sale and the in-cycle retry each call the writer (`_note_floor_sale` has the same two sites)."""
     src = (SRC / "engine.py").read_text()
-    assert src.count("self._note_long_term_stop(decision.reason, pos, now)") == 2, \
+    assert src.count("self._note_long_term_stop(decision.reason, self.portfolio.positions.get(") == 2, \
         "the first sale and the in-cycle retry must both write the stop count"
 
 

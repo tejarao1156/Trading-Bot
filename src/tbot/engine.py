@@ -750,6 +750,11 @@ ROUTINE_CYCLE_NOTES = (
     # LONG-TERM-PROFIT-FLOOR (fix round, 24 Nov 2026): the pause after a floor sale. Read off its producer (the entry loop of
     # `Engine.tick`) by `tests/test_long_term_profit_floor_rebuy.py` with `ast`.
     "long_term: paused, a lot was sold by the profit floor",
+    # LONG-TERM-STOP-COUNT (24 Nov 2026): the two notes of the stop gate (`Engine._long_term_stop_hold`, read in the entry loop of
+    # `Engine.tick`), after the floor's stem, in the same order as `tbot.web.api.NORMAL_CYCLE_NOTES`. Read off the producer with `ast`
+    # by `tests/test_long_term_stop_count.py`.
+    "long_term: halted for the day, ",
+    "long_term: paused, a lot was stopped out ",
 )
 """Entries this engine puts on ``CycleResult.errors`` that are not failures.
 
@@ -1667,6 +1672,21 @@ class Engine:
     :meth:`seed_profit_floor_sales` at boot from the ledger's own round trips. *Reader:* :meth:`_profit_floor_pause_left` (no new
     ``long_term`` entry, any contract, for ``long_term_profit_floor_pause_min`` trading minutes after the LATEST of these, same session
     only) and the wording of the re-buy refusal. *Restart:* an in-memory map, re-seeded from the ledger. *Venue:* keyed by contract.
+    """
+    _long_term_stops: dict[tuple[str, dt.datetime], dt.datetime] = field(default_factory=dict, repr=False)
+    """The ``long_term_stop`` sales this process saw close a lot, and when (LONG-TERM-STOP-COUNT, 24 Nov 2026), keyed by the lot:
+    ``(contract, the lot's open time)`` -> the time of the sale.
+
+    *Writer:* :meth:`_note_long_term_stop`, called by ``_run_exits`` and by the in-cycle retry the cycle a stop sale leaves the lot flat
+    (exits run before entries, so a stop counted in a cycle binds that cycle's entries), and :meth:`seed_long_term_stops` at boot from the
+    ledger's own round trips. The key makes one lot one stop however many times the exit and its retry write it, and two lots stopped in
+    one cycle count 2. *Reader:* :meth:`_long_term_stop_hold` (no new ``long_term`` entry once ``long_term_max_stops_per_day`` stops
+    closed lots on the Eastern day, or for ``long_term_pause_after_stop_min`` trading minutes after the latest one, same session only;
+    both 0 = off). *Restart:* an in-memory map, re-seeded from the ledger (a read that fails seeds nothing: the halt is off for the rest
+    of the day, the same direction as the floor pause's seed, said at WARNING). *Venue:* not told apart (one venue trades ``long_term``).
+    Only exactly ``long_term_stop`` is a stop: not a manual Sell, the same-day sale, the profit floor, the target, the max hold or the
+    event flatten. The map is written whatever the two keys say (it is a record of what was sold, and a key set at the next restart
+    must find today's stops); only the reader looks at the keys.
     """
     _trend_bars_cache: tuple[dt.datetime, list, str] | None = field(default=None, repr=False)
     """``(cycle clock, closed 1-minute closes, why none)`` for the chart-reading exit: the bars
@@ -2799,6 +2819,16 @@ class Engine:
                         f"long_term: paused, a lot was sold by the profit floor {paused[0]:.0f} trading minutes ago; no new "
                         f"long_term entry (any contract, any side) until {paused[1]:.0f} trading minutes have passed "
                         f"(no entry in {intent.legs[0].quote.occ_symbol})")
+                    continue
+            # LONG-TERM-STOP-COUNT (24 Nov 2026): no new long_term entry once `long_term_max_stops_per_day` stops have closed lots on the
+            # Eastern day, or for `long_term_pause_after_stop_min` trading minutes after the latest stop. Both are 0 (off) as shipped. Per
+            # intent, the strategy read from the intent's own tag; a refused candidate is dropped before `priced_candidates` (no
+            # `long_term_prediction` row, `risk_allowed` keeps its meaning) and said in `result.errors` as a routine note. Exits run before
+            # this loop and are never held back by it.
+            if _strategy_group_of(intent.meta.get("strategy")) == LONG_TERM:
+                stop_hold = self._long_term_stop_hold(now)
+                if stop_hold is not None:
+                    result.errors.append(f"{stop_hold[1]} (no entry in {intent.legs[0].quote.occ_symbol})")
                     continue
             # Recomputed for every candidate, not once per tick. Cash, buying
             # power and the day's friction all move as orders fill, so a single
@@ -5993,6 +6023,9 @@ class Engine:
                             if not lost:
                                 self._profit_taken_at[pos.occ_symbol] = now
                                 self._note_floor_sale(decision.reason, pos.occ_symbol, now)
+                    # LONG-TERM-STOP-COUNT: a `long_term_stop` sale that left the lot flat is one stop. A manual Sell, the same-day sale,
+                    # the floor and the rest are not stops (the writer asks for the exact reason). Never raises.
+                    self._note_long_term_stop(decision.reason, self.portfolio.positions.get(pos.occ_symbol), now)
                     # EXIT-FILL: the venue declined this offer at the deadline. Offer it again,
                     # once, inside this cycle, rather than wait a minute. Never raises.
                     self._retry_exit_in_cycle(
@@ -6720,6 +6753,8 @@ class Engine:
                             if not lost:
                                 self._profit_taken_at[occ] = now
                                 self._note_floor_sale(decision.reason, occ, now)
+                    # LONG-TERM-STOP-COUNT: a retry that fills a stop sale is the stop (the key keeps one lot one stop).
+                    self._note_long_term_stop(decision.reason, self.portfolio.positions.get(occ), now)
                     return
                 previous = sent
         except Exception:
@@ -9121,6 +9156,80 @@ class Engine:
             if prior is None or prior < at:
                 self._profit_floor_sales[occ] = at
         self.seed_profit_taken({o: a for o, a in sold.items() if a.tzinfo is not None})
+
+    def _note_long_term_stop(self, reason: object, after: object, now: dt.datetime) -> bool:
+        """Count one stop when ``reason`` is exactly ``long_term_stop`` and the lot is flat after the sale; ``True`` when a new stop was
+        counted (LONG-TERM-STOP-COUNT, 24 Nov 2026).
+
+        ``after`` is the position as it stands after the sale (``None``, or a position still open, is a stop that did not fill: a resting
+        order or a partial fill leaves the lot open, the next cycle decides again, and it counts when the last unit sells). The key is the
+        lot, ``(contract, its open time)``, so the exit and its in-cycle retry never count one sale twice and two lots stopped in one
+        cycle count 2; a lot with no recorded open time is keyed by the cycle's own clock. Other days' entries are dropped on every
+        write, so the map stays as small as the day. Never raises: a fault here must not stop an exit."""
+        try:
+            if reason != long_term_exits.LongTermExitReason.STOP:
+                return False
+            if after is None or getattr(after, "is_open", True):
+                return False
+            if now.tzinfo is None:
+                log.error("a long_term stop at %s has a naive clock; not counted", getattr(after, "occ_symbol", "?"))
+                return False
+            opened = getattr(after, "opened_at", None) or now
+            key = (str(after.occ_symbol), opened)                                       # type: ignore[attr-defined]
+            today = market_date(now)
+            for old in [k for k, at in self._long_term_stops.items() if at.tzinfo is None or market_date(at) != today]:
+                self._long_term_stops.pop(old, None)
+            if key in self._long_term_stops:
+                return False
+            self._long_term_stops[key] = now
+            return True
+        except Exception:
+            log.exception("the long_term stop count failed; the sale is unaffected and this stop is not counted")
+            return False
+
+    def _long_term_stop_hold(self, now: dt.datetime) -> tuple[str, str] | None:
+        """``("count", note)`` or ``("pause", note)`` while no new ``long_term`` entry may open because of stops, else ``None``.
+
+        LONG-TERM-STOP-COUNT (24 Nov 2026). The day's halt first: ``long_term_max_stops_per_day`` stops (0 is off) that closed lots on
+        the Eastern date of ``now``; then the pause: ``long_term_pause_after_stop_min`` trading minutes (0 is off) after the LATEST stop of
+        today, same session only (a night is not a thesis restarted), trading minutes from the exchange calendar. The note has no
+        contract in it: the entry loop adds it. Never raises: a check that could fail the cycle would be a new way to stop trading, so a
+        failure holds nothing."""
+        try:
+            if not self._long_term_stops:
+                return None
+            limit = long_term_exits.max_stops_per_day(self.config)
+            pause = long_term_exits.pause_after_stop_min(self.config)
+            if limit <= 0 and pause <= 0.0:
+                return None
+            today = market_date(now)
+            stops = [at for at in self._long_term_stops.values() if at.tzinfo is not None and market_date(at) == today]
+            if not stops:
+                return None
+            if limit > 0 and len(stops) >= limit:
+                return ("count", f"long_term: halted for the day, {len(stops)} stop(s) today reached the limit of {limit} "
+                                 f"(long_term_max_stops_per_day); no new long_term entry until the next session")
+            if pause > 0.0:
+                minutes = trading_hours_between(max(stops), now) * 60.0
+                if minutes < pause:
+                    return ("pause", f"long_term: paused, a lot was stopped out {math.floor(max(minutes, 0.0))} trading minutes ago; "
+                                     f"no new long_term entry (any contract, any side) until {pause:g} trading minutes have passed")
+            return None
+        except Exception:
+            log.exception("the long_term stop gate check failed; no entry is held back by it this cycle")
+            return None
+
+    def seed_long_term_stops(self, stops: dict[tuple[str, dt.datetime], dt.datetime]) -> None:
+        """Tell the engine which lots an earlier process saw stopped out, and when (a restart forgets :attr:`_long_term_stops`;
+        ``Application`` rebuilds it from the ledger's round trips). Keyed ``(contract, the lot's open time)`` -> the time of the sale.
+        Idempotent; naive stamps are refused (a naive datetime is an error, not a default-to-UTC)."""
+        for key, at in stops.items():
+            if at.tzinfo is None:
+                log.error("long_term stop of %s has a naive close time; not seeded", key[0] if key else "?")
+                continue
+            prior = self._long_term_stops.get(key)
+            if prior is None or prior < at:
+                self._long_term_stops[key] = at
 
     def seed_profit_taken(self, sold: dict[str, dt.datetime]) -> None:
         """Tell the engine which contracts an earlier process sold for a profit, and when.

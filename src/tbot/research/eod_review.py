@@ -2233,6 +2233,63 @@ def break_even_lines(trips: Sequence[Any] | None, day: dt.date) -> list[str]:
     return out
 
 
+STOP_SALE_REASON = "long_term_stop"
+"""The exit reason that is a stop (LONG-TERM-STOP-COUNT, 24 Nov 2026): exactly this, never a manual Sell, the same-day sale, the profit
+floor, the target, the max hold or the event flatten. A copy of ``LongTermExitReason.STOP``'s value: the review imports no strategy module
+(``tests/test_eod_review_cannot_reach_the_live_desk.py``); a test holds the two equal."""
+
+STOP_HOLD_STEMS = {"halt": "long_term: halted for the day, ", "pause": "long_term: paused, a lot was stopped out "}
+"""The two notes of the engine's stop gate, as the ``rejection`` table holds them (a copy of the engine's stems, held equal by a test)."""
+
+
+def _ordinal(n: int) -> str:
+    return f"{n}{'th' if 10 <= n % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
+
+
+def stop_hold_lines(trips: Sequence[Any] | None, rejections: Sequence[Rejection] | None, day: dt.date) -> list[str]:
+    """The day's stops with their times, and whether the stop gate cut the day short (LONG-TERM-STOP-COUNT, 24 Nov 2026).
+
+    A stop is a paper ``long_term`` lot whose sale reason is exactly ``long_term_stop``, closed on ``day``. From the ``rejection`` rows,
+    when the engine's gate refused entries ("halted for the day" after N stops, or "paused" after a stop), the line says after which
+    stop the halt began and how many cycles were refused: **a day cut short is not the strategy's own record**, and a reader of the day
+    must not count what it did afterwards as a full day. A refusal table that could not be read is said, never read as "no halt"
+    (unknown is not zero). Record only; the gate is off as shipped, so on most days the line says there was no halt."""
+    head = ("Stops of the day (paper long_term lots sold by the stop rule; a manual Sell, the same-day sale and the profit floor are "
+            "not stops)")
+    if trips is None:
+        return [f"{head}: not read (no round trips were given)."]
+    stops = sorted((t for t in trips if str((t.why_bought or {}).get("strategy") or "") == "long_term"
+                    and str((t.why_sold or {}).get("reason") or "") == STOP_SALE_REASON and t.closed_on == day),
+                   key=lambda t: t.closed_at)
+    if stops:
+        times = ", ".join(f"{t.closed_at.astimezone(ET):%H:%M}" for t in stops)
+        out = [f"{head}: {len(stops)} stop{'' if len(stops) == 1 else 's'} ({times} ET)."]
+    else:
+        out = [f"{head}: no stop."]
+    if rejections is None:
+        out.append("  - Stop gate: the refusal table was not read, so whether it refused any entry is unknown.")
+        return out
+    for kind in ("halt", "pause"):
+        hits = sorted((r for r in rejections if r.detail.startswith(STOP_HOLD_STEMS[kind])), key=lambda r: r.as_of)
+        if not hits:
+            continue
+        cycles = len({r.as_of for r in hits})
+        first, last = hits[0].as_of, hits[-1].as_of
+        word = f"{cycles} cycle{'' if cycles == 1 else 's'} refused"
+        if kind == "halt":
+            before = [t for t in stops if t.closed_at <= first]
+            after = (f"halted after the {_ordinal(len(before))} stop at {before[-1].closed_at.astimezone(ET):%H:%M} ET"
+                     if before else f"halted from {first.astimezone(ET):%H:%M} ET (the stop that began it is not among today's round trips)")
+            out.append(f"  - Stop gate: {after}; {word}, the last at {last.astimezone(ET):%H:%M} ET. The day after that is not the "
+                       f"strategy's own record: it was not allowed to enter, so read what it did before the halt as the day's trades.")
+        else:
+            out.append(f"  - Stop pause: {word} between {first.astimezone(ET):%H:%M} and {last.astimezone(ET):%H:%M} ET; an entry "
+                       f"in that window was delayed or removed, so the day is not the strategy's own record there.")
+    if len(out) == 1 and stops:
+        out.append("  - Stop gate: no entry was refused by it.")
+    return out
+
+
 ENTRY_QUOTE_KEYS = ("quote_age_s", "quote_stamp", "carried", "book_tier")
 """The keys G2's writer adds to ``meta.long_term`` of an entry order (RD20-4, 20 Nov 2026): how old the chain row's
 quote was at the pick, its stamp, whether the row was a carried warm-cache copy, and the band it came from (``hot``
@@ -2763,6 +2820,8 @@ class DayReview:
     """Entry and exit spread at the fill (GA-C17)."""
     break_even: Sequence[str] = ()
     """Break-even win rate and operator-Sell net, the day against every other day (GA-C22)."""
+    stop_hold: Sequence[str] = ()
+    """The day's stops and whether the stop gate cut the day short (LONG-TERM-STOP-COUNT)."""
     day_rows: Sequence[PredictionRow] = ()
     """Every prediction row of the Eastern day, both tables, outside no window (the trade book of DR-LEARN reads them: the review
     already loaded them, so no second reader of the tables exists)."""
@@ -3373,7 +3432,9 @@ def build_review(conn: sqlite3.Connection, day: dt.date, *, now: dt.datetime,
              if strategy_of_row(r) == "opening_drive" and kind_of_row(r) == "what_if"],
             move_features, day),
         spreads=spread_lines(fill_spreads, day, long_term_order_ids(round_trips)),
-        break_even=break_even_lines(round_trips, day), day_rows=tuple(rows), macd_bars=tuple(usable_bars))
+        break_even=break_even_lines(round_trips, day),
+        stop_hold=stop_hold_lines(round_trips, None if "rejection" in failed else rejections, day),
+        day_rows=tuple(rows), macd_bars=tuple(usable_bars))
 
 
 def _bump_or(conn: sqlite3.Connection, change: Change) -> dt.datetime:
@@ -3529,6 +3590,8 @@ def render_markdown(review: DayReview) -> str:
     for line in review.spreads:
         w(line if line.startswith("  ") else f"- {line}")
     for line in review.break_even:
+        w(line if line.startswith("  ") else f"- {line}")
+    for line in review.stop_hold:
         w(line if line.startswith("  ") else f"- {line}")
     w("")
     w("| Strategy | Kind | Stream | Rows | Contracts | Independent n | Wins | Net before fees (independent) | Raw net before fees (overlapping, overstates) | Unknown | Open | Left out (excluded window) | Sample |")
