@@ -32,6 +32,12 @@ from tests.test_config_sync import _Table as _SyncTable
 from tests.test_config_sync_set import _blank_this_machines_settings, _Pg, _run
 
 KEY = "long_term_stop_fraction"
+FLOOR_KEY = "long_term_profit_floor_level"
+"""The second row of the list (E2, 25 Nov 2026): the profit floor's sell level 0.05, set after his yes of 14:19:41 ET."""
+BOTH = {KEY: 0.15, FLOOR_KEY: 0.05}
+STAMPS = {KEY: "2026-11-24 03:04:26", FLOOR_KEY: "2026-11-25 14:19:41"}
+"""The Eastern time of the message each entry quotes: ONE time for each key. The first build of the list held one hard-coded
+time for every entry, so a second entry quoted at another time failed the transcript check (E2, 25 Nov 2026)."""
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BREAKING_PHRASES = ("--apply", "Clear it with", "To clear")
 
@@ -412,7 +418,8 @@ def test_an_unreadable_list_stopped_the_bare_apply(monkeypatch, capsys, caplog, 
 # ----------------------------------------------------------------- the words are his
 def test_a_quotation_of_his_in_the_list_is_not_in_the_transcript():
     """The reason quotes the operator. The words are found in a message of his when the session transcript is on this
-    machine (the repository's pattern: ``tests/test_night_21_nov_claude_md_entries.py``); otherwise skipped."""
+    machine (the repository's pattern: ``tests/test_night_21_nov_claude_md_entries.py``); otherwise skipped. Each entry is
+    checked at ITS OWN time (``STAMPS``): one hard-coded time for every entry failed the second entry."""
     from tests.test_night_21_nov_claude_md_entries import _found_in_transcript, _transcript
 
     path = _transcript()
@@ -421,9 +428,163 @@ def test_a_quotation_of_his_in_the_list_is_not_in_the_transcript():
     import mmap
 
     quotes = {key: re.findall(r'"([^"]+)"', reason) for key, (_v, reason) in cfg.OPERATOR_SET_ROWS.items()}
-    stamp = "2026-11-24 03:04:26"
     with open(path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mm:
         for key, found in quotes.items():
             assert found, f"{key}: no quotation to check"
+            stamp = STAMPS[key]
             for words in found:
                 assert _found_in_transcript(mm, words, stamp), f"{key}: {words!r} is not his message of {stamp} ET"
+
+
+def test_the_transcript_check_held_one_time_for_every_entry():
+    """Every entry has its own time in ``STAMPS`` and no stamp is left over, and the time is the one the entry's own reason
+    gives for his words (``HH:MM:SS ET``): a new entry cannot be checked against another entry's time."""
+    assert set(STAMPS) == set(cfg.OPERATOR_SET_ROWS), (sorted(STAMPS), sorted(cfg.OPERATOR_SET_ROWS))
+    assert len(set(STAMPS.values())) == len(STAMPS), "two entries share a time: that is the mistake this test names"
+    for key, (_value, reason) in cfg.OPERATOR_SET_ROWS.items():
+        clock = STAMPS[key].split()[1]
+        assert f"{clock} ET" in reason, f"{key}: the reason does not give the time of his words, {clock} ET"
+
+
+# ----------------------------------------------------------------- the second row: the profit floor's level (E2, 25 Nov 2026)
+def test_a_bare_apply_deleted_the_floor_level_row(capsys):
+    """A bare ``config_sync --apply`` deleted every row that differs from the built-in value and is on no list. The floor's
+    level 0.05 is the operator's own row of 25 Nov 2026 (the built-in level is 0.0): it must stand."""
+    code, out, mirror = _main(["--apply"], {FLOOR_KEY: 0.05}, capsys)
+    assert mirror.deleted == [], f"a bare --apply deleted the operator's floor level: {out}"
+    assert code == 0, out
+    assert FLOOR_KEY in out, "the tool did not say that the row stands"
+
+
+def test_a_bare_apply_cleared_one_of_the_two_operator_rows(capsys):
+    """Both rows stand together; another stale row is still cleared; the tool names both as left on purpose."""
+    code, out, mirror = _main(["--apply"], {**BOTH, "capital": 5000.0}, capsys)
+    assert mirror.deleted == ["capital"], out
+    assert code == 0, out
+    tail = out.split("not cleared, on purpose", 1)[1]
+    assert KEY in tail and FLOOR_KEY in tail, out
+
+
+def test_naming_the_floor_level_row_still_cleared_it(capsys):
+    """Naming a key is the operator going back on purpose: only that key goes, the stop row stays."""
+    code, out, mirror = _main(["--apply", FLOOR_KEY], BOTH, capsys)
+    assert mirror.deleted == [FLOOR_KEY], out
+    assert code == 0, out
+
+
+def test_the_sync_tool_printed_a_remedy_that_deletes_the_floor_level_row(capsys):
+    code, out, mirror = _main([], {FLOOR_KEY: 0.05}, capsys)
+    assert code == 0, out
+    assert mirror.deleted == []
+    for phrase in BREAKING_PHRASES:
+        assert phrase not in out, f"the dry run still says {phrase!r}: {out}"
+    assert "except the operator's own settings, which stand: long_term_profit_floor_level" in out, out
+    assert "documented rollback rows" not in out, "the operator's row is not a documented rollback row"
+
+
+def test_the_log_printed_a_remedy_that_deletes_the_floor_level_row():
+    base = load_config({})
+    rows = {FLOOR_KEY: 0.05}
+    kept = standing_rollback_rows(base, rows)
+    assert FLOOR_KEY in kept
+    (line,) = describe(drift(base, rows), deliberate=kept)
+    for phrase in BREAKING_PHRASES:
+        assert phrase not in line, f"the line still says {phrase!r}: {line}"
+    assert line.startswith(f"{FLOOR_KEY}: the settings table says 0.05"), "the page's routine-line filter reads this phrase"
+    assert "built-in configuration says 0.0" in line
+    assert "Nothing to clear" in line
+    assert f"--set {FLOOR_KEY}=0.0" in line, "the way back on purpose is --set"
+    reason = cfg.OPERATOR_SET_ROWS[FLOOR_KEY][1]
+    assert reason in line, "the dated reason never reached the line"
+    assert "make sure you're 100% sure." in line and "14:19:41 ET" in line, "his words and their time must be in the line"
+
+
+def test_the_floor_level_row_was_warned_about_on_every_read(caplog, tmp_path):
+    """Without the entry the settings read warned about the row at every refresh (the 267 lines a day of the stop row), each
+    telling the reader to delete it. Five reads now give one INFO line and no WARNING for the key, and the row still wins."""
+    with caplog.at_level(logging.DEBUG):
+        for _ in range(5):
+            merged = _overlay({FLOOR_KEY: 0.05}, tmp_path)
+    assert merged[FLOOR_KEY] == 0.05, "the row still wins: the list changes what is said, not what runs"
+    info = [ln for ln in _lines(caplog, logging.INFO) if ln.startswith(f"{FLOOR_KEY}:")]
+    assert len(info) == 1, info
+    assert not [ln for ln in _lines(caplog, logging.WARNING) if FLOOR_KEY in ln], _lines(caplog, logging.WARNING)
+
+
+@pytest.mark.parametrize("value", [0.04, 0.0500001, 0.06, 0.049999])
+def test_the_floor_level_row_at_another_value_was_also_protected(value, caplog, tmp_path, capsys):
+    """The list keeps a row at EXACTLY the listed value. The same key at another value is a new decision nobody has listed:
+    warned about as before, deleted by a bare --apply as before, and named once at INFO as a stale list."""
+    base = load_config({})
+    rows = {FLOOR_KEY: value}
+    assert FLOOR_KEY not in standing_rollback_rows(base, rows)
+    (line,) = describe(drift(base, rows), deliberate=standing_rollback_rows(base, rows))
+    assert "Clear it with" in line
+    with caplog.at_level(logging.DEBUG):
+        _overlay(rows, tmp_path)
+    assert len([ln for ln in _lines(caplog, logging.WARNING) if ln.startswith(f"{FLOOR_KEY}:")]) == 1
+    notes = [ln for ln in _lines(caplog, logging.INFO) if "OPERATOR_SET_ROWS" in ln]
+    assert len(notes) == 1 and FLOOR_KEY in notes[0] and repr(value) in notes[0], notes
+    code, _out, mirror = _main(["--apply"], rows, capsys)
+    assert mirror.deleted == [FLOOR_KEY] and code == 0, "a row at another value is cleared by a bare --apply, as before"
+
+
+@pytest.mark.parametrize("value", [
+    pytest.param("0.05", id="text-0.05"), pytest.param(5, id="int-5"), pytest.param(True, id="bool-true"),
+    pytest.param([0.05], id="list"), pytest.param(None, id="none"), pytest.param("5%", id="text-5-percent")])
+def test_a_floor_level_of_another_type_was_kept_as_the_operators(value):
+    """Same type and equal: a text, an int, a bool or a list is not the operator's 0.05."""
+    assert cfg.operator_set_rows({FLOOR_KEY: value}) == {}
+    assert FLOOR_KEY not in standing_rollback_rows(load_config({}), {FLOOR_KEY: value})
+
+
+def test_a_set_of_the_floor_level_to_another_value_said_nothing(capsys):
+    """``--set long_term_profit_floor_level=0.04`` moves the row off the list: the tool says to edit the list in the same change.
+    ``--set`` of the listed value says neither that nor "a bare --apply deletes" (the row is kept)."""
+    code, out, _pg = _run(capsys, "--set", f"{FLOOR_KEY}=0.04", "--dry-run")
+    assert code == 0, out
+    assert "OPERATOR_SET_ROWS" in out and "update OPERATOR_SET_ROWS in tbot.config" in out, out
+    code, out, _pg = _run(capsys, "--set", f"{FLOOR_KEY}=0.05", "--dry-run")
+    assert code == 0, out
+    assert "OPERATOR_SET_ROWS" not in out, out
+    assert "a bare --apply deletes the row for" not in out, "the listed value is kept by a bare --apply"
+
+
+def test_the_floor_level_reason_misquoted_him_or_named_no_way_back():
+    """The reason holds his words of 25 Nov 2026 at 14:19:41 ET, the reading (his yes to this one row, after the bot said the
+    level needs it), the evidence pointer and the way back; and it names no clock time of the row's own write (the row is written
+    after the merge, so that time is not known when the list is edited)."""
+    value, reason = cfg.OPERATOR_SET_ROWS[FLOOR_KEY]
+    assert value == 0.05 and type(value) is float
+    assert "Wed 25 Nov 2026" in reason and "14:19:41 ET" in reason
+    assert ("Okay, can you add to the evening build? And can you start working on it? So just like before you start, "
+            "you have to do research, make sure you're 100% sure.") in reason
+    assert "read as his yes to this one row" in reason and "needs his yes" in reason
+    assert "research brief" in reason and "section 3" in reason
+    assert "set it back" in reason and "0.0" in reason
+    assert len(re.findall(r"\b\d\d:\d\d:\d\d ET\b", reason)) == 1, "one clock time only: his words"
+    assert reason.count('"') == 2, "one quotation only: the transcript check reads every quoted passage at one time"
+
+
+def test_the_describe_line_promised_a_learning_window_for_a_key_that_bumps_none():
+    """``--set`` of a strategy's TUNED key bumps its parameter version, so its line may say that the change also starts a new
+    learning window (the stop). The floor's level is not a tuned key: ``--set`` bumps no version, so the line must not promise
+    a window; it says that none starts, so a reader of ``long_term`` outcomes knows no cut is made at the change."""
+    from tbot.learning.tier_promotion import STRATEGY_OF_TUNABLE_KEY
+
+    base = load_config({})
+    assert KEY in STRATEGY_OF_TUNABLE_KEY and FLOOR_KEY not in STRATEGY_OF_TUNABLE_KEY, "the premise"
+    (stop,) = describe(drift(base, {KEY: 0.15}), deliberate=standing_rollback_rows(base, {KEY: 0.15}))
+    assert "also starts a new learning window" in stop, stop
+    (floor,) = describe(drift(base, {FLOOR_KEY: 0.05}), deliberate=standing_rollback_rows(base, {FLOOR_KEY: 0.05}))
+    assert "also starts a new learning window" not in floor, floor
+    assert "bumps no parameter version" in floor and "starts no new learning window" in floor, floor
+
+
+def test_the_list_named_one_row_where_it_holds_two():
+    """The list holds the stop trial and the floor's level, and nothing else; the support module's seed rows hold both."""
+    assert set(cfg.OPERATOR_SET_ROWS) == {KEY, FLOOR_KEY}
+    from tests import _rule_loop_support as support
+
+    assert support.trial_rows() == {KEY: 0.15, FLOOR_KEY: 0.05}
+    assert support.live_seed_rows()[FLOOR_KEY] == 0.05

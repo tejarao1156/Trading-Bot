@@ -180,6 +180,41 @@ def test_a_floor_card_said_a_peak_nobody_recorded():
     assert "peak" in got["V13"] and "$7.99" not in got["V13"], "no peak price was invented"
 
 
+_FLOOR_DETAIL = ("profit floor: the highest fresh printed bid since the fill was $7.99, +10.2% of the $7.25 paid, at or above the "
+                 "10% arm; the fresh printed bid ${bid:.2f} is {gain:+.1%}, at or below the {level} floor")
+
+
+def _floor_card(level_text, bid):
+    """The V13 clause of a floor sale whose own recorded exit words (``meta.detail``, handed in as ``sold_detail``) say the level."""
+    detail = None if level_text is None else _FLOOR_DETAIL.format(bid=bid, gain=(bid - 7.25) / 7.25, level=level_text)
+    clauses, _missing = tb._paper_clauses(
+        entry=7.25, exit_price=bid, reason="long_term_profit_floor", path={"high_bid": 7.99, "low_bid": 7.0}, split=None,
+        stop=0.15, target=0.15, split_why=None, is_long_term=True, sold_detail=detail)
+    return {c.cid: c.text for c in clauses}["V13"]
+
+
+def test_a_floor_sale_at_five_percent_was_described_as_back_at_the_price_paid():
+    """E2 (25 Nov 2026): with the level row 0.05 a floor sale lands at about +5% of the price paid. The card said "came back to its
+    price paid", which the prices do not show (the vocabulary rule of the module). The level is read from the sale's own recorded
+    exit words, so the card names the level the lot was sold at."""
+    text = _floor_card("+5%", 7.60)
+    assert "came back to its price paid" not in text, text
+    assert "+5% of its price paid" in text, text
+    assert "profit floor" in text and "$7.99" in text and "+10.2%" in text, "the peak and the gain stay in the clause"
+
+
+def test_a_floor_sale_at_the_price_paid_lost_its_words_when_the_level_was_added():
+    """Sales at level 0 (every floor sale of 24 and 25 Nov, before the row) keep their words: the recorded exit words say "+0%"."""
+    assert "came back to its price paid" in _floor_card("+0%", 7.20)
+
+
+def test_a_floor_card_said_a_level_nobody_recorded():
+    """An exit whose words do not carry the level (an older order, a detail not stored) is said as "level not recorded": no level is
+    guessed, and "its price paid" is not claimed."""
+    text = _floor_card(None, 7.20)
+    assert "came back to its price paid" not in text and "level was not recorded" in text, text
+
+
 def test_the_floor_clause_was_dropped_by_the_cap_before_a_cost_clause():
     """V13 ranks beside the other sale-reason clauses (V1 to V3), so the three-clause cap never drops it for a cost clause."""
     assert "V13" in tb.CLAUSE_IDS and tb.CLAUSE_PRIORITY.index("V13") < tb.CLAUSE_PRIORITY.index("V4")
@@ -209,6 +244,19 @@ def test_the_floor_reason_had_no_label_on_the_page():
     assert "long_term_profit_floor:" in block, "the page would show the raw code of the floor's exit reason"
     label = re.search(r"long_term_profit_floor:\s*\"([^\"]+)\"", block).group(1)
     assert "price paid" in label and "%" not in label, "the label must not name a percentage the dial can change"
+
+
+def test_the_floor_label_said_back_to_its_price_paid():
+    """E2 (25 Nov 2026): the page's label of a floor sale said "fell back to its price paid". With the level row at +5% the lot
+    fell back to the level, a share of the price paid, not to the price paid; the label names no number and no price."""
+    import pathlib
+    import re
+
+    html = (pathlib.Path(__file__).resolve().parents[1] / "src" / "tbot" / "web" / "static" / "index.html").read_text()
+    block = re.search(r"const EXIT_REASON_LABELS=\{(.*?)\};", html, re.S).group(1)
+    label = re.search(r"long_term_profit_floor:\s*\"([^\"]+)\"", block).group(1)
+    assert "fell back to its price paid" not in label, label
+    assert "floor level" in label and "price paid" in label, label
 
 
 def test_the_positions_payload_named_no_floor_trigger():

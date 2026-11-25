@@ -232,6 +232,25 @@ def test_the_boot_line_named_a_floor_the_reader_would_switch_off(caplog):
     assert "not usable" in line and "level is not below the arm" in line, line
 
 
+def test_the_boot_said_break_even_for_a_level_of_five_percent(caplog):
+    """E2 (25 Nov 2026): the level is a settings row; at +5% the line says so and does not say break-even (that word is true at 0.0)."""
+    config = {**load_config(env={}), LEVEL: 0.05}
+    line = _line(config, dict(load_config(env={})), {LEVEL: 0.05}, {}, caplog)
+    assert line.startswith("long_term profit floor: ON"), line
+    assert "at or below +5% of the price paid" in line and "break-even" not in line, line
+    assert f"{LEVEL}=0.05 [settings row" in line, line
+
+
+def test_the_boot_off_line_said_the_floor_sells_at_the_price_paid(caplog):
+    """E2 (25 Nov 2026): the OFF line said "a lot that was up and fell back to its price paid is not sold by this rule", which is
+    the level 0.0. At another level that is false; the line names the level key and says nothing about the price paid."""
+    config = {**load_config(env={}), ON: False, LEVEL: 0.05}
+    line = _line(config, dict(load_config(env={})), {ON: False, LEVEL: 0.05}, {}, caplog)
+    assert line.startswith("long_term profit floor: OFF."), line
+    assert "fell back to its price paid" not in line, line
+    assert LEVEL in line.split("Values and sources:")[0], line
+
+
 def test_the_boot_report_raised_into_build(caplog):
     """A broken report must not stop the bot: a config that is not a mapping returns no line and logs the fault."""
     assert report_long_term_profit_floor(None, {}, {}, {}) == []   # type: ignore[arg-type]
@@ -266,25 +285,48 @@ def test_a_served_switch_had_no_description():
     assert ON in _SWITCH_WHAT, "the Switches page would say no description has been written"
 
 
+def _switch_text(extra=None) -> str:
+    """The floor's switch row as ``/api/switches`` serves it for a running configuration (the text is built from it)."""
+    import datetime as dt
+
+    from tbot.web import api as api_mod
+
+    config = {**load_config(env={}), "data_dir": "/nonexistent-for-the-test", **(extra or {})}
+    body = api_mod._switches_payload(api_mod.DashboardState(config=config), dt.datetime(2026, 11, 25, 12, 0, tzinfo=dt.UTC))
+    return {r["name"]: r for r in body["rows"] if r["kind"] == "config"}[ON]["what"]
+
+
 def test_the_floor_switch_text_was_not_simple_technical_english_or_not_true():
     import re
 
     from tbot.web.api import _SWITCH_WHAT
 
-    text = _SWITCH_WHAT[ON]
+    text = _switch_text()
     assert ";" not in text and "—" not in text
     for sentence in re.split(r"(?<=\.)\s+(?=[A-Z])", text.strip()):
         limit = 20 if sentence.startswith("To ") else 25
         assert len(sentence.split()) <= limit, (len(sentence.split()), sentence)
     assert "always sets this switch to OFF" in text, "the pin says False on a prod profile"
     assert f"settings row {ON} to false" in text and "restart" in text
-    assert ARM in text and LEVEL in text
+    assert ARM in text and LEVEL in text and ARM in _SWITCH_WHAT[ON] and LEVEL in _SWITCH_WHAT[ON]
     for word in re.findall(r"\b[a-z]+(?:_[a-z0-9]+){2,}\b", text):
         assert word in DEFAULTS, f"the text names {word}, which is not a setting"
-    # the numbers the text names are the defaults the code holds, and the default claim is true
+    # the numbers the text names are the ones the running configuration holds (here the defaults), and the default claim is true
     assert f"{ARM} ({DEFAULTS[ARM]:.0%})" in text and f"{LEVEL} ({DEFAULTS[LEVEL]:.0%})" in text
     assert f"{PAUSE} ({DEFAULTS[PAUSE]:.0f})" in text, "the pause and its number are named"
     assert "On is the paper default" in text and DEFAULTS[ON] is True
+
+
+def test_the_switches_text_said_the_floor_sells_at_the_price_paid_at_a_level_of_five_percent():
+    """E2 (25 Nov 2026): the text was one static sentence with the default level, "(0%)", so with the settings row 0.05 the Switches
+    page said that the floor sells at the price paid while it sold at +5%. It is built from the running configuration now."""
+    text = _switch_text({LEVEL: 0.05})
+    assert f"{LEVEL} (5%)" in text and "(0%)" not in text, text
+    assert f"{ARM} (10%)" in text, "the arm is read from the configuration too"
+    text = _switch_text({ARM: 0.12, LEVEL: 0.075, PAUSE: 30.0})
+    assert f"{ARM} (12%)" in text and f"{LEVEL} (7.5%)" in text and f"{PAUSE} (30)" in text, text
+    unreadable = _switch_text({LEVEL: "five"})
+    assert f"{LEVEL} (unreadable)" in unreadable, "a level it cannot read is said, never a typed default"
 
 
 # ----------------------------------------------------------------------------- the pause key (fix round, 24 Nov 2026)
