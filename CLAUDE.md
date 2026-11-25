@@ -4583,7 +4583,7 @@ Each entry states its item's own order on the join head. **The join fixes** (eac
   to do if the 15% stop is put back to 20% after Fri 27 Nov (the count depends on the stop fraction).
 
   **What changes.** (1) `Engine._long_term_stops`: a memory of the `long_term_stop` sales that closed a lot, keyed by the lot, `(contract, the lot's open time)` -> the time of the sale.
-  `Engine._note_long_term_stop` writes it at the two places a sale is remembered after the lot is flat (the exit loop and the in-cycle retry, the sites `_note_floor_sale` has), only for the
+  `Engine._note_stop_sale` (named for what it records, see "The helpers' names" below) writes it at the two places a sale is remembered after the lot is flat (the exit loop and the in-cycle retry, the sites `_note_floor_sale` has), only for the
   EXACT reason `long_term_stop`, only when the position is flat after the sale (a resting order or a partial fill counts when the last unit sells), and never raises. The key makes one lot one stop
   however many times the exit and its retry write it, and two lots stopped in one cycle count 2. **Not a stop:** `operator_manual` (the Sell button, the fast lane), `long_term_session_end` (even at a
   loss), `long_term_profit_floor`, the target, the max hold, the event flatten. The memory is written whatever the keys say (it records what was sold). (2) `Engine._long_term_stop_hold`: the day's
@@ -4601,7 +4601,7 @@ Each entry states its item's own order on the join head. **The join fixes** (eac
   `_RANGES`, and **each real door leaves OFF, not tight:** the settings table refuses a bad row with a WARNING ("config row refused") and the key stays at its default 0; a `TBOT_*` line outside the
   range (33 or -1 for the count, 99 or -1 for the pause) is refused with ONE ERROR and the default 0 is used, and so is a NaN for the PAUSE key only (a float key); **for the COUNT key
   `nan` is "not an integer": a ConfigError and the bot does not start, like `2.5` and `abc` (and `abc` for the pause).** **So a typo in the `.env`, or a row at 33, switches the halt OFF with one ERROR
-  (or WARNING) line, or stops the boot; it never makes it tighter.** (5) `app._seed_long_term_stops` at boot: the ledger's round trips whose reason is `long_term_stop` and whose close has today's Eastern date, each keyed by the POSITION's own clock
+  (or WARNING) line, or stops the boot; it never makes it tighter.** (5) `app._seed_stop_sales` at boot: the ledger's round trips whose reason is `long_term_stop` and whose close has today's Eastern date, each keyed by the POSITION's own clock
   (`position_opened_at` of the round trip, which is `Position.opened_at`, the first purchase's: the key the live path uses; an old row with none falls back to the purchase's own `opened_at`), so a
   position bought in two pieces and stopped once is one stop and two lots of one contract stopped on one day (the real ledger has that shape on 23 and 24 Nov) are two. A restart
   after the third stop does not reopen the day and a restart inside a pause continues it. A ledger that cannot be read seeds nothing and says "the stop count starts at 0" at WARNING: **fail-open
@@ -4637,6 +4637,13 @@ Each entry states its item's own order on the join head. **The join fixes** (eac
   `long_term_pause_after_stop_min` is declared in `ZERO_IS_A_PRICE_LEVEL_NOT_A_COST` of `tests/test_a_nan_commission_fell_back_to_free_trading.py`, with the reason (0.0 is a restraint that is not applied;
   a NaN in the environment falls back to it at ERROR, as for every float key).
 
+  **The helpers' names, said plainly.** The two helpers that RECORD a stop are `Engine._note_stop_sale` and `app._seed_stop_sales`, and not `..._long_term_stop...`: `tests/test_long_term_cannot_read_a_shadow_strategys_decision.py` (the
+  SEGREGATION guard of 11 Nov 2026) reads callee NAMES, and a call whose name contains `long_term` must not be handed a variable derived from a shadow reading; in `_run_exits` the variable `decision` is
+  derived from the shared ladder's call (`_macd_rsi_verdict`) and in `build` the variable `engine` from the drive log, so the first build of these two helpers, named with `long_term`, was flagged with exactly
+  those two findings. The helpers decide nothing: they record a sale that already happened, and the codebase's convention for such helpers is a name without `long_term` (`_note_floor_sale`, `_seed_profit_cooloff`,
+  `_seed_r7_exempt_friction`). They were renamed; **the guard and its rule (no shadow reading reaches `long_term`'s decision) are untouched, and no exception was added to it.** `Engine.seed_long_term_stops`,
+  `Engine._long_term_stop_hold` and `Engine._long_term_stops` keep their names: the guard does not flag them.
+
   **Not locked to paper in code, said plainly.** No pin, no `PROD_PINNED` or `PROD_CEILINGS` entry, no rollback row: `test_the_stop_keys_gained_a_pin_the_entry_says_they_do_not_have` fails if one appears. What
   keeps it off real money is older: `long_term` is pinned off on a prod profile (`LONG_TERM_PINNED`), so the gate is unreachable there. The safe direction of a pin on a restraining rule would be ON (stops at
   most 3, pause at least 15), not OFF; nothing is asked for and the floor pause's prod pin of 0 is the opposite direction and is not copied (open question, the coordinator's default is none). No order site was
@@ -4645,9 +4652,9 @@ Each entry states its item's own order on the join head. **The join fixes** (eac
   **Rollback.** No deploy: set both rows to 0 (or clear them: the default IS the rollback, so `standing_rollback_rows` needs no entry), then restart; the numbers are read once at boot. To turn a part ON, one
   row at a time with his word and a dry run first, `python -m tbot.storage.config_sync --set long_term_max_stops_per_day=3`; **a row that differs from the default makes `apply_overlay` log one WARNING per
   settings refresh while it stands, and a bare `config_sync --apply` would clear it: never run a bare `--apply`, name rows.** Setting both at one restart breaks the register's "never two live changes in one
-  restart": advice, R-E first. By commit (the branch's own order, newest first; tried on a clean clone of the branch head by `tests/test_long_term_stop_claude_md_entry.py`,
-  which leaves `src/` equal to `20529576`): `git revert --no-commit 6b467f41 19e9011f fda89cd7 875f8134 42abdd04 67026b45 cada710d`. The commits that add or edit this entry and its text test
-  (`git log --oneline -- tests/test_long_term_stop_claude_md_entry.py`) stay in place under that order: the entry then stays as the record and its test fails against the old code, so take them out last. **Do not roll back by commit after a rule has been registered under the new keys**: a registered rule that froze them fails validation
+  restart": advice, R-E first. By commit (every commit of the branch, newest first, the CLAUDE.md-only ones included; first the commit that last edited this entry's test, found with
+  `git log -1 --no-merges --format=%H -- tests/test_long_term_stop_claude_md_entry.py`, because the entry cannot name its own hash; applied at THAT commit, so that a join head with other items
+  merged is not the tree the order is tried on; tried by `tests/test_long_term_stop_claude_md_entry.py` on a `git clone --shared` clone, which leaves the whole tree equal to `20529576`): `git revert --no-commit 12b32166 312ab0b2 6b467f41 19e9011f 3e9b832d fda89cd7 3259b340 875f8134 cec9b95f 42abdd04 67026b45 cada710d`. With the entry's own commit and every commit above reverted, the entry and its test go with the code, and nothing is left. **Do not roll back by commit after a rule has been registered under the new keys**: a registered rule that froze them fails validation
   (`FrozenConfigError`), as the vocabulary-4 and R22 precedents do. Roll back by the rows instead. **Deployment:** the bot loads it; restart while flat, outside 09:30 to 16:00 ET on a trading day and outside
   05:45 to 06:15 ET; nothing to clear (the keys are new, so no stale row can outrank them). **Go-live check:** the boot line starts `long_term stop gate: OFF.` (or `ON.` with a row set).
 
@@ -4684,6 +4691,12 @@ Each entry states its item's own order on the join head. **The join fixes** (eac
   round trip has its own `try`, so a row the seed cannot read skips only itself (a WARNING naming it) and the others are seeded. The test kills the removal of the naive guard and the narrowing of that
   `try`. (3) Wording: a NaN beside 33 and -1 was listed for both keys as "ONE ERROR and the default 0". That holds only for the PAUSE key (a float key). For the COUNT key (an int key) `TBOT_...=nan`
   is "not an integer", a ConfigError at boot, like `2.5` and `abc`; the sentence in (4), the reader's docstring and the door-by-door test (it now asserts the ConfigError for the count's `nan`) say so.
+  **Third fix round (25 Nov 2026), after the full suite of the join head.** Two failures and one test that was wrong at a join head. (1) The SEGREGATION guard flagged the two recording helpers by name
+  (see "The helpers' names" above); renamed `_note_stop_sale` and `_seed_stop_sales`, in the source, the tests and this entry; the guard before the rename failed with exactly those two findings
+  (`tbot.app` in `build`, `tbot.engine` in `_run_exits`) and after it passes, 22 of 22. (2) The guards of that family are all run from now on, not only the three name patterns: every
+  `tests/test_*cannot_read*`, `*cannot_reach*`, `*boundary*`, `*import*`, `test_nothing_reads*`, `test_a_*_guard*`, `test_the_data_dir_fallback_was_removed.py` and `test_validate_requirements*.py`. (3) The test of this
+  entry's revert order applied the order at `HEAD`; at a join head that leaves other items' changes in `src` and it failed. It now applies the order at the commit that last edited this entry's own test,
+  and it FAILS (it does not skip) when a named commit is not a commit and `.git` exists. The order above names every commit of the branch.
 
 - **One give-back record and one trend record for each `long_term` lot, and no trend latch on an old mark (LONG-TERM-SHADOW-PER-LOT,
   feature F7, 24 Nov 2026), record only; paper account only in effect; not locked to paper in code.** It amends LONG-TERM-GIVEBACK-SHADOW

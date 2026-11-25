@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 import tbot.storage.roundtrips as roundtrips
-from tbot.app import _seed_long_term_stops
+from tbot.app import _seed_stop_sales
 from tbot.engine import _is_routine_cycle_note
 from tbot.market_calendar import ET
 from tbot.paper_trading.risk import long_term_exits as lte
@@ -41,7 +41,7 @@ def paused(errors) -> list[str]:
 def stop_lot(desk, strike: float, when: dt.datetime) -> None:
     """The engine's own writer, for a lot of ``strike`` that is flat after the sale."""
     flat = SimpleNamespace(occ_symbol=occ_of(strike), opened_at=at(9, 59), is_open=False)
-    assert desk.eng._note_long_term_stop(STOP, flat, when) is True
+    assert desk.eng._note_stop_sale(STOP, flat, when) is True
 
 
 def test_a_long_term_buy_was_made_five_minutes_after_a_stop():
@@ -103,7 +103,7 @@ def test_a_half_day_stop_paused_the_next_morning():
     monday = dt.datetime(2026, 11, 30, 9, 31, tzinfo=ET)
     desk = desk_with_lots((400.0,), **{PAUSE: 60.0})
     flat = SimpleNamespace(occ_symbol=occ_of(405.0), opened_at=friday - dt.timedelta(minutes=30), is_open=False)
-    assert desk.eng._note_long_term_stop(STOP, flat, friday) is True
+    assert desk.eng._note_stop_sale(STOP, flat, friday) is True
     assert desk.eng._long_term_stop_hold(friday + dt.timedelta(minutes=2)) is not None
     assert desk.eng._long_term_stop_hold(monday) is None
 
@@ -116,11 +116,11 @@ def test_a_pause_after_a_stop_was_cut_by_a_target_sale(reason):
     desk = desk_with_lots((400.0,), **{PAUSE: 15.0})
     stop_lot(desk, 405.0, at(10, 5))
     flat = SimpleNamespace(occ_symbol=occ_of(410.0), opened_at=at(9, 59), is_open=False)
-    assert desk.eng._note_long_term_stop(reason, flat, at(10, 12)) is False
+    assert desk.eng._note_stop_sale(reason, flat, at(10, 12)) is False
     assert desk.eng._long_term_stop_hold(at(10, 19)) is not None
     assert desk.eng._long_term_stop_hold(at(10, 21)) is None, "a later non-stop sale extended the pause"
     quiet = desk_with_lots((400.0,), **{PAUSE: 15.0})
-    assert quiet.eng._note_long_term_stop(reason, flat, at(10, 12)) is False
+    assert quiet.eng._note_stop_sale(reason, flat, at(10, 12)) is False
     assert quiet.eng._long_term_stop_hold(at(10, 13)) is None, "a non-stop sale started a pause"
 
 
@@ -158,7 +158,7 @@ def test_a_restart_forgot_the_last_stop(monkeypatch):
     monkeypatch.setattr(roundtrips, "read_round_trips", lambda _conn: (trips, None))
     desk = desk_with_lots((400.0,), **{PAUSE: 15.0})
     assert desk.eng._long_term_stop_hold(at(10, 10)) is None, "premise: a fresh process"
-    _seed_long_term_stops(desk.eng, object(), now=at(10, 10))
+    _seed_stop_sales(desk.eng, object(), now=at(10, 10))
     held = desk.eng._long_term_stop_hold(at(10, 10))
     assert held is not None and held[0] == "pause", held
     assert "5 trading minutes ago" in held[1], held

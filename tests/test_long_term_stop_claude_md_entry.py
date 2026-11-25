@@ -173,7 +173,7 @@ def test_the_evidence_was_written_without_its_limits():
 def test_the_rollback_was_not_both_rows_to_zero():
     assert "set both rows to 0 (or clear them: the default IS the rollback" in ENTRY
     assert "never run a bare `--apply`, name rows" in ENTRY
-    assert "git revert --no-commit 6b467f41 19e9011f fda89cd7 875f8134 42abdd04 67026b45 cada710d" in ENTRY
+    assert "git revert --no-commit 12b32166 312ab0b2 6b467f41 19e9011f 3e9b832d fda89cd7 3259b340 875f8134 cec9b95f 42abdd04 67026b45 cada710d" in ENTRY
     assert "Do not roll back by commit after a rule has been registered under the new keys" in ENTRY
     assert "Go-live check" in ENTRY and "long_term stop gate: OFF." in ENTRY
 
@@ -210,7 +210,7 @@ def test_the_entry_said_the_seed_read_a_bad_row_or_an_evening_wrongly():
                    "**The code is fixed, not only the test:**", "Mutant M09", "Mutant M24"):
         assert needle in ENTRY, needle
     app = (ROOT / "src" / "tbot" / "app.py").read_text()
-    seed = app[app.index("def _seed_long_term_stops"):app.index("def _seed_todays_spend")]
+    seed = app[app.index("def _seed_stop_sales"):app.index("def _seed_todays_spend")]
     assert "except Exception as row_exc:" in seed and "today = market_date(now)" in seed
 
 
@@ -254,28 +254,66 @@ def test_the_tests_named_in_the_entry_exist():
         assert f"def {test}(" in defined, f"the entry names {test}, which no test file defines"
 
 
-def _git(cwd: pathlib.Path, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=300,
-                          env={**os.environ, "GIT_CEILING_DIRECTORIES": str(ROOT.parent)})
+THIS = "tests/test_long_term_stop_claude_md_entry.py"
+
+
+def _git(cwd: pathlib.Path, *args: str, ceiling: pathlib.Path | None = None) -> subprocess.CompletedProcess:
+    """A git command with no inherited ``GIT_*`` variable and, for a scratch clone, ``GIT_CEILING_DIRECTORIES`` set to the folder above it: this
+    machine's home folder is itself a git repository, and a command that cannot find its own repository must not walk up into that one."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["GIT_CEILING_DIRECTORIES"] = str(ceiling if ceiling is not None else ROOT.parent)
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=300, env=env)
+
+
+def _not_commits(shas: list[str]) -> list[str]:
+    """The named shas that are not a commit of this repository."""
+    return [sha for sha in shas if _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}").returncode != 0]
+
+
+def test_a_named_sha_that_is_not_a_commit_was_skipped_not_failed():
+    """The check that the named commits exist must be able to FAIL: a sha that is not a commit of this repository is reported, never skipped.
+    (Where there is no `.git` at all, an export, the order test skips: nothing can be looked up.)"""
+    if not (ROOT / ".git").exists():
+        pytest.skip("no git history here (an export)")
+    assert _not_commits(["deadbeef"]) == ["deadbeef"]
+    assert _not_commits([BASE]) == []
 
 
 def test_the_commits_named_in_the_entry_exist_and_the_revert_applied(tmp_path):
-    """Every commit of the rollback order is in this repository's history, and the order applies to a clean copy of HEAD and leaves the
-    code of the base `20529576`. It skips where there is no history to look up (an export, as the other entry tests do)."""
+    """The order the entry states is applied at the commit that LAST EDITED THIS TEST (the entry's own commit, found from this file's own history:
+    at a join head with other items merged `HEAD` holds their changes too, and an order for this item's commits cannot leave `src` equal to the base
+    there). That commit is reverted first, as the entry says, then every commit it names; the whole tree is then the text of the base `20529576`.
+    A named sha that is not a commit FAILS the test when `.git` exists. It skips only where there is no git history at all (an export)."""
     hashes = re.findall(r"git revert --no-commit ((?:[0-9a-f]{8} ?)+)", ENTRY)
     assert len(hashes) == 1, ENTRY
     commits = hashes[0].split()
-    assert len(commits) == 7
-    if _git(ROOT, "rev-parse", "--git-dir").returncode != 0 or _git(ROOT, "cat-file", "-e", f"{BASE}^{{commit}}").returncode != 0:
+    assert len(commits) == 12, commits
+    if not (ROOT / ".git").exists():
         pytest.skip("no git history here (an export): the commits cannot be looked up")
-    for commit in commits:
-        assert _git(ROOT, "cat-file", "-e", f"{commit}^{{commit}}").returncode == 0, f"{commit} is not a commit of this repository"
-    head = _git(ROOT, "rev-parse", "HEAD").stdout.strip()
+    log = _git(ROOT, "log", "-1", "--no-merges", "--format=%H", "--", THIS)
+    item_head = log.stdout.strip()
+    assert log.returncode == 0 and item_head, f"this test file has no history in this repository: {log.stderr.strip()[:200]}"
+    missing = _not_commits([BASE, *commits])
+    assert not missing, f"the entry names {missing}, which are not commits of this repository"
     clone = tmp_path / "clone"
-    if _git(tmp_path, "clone", "--shared", "--no-checkout", "-q", str(ROOT), str(clone)).returncode != 0:
-        pytest.skip("git clone --shared failed here")
-    if _git(clone, "checkout", "--detach", "-q", head).returncode != 0:
-        pytest.skip("the clone cannot check out HEAD here")
-    done = _git(clone, "revert", "--no-commit", *commits)
-    assert done.returncode == 0, f"the stated order did not apply: {done.stderr.strip()[:300]}"
-    assert _git(clone, "diff", "--quiet", BASE, "--", "src").returncode == 0, "src is not the code of the base after the revert"
+    made = _git(tmp_path, "clone", "--shared", "--no-checkout", "-q", str(ROOT), str(clone), ceiling=tmp_path)
+    assert made.returncode == 0, f"git clone --shared failed: {made.stderr.strip()[:200]}"
+    assert _git(clone, "checkout", "--detach", "-q", item_head, ceiling=tmp_path).returncode == 0, "cannot check out the entry's commit"
+    done = _git(clone, "revert", "--no-commit", item_head, *commits, ceiling=tmp_path)
+    assert done.returncode == 0, f"git revert --no-commit {item_head} {' '.join(commits)} failed: {done.stdout[-200:]} {done.stderr[-300:]}"
+    assert _git(clone, "diff", "--quiet", BASE, "--", "src", ceiling=tmp_path).returncode == 0, "src is not the code of the base after the revert"
+    same = _git(clone, "diff", "--quiet", BASE, ceiling=tmp_path)
+    assert same.returncode == 0, f"the tree is not the text of {BASE}: {_git(clone, 'diff', '--stat', BASE, ceiling=tmp_path).stdout[-400:]}"
+
+
+def test_the_entry_said_the_helpers_were_named_for_a_guard_that_reads_names():
+    """Third fix round, item 1: the entry says why the two recording helpers have no `long_term` in their names, that the guard's rule is
+    untouched and that no exception was added. The names in the entry are the code's, and the old names are gone."""
+    for needle in ("**The helpers' names, said plainly.**", "reads callee NAMES", "`Engine._note_stop_sale` and `app._seed_stop_sales`",
+                   "they record a sale that already happened", "the guard and its rule (no shadow reading reaches `long_term`'s decision) are untouched, and no exception was added to it"):
+        assert needle in ENTRY, needle
+    assert "_note_long_term_stop" not in ENTRY and "_seed_long_term_stops" not in ENTRY
+    engine = (ROOT / "src" / "tbot" / "engine.py").read_text()
+    app = (ROOT / "src" / "tbot" / "app.py").read_text()
+    assert "def _note_stop_sale(" in engine and "def _seed_stop_sales(" in app
+    assert "_note_long_term_stop" not in engine and "_seed_long_term_stops" not in app

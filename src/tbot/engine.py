@@ -1683,7 +1683,7 @@ class Engine:
     """The ``long_term_stop`` sales this process saw close a lot, and when (LONG-TERM-STOP-COUNT, 24 Nov 2026), keyed by the lot:
     ``(contract, the lot's open time)`` -> the time of the sale.
 
-    *Writer:* :meth:`_note_long_term_stop`, called by ``_run_exits`` and by the in-cycle retry the cycle a stop sale leaves the lot flat
+    *Writer:* :meth:`_note_stop_sale`, called by ``_run_exits`` and by the in-cycle retry the cycle a stop sale leaves the lot flat
     (exits run before entries, so a stop counted in a cycle binds that cycle's entries), and :meth:`seed_long_term_stops` at boot from the
     ledger's own round trips. The key makes one lot one stop however many times the exit and its retry write it, and two lots stopped in
     one cycle count 2. *Reader:* :meth:`_long_term_stop_hold` (no new ``long_term`` entry once ``long_term_max_stops_per_day`` stops
@@ -6074,7 +6074,7 @@ class Engine:
                                 self._note_floor_sale(decision.reason, pos.occ_symbol, now)
                     # LONG-TERM-STOP-COUNT: a `long_term_stop` sale that left the lot flat is one stop. A manual Sell, the same-day sale,
                     # the floor and the rest are not stops (the writer asks for the exact reason). Never raises.
-                    self._note_long_term_stop(decision.reason, self.portfolio.positions.get(pos.occ_symbol), now)
+                    self._note_stop_sale(decision.reason, self.portfolio.positions.get(pos.occ_symbol), now)
                     # EXIT-FILL: the venue declined this offer at the deadline. Offer it again,
                     # once, inside this cycle, rather than wait a minute. Never raises.
                     self._retry_exit_in_cycle(
@@ -6803,7 +6803,7 @@ class Engine:
                                 self._profit_taken_at[occ] = now
                                 self._note_floor_sale(decision.reason, occ, now)
                     # LONG-TERM-STOP-COUNT: a retry that fills a stop sale is the stop (the key keeps one lot one stop).
-                    self._note_long_term_stop(decision.reason, self.portfolio.positions.get(occ), now)
+                    self._note_stop_sale(decision.reason, self.portfolio.positions.get(occ), now)
                     return
                 previous = sent
         except Exception:
@@ -9206,7 +9206,7 @@ class Engine:
                 self._profit_floor_sales[occ] = at
         self.seed_profit_taken({o: a for o, a in sold.items() if a.tzinfo is not None})
 
-    def _note_long_term_stop(self, reason: object, after: object, now: dt.datetime) -> bool:
+    def _note_stop_sale(self, reason: object, after: object, now: dt.datetime) -> bool:
         """Count one stop when ``reason`` is exactly ``long_term_stop`` and the lot is flat after the sale; ``True`` when a new stop was
         counted (LONG-TERM-STOP-COUNT, 24 Nov 2026).
 

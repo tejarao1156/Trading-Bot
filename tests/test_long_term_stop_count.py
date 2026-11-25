@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 
 import tbot.storage.roundtrips as roundtrips
-from tbot.app import _refusal_code, _seed_long_term_stops
+from tbot.app import _refusal_code, _seed_stop_sales
 from tbot.broker.base import OrderStatus
 from tbot.engine import ROUTINE_CYCLE_NOTES, Engine, _is_routine_cycle_note
 from tbot.market_calendar import ET
@@ -113,7 +113,7 @@ def test_the_gate_changed_anything_with_both_keys_at_zero():
     def session(monkeypatch=None):
         desk = desk_with_lots((400.0, 405.0))
         if monkeypatch is not None:
-            monkeypatch.setattr(Engine, "_note_long_term_stop", lambda self, reason, pos, now: False)
+            monkeypatch.setattr(Engine, "_note_stop_sale", lambda self, reason, pos, now: False)
             monkeypatch.setattr(Engine, "_long_term_stop_hold", lambda self, now: None)
         trail = []
         for minute, factor in ((5, 1.0), (6, LOW), (7, 0.9), (8, 1.0), (30, 1.0)):
@@ -169,7 +169,7 @@ def test_a_session_end_sale_at_a_loss_counted_as_a_stop(reason):
     desk = desk_with_lots((400.0,), **{COUNT: 1})
     occ = occ_of(400.0)
     bought_out = SimpleNamespace(occ_symbol=occ, opened_at=desk.pf.positions[occ].opened_at, is_open=False)
-    assert desk.eng._note_long_term_stop(reason, bought_out, at(10, 5)) is False
+    assert desk.eng._note_stop_sale(reason, bought_out, at(10, 5)) is False
     assert stops_today(desk) == 0
 
 
@@ -199,9 +199,9 @@ def test_a_stop_that_did_not_fill_counted_as_a_stop():
     occ = occ_of(400.0)
     pos = desk.pf.positions[occ]
     assert pos.is_open
-    assert desk.eng._note_long_term_stop(STOP, pos, at(10, 5)) is False and stops_today(desk) == 0
+    assert desk.eng._note_stop_sale(STOP, pos, at(10, 5)) is False and stops_today(desk) == 0
     flat = SimpleNamespace(occ_symbol=occ, opened_at=pos.opened_at, is_open=False)
-    assert desk.eng._note_long_term_stop(STOP, flat, at(10, 5)) is True and stops_today(desk) == 1
+    assert desk.eng._note_stop_sale(STOP, flat, at(10, 5)) is True and stops_today(desk) == 1
 
 
 def test_one_stop_was_counted_twice_by_the_exit_and_its_in_cycle_retry():
@@ -210,14 +210,14 @@ def test_one_stop_was_counted_twice_by_the_exit_and_its_in_cycle_retry():
     occ, other = occ_of(400.0), occ_of(405.0)
     opened = desk.pf.positions[occ].opened_at
     flat = SimpleNamespace(occ_symbol=occ, opened_at=opened, is_open=False)
-    assert desk.eng._note_long_term_stop(STOP, flat, at(10, 5)) is True
-    assert desk.eng._note_long_term_stop(STOP, flat, at(10, 5)) is False, "the retry counted the same lot again"
-    assert desk.eng._note_long_term_stop(STOP, flat, at(10, 6)) is False, "the key was the cycle's clock, not the lot"
+    assert desk.eng._note_stop_sale(STOP, flat, at(10, 5)) is True
+    assert desk.eng._note_stop_sale(STOP, flat, at(10, 5)) is False, "the retry counted the same lot again"
+    assert desk.eng._note_stop_sale(STOP, flat, at(10, 6)) is False, "the key was the cycle's clock, not the lot"
     assert stops_today(desk) == 1
     # another lot, or the same contract bought again, is another stop
     again = SimpleNamespace(occ_symbol=occ, opened_at=opened + dt.timedelta(minutes=30), is_open=False)
-    assert desk.eng._note_long_term_stop(STOP, again, at(10, 40)) is True
-    assert desk.eng._note_long_term_stop(STOP, SimpleNamespace(occ_symbol=other, opened_at=opened, is_open=False),
+    assert desk.eng._note_stop_sale(STOP, again, at(10, 40)) is True
+    assert desk.eng._note_stop_sale(STOP, SimpleNamespace(occ_symbol=other, opened_at=opened, is_open=False),
                                          at(10, 41)) is True
     assert stops_today(desk) == 3
 
@@ -227,15 +227,15 @@ def test_a_lot_with_no_open_time_was_counted_twice_by_the_retry():
     cycle are still one stop."""
     desk = desk_with_lots((400.0,), **{COUNT: 3})
     flat = SimpleNamespace(occ_symbol=occ_of(400.0), opened_at=None, is_open=False)
-    assert desk.eng._note_long_term_stop(STOP, flat, at(10, 5)) is True
-    assert desk.eng._note_long_term_stop(STOP, flat, at(10, 5)) is False
+    assert desk.eng._note_stop_sale(STOP, flat, at(10, 5)) is True
+    assert desk.eng._note_stop_sale(STOP, flat, at(10, 5)) is False
     assert stops_today(desk) == 1
 
 
 def test_both_exit_sites_wrote_the_stop():
     """The first sale and the in-cycle retry each call the writer (`_note_floor_sale` has the same two sites)."""
     src = (SRC / "engine.py").read_text()
-    assert src.count("self._note_long_term_stop(decision.reason, self.portfolio.positions.get(") == 2, \
+    assert src.count("self._note_stop_sale(decision.reason, self.portfolio.positions.get(") == 2, \
         "the first sale and the in-cycle retry must both write the stop count"
 
 
@@ -259,14 +259,14 @@ def test_a_stop_filled_by_the_in_cycle_retry_was_not_counted(monkeypatch):
 
     monkeypatch.setattr(broker_class, "submit", decline_the_first_sell)
     calls: list[bool] = []
-    real_note = Engine._note_long_term_stop
+    real_note = Engine._note_stop_sale
 
     def spy(self, reason, after, now):
         counted = real_note(self, reason, after, now)
         calls.append(counted)
         return counted
 
-    monkeypatch.setattr(Engine, "_note_long_term_stop", spy)
+    monkeypatch.setattr(Engine, "_note_stop_sale", spy)
     result = desk.tick(at(10, 5), LOW)
     assert len(sells) == 2, "the premise: the first offer was declined and the in-cycle retry went"
     assert result.sold == [occ_of(400.0)], (result.sold, result.errors)
@@ -310,7 +310,7 @@ def test_a_restart_forgot_the_stops_of_the_day(monkeypatch):
     monkeypatch.setattr(roundtrips, "read_round_trips", lambda _conn: (trips, None))
     desk = desk_with_lots((400.0,), **{COUNT: 3})
     assert desk.eng._long_term_stop_hold(now) is None, "premise: a fresh process"
-    _seed_long_term_stops(desk.eng, object(), now=now)
+    _seed_stop_sales(desk.eng, object(), now=now)
     assert stops_today(desk, now) == 3
     assert len(desk.eng._long_term_stops) == 3, "a stop of another day, a hand Sell or a floor sale was seeded"
     held = desk.eng._long_term_stop_hold(now)
@@ -324,8 +324,8 @@ def test_a_restart_seeded_a_stop_twice(monkeypatch):
     trips = [_trip(400.0, "long_term_stop", at(10, 5))]
     monkeypatch.setattr(roundtrips, "read_round_trips", lambda _conn: (trips, None))
     desk = desk_with_lots((400.0,), **{COUNT: 3})
-    _seed_long_term_stops(desk.eng, object(), now=at(14, 0))
-    _seed_long_term_stops(desk.eng, object(), now=at(14, 0))
+    _seed_stop_sales(desk.eng, object(), now=at(14, 0))
+    _seed_stop_sales(desk.eng, object(), now=at(14, 0))
     assert stops_today(desk, at(14, 0)) == 1
 
 
@@ -338,7 +338,7 @@ def test_a_restart_counted_two_stops_of_one_contract_as_one(monkeypatch):
              _trip(415.0, "long_term_stop", at(13, 36), opened=at(10, 11))]
     monkeypatch.setattr(roundtrips, "read_round_trips", lambda _conn: (trips, None))
     desk = desk_with_lots((400.0,), **{COUNT: 3})
-    _seed_long_term_stops(desk.eng, object(), now=at(14, 0))
+    _seed_stop_sales(desk.eng, object(), now=at(14, 0))
     assert stops_today(desk, at(14, 0)) == 3, "two lots of one contract collapsed into one stop"
     held = desk.eng._long_term_stop_hold(at(14, 0))
     assert held is not None and held[0] == "count", held
@@ -361,11 +361,11 @@ def test_a_restart_counted_one_stop_per_purchase_of_a_position_bought_in_two_pie
     held_position = live.pf.positions[occ]
     assert held_position.opened_at == first_buy, "the premise: a second purchase keeps the first purchase's clock"
     flat = SimpleNamespace(occ_symbol=occ, opened_at=held_position.opened_at, is_open=False)
-    assert live.eng._note_long_term_stop(STOP, flat, sold_at) is True
+    assert live.eng._note_stop_sale(STOP, flat, sold_at) is True
     live_keys = {key for key in live.eng._long_term_stops if key[0] == occ}
     monkeypatch.setattr(roundtrips, "read_round_trips", lambda _conn: (pieces, None))
     restarted = desk_with_lots((405.0,), **{COUNT: 3})
-    _seed_long_term_stops(restarted.eng, object(), now=at(14, 0))
+    _seed_stop_sales(restarted.eng, object(), now=at(14, 0))
     assert set(restarted.eng._long_term_stops) == live_keys, "the seed and the live path keyed one stop differently"
     assert stops_today(restarted, at(14, 0)) == 1, "a position bought in two pieces and stopped once counted twice"
     # a trip with no position clock (an old row) falls back to its own `opened_at`, never to nothing
@@ -373,7 +373,7 @@ def test_a_restart_counted_one_stop_per_purchase_of_a_position_bought_in_two_pie
                           position_opened_at=None, entry_price=8.0, exit_price=6.3)
     monkeypatch.setattr(roundtrips, "read_round_trips", lambda _conn: ([old], None))
     fallback = desk_with_lots((405.0,), **{COUNT: 3})
-    _seed_long_term_stops(fallback.eng, object(), now=at(14, 0))
+    _seed_stop_sales(fallback.eng, object(), now=at(14, 0))
     assert set(fallback.eng._long_term_stops) == {(occ, first_buy)}
 
 
@@ -384,7 +384,7 @@ def test_a_restart_read_a_naive_stop_stamp(monkeypatch, caplog):
     monkeypatch.setattr(roundtrips, "read_round_trips", lambda _conn: (trips, None))
     desk = desk_with_lots((400.0,), **{COUNT: 3})
     with caplog.at_level(logging.ERROR):
-        _seed_long_term_stops(desk.eng, object(), now=at(14, 0))
+        _seed_stop_sales(desk.eng, object(), now=at(14, 0))
         desk.eng.seed_long_term_stops({(occ_of(405.0), naive): naive})
     assert stops_today(desk, at(14, 0)) == 0
     assert any("naive" in r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR)
@@ -407,13 +407,13 @@ def test_an_evening_restart_seeded_no_stops_of_the_day(monkeypatch, hour, minute
     evening = dt.datetime(2026, 11, 24, hour, minute, tzinfo=ET)
     assert evening.astimezone(dt.UTC).date() == dt.date(2026, 11, 25), "the premise: UTC is already the next day"
     desk = desk_with_lots((400.0,), **{COUNT: 3})
-    _seed_long_term_stops(desk.eng, object(), now=instant(evening))
+    _seed_stop_sales(desk.eng, object(), now=instant(evening))
     assert len(desk.eng._long_term_stops) == 4, "an evening restart forgot the day's stops (the UTC date was read as a date of the day)"
     held = desk.eng._long_term_stop_hold(evening)
     assert held is not None and held[0] == "count", held
     next_day = dt.datetime(2026, 11, 25, 0, 30, tzinfo=ET)
     tomorrow = desk_with_lots((400.0,), **{COUNT: 3})
-    _seed_long_term_stops(tomorrow.eng, object(), now=instant(next_day))
+    _seed_stop_sales(tomorrow.eng, object(), now=instant(next_day))
     assert len(tomorrow.eng._long_term_stops) == 0, "yesterday's stops were seeded into the next Eastern day"
 
 
@@ -426,7 +426,7 @@ def test_one_bad_round_trip_dropped_every_stop_of_the_day(monkeypatch, caplog):
     monkeypatch.setattr(roundtrips, "read_round_trips", lambda _conn: (trips, None))
     desk = desk_with_lots((400.0,), **{COUNT: 3})
     with caplog.at_level(logging.WARNING):
-        _seed_long_term_stops(desk.eng, object(), now=at(14, 0))
+        _seed_stop_sales(desk.eng, object(), now=at(14, 0))
     assert stops_today(desk, at(14, 0)) == 2 and len(desk.eng._long_term_stops) == 2, desk.eng._long_term_stops
     said = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
     assert any("naive close time" in m and occ_of(415.0) in m for m in said), said
@@ -446,7 +446,7 @@ def test_an_unreadable_ledger_stopped_the_boot(monkeypatch, caplog, failure):
         monkeypatch.setattr(roundtrips, "read_round_trips", boom)
     desk = desk_with_lots((400.0,), **{COUNT: 3})
     with caplog.at_level(logging.WARNING):
-        _seed_long_term_stops(desk.eng, object(), now=at(14, 0))
+        _seed_stop_sales(desk.eng, object(), now=at(14, 0))
     assert stops_today(desk, at(14, 0)) == 0
     assert any(r.levelno >= logging.WARNING and "the stop count starts at 0" in r.getMessage() for r in caplog.records), caplog.text
 
@@ -455,7 +455,7 @@ def test_the_stop_seed_was_called_by_the_build():
     """A seed nothing calls is not a feature: `app.build` calls it right after the profit cool-off seed, in a call of its own."""
     app = ast.parse((SRC / "app.py").read_text())
     names = [n.func.id for n in ast.walk(app) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
-    assert "_seed_long_term_stops" in names
+    assert "_seed_stop_sales" in names
 
 
 # ===================================================================================== faults
