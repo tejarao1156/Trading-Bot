@@ -167,7 +167,8 @@
   "tests/test_the_gate_was_said_to_open_once_a_rule_passed_while_no_rule_can_carry_an_apply_key.py",
   "tests/test_the_llm_client_raised_on_bodies_it_did_not_expect.py",
   "tests/test_the_model_rotation_booked_and_ranked_what_it_never_measured.py",
-  "tests/test_the_trading_venues_credentials_were_not_scrubbed_from_prompts.py"
+  "tests/test_the_trading_venues_credentials_were_not_scrubbed_from_prompts.py",
+  "tests/test_the_veto_fallback_escaped_the_ladder_ceiling_and_the_blackout.py"
  ],
  "tests": [
   "test_19_nov_closing_gex_flipped_sign_from_the_after_close_book",
@@ -721,6 +722,7 @@
   "test_an_unparseable_response_becomes_review_not_a_default",
   "test_an_unparseable_triage_response_stops_short_of_the_panel",
   "test_an_unparseable_value_in_the_loop_row_was_read_as_a_match",
+  "test_an_unparsed_reply_was_shown_as_discussion",
   "test_an_unreadable_board_took_the_card_down",
   "test_an_unreadable_book_file_was_reported_as_an_empty_book",
   "test_an_unreadable_calendar_opened_the_model_gate",
@@ -1211,6 +1213,7 @@
   "test_the_boards_heartbeat_bound_is_five_minutes_at_most",
   "test_the_boot_catalogue_fetch_was_deferred_into_the_first_trading_cycle",
   "test_the_boot_line_said_the_gate_opens",
+  "test_the_boot_says_in_plain_words_what_apply_now_needs",
   "test_the_boot_sent_the_key_to_a_listing_it_did_not_need",
   "test_the_bot_booted_with_a_client_that_had_no_gate",
   "test_the_boundary_text_matched_what_the_module_loads",
@@ -1480,6 +1483,7 @@
   "test_the_upstream_reason_survives_into_the_message",
   "test_the_verdict_and_the_veto",
   "test_the_verdict_is_recorded_even_when_it_changes_nothing",
+  "test_the_veto_fallback_escaped_the_ladder_ceiling_and_the_blackout",
   "test_the_view_table_changed_the_gates_own_ledger",
   "test_the_wire_shows_only_allow_listed_headers_on_both_routes",
   "test_the_witness_read_the_ledger_write_time_instead_of_the_reading",

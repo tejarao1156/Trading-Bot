@@ -35,29 +35,29 @@ def test_the_boot_names_both_switches_and_their_values(caplog):
     assert [line in text for line in returned] == [True, True]
 
 
-def test_the_boot_says_in_plain_words_what_apply_now_needs(caplog):
-    """Finding F1: the line said Apply refuses "until a loop rule passes all tests (2027 at the
-    earliest)", which reads as a gate that opens. With today's code no approved promotion can
-    match an Apply key, so the line says that."""
+def test_the_boot_says_in_plain_words_that_the_gate_is_retired(caplog):
+    """Finding F1 (17 Nov 2026) was that the line read as a gate that opens. D12 (25 Nov 2026) removed the Apply and
+    Reject buttons, so the gate has nothing to gate: the line says the switch is retired and why the key stays."""
     config = load_config(env={})
     _returned, logged = _lines(config, dict(config), {}, {}, caplog)
     text = "\n".join(logged)
-    assert "approved promotion" in text and "refuses every long_term proposal" in text, text
+    assert "RETIRED" in text and "Apply and Reject" in text, text
+    assert "eight registered rules froze it" in text, text
     assert "2027" not in text and "until a loop rule passes all tests" not in text, text
-    assert "long_term_min_dte" in text and "long_term_stop_fraction" in text, text
-    assert "Dismiss is never gated" in text, text
+    assert "refuses every long_term proposal" not in text, "the line still describes a gate that no longer exists"
 
 
 def test_the_on_and_off_lines_say_different_things(caplog):
+    """The loop's own line differs between on and off. The gate's line is the same either way: it is retired."""
     built_in = load_config(env={})
     on, _ = _lines(built_in, built_in, {}, {}, caplog)
     off_config = {**built_in, LOOP: False, GATE: False}
     caplog.clear()
     off, _ = _lines(off_config, built_in, {}, {}, caplog)
     assert on[0].startswith("rule_loop ON") and off[0].startswith("rule_loop OFF"), (on, off)
-    assert on[1].startswith("rule_promotion_gate ON"), on
-    assert off[1].startswith("rule_promotion_gate OFF"), off
-    assert "NOT checked" in off[1], off[1]
+    assert on[1].startswith("rule_promotion_gate RETIRED"), on
+    assert off[1].startswith("rule_promotion_gate RETIRED"), off
+    assert "NOT checked" not in off[1], off[1]
 
 
 def test_the_boot_reports_a_settings_row_source(caplog):

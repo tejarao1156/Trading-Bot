@@ -71,12 +71,13 @@ def test_the_boot_log_said_nothing_about_the_rule_loop_switches(tmp_path, capsys
     finally:
         a.close()
     loop_lines = [m for m in lines if f"{LOOP}=" in m and " rule_loop ON" in m]
-    gate_lines = [m for m in lines if f"{GATE}=" in m and " rule_promotion_gate ON" in m]
+    gate_lines = [m for m in lines if f"{GATE}=" in m and " rule_promotion_gate RETIRED" in m]
     assert len(loop_lines) == 1, loop_lines
     assert len(gate_lines) == 1, gate_lines
     assert f"{LOOP}=True [default]" in loop_lines[0], loop_lines[0]
     assert f"{GATE}=True [default]" in gate_lines[0], gate_lines[0]
-    assert "refuses every long_term proposal" in gate_lines[0], gate_lines[0]
+    # D12 (25 Nov 2026): the Apply gate was retired with the Apply and Reject buttons; the line says so.
+    assert "Apply and Reject" in gate_lines[0] and "eight registered rules froze it" in gate_lines[0], gate_lines[0]
     # The line sits beside its siblings: it is logged after the shadow auto-promotion line and
     # before the tier-promotion line, as the call in `build` is.
     shadow = next(i for i, m in enumerate(lines) if "shadow_auto_promotion " in m)

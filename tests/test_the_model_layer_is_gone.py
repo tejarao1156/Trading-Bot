@@ -104,13 +104,33 @@ def test_a_file_of_the_model_layer_came_back(rel):
     assert not (ROOT / rel).exists(), rel
 
 
+def _strings_in_code(path) -> list[str]:
+    """Every string constant of ``path`` that is not a docstring, plus every name it uses (comments and docstrings
+    are history, not reads)."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    docs = set()
+    for node in ast.walk(tree):
+        # a bare string statement is a docstring, or an attribute docstring (a string under an assignment)
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            docs.add(id(node.value))
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docs:
+            found.append(node.value)
+        elif isinstance(node, ast.Name):
+            found.append(node.id)
+        elif isinstance(node, ast.Attribute):
+            found.append(node.attr)
+    return found
+
+
 def test_no_code_reads_a_model_provider_credential():
-    """The bot and the scripts name no ``OPENROUTER_`` variable (the suite's conftest still blanks them)."""
+    """The bot and the scripts name no ``OPENROUTER_`` variable in code (a docstring that says the LaunchAgent copies
+    no such secret is history, and ``tests/conftest.py`` still blanks them)."""
     hits = []
     for path in _py_files(SRC, SCRIPTS):
-        text = path.read_text(encoding="utf-8")
         for needle in ("OPENROUTER_", "TYPESAFE_"):
-            if needle in text:
+            if any(needle in text for text in _strings_in_code(path)):
                 hits.append(f"{path.relative_to(ROOT)}: {needle}")
     assert not hits, "\n".join(hits)
 

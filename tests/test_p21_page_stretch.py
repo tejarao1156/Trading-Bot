@@ -197,8 +197,8 @@ def test_the_changes_column_was_clipped_and_the_link_was_default_blue(tmp_path):
     assert "grid-template-columns:1fr 150px" not in out, "the Changes column is still fixed at 150 px"
     assert "minmax(150px" in out
     assert "overflow-wrap:anywhere" in out, "a long change text can still overflow its column"
-    link = out[out.index("<a data-tab"):].split(">", 1)[0]
-    assert "color:var(--accent)" in link, "the LLM Console link is still the browser's default blue"
+    # D12 (25 Nov 2026): the link to the LLM Console went with the tab, so the box has no tab link left to colour.
+    assert "<a data-tab" not in out, "a link to a removed tab is back in the strategy box"
 
 
 # ------------------------------------------------------------------ UI-N25
@@ -224,24 +224,8 @@ __out={slow, failed, stopped: {head: stripWatch.head, cls: stripWatch.cls}};
 
 
 # ------------------------------------------------------------------ UI-N17
-def test_an_unparsed_reply_was_shown_as_discussion(tmp_path):
-    """Two of the three paid models' replies did not parse and the board stored the raw text, which
-    the console drew as the discussion: `{"": "Discussion of ...", "": "Summary of Findings"}`, `{}`."""
-    day = {"market_date": "2026-11-19", "discussion": {"prior_note": None, "replies": [
-        {"model_id": "m1", "text": '{"": "Discussion of opening_drive Strategy", "": "Summary of Findings"}'},
-        {"model_id": "m2", "text": "{}"},
-        {"model_id": "m3", "text": '{"": {"": ""}, "": {"": ""}}'},
-        {"model_id": "m4", "text": "The strategy took no trade; the gate was not too strict."},
-        {"model_id": "m5", "text": '{"verdict": "keep"'},       # cut off: still not prose
-        {"model_id": "m6", "text": ""}]}}
-    out = _run(tmp_path, f"__out=lcDayRowHtml('opening_drive', {js(day)}, false, null);")
-    for model in ("m1", "m2", "m3", "m5", "m6"):
-        reply = out.split(f"<b>{model}</b>")[1].split("</div>")[0]
-        assert "reply did not parse" in reply, f"{model}: an unparsed reply was drawn as the discussion"
-    m4 = out.split("<b>m4</b>")[1].split("</div>")[0]
-    assert "The strategy took no trade" in m4 and "did not parse" not in m4, "a real reply was hidden"
-    visible = re.sub(r'title="[^"]*"', "", out.split("<details>")[1])
-    assert "{" not in visible and "&quot;" not in visible, f"raw JSON is still drawn as text: {visible}"
+# Removed on 25 Nov 2026 (D12): `test_an_unparsed_reply_was_shown_as_discussion` drew the model daily review's discussion
+# (`lcDayRowHtml`), which went with the LLM tab.
 
 
 # ------------------------------------------------------------------ LEARN-1 (reader)
