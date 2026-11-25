@@ -383,12 +383,15 @@ def describe(drifted: Mapping[str, tuple[Any, Any]], *,
             # OPERATOR-SET-ROWS (24 Nov 2026): a row the operator set by hand, at the listed value. Neither a rollback
             # nor a shadow row, so neither generic sentence fits; and it must never carry a command that deletes it
             # (no "--apply", no "Clear it with": the 267 lines of 24 Nov told the reader to undo his trial).
+            # E2 (25 Nov 2026): only a strategy's TUNED key bumps a parameter version (`_bump_versions_for_tuned_keys`), so only
+            # its line may promise a new learning window; the second listed row, the profit floor's level, is not one.
+            window = ("this also starts a new learning window; deleting the row does not" if key in STRATEGY_OF_TUNABLE_KEY else
+                      "this bumps no parameter version and starts no new learning window, and neither does deleting the row")
             out.append(
                 f"{key}: the settings table says {row!r} and the built-in configuration says "
                 f"{built_in!r}; this is the operator's own setting, {operator_set_rows({key: row})[key]}. "
-                f"Nothing to clear. To go back on purpose: {SET_REMEDY} {key}={_show(built_in)} (for a "
-                f"strategy's tuned setting this also starts a new learning window; deleting the row does "
-                f"not, and the next start would seed the built-in value back without a word).")
+                f"Nothing to clear. To go back on purpose: {SET_REMEDY} {key}={_show(built_in)} ({window}, "
+                f"and the next start would seed the built-in value back without a word).")
         elif key in kept and key in OLD_KEY_ROLLBACKS:
             # DRIVE-TRIGGER and FRIDAY-MODE: an OLD key. A row at the old value is the documented
             # rollback AND what every table seeded before the change holds, and a value cannot say

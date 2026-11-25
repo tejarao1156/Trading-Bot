@@ -274,9 +274,13 @@ def test_the_control_was_refused_once_the_profit_floor_keys_joined_defaults(tmp_
     ever makes the strategy blocks read a floor key, this fails and the note's section 2 must be read again."""
     for key, value in FLOOR_KEYS.items():
         monkeypatch.setitem(DEFAULTS, key, value)
-    freeze = frozen_for_tests(tmp_path, live_seed_rows())
+    rows = live_seed_rows()
+    freeze = frozen_for_tests(tmp_path, rows)
     for key, value in FLOOR_KEYS.items():
-        assert freeze[key] == value, "the freeze did not take the new key"
+        # E2 (25 Nov 2026): a settings row outranks the built-in value, and the live rows now hold the floor's level 0.05
+        # (``OPERATOR_SET_ROWS``), so the freeze takes the row where there is one and the built-in value where there is none.
+        assert freeze[key] == rows.get(key, value), "the freeze did not take the new key"
+    assert freeze["long_term_profit_floor_level"] == 0.05, "the live rows no longer hold the operator's floor level"
     dead = real_dead_families()
     control = sc.validate_rule(_raw(CONTROL), frozen=freeze, dead_families=dead)
     assert isinstance(control, sc.Rule), getattr(control, "reason", "")

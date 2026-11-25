@@ -90,7 +90,7 @@ def test_the_floor_amendment_said_nothing_of_the_break_or_the_grader():
     """The restart that loads the row is a break for any reader of `long_term` outcomes (no parameter version moves: the key is not a
     tuned key), and the what-if grader gets a dated dials row AFTER that restart: until then its re-grade prints STALE."""
     for words in ("is a break", "bumps no parameter version", "what-if grader", "dated dials row", "STALE", "after the restart",
-                  "not claimed", "Not claimed"):
+                  "Not claimed"):
         assert words in AMENDMENT, words
 
 

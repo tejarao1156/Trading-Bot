@@ -79,7 +79,8 @@ exit stage passes the window: that one case is offered off the last known bid of
 7. profit floor (LONG-TERM-PROFIT-FLOOR, 24 Nov 2026; "7a" in the brief): an ARMED lot (a fresh printed
    bid has been at or above ``profit_floor_arm`` of the price paid, remembered by the engine and handed in
    as ``floor_peak``) is sold at the first fresh printed bid at or below ``profit_floor_level`` of the price
-   paid (0.0: break-even). It sits after every other rung, so it can only turn a HOLD into a sale: a lot
+   paid (built-in 0.0: the price paid itself, break-even; the settings row of 25 Nov 2026, E2, holds 0.05: +5%).
+   It sits after every other rung, so it can only turn a HOLD into a sale: a lot
    at its target, its stop, the event flatten, the max hold or the same-day sale keeps that label, price
    and timing, and a lot inside the flatten window is sold as ``long_term_session_end`` (a must-fill
    offer) and never as a floor sale. Not a must-fill reason, not a profit sale. Inert without a
@@ -173,9 +174,10 @@ class LongTermExitReason(StrEnum):
     """The same-day sale (LONG-TERM-SAME-DAY). Its value is declared in ``tbot.risk.exits`` so that
     ``MUST_FILL_REASONS`` can name it without importing this module."""
     PROFIT_FLOOR = "long_term_profit_floor"
-    """The profit floor (LONG-TERM-PROFIT-FLOOR, 24 Nov 2026): an armed lot sold back at its price paid. The name starts
+    """The profit floor (LONG-TERM-PROFIT-FLOOR, 24 Nov 2026): an armed lot sold when a fresh printed bid falls back to the
+    floor level, a share of its price paid (0.0, the price paid itself, as built in; 0.05 since the row of 25 Nov 2026). The name starts
     with ``long_term_`` (the ledger views find an exit order by that prefix), is NOT ``long_term_floor`` (the nightly
-    loop's ``floor_ride`` rung already uses that word for a PROFIT sale, and two meanings would file a break-even sale as
+    loop's ``floor_ride`` rung already uses that word for a PROFIT sale, and two meanings would file a floor sale as
     a profit sale there) and does not end in ``stop``, ``target`` or ``session_end`` (the trade book reads those endings).
     Not in :data:`COOLOFF_AFTER_PROFIT`, :data:`COOLOFF_NEEDS_A_GAIN` or ``MUST_FILL_REASONS``."""
     SESSION_END_STALE = LONG_TERM_SESSION_END_STALE
@@ -211,12 +213,14 @@ cooling-off instead (its own, longer window), never filed here as a profit sale.
 
 REBUY_HOLD_ANY_RESULT: frozenset[LongTermExitReason] = frozenset({LongTermExitReason.PROFIT_FLOOR})
 """The sales after which the contract is not bought straight back WHATEVER the round trip came to (LONG-TERM-PROFIT-FLOOR, fix round,
-24 Nov 2026). A floor sale is struck at or under the price paid, so it is a profit sale in neither re-buy set above, and a sale filled
-exactly at the price paid is a round trip of 0.0 (gross), which the loss cool-off (``Portfolio.closed_at_a_loss_since``: ``< 0.0``)
-does not hold: the contract was bought back at its ask in the same tick, paying the entry spread twice for one idea (review finding 1).
+24 Nov 2026). A floor sale is struck at or under the floor level (at level 0.0 at or under the price paid, at 0.05 at or under +5% of it),
+so it is a profit sale in neither re-buy set above, and a sale filled exactly at the price paid is a round trip of 0.0 (gross), which the
+loss cool-off (``Portfolio.closed_at_a_loss_since``: ``< 0.0``) does not hold: the contract was bought back at its ask in the same tick,
+paying the entry spread twice for one idea (review finding 1).
 ``Engine`` writes its re-buy memory (``_profit_taken_at``, the same ``reentry_after_profit_cooloff_minutes`` window) for these without the
 needs-a-gain test. **Deliberately NOT in** :data:`COOLOFF_AFTER_PROFIT` or :data:`COOLOFF_NEEDS_A_GAIN`: ``Engine``'s ``_ALL_GAIN_REASONS``
-is the first, and a gain reason's in-cycle retry is not sent under the price paid, which is exactly where a floor sale is struck."""
+is the first, and a gain reason's in-cycle retry is not sent under the price paid, which is where a floor sale at level 0.0 is struck
+(and, at a level above 0.0, near it: the floor is not a gain reason either way)."""
 
 PROFIT_FLOOR_PAUSE_DEFAULT_MIN = 15.0
 """The shipped ``long_term_profit_floor_pause_min`` (trading minutes of no new ``long_term`` entry after a floor sale): the PROFIT-TURN

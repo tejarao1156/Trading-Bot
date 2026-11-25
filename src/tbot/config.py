@@ -1924,7 +1924,8 @@ DEFAULTS: dict[str, Any] = {
     # --- LONG-TERM-PROFIT-FLOOR (24 Nov 2026, paper account only; brief docs/audit/research/long-term-profit-floor-
     # 2026-11-24.md) --- a lot is ARMED once a fresh printed bid has been at or above +`long_term_profit_floor_arm` of the
     # price paid (default +10%); an armed lot is sold at the first later fresh printed bid at or below +`long_term_profit_
-    # floor_level` of the price paid (default 0.0, break-even). It is NOT a give-back from the peak. One rung in
+    # floor_level` of the price paid (built-in 0.0: the price paid itself; the settings row of 25 Nov 2026 holds 0.05, E2:
+    # `OPERATOR_SET_ROWS`). It is NOT a give-back from the peak. One rung in
     # `long_term_exits.decide` (7a: after the same-day sale, before the final hold), so it only turns a HOLD into a sale; the
     # target, the stop, the event flatten, the max hold and the same-day sale keep their labels, prices and timing. Its reason
     # is `long_term_profit_floor`, not a must-fill reason and not a profit sale. The engine remembers each lot's highest fresh
@@ -3499,7 +3500,8 @@ once at boot.
 LONG_TERM_PROFIT_FLOOR_PINNED: dict[str, Any] = {"long_term_profit_floor_enabled": False}
 """Keys a PROD profile runs at exactly this value, whatever any source says (LONG-TERM-PROFIT-FLOOR, 24 Nov 2026).
 
-The profit floor sells a ``long_term`` lot that was up and came back to its price paid. It is the paper account's own
+The profit floor sells a ``long_term`` lot that was up and fell back to its floor level (a share of its price paid: 0.0, the price
+paid itself, as built in; the settings row of 25 Nov 2026 holds 0.05). It is the paper account's own
 decision and rests on no measured edge (the replay is hindsight on 19 lots, one window), and ``long_term`` is off on prod
 anyway, so a prod profile (or any real-money venue's credentials) holds it OFF at every door: the environment, the
 settings table and ``enforce_profile`` called again after it. Judged with ``is not`` so a ``1``, a string or ``None`` is
@@ -4602,13 +4604,24 @@ _DECIDED_24_NOV_0305 = (
     "Fri 27 Nov 2026), on his words of 03:04:26 ET: \"Maybe let's have the stop loss of 15%, not 20%.\" "
     "(CLAUDE.md LONG-TERM-STOP-15); he decides to keep or revert it after the close of Fri 27 Nov 2026 (13:00 ET)")
 
+_DECIDED_25_NOV_1419 = (
+    "set by the operator's yes of Wed 25 Nov 2026, 14:19:41 ET, on his words: \"Okay, can you add to the evening build? And can you "
+    "start working on it? So just like before you start, you have to do research, make sure you're 100% sure.\" (read as his yes "
+    "to this one row: the reply before it said that the +5% level changes paper trading and needs his yes; CLAUDE.md "
+    "LONG-TERM-PROFIT-FLOOR, the amendment of 25 Nov 2026); the profit floor then sells an armed lot at a fresh printed bid at or "
+    "below +5% of its price paid, where the built-in level 0.0 is the price paid itself (evidence: hindsight on 29 real lots of 19 "
+    "to 25 Nov, +$120 on 3 lots, far below the 30-window floor: section 3 of the research brief of 25 Nov 2026); he can set it back "
+    "to 0.0 at any time")
+
 OPERATOR_SET_ROWS: dict[str, tuple[Any, str]] = {
     "long_term_stop_fraction": (0.15, _DECIDED_24_NOV_0305),
+    "long_term_profit_floor_level": (0.05, _DECIDED_25_NOV_1419),
 }
 """Settings rows the operator set by hand ON PURPOSE, each at exactly the value he set, with the dated reason
 (OPERATOR-SET-ROWS, 24 Nov 2026; the research brief of that night, box G2 of the night plan).
 
-The first entry is the stop trial of 24 Nov 2026. Before this list a bare ``config_sync --apply`` deleted the row
+The first entry is the stop trial of 24 Nov 2026; the second (E2, 25 Nov 2026) is the profit floor's sell level 0.05 (the
+built-in level is 0.0, the price paid). Before this list a bare ``config_sync --apply`` deleted the row
 (``deleted ['long_term_stop_fraction']``, exit 0), and the settings read wrote "Clear it with: ... --apply
 long_term_stop_fraction" at WARNING 267 times on 24 Nov 2026, so a reader who followed the log undid the trial. It is
 the same class of defect as SHADOW-AUTO-PROMOTE-STALE (10 Nov 2026) and S-C11 (20 Nov 2026).
@@ -4624,8 +4637,9 @@ frozen rule hash moves (the freeze reads ``DEFAULTS``, the settings rows and the
 **Every ``--set`` of one of these keys needs this list edited in the same change**, and so does every new trial row he
 sets: nothing enforces that, so an entry that no longer matches is named once at INFO (:func:`operator_set_notes`,
 logged by ``config_sync.apply_overlay``) and its row is warned about as stale again. Every key must be a real setting
-whose default differs (``tests/test_operator_set_rows.py``). The list expires with the trial, not by date: when he
-decides, either the value moves into ``DEFAULTS`` and the entry goes, or the row is set back and the entry goes.
+whose default differs (``tests/test_operator_set_rows.py``), and each entry's words are checked against the transcript at the
+time its own reason gives. The list expires with the trial, not by date: when he decides, either the value moves into
+``DEFAULTS`` and the entry goes, or the row is set back and the entry goes.
 
 **Profile-blind, like the ten shadow rows** (:data:`ACKNOWLEDGED_SHADOW_ROWS`): on a prod profile the same row is said
 to be deliberate and a bare ``--apply`` leaves it, so a prod-host command cannot delete the paper host's row from the
