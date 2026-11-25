@@ -197,9 +197,13 @@ def test_the_stop_row_at_another_value_was_also_protected(value, caplog, tmp_pat
     assert mirror.deleted == [KEY] and code == 0, "a row at another value is cleared by a bare --apply, as before"
 
 
-@pytest.mark.parametrize("value", ["0.15", 15, True, [0.15], None, "15%"])
+class _FloatLookalike(float):
+    """Equal to 0.15 and a float by ``isinstance``, but not the type the settings table gave back."""
+
+
+@pytest.mark.parametrize("value", ["0.15", 15, True, [0.15], None, "15%", _FloatLookalike(0.15)])
 def test_a_value_of_another_type_was_kept_as_the_operators(value):
-    """Same type and equal: a text, an int, a bool or a list is not the operator's 0.15."""
+    """Same type and equal: a text, an int, a bool, a list or a float subclass is not the operator's 0.15."""
     assert cfg.operator_set_rows({KEY: value}) == {}
     assert KEY not in standing_rollback_rows(load_config({}), {KEY: value})
 
@@ -312,13 +316,16 @@ def test_the_operator_list_and_another_list_named_one_key():
             assert not operator & set(value), f"{name} also names an operator-set key"
 
 
-def test_the_rule_loop_support_kept_a_second_copy_of_the_trial_row():
-    """Two copies of one fact drift. The support module reads the list in ``tbot.config`` and holds none."""
+def test_the_rule_loop_support_kept_a_second_copy_of_the_trial_row(monkeypatch):
+    """Two copies of one fact drift. The support module reads the list in ``tbot.config`` and holds none: it follows the
+    list when the list changes (a hard-coded copy equals the list today and would pass a plain equality)."""
     from tests import _rule_loop_support as support
 
     assert not hasattr(support, "PAPER_TRIAL_ROWS"), "the second copy of the trial row is back"
     assert support.trial_rows() == {key: value for key, (value, _why) in cfg.OPERATOR_SET_ROWS.items()}
     assert support.live_seed_rows()[KEY] == 0.15
+    monkeypatch.setattr(cfg, "OPERATOR_SET_ROWS", {"some_other_key": (7, "a reason")})
+    assert support.trial_rows() == {"some_other_key": 7}, "the support module holds its own copy of the row"
 
 
 # ----------------------------------------------------------------- a failure inside the list

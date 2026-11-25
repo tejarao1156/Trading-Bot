@@ -165,10 +165,10 @@ The "bare --apply" note uses the same rule as a bare `--apply`. It looks at the 
 this shell's environment. A rollback row is kept while its master switch is off, by a row or by a
 variable. The tool does not say a kept row will go.
 
-A bare `--apply` keeps three other kinds of row: the ten shadow rows of `ACKNOWLEDGED_SHADOW_ROWS`, the rows
-that shadow auto-promotion or the daily rule review wrote, and (since 24 Nov 2026, OPERATOR-SET-ROWS) the
-operator's own rows of `tbot.config.OPERATOR_SET_ROWS`. The third kind is a row he set by hand on purpose, at
-exactly the listed value and type. Today it holds one row: `long_term_stop_fraction` 0.15, the stop trial of
+A bare `--apply` also keeps these rows: the ten shadow rows of `ACKNOWLEDGED_SHADOW_ROWS`, the rows that shadow
+auto-promotion or the daily rule review wrote, and (since 24 Nov 2026, OPERATOR-SET-ROWS) the operator's own rows
+of `tbot.config.OPERATOR_SET_ROWS`. The last kind is a row he set by hand on purpose, at exactly the listed value
+and type. Today it holds one row: `long_term_stop_fraction` 0.15, the stop trial of
 24 Nov 2026. The tool says such a row is his own setting and gives the way back (`--set KEY=VALUE`). It never
 prints a command that deletes it. A row at another value is not kept. Naming the key (`--apply KEY`) still
 clears it, on purpose. When you `--set` a new trial row, add it to the list in the same change, with his words
