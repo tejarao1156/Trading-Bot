@@ -1257,9 +1257,11 @@ nothing calls its cancel. **Why it is off.** At 02:46 ET on 25 Nov 2026 ``faulth
 CPython while it wrote the stack of the dashboard's thread (the log stops after ``fastapi/routing.py"`` with no line number;
 a native sample of the live process showed that thread at 100 percent in ``PyUnstable_InterpreterFrame_GetLine`` and every
 other thread waiting). ``faulthandler.cancel_dump_traceback_later()`` waits for the dump thread, so the loop blocked in the
-cancel at the end of its cycle ("loop stalled for 316s; forcing a restart"), and the new loop thread blocked in the next arm
-(an arm cancels the old timer first): the loop, the log and the dashboard stopped until the process was restarted. A
-diagnostic must never be able to stop the loop. **What it was.** If the steps after the tick were still running this many
+cancel at the end of its cycle ("loop stalled for 316s; forcing a restart": the watchdog only sets a flag, it starts no new
+loop thread), and the cancel waits while it holds the GIL, so EVERY Python thread stopped, the watchdog's and the dashboard's
+among them (an arm cancels the old timer first, so an arm would have waited too): the loop, the log and the dashboard stayed
+silent until the process was restarted. An earlier hang of the same kind (24 Nov, 04:41 ET) went unseen, the bot being flat
+before the open. A diagnostic must never be able to stop the loop. **What it was.** If the steps after the tick were still running this many
 seconds (25.0) after the tick returned, ``faulthandler`` wrote the stack of EVERY thread to stderr (the log). A healthy tail
 is 3 to 10 s (``docs/audit/research/loop-after-tick-budget-2026-11-19.md`` section 7.2), the cycle is 60 s. It showed a wait
 in ``getaddrinfo``, on the shared write lock or in sqlite, and what the dashboard thread did at the same moment. A module
