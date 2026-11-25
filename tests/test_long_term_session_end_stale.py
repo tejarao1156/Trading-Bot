@@ -162,7 +162,7 @@ def test_the_close_sale_fired_with_a_fresh_bid_available():
     """A fresh printed bid at 15:55 is sold by the NORMAL rung (``long_term_session_end``), never the stale one."""
     now = at(15, 55)
     broker = Spy(clock=now)
-    eng, pf, _ = blind_engine(now, quoted_at=at(15, 54, 50), broker=broker, config_extra={})
+    eng, _pf, _ = blind_engine(now, quoted_at=at(15, 54, 50), broker=broker)
     # this engine still has no chain this cycle, but the history layer's print is 10 s old: fresh
     eng.tick(now)
     assert _reason(eng) == "long_term_session_end", eng.last_exit_look
@@ -566,9 +566,8 @@ def test_the_trade_card_said_nothing_of_the_stale_sale():
     from the order's own detail; it adds no new clause id."""
     import dataclasses
 
-    from tests.test_review_trade_book import _path, _paths, book, clause_ids, post, trip
-
     from tbot.research import trade_book as tb
+    from tests.test_review_trade_book import _path, _paths, book, clause_ids, post, trip
 
     assert tb.STALE_SALE_REASON == LONG_TERM_SESSION_END_STALE, "the review's copy of the reason drifted"
     t = trip(entry=8.0, exit_=8.2, reason="long_term_session_end_stale")

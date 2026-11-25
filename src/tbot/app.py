@@ -188,8 +188,8 @@ from tbot.learning.long_term_entry_boot import (
 )
 from tbot.learning.long_term_entry_readings import entry_record_for
 from tbot.learning.long_term_profit_floor_boot import report_long_term_profit_floor
-from tbot.learning.long_term_session_end_stale_boot import report_long_term_session_end_stale
 from tbot.learning.long_term_same_day_boot import report_long_term_same_day
+from tbot.learning.long_term_session_end_stale_boot import report_long_term_session_end_stale
 from tbot.learning.loop import LearningLoop
 from tbot.learning.paper_loss_halts_boot import report_paper_loss_switches
 from tbot.learning.parameter_candidates import LongTermCandidateContext
