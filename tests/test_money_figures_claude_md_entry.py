@@ -35,7 +35,7 @@ BASE = "20529576"
 THIS_TEST = "tests/test_money_figures_claude_md_entry.py"
 TEST_FILES = ("tests/test_pnl_summary.py", "tests/test_money_totals_carry_n_and_se.py", "tests/test_money_totals_on_the_page.py",
               "tests/test_money_figures_review.py", "tests/test_money_figures_rule_review.py", "tests/test_kill3_line.py",
-              "tests/test_the_money_summary_cannot_reach_a_decision.py", THIS_TEST)
+              "tests/test_the_money_summary_cannot_reach_a_decision.py", "tests/test_money_figures_fix_round.py", THIS_TEST)
 
 # His whole messages, with the Eastern time of each (copied from the session transcript on 25 Nov 2026).
 QUOTES = {
@@ -120,6 +120,11 @@ def test_the_entry_named_a_constant_a_function_or_a_number_the_code_does_not_hav
     assert ps.METHOD_WORDS == "one-sided 95%, t" and '"one-sided 95%, t"' in entry
     assert ps.FLOOR == 30 and "30" in entry
     assert callable(er.read_kill3_version) and hasattr(er.StreamStats, "independent_se") and hasattr(er.StreamStats, "independent_lower")
+    # the fix round (25 Nov 2026): the method sentence is served once; the page's number for "too few sessions" is the leaf's
+    assert "METHOD_SENTENCE" in entry and "summary_method" in entry and "SE_TOO_FEW_SESSIONS" in entry
+    assert len(ps.METHOD_SENTENCE) == 155 and "155-character" in entry
+    assert '"summary_method"' in (ROOT / "src" / "tbot" / "web" / "trades_view.py").read_text()
+    assert re.search(r"const SE_TOO_FEW_SESSIONS\s*=\s*10;", (ROOT / "src" / "tbot" / "web" / "static" / "index.html").read_text())
     from tbot.research import rule_review as rr
     assert {"own_values", "what_if_values"} <= set(rr.DayMoney.__dataclass_fields__)
     assert [f for f in rr.BasisFigure.__dataclass_fields__] == ["n", "wins", "net", "raw_n", "raw_net"]
@@ -213,3 +218,12 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
     for path in TEST_FILES[:-1]:
         assert not (clone / path).exists(), f"{path} is still there after the revert order"
     assert not (clone / "src" / "tbot" / "research" / "pnl_summary.py").exists()
+
+
+def test_the_entry_said_the_page_was_never_looked_at_in_a_browser():
+    """The review measured the header in the repo's Chromium and found three rows at 1440. The entry now says what was measured on the
+    fix round (the same numbers as the base), and no longer says that the page was never looked at."""
+    entry = _entry()
+    assert "never looked at in a browser" not in entry
+    for words in ("2 rows and 77 px on both", "3 rows and 108 px on both", "9 rows and 309 px on both", "15 tests"):
+        assert words in entry, words
