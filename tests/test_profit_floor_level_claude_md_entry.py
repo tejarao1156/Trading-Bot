@@ -122,14 +122,17 @@ def test_the_floor_amendment_stated_a_value_the_code_does_not_hold():
 
 
 def test_the_value_guard_saw_only_one_occurrence_of_the_level():
-    """The guard above must see a wrong value at ANY occurrence: each occurrence of the level, changed to 0.04 in turn, is caught. This is
-    the mutant of the review of 25 Nov 2026 (one of two occurrences changed) run inside the suite."""
-    for name, text in (("the floor amendment", AMENDMENT), ("the list amendment", SET_AMENDMENT)):
-        marks = [m.start(1) for m in LEVEL_VALUE.finditer(text)]
-        assert marks, name
-        for at in marks:
-            mutated = text[:at] + "0.04" + text[at + len("0.05"):]
-            assert _level_values_the_code_does_not_hold(mutated) == ["0.04"], (name, at)
+    """The helper above must see a wrong value at ANY occurrence: in a text that writes the level beside its key three times, each
+    occurrence changed to 0.04 in turn is caught, and the clean text is not. This is the mutant of the review of 25 Nov 2026 (one of
+    two occurrences changed) run inside the suite, on a synthetic text so that the real amendment may itself be the mutant."""
+    key = "`long_term_profit_floor_level`"
+    clean = f"a {key} 0.05 b {key} 0.05 c {key} 0.05 d"
+    assert _level_values_the_code_does_not_hold(clean) == []
+    marks = [m.start(1) for m in LEVEL_VALUE.finditer(clean)]
+    assert len(marks) == 3
+    for at in marks:
+        mutated = clean[:at] + "0.04" + clean[at + len("0.05"):]
+        assert _level_values_the_code_does_not_hold(mutated) == ["0.04"], at
 
 
 def test_the_floor_amendment_said_nothing_of_the_break_or_the_grader():
