@@ -390,7 +390,7 @@ def test_the_replay_disagreed_with_a_real_lot():
 
 # ------------------------------------------------------------------------------------------------- the book loader
 def _write_book(root, rows):
-    """Write an option book with the real recorder: `rows` = (at, occ, bid, ask, quote_age_s). One snapshot per instant
+    """Write an option book with the real recorder: `rows` = (at, occ, bid, ask, quote_age_s[, theta]). One snapshot per instant
     holds every contract of that instant (two snapshots with one stamp are one natural key and one file)."""
     from tbot.compute.timeto import market_date
     from tbot.data.chain import ChainSnapshot
@@ -399,9 +399,10 @@ def _write_book(root, rows):
 
     rec = OptionBookRecorder(root=root, compact_every=1000)
     by_instant: dict[dt.datetime, list] = {}
-    for at, occ, bid, ask, age in rows:
+    for at, occ, bid, ask, age, *rest in rows:
         by_instant.setdefault(at, []).append(base_quote(
             occ_symbol=occ, bid=bid, ask=ask, delta=0.30, expiry=dt.date(2026, 12, 18), strike=400.0,
+            theta=rest[0] if rest else -0.6,
             quoted_at=None if age is None else at - dt.timedelta(seconds=age)))
     for at, quotes in sorted(by_instant.items()):
         rec.record(ChainSnapshot(source="webull_chain", snapshot_ts=at, ingest_ts=at, spot=400.0, quotes=quotes),
@@ -431,3 +432,60 @@ def test_a_book_root_one_folder_too_deep_read_as_an_empty_book(tmp_path):
         wl.load_observations(tmp_path / "option_book", [row()])
     with pytest.raises(ValueError, match="option_book"):
         wl.load_observations(tmp_path / "nowhere", [row()])
+
+
+# --------------------------------------------------- the walk's edges (a rule with no test is a rule a change can drop)
+def test_the_entry_own_snapshot_was_walked():
+    """The walk starts after the entry plus ENTRY_SKIP_S: a snapshot at or just after the instant the row was struck is the
+    entry's own price, not a later one the exit rules may read (here a bid under the stop, 5 s in)."""
+    early = wl.Observation(at=(T0 + dt.timedelta(seconds=5)).astimezone(dt.UTC), bid=7.0, ask=7.3, mid=7.15, quote_age_s=2.0)
+    grade = wl.grade_row(row(), [early, *path(T0, [9.9, 9.8, 9.7])], schedule=[])
+    assert grade.exit_reason is None and grade.observations_read == 3
+    just_after = wl.Observation(at=(T0 + dt.timedelta(seconds=wl.ENTRY_SKIP_S + 1)).astimezone(dt.UTC), bid=7.0, ask=7.3,
+                                mid=7.15, quote_age_s=2.0)
+    stopped = wl.grade_row(row(), [just_after, *path(T0, [9.9, 9.8, 9.7])], schedule=[])
+    assert stopped.exit_reason == "long_term_stop" and stopped.decided_at == just_after.at
+
+
+def test_a_lot_was_sold_at_the_next_sessions_bid():
+    """A same-day ladder reads the entry's own session and no other: a lot still open at the end of its day's book is
+    unknown, not sold on Monday's bid (its own flatten window is the only sale it has on Friday)."""
+    start = dt.datetime(2026, 11, 20, 14, 0, tzinfo=ET)                 # a Friday
+    monday = dt.datetime(2026, 11, 23, 10, 0, tzinfo=ET)
+    book = [*path(start, [10.0] * 30), _obs(monday + dt.timedelta(minutes=1), 7.5), _obs(monday + dt.timedelta(minutes=2), 7.4)]
+    grade = wl.grade_row(row(at=start), book, schedule=[])
+    assert grade.exit_reason is None and grade.basis == wl.BASIS_UNKNOWN and grade.net is None
+    assert grade.observations_read == 30
+
+
+def test_a_sale_was_filled_after_the_close():
+    """A fill outside the regular session is not a fill. The flatten window decides at 15:40:48; the only observation after
+    it is 16:01:48, after the bell: the lot is unknown, not sold at a bid nobody could hit."""
+    start = dt.datetime(2026, 11, 20, 15, 21, 48, tzinfo=ET)
+    book = [*path(start, [10.00] * 19), _obs(dt.datetime(2026, 11, 20, 16, 1, 48, tzinfo=ET), 10.00)]
+    grade = wl.grade_row(row(at=start), book, schedule=[])
+    assert grade.exit_reason is None and grade.basis == wl.BASIS_UNKNOWN and grade.observations_read == 19
+
+
+def test_one_row_that_raised_stopped_the_regrade(monkeypatch):
+    """A night's run grades about 1,400 rows: one that raises is an unknown with the exception named, in the report's list of
+    reasons, and the other 1,399 are graded."""
+    from tbot.paper_trading.risk import long_term_exits
+
+    def boom(**_kw):
+        raise RuntimeError("the calendar could not be read")
+
+    monkeypatch.setattr(long_term_exits, "decide", boom)
+    grade = wl.grade_row(row(), path(T0, [9.9, 9.8]), schedule=[])
+    assert grade.basis == wl.BASIS_UNKNOWN and grade.net is None
+    assert "RuntimeError" in grade.unknown_why and "calendar" in grade.unknown_why
+
+
+def test_a_stored_zero_theta_was_read_as_a_decay_of_nothing(tmp_path):
+    """The recorder stores 0.0 where the vendor sent no theta; a position that decays for free is the optimistic reading, so
+    the observation keeps only a negative number (the shared ladder then charges its own measured worst case)."""
+    t = T0.astimezone(dt.UTC)
+    _write_book(tmp_path, [(t + dt.timedelta(minutes=1), OCC, 9.9, 10.2, 3.0, -0.5),
+                           (t + dt.timedelta(minutes=2), OCC, 9.8, 10.1, 3.0, 0.0)])
+    obs = wl.load_observations(tmp_path, [row()])[(OCC, dt.date(2026, 11, 20))]
+    assert [o.theta for o in obs] == [-0.5, None]

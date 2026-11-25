@@ -48,6 +48,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import logging
 import math
 import statistics
 from collections.abc import Iterable, Mapping, Sequence
@@ -61,6 +62,8 @@ from tbot.paper_trading.risk import long_term_exits
 from tbot.research.intraday_exit_replay import ExitLadder, round_trip_fees
 from tbot.risk.exits import ExitRules, event_aware_rules
 from tbot.storage import shadow as shadow_db
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "BASIS_MEASURED",
@@ -422,14 +425,27 @@ def _shared_rules(values: Mapping[str, object]) -> ExitRules:
 
 def grade_row(pred: shadow_db.PredictionRow, observations: Sequence[Observation], *,
               dials: Dials | None = None, schedule: Sequence[object] | None = None) -> LadderGrade:
-    """The what-if row ``pred`` replayed through its own strategy's exit over ``observations``. Never raises for a row.
+    """The what-if row ``pred`` replayed through its own strategy's exit over ``observations``.
 
     ``observations`` are this contract's recorded snapshots of the entry's session (any order; the walk sorts them). The
     walk starts after ``cycle_at`` plus :data:`ENTRY_SKIP_S`, reads only observations inside the entry's regular session,
     and ends on the first sale: the ladder decides on one observation and sells at the bid of the next. ``dials`` defaults
     to the table's row for the row's own entry instant. ``schedule`` is the Tesla event calendar (``None``: the real one;
     a list, empty included, is used as given) and feeds both the release-aware flatten window and the next event date,
-    as the engine reads one calendar for both."""
+    as the engine reads one calendar for both.
+
+    **A row that raises is an unknown, with the exception named in ``unknown_why``** (and logged): a night's run grades about
+    1,400 rows and one bad row must not take the other 1,399 with it. The report lists every reason, so it is not silent."""
+    try:
+        return _grade_row(pred, observations, dials=dials, schedule=schedule)
+    except Exception as exc:                                    # noqa: BLE001 -- one row must not stop the run
+        log.warning("what-if re-grade: row %s of %s raised %s", pred.id, pred.table, type(exc).__name__, exc_info=True)
+        return _unknown(pred, f"the replay raised {type(exc).__name__}: {exc}")
+
+
+def _grade_row(pred: shadow_db.PredictionRow, observations: Sequence[Observation], *,
+               dials: Dials | None, schedule: Sequence[object] | None) -> LadderGrade:
+    """The walk itself (see :func:`grade_row`)."""
     ladder_name = _ladder_of(pred)
     entry = pred.entry_price
     if pred.cycle_at is None or pred.cycle_at.tzinfo is None:
