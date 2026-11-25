@@ -31,7 +31,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from tbot.market_calendar import ET, is_trading_day, session_for
-from tbot.research import desk_fates
+from tbot.research import daily_invariants, desk_fates
 from tbot.research import eod_review as er
 
 NICE = 19
@@ -192,6 +192,14 @@ def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -
         except Exception as exc:                            # one section must not take the report down
             fate_lines = desk_fates.unbuilt_line(exc)
         review = dataclasses.replace(review, desk_silence=(*review.desk_silence, "", *fate_lines))
+        # INV-01, INV-03 and INV-04 (25 Nov 2026, plan row 41): the daily checks of three invariants, section 1b of the report. A module
+        # of its own; it reads this connection, judges each invariant alone and never raises. A broken invariant is a finding: the exit
+        # code stays 0.
+        try:
+            invariant_results = daily_invariants.day_results(conn, day, settings)
+        except Exception as exc:                            # one section must not take the report down
+            invariant_results = daily_invariants.unbuilt_results(exc)
+        review = dataclasses.replace(review, invariants=tuple(daily_invariants.render_lines(invariant_results)))
     finally:
         conn.close()
 
@@ -201,6 +209,7 @@ def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -
     except OSError as exc:
         print(f"ERROR: the report could not be written: {exc}")
         return EXIT_ERROR
+    print(daily_invariants.summary_line(invariant_results))
     print(target)
     return EXIT_OK
 
