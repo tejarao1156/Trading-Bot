@@ -4491,8 +4491,9 @@ Each entry states its item's own order on the join head. **The join fixes** (eac
   **Rollback.** No deploy: set both rows to 0 (or clear them: the default IS the rollback, so `standing_rollback_rows` needs no entry), then restart; the numbers are read once at boot. To turn a part ON, one
   row at a time with his word and a dry run first, `python -m tbot.storage.config_sync --set long_term_max_stops_per_day=3`; **a row that differs from the default makes `apply_overlay` log one WARNING per
   settings refresh while it stands, and a bare `config_sync --apply` would clear it: never run a bare `--apply`, name rows.** Setting both at one restart breaks the register's "never two live changes in one
-  restart": advice, R-E first. By commit (the branch's own order, newest first; the commit that adds this entry is found with `git log --oneline -- CLAUDE.md` and goes first):
-  `git revert --no-commit 42abdd04 67026b45 cada710d`. **Do not roll back by commit after a rule has been registered under the new keys**: a registered rule that froze them fails validation
+  restart": advice, R-E first. By commit (the branch's own order, newest first; tried on a clean clone of the branch head by `tests/test_long_term_stop_claude_md_entry.py`,
+  which leaves `src/` equal to `20529576`): `git revert --no-commit 875f8134 42abdd04 67026b45 cada710d`. The commits that add or edit this entry and its text test
+  (`git log --oneline -- tests/test_long_term_stop_claude_md_entry.py`) stay in place under that order: the entry then stays as the record and its test fails against the old code, so take them out last. **Do not roll back by commit after a rule has been registered under the new keys**: a registered rule that froze them fails validation
   (`FrozenConfigError`), as the vocabulary-4 and R22 precedents do. Roll back by the rows instead. **Deployment:** the bot loads it; restart while flat, outside 09:30 to 16:00 ET on a trading day and outside
   05:45 to 06:15 ET; nothing to clear (the keys are new, so no stale row can outrank them). **Go-live check:** the boot line starts `long_term stop gate: OFF.` (or `ON.` with a row set).
 
@@ -4509,7 +4510,8 @@ Each entry states its item's own order on the join head. **The join fixes** (eac
   `test_a_bad_stop_count_row_switched_the_halt_off`, `test_the_stop_keys_differed_between_the_three_doors`, `test_the_stop_note_was_drawn_red`, `test_a_halt_was_filed_as_nothing_worth_buying`,
   `test_the_review_counted_a_halted_day_as_a_full_day`, `test_the_gate_changed_anything_with_both_keys_at_zero`, `test_the_stop_gate_build_added_an_order_site`. The first run of the mutants (21 defects put back,
   each through the three test files) let four live: the lot key, a fault of the writer, a fault of the reader and the seed's date filter; the tests above that pin them were written for it, and one mutant
-  (the early return that is only an optimisation) is equivalent.
+  (the early return that is only an optimisation) is equivalent. The readers guard `tests/test_long_term_prediction_readers.py` caught one more: the boot line named the prediction table in a string, which
+  that guard counts as a new reader of the table; the line was reworded (`875f8134`) and no module reads the table because of this build.
 
 - **One give-back record and one trend record for each `long_term` lot, and no trend latch on an old mark (LONG-TERM-SHADOW-PER-LOT,
   feature F7, 24 Nov 2026), record only; paper account only in effect; not locked to paper in code.** It amends LONG-TERM-GIVEBACK-SHADOW

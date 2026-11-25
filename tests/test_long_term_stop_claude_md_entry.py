@@ -173,7 +173,7 @@ def test_the_evidence_was_written_without_its_limits():
 def test_the_rollback_was_not_both_rows_to_zero():
     assert "set both rows to 0 (or clear them: the default IS the rollback" in ENTRY
     assert "never run a bare `--apply`, name rows" in ENTRY
-    assert "git revert --no-commit 42abdd04 67026b45 cada710d" in ENTRY
+    assert "git revert --no-commit 875f8134 42abdd04 67026b45 cada710d" in ENTRY
     assert "Do not roll back by commit after a rule has been registered under the new keys" in ENTRY
     assert "Go-live check" in ENTRY and "long_term stop gate: OFF." in ENTRY
 
@@ -210,7 +210,7 @@ def test_the_commits_named_in_the_entry_exist_and_the_revert_applied(tmp_path):
     hashes = re.findall(r"git revert --no-commit ((?:[0-9a-f]{8} ?)+)", ENTRY)
     assert len(hashes) == 1, ENTRY
     commits = hashes[0].split()
-    assert len(commits) == 3
+    assert len(commits) == 4
     if _git(ROOT, "rev-parse", "--git-dir").returncode != 0 or _git(ROOT, "cat-file", "-e", f"{BASE}^{{commit}}").returncode != 0:
         pytest.skip("no git history here (an export): the commits cannot be looked up")
     for commit in commits:
