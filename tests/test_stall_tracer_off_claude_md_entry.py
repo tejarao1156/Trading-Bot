@@ -23,6 +23,9 @@ POINTER = '*Amended 25 Nov 2026 (STALL-TRACER-OFF; the entry "The stall tracer h
 W2_MONEY = "- **Paper sells AT the exact target and stop (LONG-TERM-EDGE and LADDER-EDGE)"
 BASE = "20529576"
 CODE_COMMIT = "72531b1a91fc1e4bdde83892239c28f3a58057f2"
+DOC_COMMIT = "082659947fdf05f02610a99698f1a1561ec80831"
+CODE_COMMITS = [DOC_COMMIT, CODE_COMMIT]
+"""The two commits that changed `src/tbot/app.py`, newest first: the docstring correction after the verifier, then the code commit."""
 THIS = "tests/test_stall_tracer_off_claude_md_entry.py"
 QUOTE = "i am sleeping auto intelligently approve items and complete by tmw mng"
 TRANSCRIPT = pathlib.Path.home() / ".claude/projects/-Users-tejaraognadra-Documents-GitHub-https--github-com-tejarao1156-Trading-Bot-git/bac5f3c9-f843-4f92-9562-e6d5652e3ae0.jsonl"
@@ -95,8 +98,9 @@ def test_the_stated_revert_order_did_not_apply():
     equals the base text. A sha that is not in the history FAILS when there is a ``.git``; it skips only with no ``.git``."""
     if not (ROOT / ".git").exists() or shutil.which("git") is None:
         pytest.skip("no git here (an export): the order cannot be applied")
-    have = _git(ROOT, "cat-file", "-e", f"{CODE_COMMIT}^{{commit}}")
-    assert have.returncode == 0, f"{CODE_COMMIT} is not a commit of this repository (a squash or a rebase?)"
+    for sha in CODE_COMMITS:
+        have = _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}")
+        assert have.returncode == 0, f"{sha} is not a commit of this repository (a squash or a rebase?)"
     base = _git(ROOT, "cat-file", "-e", f"{BASE}^{{commit}}")
     assert base.returncode == 0, f"{BASE} is not a commit of this repository"
     last = _git(ROOT, "log", "-1", "--no-merges", "--format=%H", "--", THIS)
@@ -108,7 +112,21 @@ def test_the_stated_revert_order_did_not_apply():
         made = _git(tmp, "clone", "--shared", "--no-checkout", "-q", str(ROOT), str(clone))
         assert made.returncode == 0, made.stderr[:200]
         assert _git(clone, "checkout", "--detach", "-q", at).returncode == 0
-        done = _git(clone, "revert", "--no-commit", CODE_COMMIT)
-        assert done.returncode == 0, f"git revert --no-commit {CODE_COMMIT} failed: {done.stdout[-200:]} {done.stderr[-200:]}"
+        done = _git(clone, "revert", "--no-commit", *CODE_COMMITS)
+        assert done.returncode == 0, f"git revert --no-commit {' '.join(CODE_COMMITS)} failed: {done.stdout[-200:]} {done.stderr[-200:]}"
         same = _git(clone, "diff", "--quiet", BASE, "--", "src/tbot/app.py")
         assert same.returncode == 0, f"src/tbot/app.py is not the text of {BASE} after the revert"
+
+
+def test_the_entry_gave_a_false_account_of_the_forced_restart():
+    """The first text said the watchdog's forced restart starts a new loop thread that blocks in the arm, that the dashboard's threads queue
+    behind the shared write lock, and that 14 of 15 dumps finished. The independent verifier read the code and the log: the watchdog only
+    sets a flag (the supervisor calls run() on the same thread), the blocked call is the cancel, which waits while holding the GIL (so the
+    watchdog is frozen too and cannot rescue the wedge), and 13 finished and 2 hung. The entry and the docstring say so."""
+    entry = _entry()
+    for false in ("starts a new loop thread that blocks in the arm", "queue behind the shared write lock", "14 finished", "the new loop thread wrote one line"):
+        assert false not in entry, f"the entry still says: {false}"
+    for needle in ("13 finished and 2 hung", "it only sets a flag", "cannot rescue this wedge", "holding the GIL", "04:41:17 ET"):
+        assert needle in entry, f"the entry does not say: {needle}"
+    doc = (ROOT / "src" / "tbot" / "app.py").read_text()
+    assert "the new loop thread blocked in the next arm" not in doc and "the watchdog only sets a flag" in doc
