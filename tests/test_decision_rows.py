@@ -822,3 +822,64 @@ def test_the_decision_view_reached_the_live_desk():
 
     offenders = [name for name in graph if any(_under(name, p) for p in LIVE_ORDER_PATH) and reaches(name)]
     assert not offenders, offenders
+
+
+# ================================================================================================ fix round of the review (25 Nov 2026)
+def test_the_three_counts_pooled_two_streams_into_one_figure():
+    """`three_counts` is the function the review will print. The two replays refuse a mix of streams (F13: the plain and the mirror
+    rows of the desk were pooled and gave two answers); the figure that sums the rows must refuse it too, and not return windows over
+    the pooled list (the independent verifier's probe: 4 rows of two streams gave 3 windows and no error)."""
+    drive, dfeats = _stream([(at(D, 9, 40), 0.004, "veto")])
+    arm, afeats = _stream([(at(D, 9, 50), 0.0075, "veto", {"signal": "opening_drive_arm_N0"})])
+    decisions = dr.drive_decisions(drive, dfeats, PAPER)
+    with pytest.raises(dr.MixedStreams):
+        dr.three_counts(drive + arm, decisions, rule=PAPER, features=dfeats | afeats)
+    assert dr.three_counts(drive, decisions, rule=PAPER, features=dfeats)["rows"] == 1
+
+
+def test_rows_per_decision_counted_rows_the_replay_could_not_place():
+    """A row with a naive stamp is no decision and is left out of the replay; the ratio of rows to decisions must leave it out of the
+    numerator too: 4 such rows gave 6.0 where the rows the replay read give 2.0."""
+    rows, feats = _stream([(at(D, 9, 40), 0.004, "veto"), (at(D, 9, 50), 0.0045, "veto")])
+    for k in range(4):
+        rows.append(prediction(at=dt.datetime(2026, 11, 24, 15, k), occ=f"TSLA261204C0099990{k}", signal=DRIVE, risk_allowed=False,
+                               resolution="WIN", rid=90 + k))
+    decisions = dr.drive_decisions(rows, feats, PAPER)
+    assert _ids(decisions) == [1]
+    counts = dr.three_counts(rows, decisions, rule=PAPER)
+    assert counts["rows"] == 6 and counts["unplaced_rows"] == 4
+    assert counts["rows_per_decision"] == 2.0, "the rows the replay could not place were counted into the ratio"
+    assert "2 rows to a decision" in counts["text"]
+
+
+def test_rows_replayed_as_a_chart_that_did_not_agree_were_counted_in_no_figure():
+    """A drive row stored before the drive kept its sentence has a move and no chart verdict; the replay reads it as "the chart did
+    not agree" (the strict change), so the count of decisions can be too low. The figure has to say how many rows that is, as it says
+    how many rows had no move: with the chart read as agreeing on all of them the count was 69 where it printed 67."""
+    rows, feats = _stream([(at(D, 9, 40), 0.004, "veto"),
+                           (at(D, 9, 50), 0.0045, None),          # a move and no stored sentence
+                           (at(D, 10, 0), None, None),            # no move at all: counted as unread, not here
+                           (at(D, 10, 10), 0.0075, "agrees")])
+    counts = dr.three_counts(rows, dr.drive_decisions(rows, feats, PAPER), rule=PAPER, features=feats)
+    assert counts["rows_without_chart_sentence"] == 1 and counts["rows_without_reading"] == 1
+    assert "1 rows had a stored move but no stored chart sentence" in counts["text"]
+    assert "strict change" in counts["text"] and "too low" in counts["text"]
+    # nothing asked, nothing said: unknown is not zero
+    assert dr.three_counts(rows, dr.drive_decisions(rows, feats, PAPER), rule=PAPER)["rows_without_chart_sentence"] is None
+    # a drive whose rows all carry a sentence says nothing about it
+    full, ffeats = _stream([(at(D, 9, 40), 0.004, "veto"), (at(D, 10, 10), 0.0075, "agrees")])
+    clean = dr.three_counts(full, dr.drive_decisions(full, ffeats, PAPER), rule=PAPER, features=ffeats)
+    assert clean["rows_without_chart_sentence"] == 0 and "chart sentence" not in clean["text"]
+    # the signal bars of macd_rsi have no chart sentence: not applicable
+    mrows, mfeats = _macd()
+    assert dr.three_counts(mrows, dr.macd_rsi_decisions(mrows, mfeats), features=mfeats)["rows_without_chart_sentence"] is None
+
+
+def test_the_59_rows_with_a_move_and_no_stored_sentence_were_not_in_the_figure():
+    """The ten sessions of 11 to 24 Nov: 59 rows (11 and 12 Nov, before the drive kept its sentence) have a move and no sentence. They
+    were replayed as "the chart did not agree" and the figure printed 0 unread."""
+    rows, feats = _ten_sessions()
+    counts = dr.three_counts(rows, dr.drive_decisions(rows, feats, PAPER), rule=PAPER, features=feats)
+    assert counts["rows_without_reading"] == 0
+    assert counts["rows_without_chart_sentence"] == 59
+    assert "59 rows had a stored move but no stored chart sentence" in counts["text"]

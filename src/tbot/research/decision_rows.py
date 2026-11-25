@@ -14,9 +14,15 @@ the decision count says what the strategy would have done. This module counts th
 **What it is.** A pure reader. It reads `PredictionRow` objects and the dict that `tbot.storage.shadow.load_decision_features`
 returns, and it returns values. It opens no file and no database, writes no row, no file and no setting, prints nothing, and nothing
 calls it yet (the review step that will is S1b). The drive's rule is COPIED, not imported: `tbot.shadow_learning.compute.
-opening_drive` imports `tbot.risk`, which the review modules may not reach. A parity test runs the REAL `OpeningDriveLog` beside the
-copy over random sequences and under seven sets of settings, and a second test runs the real `read_drive` to pin the four numbers it
-hands the log; the setting names and the boundary slack are pinned to the drive's own.
+opening_drive` imports `tbot.risk` and the bot's own modules, which the review-family modules (`rule_review` and its siblings) may not
+import directly, and the copy keeps this module a leaf that loads only `tbot.config` and `tbot.market_calendar`. (The first call of
+:func:`three_counts` loads `tbot.research.eod_review` for its sweep, and that loads the engine and `tbot.risk` transitively: the
+copy is a choice that keeps the rule testable without the bot, not a way round that guard.) A parity test runs the REAL
+`OpeningDriveLog` beside the copy over random sequences and under seven sets of settings, and a second test runs the real
+`read_drive` to pin the four numbers it hands the log; the setting names and the boundary slack are pinned to the drive's own. One
+difference is known and not reachable: for two fires at one identical instant with a gap of 0 minutes the real log keeps the older
+time and move and the replay keeps the newer; the settings doors allow a gap of 1 to 375 minutes, so the second row is blocked, and no
+cycle of the record holds two drive rows.
 
 **The drive's rule, as replayed** (per Eastern day, in time order). The first row of a day is a fire: nothing has fired, so nothing
 blocks it. A later row is a fire only if the day cap has not been reached, at least the gap has passed since the last fire, and
@@ -228,6 +234,13 @@ def _agrees(feature: Mapping[str, Any] | None) -> bool:
     return isinstance(why, str) and CHART_AGREES_MARKER in why
 
 
+def _has_sentence(feature: Mapping[str, Any] | None) -> bool:
+    """True when the row stored the drive's sentence (its trigger words and the chart verdict's): a row stored before the drive kept
+    it has none, and the replay reads it as "the chart did not agree" (the strict change)."""
+    why = None if feature is None else feature.get("od_why")
+    return isinstance(why, str) and bool(why.strip())
+
+
 # ------------------------------------------------------------------------------------------------ the opening drive
 @dataclass(slots=True)
 class _Fired:
@@ -343,13 +356,17 @@ def three_counts(rows: Iterable[PredictionRow], decisions: Iterable[Decision], *
     ``features`` (what the decisions were made from) lets the count say how many placed rows had no usable reading, ``rows_without_
     reading``: no stored move (a later one cannot be told from the same move, so it is not a fire) or no stored bar stamp. A feature
     table that could not be read gives ``{}``, and the drive's decisions then fall to one a day: that is said, not left to be read as
-    the day's count. ``None`` when ``features`` is not given: unknown is not zero.
+    the day's count. ``None`` when ``features`` is not given: unknown is not zero. ``rows_without_chart_sentence`` (the drive only)
+    counts the placed rows that HAVE a stored move and no stored sentence (rows stored before the drive kept it): the replay reads them
+    as "the chart did not agree", the strict change, so the count of decisions can be too low (11 and 12 Nov: 59 rows; with the chart
+    read as agreeing on all of them the ten sessions give 69 decisions where 67 print). ``rows_per_decision`` is the rows the replay
+    read (placed ones) over the decisions. ``rows`` must be ONE stream's rows: a mix raises :class:`MixedStreams`.
     ``lower_bound`` is always true: a decision that left no row is invisible here, so a zero is not a measured zero."""
     # Imported here: the review (S1b) may import this module at the top of ITS file, and a module-level import the other way round
     # would be a cycle. Both are the review's own functions: the sweep is its total-order one, never the shared sweep.
     from tbot.research.eod_review import independent_rows_in_total_order, is_graded
 
-    rows = list(rows)
+    rows = _one_stream(rows)                    # a mix of streams raises, as in the two replays: windows over a pooled list are a number about nothing
     decisions = list(decisions)
     unit = unit or (decisions[0].unit if decisions else None)
     graded = [r for r in rows if is_graded(r)]
@@ -357,23 +374,27 @@ def three_counts(rows: Iterable[PredictionRow], decisions: Iterable[Decision], *
     graded_first = [r for r in first_rows if is_graded(r)]
     windows_all = len(independent_rows_in_total_order(r for r in graded if _swept(r)))
     windows_decision = len(independent_rows_in_total_order(r for r in graded_first if _swept(r)))
-    per_decision = round(len(rows) / len(decisions), 2) if decisions else None
+    placed = [r for r in rows if _placed(r)]
+    per_decision = round(len(placed) / len(decisions), 2) if decisions else None      # the rows the replay read, not the unplaced ones
     unread = None
+    no_sentence = None
     if features is not None and unit in (DRIVE_UNIT, SIGNAL_BAR_UNIT):
-        unread = sum(1 for r in rows if _placed(r) and _unread(r, features, unit))
+        unread = sum(1 for r in placed if _unread(r, features, unit))
+    if features is not None and unit == DRIVE_UNIT:
+        no_sentence = sum(1 for r in placed if not _unread(r, features, unit) and not _has_sentence(_features_of(r, features)))
     text = _text(unit, len(rows), len(graded), len(decisions), len(graded_first), windows_all, windows_decision, per_decision, rule,
-                 unread)
+                 unread, no_sentence)
     return {
         "label": "I", "unit": unit, "rows": len(rows), "graded_rows": len(graded),
         "unplaced_rows": sum(1 for r in rows if not _swept(r)), "decisions": len(decisions),
         "graded_decisions": len(graded_first), "rows_per_decision": per_decision, "rows_without_reading": unread,
-        "windows_all_rows": windows_all, "windows_decision_rows": windows_decision, "lower_bound": True,
+        "rows_without_chart_sentence": no_sentence, "windows_all_rows": windows_all, "windows_decision_rows": windows_decision, "lower_bound": True,
         "settings": None if rule is None else rule.as_dict(), "text": text,
     }
 
 
 def _text(unit: str | None, rows: int, graded: int, decisions: int, graded_decisions: int, windows_all: int, windows_decision: int,
-          per_decision: float | None, rule: DriveRule | None, unread: int | None) -> str:
+          per_decision: float | None, rule: DriveRule | None, unread: int | None, no_sentence: int | None = None) -> str:
     what = unit or "decision"
     ratio = "" if per_decision is None else f"; {per_decision:g} rows to a decision"
     head = (f"{rows} rows ({graded} graded), {decisions} decisions ({what}; {graded_decisions} graded), {windows_all} independent "
@@ -391,4 +412,7 @@ def _text(unit: str | None, rows: int, graded: int, decisions: int, graded_decis
     if unread:
         note = (f" {unread} rows had no stored move (a later one cannot be told from the same move, so it was not counted as a fire)."
                 if unit == DRIVE_UNIT else f" {unread} rows had no stored bar stamp (each is counted as a decision of its own).")
+    if no_sentence:
+        note += (f" {no_sentence} rows had a stored move but no stored chart sentence (they were replayed as 'the chart did not agree', "
+                 "the strict change, so the count of decisions may be too low).")
     return f"{head}.{note} {base[0].upper()}{base[1:]}"
