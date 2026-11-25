@@ -63,10 +63,11 @@ def test_the_close_sale_ships_on_for_paper_and_off_for_prod_in_the_pin():
     assert ON not in BOUNDS and ON not in FORMATS and ON not in NEVER_SHARED
 
 
-@pytest.mark.parametrize("asked", [True, "true", 1, 1.0, "on", None, ""])
+@pytest.mark.parametrize("asked", [True, "true", 1, 1.0, "on", None, "", 0, 0.0])
 def test_the_stale_switch_was_on_for_a_prod_profile(asked):
     """A prod profile holds the switch at exactly False, judged with `is not False`, at every door: the row, the environment
-    and `enforce_profile` called again after the settings table."""
+    and `enforce_profile` called again after the settings table. 0 and 0.0 are in the list because ``0 != False`` is False: a pin
+    written with `!=` would leave a prod profile holding the integer 0 (mutant S11), which is not the boolean the engine's exact test reads."""
     paper = load_config(env={})
     assert enforce_profile({**paper, ON: asked}, dict(PROD))[ON] is False, asked
     for env in REAL_MONEY:

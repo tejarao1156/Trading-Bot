@@ -39,7 +39,7 @@ from tbot.risk.exits import (
 )
 from tbot.risk.portfolio import Portfolio
 from tests.test_long_term_exit_isolation import bought, engine_for, snapshot_of
-from tests.test_long_term_same_day import CFG_ON, EXPIRY, OCC, PAID, at, call, profile
+from tests.test_long_term_same_day import CFG_ON, DAY, EXPIRY, OCC, PAID, at, call, profile
 from tests.test_risk_rules import quote
 
 SRC = pathlib.Path(__file__).resolve().parents[1] / "src" / "tbot"
@@ -552,7 +552,8 @@ def test_the_close_sale_was_logged_once_a_lot_and_day(caplog):
 
 
 def test_the_close_sale_said_it_sent_an_order_in_a_dry_run(caplog):
-    """A dry run sends nothing: the ERROR line says "would be offered ... (dry run: nothing is sent)", never "is offered"."""
+    """A dry run sends nothing: the ERROR line says the lot "is due to be offered" and that the exit loop's own checks (a dry run among them)
+    still apply, never "is offered for sale"."""
     now = at(15, 50)
     broker = Spy(clock=now)
     eng, pf, _ = blind_engine(now, broker=broker)
@@ -561,7 +562,130 @@ def test_the_close_sale_said_it_sent_an_order_in_a_dry_run(caplog):
         eng.tick(now)
     assert not broker.sells and pf.open_positions, "a dry run sent an order"
     lines = [r.getMessage() for r in caplog.records if "OLD print" in r.getMessage()]
-    assert len(lines) == 1 and "would be offered for sale (dry run: nothing is sent)" in lines[0], lines
+    assert len(lines) == 1 and "is due to be offered" in lines[0] and "is offered for sale" not in lines[0], lines
+    assert "a dry run" in lines[0] and "the exit loop's own checks still apply" in lines[0], lines
+
+
+@pytest.mark.parametrize("how", ["a sell already rests on the contract", "an earlier exit's outcome is unknown"])
+def test_the_close_sale_logged_an_offer_the_exit_loop_never_sent(how, caplog):
+    """The ERROR line is written right after ``decide``, BEFORE the exit loop's own interlocks (a resting sell, an unknown earlier order, the
+    venue and dry-run checks), and once per lot and day. With a resting sell or an unresolved exit it sent 0 orders and still said "is offered for
+    sale". It now says "is due to be offered" and that those checks still apply; a later cycle that does send writes no second line, and the
+    first one was true."""
+    now = at(15, 50)
+    broker = Declining(clock=now, resting=True)
+    eng, pf, _ = blind_engine(now, broker=broker)
+    if how.startswith("an earlier"):
+        eng._exit_outcome_unknown.add(OCC)
+    with caplog.at_level(logging.ERROR, logger="tbot.engine"):
+        eng.tick(now)
+    assert not broker.sells and pf.open_positions, (how, "the interlock should have sent nothing")
+    lines = [r.getMessage() for r in caplog.records if "OLD print" in r.getMessage()]
+    assert len(lines) == 1, lines
+    assert "is due to be offered" in lines[0] and "is offered for sale" not in lines[0], lines[0]
+    assert "a sell resting on the contract" in lines[0] and "an earlier order whose outcome is unknown" in lines[0], lines[0]
+
+
+def test_a_healthy_lot_was_logged_as_an_old_print_sale(caplog):
+    """Mutant S07: with the guard ``decision.reason is SESSION_END_STALE`` replaced by ``True`` the engine wrote "OLD print ... offered for
+    sale" for EVERY healthy long_term lot. A normal cycle (a fresh bid inside the band, a HOLD), a due lot sold on a FRESH bid and a due lot
+    held before the lead write no such line; the rung's own sale writes exactly one."""
+    with caplog.at_level(logging.ERROR, logger="tbot.engine"):
+        for hh, mm, quoted in ((12, 0, at(11, 59, 50)), (15, 55, at(15, 54, 50)), (15, 45, at(15, 20))):
+            now = at(hh, mm)
+            broker = Spy(clock=now)
+            eng, _pf, _ = blind_engine(now, broker=broker, quoted_at=quoted)
+            eng.tick(now)
+    assert not [r for r in caplog.records if "OLD print" in r.getMessage()], [r.getMessage()[:90] for r in caplog.records]
+    caplog.clear()
+    with caplog.at_level(logging.ERROR, logger="tbot.engine"):
+        now = at(15, 50)
+        eng, _pf, _ = blind_engine(now, broker=Spy(clock=now))
+        eng.tick(now)
+    assert len([r for r in caplog.records if "OLD print" in r.getMessage()]) == 1
+
+
+OCC2 = "TSLA261218C00410000"
+
+
+def two_lot_engine(now, broker):
+    """Two held long_term lots bought at $10.00 at 10:00, two contracts, no chain this cycle and both last printed at 15:20."""
+    quoted_at = at(15, 20)
+    quotes = {occ: quote(occ_symbol=occ, expiry=EXPIRY, strike=strike, bid=10.00, ask=10.10, last=10.05, delta=0.35,
+                         open_interest=500, quoted_at=quoted_at) for occ, strike in ((OCC, 400.0), (OCC2, 410.0))}
+    pf = Portfolio(starting_cash=9000.0)
+    lt = LongTermLog(path=None)
+    for occ in quotes:
+        bought(pf, occ, PAID, at(10, 0))
+        lt.note_entry(DAY, occ=occ, filled_at=at(10, 0), side="call", qty=1)
+    eng = engine_for(pf, snapshot_of(*quotes.values(), at=quoted_at), now=now, config=dict(CFG_ON), broker=broker,
+                     marks=lambda: {occ: 10.05 for occ in quotes}, exit_rules=ExitRules(first_concession_ticks=3),
+                     fetch_chain=lambda _n: None, held_quotes=lambda occs: dict(quotes),
+                     long_term_lot=lambda pos: lt.lot_side(pos) is not None)
+    return eng, pf
+
+
+def test_a_second_lot_was_swallowed_by_the_once_a_day_error_key(caplog):
+    """Mutant S03: with the once-a-day key swapped to the DAY alone, the first lot's line hid every other lot's. Two lots due on one cycle each get
+    their own line, naming their own contract, and neither is written twice by the next cycle."""
+    now = at(15, 50)
+    broker = Declining(clock=now)
+    eng, pf = two_lot_engine(now, broker)
+    with caplog.at_level(logging.ERROR, logger="tbot.engine"):
+        eng.tick(now)
+        eng.tick(at(15, 51))
+    lines = [r.getMessage() for r in caplog.records if "OLD print" in r.getMessage()]
+    assert len(lines) == 2, lines
+    assert sum(OCC in m.split("is due for")[0] for m in lines) == 1 and sum(OCC2 in m.split("is due for")[0] for m in lines) == 1, lines
+    assert {i.legs[0].quote.occ_symbol for i in broker.sells} == {OCC, OCC2}
+
+
+def declined_ladder(minutes=range(50, 60)):
+    """The limits of every offer from 15:50 to 15:59 when the venue declines all of them, one fresh cycle at a time, with the in-cycle retry on:
+    ``[(first offer, retry), ...]`` per cycle, from the real engine and the real order path, on a 10.00 print."""
+    now = at(15, minutes[0])
+    broker = Declining(clock=now)
+    eng, _pf, _ = blind_engine(now, broker=broker, rules=ExitRules(first_concession_ticks=3, retry_max_in_cycle=1))
+    out, seen = [], 0
+    for minute in minutes:
+        eng.tick(at(15, minute))
+        out.append(tuple(i.limit_price for i in broker.sells[seen:]))
+        seen = len(broker.sells)
+    return out
+
+
+def test_a_declined_ladder_reached_the_cap_by_the_bell():
+    """The worst case, stated so the operator sees it before he says yes: on a 10.00 print with every offer declined, the first offer of each cycle
+    from 15:50 to 15:59 is 9.70, 9.50, 9.00 ... 5.50, and the in-cycle retry at 15:59 reaches 5.00, the 50% cap of the print. The limit is only
+    the willingness to sell; the fill is the venue's bid."""
+    ladder = declined_ladder()
+    assert [round(first, 2) for first, _ in ladder] == [9.70, 9.50, 9.00, 8.50, 8.00, 7.50, 7.00, 6.50, 6.00, 5.50], ladder
+    assert round(ladder[-1][1], 2) == 5.00, ladder[-1]
+    assert all(len(cycle) == 2 and cycle[1] < cycle[0] for cycle in ladder), ladder
+    assert min(r for _, r in ladder) == pytest.approx(10.00 * (1.0 - 0.50)), "no offer under the 50% cap"
+
+
+def test_declined_stale_offers_changed_the_ladder_of_the_next_fresh_cycle():
+    """Said in the entry: declined offers in stale cycles carry into the next FRESH cycle's ladder (the unfilled count), so a fresh bid of 10.15 that
+    the base would have offered at 9.85 (six ticks under) is offered lower when two stale offers were declined before it. No money effect while
+    the venue fills at its bid, but a change inside the window."""
+    def first_fresh_limit(declined_cycles):
+        now = at(15, 50)
+        broker = Declining(clock=now)
+        eng, _pf, _ = blind_engine(now, broker=broker)
+        for minute in range(50, 50 + declined_cycles):
+            eng.tick(at(15, minute))
+        fresh = quote(occ_symbol=OCC, expiry=EXPIRY, strike=400.0, bid=10.15, ask=10.25, last=10.20, delta=0.35, open_interest=500,
+                      quoted_at=at(15, 50 + declined_cycles, 55))
+        eng.held_quotes = lambda occs: {OCC: fresh}
+        eng.marks = lambda: {OCC: 10.20}
+        before = len(broker.sells)
+        eng.tick(at(15, 50 + declined_cycles, 59))
+        assert eng.last_exit_look[OCC][0] == "long_term_session_end", eng.last_exit_look
+        return broker.sells[before].limit_price
+
+    assert first_fresh_limit(0) == pytest.approx(9.85)
+    assert first_fresh_limit(2) == pytest.approx(9.10)
 
 
 def test_the_close_sale_left_the_exit_look_of_a_lot_it_did_not_sell_alone():
@@ -600,3 +724,26 @@ def test_the_trade_card_said_nothing_of_the_stale_sale():
 def test_the_page_drew_the_raw_stale_reason_code():
     html = (SRC / "web" / "static" / "index.html").read_text()
     assert "long_term_session_end_stale:" in html, "EXIT_REASON_LABELS has no label for the stale same-day sale"
+
+
+# ================================================================== the four texts that said a due lot with no fresh bid always holds
+def test_the_same_day_texts_said_a_due_lot_with_no_fresh_bid_always_holds():
+    """With the close sale ON (the paper default) a due lot with no fresh printed bid is no longer always held: in the last 10 minutes before the
+    close it is offered for sale off the last known bid. Four texts said "holds" with no exception: the Switches text of the same-day key, the
+    same-day boot line, the module docstring of ``long_term_exits.py`` and section 4b of ``docs/long-term.md``. Each now names the exception and
+    the key."""
+    from tbot.config import load_config
+    from tbot.learning.long_term_same_day_boot import report_long_term_same_day
+    from tbot.web.api import _SWITCH_WHAT
+
+    clause_key = "long_term_session_end_stale_ok"
+    assert clause_key in _SWITCH_WHAT["long_term_same_day_only"] and "last 10 minutes before the close" in _SWITCH_WHAT["long_term_same_day_only"]
+    config = load_config(env={})
+    [line] = report_long_term_same_day(config, dict(config), {}, {})
+    assert clause_key in line and "last 10 minutes before the close" in line, line
+    doc = " ".join((lte.__doc__ or "").split())
+    assert "(no fresh printed bid) means \"no sale this cycle\"" in doc
+    assert clause_key in doc.split("(no fresh printed bid) means \"no sale this cycle\"")[1][:400], "the docstring's no-sale sentence has no exception"
+    docs = (pathlib.Path(__file__).resolve().parents[1] / "docs" / "long-term.md").read_text()
+    section = " ".join(docs[docs.index("## 4b."):].split("\n## ")[0].split())
+    assert "printed bid HOLDS" in section and clause_key in section.split("printed bid HOLDS")[1][:500], "section 4b says HOLDS with no exception"
