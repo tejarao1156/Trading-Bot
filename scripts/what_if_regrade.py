@@ -10,14 +10,17 @@
 end-of-day review's own door; the book is read by the same loader the bot uses. The one-hour grade of ``resolve_due``
 (``wl0``) is never touched: this writes a SECOND grade to a side file (``what_if_grades.sqlite3``, a file this script
 creates, keyed ``(source_table, prediction_id, grader_version)``) and only when asked. A path that is not a grade file
-(the ledger, a typo) is refused. Nothing reads the side file yet and the bot does not load this script or its modules.
+(the ledger, a typo) is refused. ``--report FILE`` is CREATE-ONLY: a path that exists (the ledger, a link to it, any file, a
+folder), whose folder is missing, or that lies inside a data folder is refused with exit 2 before anything is read, and the
+report is written with an exclusive create, never over a file. Nothing reads the side file yet and the bot does not load this
+script or its modules.
 
 It is an after-close tool: from 09:20 ET to five minutes after the close of a trading day it refuses (market hours belong
 to the live bot and its CPU), as the end-of-day review does. The data folder is ``--data-dir`` or the configured one
 (``load_config()["data_dir"]``, never a fallback to the home folder).
 
 **Exit codes.** 0 the report was printed (and the file written when asked); 2 a usage or data error (no ledger, a book root
-with no ``option_book`` folder, a refused ``--out``); 3 refused: market hours.
+with no ``option_book`` folder, a refused ``--out`` or ``--report``); 3 refused: market hours.
 
 The logic and the tests live in ``tbot.research.what_if_ladder`` and ``tbot.research.what_if_grade_store``; this file is the
 command. Brief: ``docs/audit/research/what-if-grading-real-exit-2026-11-24.md`` (local only), step 1.
@@ -77,6 +80,25 @@ def _drift_lines(settings: dict, clock: dt.datetime) -> list[str]:
     return lines
 
 
+def _report_refusal(target: Path, data_dir: Path) -> str | None:
+    """Why ``--report FILE`` may not be written, or ``None``. The report is text and CREATE-ONLY: it never replaces a file
+    (an earlier build wrote 7,813 bytes of it over a copy of the ledger), and it does not belong in a data folder (the one in
+    use, nor the configured one)."""
+    if os.path.lexists(target):
+        return (f"{target} already exists (a file, a link or a folder): the report is create-only and never overwrites "
+                "anything, the ledger included; name a path that does not exist")
+    if not target.parent.is_dir():
+        return f"the folder of {target} does not exist; it is not created for you"
+    folders = {data_dir.resolve()}
+    with contextlib.suppress(Exception):
+        folders.add(Path(load_config()["data_dir"]).expanduser().resolve())
+    placed = target.parent.resolve() / target.name
+    for folder in sorted(folders):
+        if placed == folder or folder in placed.parents:
+            return f"{target} is inside a data folder ({folder}): the report is text; put it under a scratch folder"
+    return None
+
+
 def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--data-dir", default=None, metavar="DIR",
@@ -92,7 +114,8 @@ def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -
                        help=f"write the second grade to <data dir>/{store.FILE_NAME}")
     parser.add_argument("--include-refused-long-term", action="store_true",
                         help="also grade the long_term rows the risk rules refused (about 1,000 a week of what-ifs)")
-    parser.add_argument("--report", default=None, metavar="FILE", help="also write the report text to this file")
+    parser.add_argument("--report", default=None, metavar="FILE", help="also write the report text to this NEW file "
+                        "(create-only: a path that exists, or lies in a data folder, is refused)")
     args = parser.parse_args(argv)
 
     clock = now or dt.datetime.now(ET)
@@ -122,6 +145,12 @@ def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -
             print(f"ERROR: {target} is the ledger: not a what-if grade file; nothing was written")
             return EXIT_ERROR
 
+    if args.report:
+        reason = _report_refusal(Path(args.report).expanduser(), data_dir)
+        if reason is not None:
+            print(f"ERROR: --report {args.report}: {reason}; nothing was read or written")
+            return EXIT_ERROR
+
     conn = er.open_readonly(ledger)
     try:
         rows, notes = _load_rows(conn, start, end, include_refused_long_term=args.include_refused_long_term)
@@ -139,6 +168,11 @@ def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -
             notes.append(f"the real lots could not be read ({type(exc).__name__}): no fidelity figure")
         long_term_rows = [r for r in rows if r.table == shadow_db.LONG_TERM_PREDICTION_TABLE]
         triples = [(lot, row, by_id[(row.table, row.id)]) for lot, row in wl.match_lots(lots, long_term_rows)]
+        try:
+            filled_keys: set[tuple[str, int]] | None = wl.filled_entry_keys(conn, long_term_rows)
+        except sqlite3.Error as exc:
+            filled_keys = None
+            notes.append(f"the entry orders could not be read ({type(exc).__name__}): no filled-entry count")
     finally:
         conn.close()
     settings, settings_note = er.load_effective_settings(data_dir)
@@ -147,12 +181,16 @@ def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -
         f"What-if re-grade ({wl.GRADER_VERSION}): {len(rows)} row(s), Eastern session dates {start} to {end}",
         f"data folder {data_dir}; run {clock:%a %d %b %Y %H:%M} ET; the ledger and the book were opened read only",
         settings_note, *_drift_lines(settings, clock), *notes, "",
-        *wl.stream_lines(wl.summarise_streams(graded)), "",
+        *wl.stream_lines(wl.summarise_streams(graded, filled_entry_keys=filled_keys)), "",
         *wl.fidelity_lines(wl.fidelity(triples)), "",
-        f"Not claimed: any edge. {wl.GRADER_VERSION} is a model on recorded rows (hindsight, in sample), not the venue's "
-        f"own fill; the shared-ladder streams are PARTIAL and unchecked against any real shadow lot; the one-hour grade "
-        f"({wl.CONTROL_VERSION}) is unchanged and stays the control; nothing reads this grade yet and no decision "
-        "changes.",
+        f"Not claimed: any edge. {wl.GRADER_VERSION} is a model on recorded rows (hindsight, in sample), not the venue's own fill. "
+        "A long_term stream holds rows no order followed (its line says how many did; read the filled-entry subtotal and the "
+        "fidelity block for what was traded), and entries struck on a quote older than the bound (its line counts them). "
+        "The shared-ladder streams are PARTIAL and unchecked against any real shadow lot, a direction and not a number: "
+        + " ".join(f"{words}." for words in (*wl.SHARED_LADDER_OMISSIONS, *wl.MACD_RSI_OMISSIONS)) +
+        " A stream's net is the sum of overlapping rows: the independent windows line counts the independent ones. "
+        f"The one-hour grade ({wl.CONTROL_VERSION}) is unchanged and stays the control; nothing reads this grade yet and no "
+        "decision changes.",
     ]
     if target is None:
         report.append(f"dry run: nothing was written (give --out FILE, or --apply for {data_dir / store.FILE_NAME})")
@@ -177,7 +215,12 @@ def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -
     text = "\n".join(report)
     print(text)
     if args.report:
-        Path(args.report).expanduser().write_text(text + "\n", encoding="utf-8")
+        try:
+            with open(Path(args.report).expanduser(), "x", encoding="utf-8") as handle:       # exclusive: never over a file
+                handle.write(text + "\n")
+        except OSError as exc:
+            print(f"ERROR: --report {args.report}: {type(exc).__name__}: {exc}; the report above was printed only")
+            return EXIT_ERROR
     return EXIT_OK
 
 
