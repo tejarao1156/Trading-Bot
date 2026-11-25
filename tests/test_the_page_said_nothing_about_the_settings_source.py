@@ -225,6 +225,22 @@ def test_a_later_spell_after_a_clean_copy_boot_drew_red(tmp_path, monkeypatch):
     assert "LOCAL COPY for 1 min" in html and AMBER in html and RED not in html and "BOOTED ON" not in html
 
 
+def test_a_recovered_boot_on_the_defaults_drew_the_copy_wording(tmp_path, monkeypatch):
+    """Booted with no source at all, Postgres back: the process still runs on the BUILT-IN defaults, and the cell says so in those words
+    (a cell that said "LOCAL COPY" here would send the operator to a file that never existed)."""
+    clock = _clock(monkeypatch)
+    table = ConfigTable(mirror=FakeMirror(connects=False), cache_path=tmp_path / "config_cache.json")
+    table.load(DEFAULTS)
+    table.mirror.connects = True
+    table.mirror.rows = dict(COPY)
+    clock.advance(90)
+    table.load(DEFAULTS)
+    status = table.status()
+    assert status["source"] == "postgres" and status["booted_on_defaults"] is True and status["needs_restart"] is True
+    html = cell(serve(rebased(status, as_of_s=4)), tmp_path)
+    assert "BOOTED ON THE BUILT-IN DEFAULTS" in html and RED in html and "THE LOCAL COPY" not in html and "restart" in html
+
+
 def test_an_absent_settings_key_drew_green(tmp_path):
     out = run_page("__out = [settingsCell(null), settingsCell(undefined), settingsCell({reported:true, source:null, loads:0}), "
                    "settingsCell({reported:true, source:'something else'})];", tmp_path=tmp_path)
@@ -295,6 +311,27 @@ def test_the_postgres_row_said_live_while_the_settings_read_the_copy(tmp_path, m
     st.mirror_status = _mirror(enabled=False, connected=False)
     st.settings_status = {**status, "degraded": False, "by_design": True}
     assert "LOCAL COPY" not in _features(st)["Postgres storage"]["evidence"], "a host with no database reads the copy on purpose"
+
+
+def test_the_stalled_postgres_row_said_nothing_of_the_copy(tmp_path, monkeypatch):
+    """The third branch of the row that is not OFF: connected but STALLED. A mirror that is stalled is exactly when the settings fall back."""
+    status, _ = real_status("spell", tmp_path, monkeypatch)
+    st = DashboardState(config={})
+    st.mirror_status = _mirror(stalled={"fill": "a statement was refused"})
+    st.settings_status = rebased(status, as_of_s=5, since_s=700, copy_s=1500)
+    row = _features(st)["Postgres storage"]
+    assert "STALLED" in row["evidence"] and "LOCAL COPY" in row["evidence"], row["evidence"]
+
+
+def test_the_postgres_row_hid_that_no_settings_source_answered(tmp_path, monkeypatch):
+    status, _ = real_status("none", tmp_path, monkeypatch)
+    st = DashboardState(config={})
+    st.mirror_status = _mirror(connected=False, last_error="timeout")
+    st.settings_status = rebased(status, as_of_s=5, since_s=90)
+    evidence = _features(st)["Postgres storage"]["evidence"]
+    assert "NO settings source answers" in evidence and "built-in defaults are in force" in evidence, evidence
+    st.settings_status = {**st.settings_status, "degraded": False, "by_design": True}
+    assert "NO settings source" not in _features(st)["Postgres storage"]["evidence"], "a host with no database is not in trouble"
 
 
 # ---------------------------------------------------------------- the loop
