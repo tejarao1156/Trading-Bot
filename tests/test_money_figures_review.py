@@ -35,6 +35,7 @@ def test_a_stream_net_was_printed_without_its_se_or_the_reason():
     assert s.summary is not None and s.summary.n == 3 and s.summary.total == pytest.approx(20.0)
     assert s.summary.se is None and "one session" in (s.summary.se_why or "")
     assert er._se_cell(s.summary) == "SE n/a: one session"
+    assert s.independent_se is None and s.independent_lower is None, "a day's stream is one session: no SE, no bound"
     assert er._se_cell(None) == "SE not computed" and er._se_cell(_stream([]).summary) == "no window"
 
 

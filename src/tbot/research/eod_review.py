@@ -989,6 +989,16 @@ class StreamStats:
     is one day's rows, so it is one session and has no SE of its own (the windows of a day are not independent draws)."""
 
     @property
+    def independent_se(self) -> float | None:
+        """The independent windows' SE, or ``None`` (a day's stream is one session: :attr:`summary` says why)."""
+        return None if self.summary is None else self.summary.se
+
+    @property
+    def independent_lower(self) -> float | None:
+        """The one-sided 95% t lower bound of the independent windows' mean, or ``None`` when there is no SE."""
+        return None if self.summary is None else self.summary.lower
+
+    @property
     def sample_note(self) -> str:
         """The noise label for a shadow strategy's stream, whatever its size (18 Nov 2026); the paper
         strategy's stream keeps the floor word."""
