@@ -1,0 +1,209 @@
+{
+ "source": "The 20 fills of 23 and 24 Nov 2026 whose order carries a `timing` object (order_events.payload_json), read on 25 Nov 2026 from a COPY of the live ledger (sqlite backup API, opened mode=ro). Order ids are replaced. `cycle_at` is the order event's occurred_at: the engine's cycle clock, the stamp a fill gets when the vendor's own stamp cannot be read.",
+ "host_clock_notes": {
+  "2026-11-23": "the operator's own sntp read an offset of -7.918 s at 17:05 ET: the host was about 7.9 s fast (CLAUDE.md, HOST-CLOCK)",
+  "2026-11-24": "automatic time was turned on at about 03:16 ET; hand checks that day read within 0.1 s of the server (read from the session transcript, not measured here)"
+ },
+ "fills": [
+  {
+   "fill_id": 198,
+   "order_id": "order-198",
+   "side": "buy",
+   "filled_at": "2026-11-23T14:38:08.997000+00:00",
+   "sent_at": "2026-11-23T14:38:15.805963+00:00",
+   "terminal_at": "2026-11-23T14:38:16.794783+00:00",
+   "rested_s": 0.98882,
+   "cycle_at": "2026-11-23T14:37:55.455038+00:00"
+  },
+  {
+   "fill_id": 199,
+   "order_id": "order-199",
+   "side": "sell",
+   "filled_at": "2026-11-23T14:52:11.832000+00:00",
+   "sent_at": "2026-11-23T14:52:17.552935+00:00",
+   "terminal_at": "2026-11-23T14:52:19.902871+00:00",
+   "rested_s": 2.349936,
+   "cycle_at": "2026-11-23T14:51:57.863329+00:00"
+  },
+  {
+   "fill_id": 200,
+   "order_id": "order-200",
+   "side": "buy",
+   "filled_at": "2026-11-23T15:04:15.803000+00:00",
+   "sent_at": "2026-11-23T15:04:21.895962+00:00",
+   "terminal_at": "2026-11-23T15:04:23.676242+00:00",
+   "rested_s": 1.78028,
+   "cycle_at": "2026-11-23T15:04:00.562466+00:00"
+  },
+  {
+   "fill_id": 201,
+   "order_id": "order-201",
+   "side": "buy",
+   "filled_at": "2026-11-23T15:11:10.427000+00:00",
+   "sent_at": "2026-11-23T15:11:16.310141+00:00",
+   "terminal_at": "2026-11-23T15:11:20.019969+00:00",
+   "rested_s": 3.709828,
+   "cycle_at": "2026-11-23T15:11:01.981518+00:00"
+  },
+  {
+   "fill_id": 202,
+   "order_id": "order-202",
+   "side": "sell",
+   "filled_at": "2026-11-23T17:49:43.590000+00:00",
+   "sent_at": "2026-11-23T17:49:50.177974+00:00",
+   "terminal_at": "2026-11-23T17:49:51.922924+00:00",
+   "rested_s": 1.74495,
+   "cycle_at": "2026-11-23T17:49:32.533013+00:00"
+  },
+  {
+   "fill_id": 203,
+   "order_id": "order-203",
+   "side": "sell",
+   "filled_at": "2026-11-23T18:36:45.334000+00:00",
+   "sent_at": "2026-11-23T18:36:52.394027+00:00",
+   "terminal_at": "2026-11-23T18:36:54.722267+00:00",
+   "rested_s": 2.32824,
+   "cycle_at": "2026-11-23T18:36:38.935540+00:00"
+  },
+  {
+   "fill_id": 204,
+   "order_id": "order-204",
+   "side": "buy",
+   "filled_at": "2026-11-23T18:38:49.638000+00:00",
+   "sent_at": "2026-11-23T18:38:55.938472+00:00",
+   "terminal_at": "2026-11-23T18:38:57.914799+00:00",
+   "rested_s": 1.976327,
+   "cycle_at": "2026-11-23T18:38:39.339453+00:00"
+  },
+  {
+   "fill_id": 205,
+   "order_id": "order-205",
+   "side": "sell",
+   "filled_at": "2026-11-23T20:40:12.182000+00:00",
+   "sent_at": "2026-11-23T20:40:17.589853+00:00",
+   "terminal_at": "2026-11-23T20:40:21.896850+00:00",
+   "rested_s": 4.306997,
+   "cycle_at": "2026-11-23T20:40:03.232273+00:00"
+  },
+  {
+   "fill_id": 206,
+   "order_id": "order-206",
+   "side": "buy",
+   "filled_at": "2026-11-24T14:34:58.853000+00:00",
+   "sent_at": "2026-11-24T14:34:58.583292+00:00",
+   "terminal_at": "2026-11-24T14:34:59.508037+00:00",
+   "rested_s": 0.924745,
+   "cycle_at": "2026-11-24T14:34:53.678533+00:00"
+  },
+  {
+   "fill_id": 207,
+   "order_id": "order-207",
+   "side": "sell",
+   "filled_at": "2026-11-24T15:07:07.399000+00:00",
+   "sent_at": "2026-11-24T15:07:05.887422+00:00",
+   "terminal_at": "2026-11-24T15:07:07.971226+00:00",
+   "rested_s": 2.083804,
+   "cycle_at": "2026-11-24T15:06:59.001373+00:00"
+  },
+  {
+   "fill_id": 208,
+   "order_id": "order-208",
+   "side": "buy",
+   "filled_at": "2026-11-24T15:14:10.971000+00:00",
+   "sent_at": "2026-11-24T15:14:08.921920+00:00",
+   "terminal_at": "2026-11-24T15:14:11.173594+00:00",
+   "rested_s": 2.251674,
+   "cycle_at": "2026-11-24T15:14:00.325126+00:00"
+  },
+  {
+   "fill_id": 209,
+   "order_id": "order-209",
+   "side": "sell",
+   "filled_at": "2026-11-24T15:28:10.975000+00:00",
+   "sent_at": "2026-11-24T15:28:10.240844+00:00",
+   "terminal_at": "2026-11-24T15:28:11.912873+00:00",
+   "rested_s": 1.672029,
+   "cycle_at": "2026-11-24T15:28:03.576045+00:00"
+  },
+  {
+   "fill_id": 210,
+   "order_id": "order-210",
+   "side": "buy",
+   "filled_at": "2026-11-24T15:28:15.241000+00:00",
+   "sent_at": "2026-11-24T15:28:12.916950+00:00",
+   "terminal_at": "2026-11-24T15:28:16.141189+00:00",
+   "rested_s": 3.224239,
+   "cycle_at": "2026-11-24T15:28:03.576045+00:00"
+  },
+  {
+   "fill_id": 211,
+   "order_id": "order-211",
+   "side": "buy",
+   "filled_at": "2026-11-24T16:37:31.053000+00:00",
+   "sent_at": "2026-11-24T16:37:29.167543+00:00",
+   "terminal_at": "2026-11-24T16:37:31.558535+00:00",
+   "rested_s": 2.390992,
+   "cycle_at": "2026-11-24T16:37:16.286480+00:00"
+  },
+  {
+   "fill_id": 212,
+   "order_id": "order-212",
+   "side": "sell",
+   "filled_at": "2026-11-24T17:12:27.699000+00:00",
+   "sent_at": "2026-11-24T17:12:26.604653+00:00",
+   "terminal_at": "2026-11-24T17:12:28.341452+00:00",
+   "rested_s": 1.736799,
+   "cycle_at": "2026-11-24T17:12:22.294074+00:00"
+  },
+  {
+   "fill_id": 213,
+   "order_id": "order-213",
+   "side": "sell",
+   "filled_at": "2026-11-24T17:40:36.805000+00:00",
+   "sent_at": "2026-11-24T17:40:36.283663+00:00",
+   "terminal_at": "2026-11-24T17:40:37.075824+00:00",
+   "rested_s": 0.792161,
+   "cycle_at": "2026-11-24T17:40:28.094790+00:00"
+  },
+  {
+   "fill_id": 214,
+   "order_id": "order-214",
+   "side": "buy",
+   "filled_at": "2026-11-24T17:45:38.314000+00:00",
+   "sent_at": "2026-11-24T17:45:38.039858+00:00",
+   "terminal_at": "2026-11-24T17:45:39.120411+00:00",
+   "rested_s": 1.080553,
+   "cycle_at": "2026-11-24T17:45:29.868454+00:00"
+  },
+  {
+   "fill_id": 215,
+   "order_id": "order-215",
+   "side": "sell",
+   "filled_at": "2026-11-24T20:02:53.418000+00:00",
+   "sent_at": "2026-11-24T20:02:51.259009+00:00",
+   "terminal_at": "2026-11-24T20:02:53.906047+00:00",
+   "rested_s": 2.647038,
+   "cycle_at": "2026-11-24T20:02:45.681260+00:00"
+  },
+  {
+   "fill_id": 216,
+   "order_id": "order-216",
+   "side": "buy",
+   "filled_at": "2026-11-24T20:21:53.620000+00:00",
+   "sent_at": "2026-11-24T20:21:53.321733+00:00",
+   "terminal_at": "2026-11-24T20:21:54.299919+00:00",
+   "rested_s": 0.978186,
+   "cycle_at": "2026-11-24T20:21:48.548702+00:00"
+  },
+  {
+   "fill_id": 217,
+   "order_id": "order-217",
+   "side": "sell",
+   "filled_at": "2026-11-24T20:41:09.610000+00:00",
+   "sent_at": "2026-11-24T20:41:08.465385+00:00",
+   "terminal_at": "2026-11-24T20:41:10.232189+00:00",
+   "rested_s": 1.766804,
+   "cycle_at": "2026-11-24T20:40:52.223346+00:00"
+  }
+ ]
+}
