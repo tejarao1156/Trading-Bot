@@ -112,7 +112,11 @@ _ABSENT = object()
 
 
 def _monotonic() -> float:
-    """The clock the spell is measured with: monotonic, so a host clock step cannot lengthen or shorten a spell. Replaceable in a test."""
+    """The clock the spell is measured with: monotonic, so a step of the wall clock cannot lengthen or shorten a spell. It does NOT count the
+    host's sleep: on macOS ``time.monotonic()`` stops while the machine sleeps, so after a sleep the lines say fewer minutes than the wall clock
+    (and the page's ``since``) say, and the 300 s threshold and the hourly re-warn count awake seconds only. ``tbot.ops.hostclock.hidden_seconds``
+    measures that gap, but it imports ``tbot.market_calendar`` (pandas), and this module is imported by every reader of the settings; the line
+    is a diagnostic, so the limit is written down instead. Replaceable in a test."""
     return time.monotonic()
 
 
@@ -1390,7 +1394,7 @@ class ConfigTable:
                        if defaults is not None and key in defaults else "")
             return (logging.ERROR,
                     head + "this process runs on the BUILT-IN defaults, not on the rows the operator set in the table"
-                    f"{example}. Restart once Postgres answers to read the table.")
+                    f"{example}. Restart while flat, once Postgres answers, to read the table.")
         return (logging.ERROR,
                 head + "the strategy tiers are read from the BUILT-IN defaults, not from the rows the operator set in the table "
                 "(a strategy that a row moved between shadow and paper reads at its built-in tier). Every other row stays as this "
@@ -1432,10 +1436,10 @@ class ConfigTable:
         if boot_here and booted_none:
             level = logging.WARNING
             text += (f" This process started on the BUILT-IN defaults and still runs on them, not on the {len(accepted)} row(s) "
-                     f"Postgres holds; restart to read them.")
+                     f"Postgres holds; restart while flat to read them.")
         elif boot_here and booted_copy:
             text += (" This process started on the copy: every row except the strategy tiers still has the value it booted with; "
-                     "restart to apply the rows above." if diff else
+                     "restart while flat to apply the rows above." if diff else
                      " This process started on the copy, and its rows equal Postgres's: no restart is needed for them.")
         else:
             if not copy_served:
@@ -1443,7 +1447,7 @@ class ConfigTable:
             elif diff:
                 text += " The strategy tiers read from the copy meanwhile follow Postgres again from this read."
             if w.boot_stale:
-                text += " This process still runs on the rows it booted with; restart to apply them."
+                text += " This process still runs on the rows it booted with; restart while flat to apply them."
         w.recovered_at = now
         w.spell_since = w.spell_mono = w.spell_rows = w.warned_mono = w.none_warned_mono = None
         w.in_boot_spell = False

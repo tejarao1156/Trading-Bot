@@ -3533,11 +3533,15 @@ def _settings_copy_clause(state: Any) -> str:
         if not served or served.get("reported") is not True or served.get("degraded") is not True:
             return ""
         if served["source"] == "none":
-            return "; NO settings source answers (Postgres cannot be read and no copy exists): the built-in defaults are in force"
+            what = ("the built-in defaults are in force" if served.get("booted_on_defaults")
+                    else "the strategy tiers read the built-in defaults")
+            return f"; NO settings source answers (Postgres cannot be read and no copy exists): {what}"
         from tbot.storage.config_table import duration_words
         age = served.get("since_age_s")
         how = f" for {duration_words(age)}" if age is not None else ""
-        return (f"; the settings are being read from the LOCAL COPY{how}, not from Postgres: a row changed in Postgres "
+        # A process that STARTED on the copy runs every row from it; in a spell inside a process that started on Postgres only the tiers do.
+        what = "the settings are" if served.get("booted_on_copy") else "the strategy tiers are"
+        return (f"; {what} being read from the LOCAL COPY{how}, not from Postgres: a row changed in Postgres "
                 f"since the copy was written is not in force")
     except Exception:
         return ""

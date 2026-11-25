@@ -138,6 +138,14 @@ def test_the_route_served_free_text_in_the_settings_key(tmp_path):
                            "recovered_at", "differing_rows", "loads"}
 
 
+def test_a_boolean_was_served_as_a_count(tmp_path):
+    """``True`` is an ``int`` in Python. A count the route serves is a number that was counted: a boolean is no count and reads as unknown."""
+    served = serve({"reported": True, "source": "postgres", "loads": True, "differing_rows": True})
+    assert served["loads"] == 0 and served["differing_rows"] is None
+    served = serve({"reported": True, "source": "postgres", "loads": 5, "differing_rows": 0})
+    assert served["loads"] == 5 and served["differing_rows"] == 0, "a real zero must stay a zero"
+
+
 def test_a_stamp_from_the_future_drew_a_negative_age(tmp_path):
     future = (dt.datetime.now(dt.UTC) + dt.timedelta(hours=2)).isoformat()
     served = serve({"reported": True, "source": "postgres", "as_of": future, "copy_written_at": future, "since": future})
@@ -182,8 +190,10 @@ def test_a_cache_boot_row_drew_green_on_the_page(tmp_path, monkeypatch):
     assert "LOCAL COPY for 12 min" in drawn["spell"] and "copy written 24 min ago" in drawn["spell"]
     assert AMBER in drawn["spell"] and GREEN not in drawn["spell"]
     assert "BOOTED ON THE LOCAL COPY" in drawn["boot_on_copy"] and RED in drawn["boot_on_copy"]
-    assert "6 min" in drawn["boot_on_copy"] and "restart" in drawn["boot_on_copy"] and "NOT in force" in drawn["boot_on_copy"]
-    assert RED in drawn["recovered_stale"] and "1 row(s) differ" in drawn["recovered_stale"] and "restart" in drawn["recovered_stale"]
+    assert "6 min" in drawn["boot_on_copy"] and "NOT in force" in drawn["boot_on_copy"]
+    assert "restart while flat to read them" in drawn["boot_on_copy"], "the restart rule of this repository: while flat"
+    assert RED in drawn["recovered_stale"] and "1 row(s) differ" in drawn["recovered_stale"]
+    assert "restart while flat to read them" in drawn["recovered_stale"]
     assert AMBER in drawn["recovered_same"] and "no restart" in drawn["recovered_same"]
     assert "NO SETTINGS SOURCE" in drawn["none"] and RED in drawn["none"] and "BUILT-IN defaults" in drawn["none"]
     for kind, html in drawn.items():
@@ -201,7 +211,7 @@ def test_a_process_booted_on_the_defaults_with_a_copy_now_readable_drew_amber_or
     table.load(DEFAULTS)
     html = cell(serve(rebased(table.status(), as_of_s=3, since_s=120, copy_s=150)), tmp_path)
     assert "BOOTED ON THE BUILT-IN DEFAULTS" in html and RED in html and GREEN not in html and AMBER not in html
-    assert "restart to read the copy" in html
+    assert "restart while flat to read the copy" in html
 
 
 def test_a_later_spell_after_a_clean_copy_boot_drew_red(tmp_path, monkeypatch):
@@ -238,7 +248,39 @@ def test_a_recovered_boot_on_the_defaults_drew_the_copy_wording(tmp_path, monkey
     status = table.status()
     assert status["source"] == "postgres" and status["booted_on_defaults"] is True and status["needs_restart"] is True
     html = cell(serve(rebased(status, as_of_s=4)), tmp_path)
-    assert "BOOTED ON THE BUILT-IN DEFAULTS" in html and RED in html and "THE LOCAL COPY" not in html and "restart" in html
+    assert "BOOTED ON THE BUILT-IN DEFAULTS" in html and RED in html and "THE LOCAL COPY" not in html
+    assert "restart while flat to read them" in html
+
+
+def test_a_negative_age_drew_as_zero_seconds(tmp_path):
+    """The route serves no negative age, and the page does not trust that: an age under zero is unknown, never "0 s ago"."""
+    out = run_page("""
+__out = [settingsCell({reported:true, source:"postgres", as_of_age_s:-5}),
+         settingsCell({reported:true, source:"local cache", degraded:true, since_age_s:-30, copy_age_s:-30})];
+""", tmp_path=tmp_path)
+    assert "read time unknown" in out[0] and "0 s" not in out[0]
+    assert "copy age unknown" in out[1] and "0 s" not in out[1] and "LOCAL COPY for" not in out[1]
+
+
+def test_a_mid_life_loss_of_both_sources_drew_the_whole_process_on_the_defaults(tmp_path, monkeypatch):
+    """Both sources lost in the middle of a run: only the strategy tiers read the built-in defaults (the rows read at boot stay). The cell must
+    not say the whole process runs on them; a process that BOOTED with no source says it does."""
+    clock = _clock(monkeypatch)
+    table = ConfigTable(mirror=FakeMirror(dict(COPY)), cache_path=tmp_path / "config_cache.json")
+    table.load(DEFAULTS)
+    (tmp_path / "config_cache.json").unlink()
+    table.mirror.connects = False
+    clock.advance(30)
+    table.load(DEFAULTS)
+    status = table.status()
+    assert status["source"] == "none" and status["booted_on_defaults"] is False and status["degraded"] is True
+    mid = cell(serve(rebased(status, as_of_s=3, since_s=30)), tmp_path)
+    assert "NO SETTINGS SOURCE" in mid and RED in mid and "the strategy tiers read the BUILT-IN defaults" in mid, mid
+    assert "this process runs on" not in mid and "running on the BUILT-IN defaults" not in mid, mid
+    sub = tmp_path / "boot_none"
+    sub.mkdir()
+    boot, _ = real_status("none", sub, monkeypatch)
+    assert "running on the BUILT-IN defaults" in cell(serve(rebased(boot, as_of_s=3, since_s=30)), tmp_path)
 
 
 def test_an_absent_settings_key_drew_green(tmp_path):
@@ -306,6 +348,9 @@ def test_the_postgres_row_said_live_while_the_settings_read_the_copy(tmp_path, m
     st.settings_status = status
     row = _features(st)["Postgres storage"]
     assert "LOCAL COPY" in row["evidence"] and "not in force" in row["evidence"], row["evidence"]
+    # A spell inside a process that booted on Postgres: only the strategy tiers come from the copy, and the clause says that.
+    assert "the strategy tiers are being read from the LOCAL COPY" in row["evidence"], row["evidence"]
+    assert "the settings are being read" not in row["evidence"], row["evidence"]
     st.mirror_status = _mirror(connected=False, last_error="timeout")
     assert "LOCAL COPY" in _features(st)["Postgres storage"]["evidence"], "the outage row is where the copy matters most"
     st.mirror_status = _mirror(enabled=False, connected=False)
@@ -323,6 +368,16 @@ def test_the_stalled_postgres_row_said_nothing_of_the_copy(tmp_path, monkeypatch
     assert "STALLED" in row["evidence"] and "LOCAL COPY" in row["evidence"], row["evidence"]
 
 
+def test_a_process_that_booted_on_the_copy_read_all_its_settings_from_it(tmp_path, monkeypatch):
+    """The other side of the wording: a process that STARTED on the copy runs every row from it, and the clause says "the settings"."""
+    status, _ = real_status("boot_on_copy", tmp_path, monkeypatch)
+    st = DashboardState(config={})
+    st.mirror_status = _mirror()
+    st.settings_status = rebased(status, as_of_s=5, since_s=300, copy_s=360)
+    evidence = _features(st)["Postgres storage"]["evidence"]
+    assert "the settings are being read from the LOCAL COPY" in evidence and "the strategy tiers are being read" not in evidence, evidence
+
+
 def test_the_postgres_row_hid_that_no_settings_source_answered(tmp_path, monkeypatch):
     status, _ = real_status("none", tmp_path, monkeypatch)
     st = DashboardState(config={})
@@ -330,6 +385,13 @@ def test_the_postgres_row_hid_that_no_settings_source_answered(tmp_path, monkeyp
     st.settings_status = rebased(status, as_of_s=5, since_s=90)
     evidence = _features(st)["Postgres storage"]["evidence"]
     assert "NO settings source answers" in evidence and "built-in defaults are in force" in evidence, evidence
+    # In the middle of a run (the process booted on Postgres) only the strategy tiers fall to the built-in defaults.
+    mid_state = DashboardState(config={})
+    mid_state.mirror_status = _mirror(connected=False, last_error="timeout")
+    mid_state.settings_status = {**st.settings_status, "booted_on_defaults": False}
+    mid = _features(mid_state)["Postgres storage"]["evidence"]
+    assert "NO settings source answers" in mid and "the strategy tiers read the built-in defaults" in mid, mid
+    assert "built-in defaults are in force" not in mid, mid
     st.settings_status = {**st.settings_status, "degraded": False, "by_design": True}
     assert "NO settings source" not in _features(st)["Postgres storage"]["evidence"], "a host with no database is not in trouble"
 
@@ -384,6 +446,9 @@ def test_a_cycle_ran_and_never_published_the_settings_source(tmp_path):
         app.run_once(dt.datetime(2026, 9, 3, 20, 0, tzinfo=dt.UTC))
         status = app.dashboard.settings_status
         assert isinstance(status, dict) and status["loads"] >= 1, "the cycle ran and published no settings source"
+        # The publish comes AFTER the tier read of the same cycle: the settings load that read made is in what was published.
+        assert status["loads"] >= 2 and status["loads"] == app.settings_status_reader()["loads"], (
+            "the cycle published the settings source before its own tier read: the page lags a cycle behind")
         assert status["source"] == "local cache" and status["by_design"] is True and status["degraded"] is False
         served = TestClient(create_app(app.dashboard)).get("/api/resilience").json()["settings"]
         assert served["by_design"] is True and served["source"] == "local cache"

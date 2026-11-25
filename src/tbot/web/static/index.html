@@ -2583,7 +2583,7 @@ function settingsCell(s){
       const what=s.booted_on_defaults?"THE BUILT-IN DEFAULTS":"THE LOCAL COPY";
       const diff=(s.booted_on_copy&&isFinite(rows))?`${rows} row(s) differ in Postgres; `:"";
       return `<span style="color:#ff6b6b">BOOTED ON ${what}</span> `
-        +`<span class="muted">· Postgres is back (${readWords}); ${diff}this process still runs on the values it booted with: restart to read them</span>`;
+        +`<span class="muted">· Postgres is back (${readWords}); ${diff}this process still runs on the values it booted with: restart while flat to read them</span>`;
     }
     if(s.booted_on_copy&&s.needs_restart===false)
       return `<span style="color:#ff9d3d">postgres</span> `
@@ -2594,16 +2594,17 @@ function settingsCell(s){
     if(s.by_design) return '<span class="muted">local copy by design (no database configured)</span>';
     if(s.booted_on_defaults)
       return `<span style="color:#ff6b6b">BOOTED ON THE BUILT-IN DEFAULTS</span> `
-        +`<span class="muted">· a local copy can be read now (${copyWords}) but Postgres cannot, and this process still runs on the defaults: restart to read the copy</span>`;
+        +`<span class="muted">· a local copy can be read now (${copyWords}) but Postgres cannot, and this process still runs on the defaults: restart while flat to read the copy</span>`;
     if(s.booted_on_copy&&s.needs_restart!==false)
       return `<span style="color:#ff6b6b">BOOTED ON THE LOCAL COPY</span> `
-        +`<span class="muted">· ${copyWords} (${at}): rows changed in Postgres since then are NOT in force; restart to read them</span>`;
+        +`<span class="muted">· ${copyWords} (${at}): rows changed in Postgres since then are NOT in force; restart while flat to read them</span>`;
     return `<span style="color:#ff9d3d">LOCAL COPY${since?` for ${esc(since)}`:""}</span> <span class="muted">· ${copyWords}</span>`;
   }
   if(s.source==="none"){
     if(s.by_design) return '<span class="muted">no settings table or copy (no database configured): the built-in defaults</span>';
     return '<span style="color:#ff6b6b">NO SETTINGS SOURCE</span> '
-      +'<span class="muted">· Postgres cannot be read and no copy exists: running on the BUILT-IN defaults</span>';
+      +'<span class="muted">· Postgres cannot be read and no copy exists: '
+      +(s.booted_on_defaults?'running on the BUILT-IN defaults':'the strategy tiers read the BUILT-IN defaults')+'</span>';
   }
   return '<span class="muted">no load recorded yet</span>';
 }

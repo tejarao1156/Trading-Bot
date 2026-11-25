@@ -123,7 +123,8 @@ def test_rows_changed_during_a_cache_spell_were_not_named(tmp_path, clock, caplo
     assert "Postgres is back after 3 h 26 min" in text
     assert "1 row(s) differ" in text and "long_term_stop_fraction 0.2 -> 0.15" in text
     assert "max_trades_per_day" not in text and "long_term_mode" not in text, "an equal row was named"
-    assert "started on the copy" in text and "restart" in text, "a process that booted on the copy must be told to restart"
+    assert "started on the copy" in text and "restart while flat to apply the rows above" in text, (
+        "a process that booted on the copy must be told to restart, and when: while flat (a restart rule of this repository)")
 
 
 def test_a_recovery_with_no_difference_said_so(tmp_path, clock, caplog):
@@ -194,7 +195,7 @@ def test_a_process_that_booted_on_postgres_was_told_to_restart(tmp_path, clock, 
     (text,) = said(caplog, logging.WARNING)
     assert "Postgres is back after 15 min" in text and "long_term_mode \"act\" -> \"shadow\"" in text
     assert "strategy tiers" in text and "follow Postgres again" in text
-    assert "started on the copy" not in text and "restart to" not in text
+    assert "started on the copy" not in text and "restart" not in text
 
 
 def test_a_recovery_named_a_row_that_only_one_side_held(tmp_path, clock, caplog):
@@ -213,6 +214,37 @@ def test_a_recovery_named_a_row_that_only_one_side_held(tmp_path, clock, caplog)
     assert "max_dte (absent) -> 50" in text and "max_trades_per_day 7 -> (absent)" in text
     assert text.index("long_term_stop_fraction") < text.index("max_dte") < text.index("max_trades_per_day"), "rows are named in key order"
     assert "long_term_mode" not in text
+
+
+def test_a_row_that_changed_type_was_called_unchanged(tmp_path, clock, caplog):
+    """``800`` and ``800.0`` are equal in Python and are two different rows in the table's JSON (and ``True`` equals ``1``). A comparison with
+    ``==`` alone says nothing differs; the recovery line names the row."""
+    table, mirror, _c = boot_on_the_copy(tmp_path, clock, rows={"max_cost_per_contract": 800})
+    table.load(DEFAULTS)
+    mirror.connects = True
+    mirror.rows = {"max_cost_per_contract": 800.0}
+    clock.advance(120)
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        table.load(DEFAULTS)
+    (text,) = said(caplog, logging.WARNING)
+    assert "1 row(s) differ" in text and "max_cost_per_contract 800 -> 800.0" in text, text
+
+
+def test_a_caller_that_edited_the_returned_rows_changed_the_recovery(tmp_path, clock, caplog):
+    """``load`` hands its caller the accepted mapping. What the watch keeps of the copy's rows is a COPY of it: a caller that clears or edits
+    what it was given must not change what the recovery compares."""
+    table, mirror, _c = boot_on_the_copy(tmp_path, clock)
+    served = table.load(DEFAULTS)
+    served.clear()                                                  # the caller owns the mapping it was returned
+    mirror.connects = True
+    mirror.rows = dict(COPY)
+    clock.advance(30)
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        table.load(DEFAULTS)
+    (line,) = [m for m in said(caplog) if m.startswith("settings: Postgres is back")]
+    assert "no row differs" in line, line
 
 
 def test_a_recovery_named_more_than_ten_rows(tmp_path, clock, caplog, monkeypatch):
@@ -253,6 +285,14 @@ def test_the_warning_leaked_a_setting_value_that_is_a_secret(tmp_path, clock, ca
     assert len(ct._show_value(long_value)) <= 43 and ct._show_value(long_value).endswith("...")
     assert ct._show_value("k" * 100, ).startswith("\"kkkk")
     assert ct._show_name("n" * 100).endswith("...") and len(ct._show_name("n" * 100)) <= 43
+
+
+def test_a_value_of_exactly_forty_characters_was_cut():
+    """The cut is at 40 characters, inclusive: a 40-character name or value is written whole, a 41-character one is cut to 40 and marked."""
+    whole = '"' + "x" * 38 + '"'
+    assert len(whole) == 40 and ct._show_value("x" * 38) == whole
+    assert ct._show_value("x" * 39) == '"' + "x" * 39 + "..."
+    assert ct._show_name("n" * 40) == "n" * 40 and ct._show_name("n" * 41) == "n" * 40 + "..."
 
 
 # ---------------------------------------------------------------- 3 and 4. silence by design
@@ -387,6 +427,29 @@ def test_a_recovery_line_was_written_with_no_spell(tmp_path, clock, caplog):
     assert not [m for m in said(caplog) if m.startswith("settings:")]
 
 
+@pytest.mark.parametrize("wall_step_s", [10 * 3600, -2 * 3600])
+def test_a_step_of_the_wall_clock_changed_the_length_of_a_spell(wall_step_s, tmp_path, clock, caplog):
+    """A spell is timed on the MONOTONIC clock. A step of the wall clock, forward or back, cannot lengthen or shorten it; and the host's SLEEP
+    is not counted either, because on macOS that clock stops while the machine sleeps. So after a 10-hour sleep the closing line says the
+    awake minutes (3), while ``status()``'s stamps (the wall clock, what the page shows) are 10 hours apart. The line is a diagnostic. (A
+    correction by ``tbot.ops.hostclock.hidden_seconds`` was weighed and not made: that module imports pandas through
+    ``tbot.market_calendar``, and this module is on the boot path of every reader of the settings.)"""
+    table, mirror, _c = boot_on_the_copy(tmp_path, clock)
+    table.load(DEFAULTS)                                            # the boot, on the copy: the spell opens here
+    opened = clock.wall
+    clock.wall += dt.timedelta(seconds=wall_step_s)                 # the wall clock steps (or the host sleeps) ...
+    clock.mono += 180                                               # ... and the monotonic clock saw 3 minutes
+    mirror.connects = True
+    mirror.rows = {**COPY, "max_trades_per_day": 9}
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        table.load(DEFAULTS)
+    (text,) = said(caplog, logging.WARNING)
+    assert "Postgres is back after 3 min" in text, text
+    gap = dt.datetime.fromisoformat(table.status()["recovered_at"]) - opened
+    assert gap == dt.timedelta(seconds=wall_step_s), "the status stamps are the wall clock's"
+
+
 # ---------------------------------------------------------------- 7. the page's quiet filter
 def test_the_cache_warning_was_dropped_by_the_page_read_filter(tmp_path, clock, caplog):
     """The page's own tier read runs inside ``_quiet_page_read`` and, in an outage, IS the main reader. Its filter drops INFO and two
@@ -460,7 +523,7 @@ def test_no_settings_source_at_all_booted_on_the_built_in_defaults_in_silence(tm
         text = errors[0]
         assert "no readable local copy" in text and "BUILT-IN defaults" in text
         assert "long_term_stop_fraction" in text and "0.2" in text, "the example must name a key whose built-in value differs from the table's"
-        assert "restart" in text.lower()
+        assert "restart while flat" in text.lower()
         clock.advance(60)
         table.load(DEFAULTS)
         clock.advance(1800)
@@ -527,7 +590,7 @@ def test_a_boot_on_the_defaults_that_later_read_a_copy_was_not_told_to_restart(t
     with caplog.at_level(logging.DEBUG, logger=LOGGER):
         table.load(DEFAULTS)
     (text,) = said(caplog, logging.WARNING)
-    assert "no row differs" in text and "started on the BUILT-IN defaults" in text and "restart to read them" in text
+    assert "no row differs" in text and "started on the BUILT-IN defaults" in text and "restart while flat to read them" in text
     assert table.status()["needs_restart"] is True and table.status()["differing_rows"] == 0
 
 
@@ -720,6 +783,36 @@ def test_the_source_watch_raised_into_the_boot_path(tmp_path, clock, caplog, mon
     assert "RuntimeError" in failures[0] and "loading is unaffected" in failures[0]
 
 
+@pytest.mark.parametrize("exc", [RuntimeError, TypeError, OverflowError, OSError, ValueError, AttributeError, KeyError])
+@pytest.mark.parametrize("kind", ["copy", "postgres", "none"])
+def test_a_faulting_watch_raised_into_the_load(exc, kind, tmp_path, clock, caplog, monkeypatch):
+    """The watch is an observer on the boot path. Whatever class its fault has, and whichever of the three hooks calls it (a read of the copy,
+    a read of Postgres, no source at all), ``load`` returns what it returns with a healthy watch, three times, and the fault is ONE WARNING that
+    names the class. A hook that caught only ``RuntimeError`` would let a ``TypeError`` or an ``OSError`` out of ``ConfigTable.load`` into
+    ``build()``: a boot crash loop (review S1; the first form of this test injected one class on one path)."""
+
+    def make(folder):
+        folder.mkdir()
+        cache = folder / "config_cache.json"
+        if kind == "copy":
+            write_copy(cache, COPY, clock, age_s=60)
+        return ConfigTable(mirror=FakeMirror(dict(COPY), connects=(kind == "postgres")), cache_path=cache)
+
+    expected = make(tmp_path / "healthy").load(dict(DEFAULTS))                    # the watch healthy
+    assert expected == (COPY if kind != "none" else {})
+
+    def boom():
+        raise exc("the watch's clock failed")
+
+    monkeypatch.setattr(ct, "_wall_now", boom)
+    table = make(tmp_path / "faulting")
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        got = [table.load(dict(DEFAULTS)) for _ in range(3)]
+    assert got == [expected] * 3, "a faulting watch changed what load returned"
+    failures = [m for m in said(caplog, logging.WARNING) if "watch failed" in m]
+    assert len(failures) == 1 and f"({exc.__name__})" in failures[0], failures
+
+
 def test_the_status_of_a_broken_watch_raised(tmp_path, clock):
     table, _m, _c = boot_on_the_copy(tmp_path, clock)
     table.load(DEFAULTS)
@@ -800,6 +893,37 @@ def test_the_cache_warning_took_the_lock_from_another_thread(tmp_path, clock, ca
             boots = [m for m in said(caplog, logging.WARNING) if "started on" in m]
             assert len(boots) == 1, f"round {round_}: {len(boots)} boot lines from six threads"
             assert table.status()["loads"] == 6
+
+
+def test_the_lock_was_held_while_a_line_was_written(tmp_path, clock, caplog):
+    """Lines are decided under the watch's lock and written AFTER it. A handler that asks for the lock while it receives a ``settings:`` record
+    must find it free: with the lock held across ``log.log``, a handler that logs back or reads ``status()`` would deadlock the loader."""
+    table, mirror, _c = boot_on_the_copy(tmp_path, clock)
+    none_table = ConfigTable(mirror=FakeMirror(connects=False), cache_path=tmp_path / "absent.json")
+    seen = []
+
+    class Probe(logging.Handler):
+        def emit(self, record):
+            if record.getMessage().startswith("settings:"):
+                for watched in (table, none_table):
+                    free = watched._watch.lock.acquire(blocking=False)
+                    if free:
+                        watched._watch.lock.release()
+                    seen.append(free)
+
+    probe = Probe(level=logging.DEBUG)
+    logging.getLogger(LOGGER).addHandler(probe)
+    try:
+        with caplog.at_level(logging.DEBUG, logger=LOGGER):
+            table.load(DEFAULTS)                                    # the boot line
+            none_table.load(DEFAULTS)                               # the ERROR
+            mirror.connects = True
+            mirror.rows = {"long_term_stop_fraction": 0.15}
+            clock.advance(60)
+            table.load(DEFAULTS)                                    # the recovery line
+    finally:
+        logging.getLogger(LOGGER).removeHandler(probe)
+    assert len(seen) >= 6 and all(seen), "a line was written while the watch's lock was held"
 
 
 # ---------------------------------------------------------------- status()
