@@ -151,7 +151,11 @@ ALLOWED = {
     # default, so removing it would change what the loop reads. Kept on purpose, and named by its caller.
     "shadow_learning/rules/store.py": (1, "default_rules_root(): the default of `--rules-root` in scripts/rule_loop.py, "
                                           "which the nightly loop runs on"),
-    "web/api.py": (6, "read-only dashboard panels: a follow-up row (F-DATADIR-READERS), not a writer"),
+    # D12 (25 Nov 2026, fix round): six became three. The three that went were the model layer's own routes (the
+    # council, the daily review and the console history), deleted with that layer. The three that stay are read-only
+    # panels: `_bars_payload`, `_cost_alternatives_payload` and `_es_path`.
+    "web/api.py": (3, "read-only dashboard panels (`_bars_payload`, `_cost_alternatives_payload`, `_es_path`): a "
+                      "follow-up row (F-DATADIR-READERS), not a writer"),
     "web/macd_rsi_watch_view.py": (1, "read-only view: follow-up row"),
     "web/rule_loop_view.py": (1, "read-only view: follow-up row"),
 }

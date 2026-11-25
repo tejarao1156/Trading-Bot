@@ -56,6 +56,14 @@ def test_a_symbol_the_watcher_no_longer_watches_was_read(tmp_path):
 
 def test_the_page_renderers_named_no_shadow_layout():
     code = script_code()
-    renderers = code[code.index("function mwLiveHtml"):code.index("let llmCouncilData")]
+    # The slice ends at the first top-level item after the `mw*Html` renderers and `renderMacdWatch`. Until D12
+    # (25 Nov 2026) that was `let llmCouncilData`, the first line of the LLM tab; it went with the tab, and the item
+    # that follows now is the Sell button's handler. The slice is cut at a name the test checks is there, so a later
+    # edit that moves or removes it fails here and says why, not with a bare ValueError.
+    end = "async function lcActClick"
+    assert end in code, f"the anchor that ends the renderer slice ({end!r}) is gone from the page script: pick the next top-level item"
+    assert code.index("function mwLiveHtml") < code.index(end)
+    renderers = code[code.index("function mwLiveHtml"):code.index(end)]
+    assert "function renderMacdWatch" in renderers, "the slice must hold the whole MACD/RSI watch renderer"
     assert not re.search(r"\bshadow\b.*\bno order exists\b", renderers)
     assert "mwShadowTable" in renderers, "the learned profile's own shadow table stays"

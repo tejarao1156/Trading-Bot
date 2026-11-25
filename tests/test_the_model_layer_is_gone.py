@@ -186,6 +186,9 @@ def test_only_the_six_retired_model_keys_are_left_in_defaults():
     assert DEFAULTS["llm_timeout_s"] == 10
     assert DEFAULTS["llm_cycle_budget_s"] == 15.0
     assert DEFAULTS["run_now_trigger_enabled"] is True
+    import tbot.config as cfg
+
+    assert cfg.RETIRED_MODEL_KEYS == RETIRED_KEYS, "config.py and this guard name different retired keys"
 
 
 def test_nothing_reads_a_retired_model_key():
@@ -211,11 +214,14 @@ def test_nothing_reads_a_retired_model_key():
 
 
 def test_the_never_shared_set_names_no_model_key():
+    """The model layer's settings are gone from the list with the layer. ONE name stays on purpose, and only as a credential:
+    ``openrouter_api_key`` (the review of D12, fix round: a credential is refused and purged whatever reads it; see
+    ``tests/test_a_removed_credential_name_left_the_never_shared_list.py``)."""
     from tbot.storage.config_table import NEVER_SHARED
 
     left = sorted(k for k in NEVER_SHARED
                   if k.startswith(("llm_", "openrouter")) or "jev" in k)
-    assert not left, left
+    assert left == ["openrouter_api_key"], left
 
 
 def test_a_prod_pin_or_rollback_row_for_the_run_now_trigger_came_back():
@@ -375,17 +381,83 @@ def test_sell_still_renders_and_posts_to_its_own_route(tmp_path):
     assert out["wired"] == "function"
 
 
+def test_the_sell_buttons_wiring_was_not_run_through_the_page(tmp_path):
+    """Review of D12, S3: `test_sell_still_renders_and_posts_to_its_own_route` calls `lcActClick` with a hand-made button, so it
+    never runs `lcWireButtons`, the function that puts the handler on the button the page draws. A wiring that attaches nothing
+    (or attaches a no-op) passed it. This one gives the page's own script a fake `document.querySelectorAll` that returns one
+    `lc-act` button, runs the page's real `lcWireButtons()`, and then clicks the wired button: the handler on it must BE
+    `lcActClick`, and the click must POST to the Sell route."""
+    from tests.page_harness import js, run_page
+
+    symbol = "TSLA261218P00355000"
+    path = f"/api/manual_close/{symbol}/request"
+    out = run_page(f"""
+      __responses={{{js(path)}: {js({"resolved": True})}}};
+      const btn = new El("button", "sell-wired");
+      btn.className = "lc-act";
+      btn.getAttribute = k => ({{"data-key": {js(symbol)}, "data-action": "sell"}})[k] || null;
+      const asked = [];
+      document.querySelectorAll = sel => {{ asked.push(sel); return sel === "button.lc-act" ? [btn] : []; }};
+      const before = btn.onclick;
+      lcWireButtons();
+      const wired = btn.onclick === lcActClick;
+      await btn.onclick();
+      __out = {{asked, before, wired, kind: typeof btn.onclick,
+               fetched: __fetches[{js(path)}] || 0,
+               said: __els[{js("lc-status-" + symbol)}].textContent}};
+    """, tmp_path=tmp_path)
+    assert out["asked"] == ["button.lc-act"], out
+    assert out["before"] is None, "the button had a handler before the page wired it"
+    assert out["wired"] is True and out["kind"] == "function", out
+    assert out["fetched"] == 1, out
+    assert out["said"], out
+
+
+def test_a_refresh_draws_the_positions_and_then_wires_the_sell_button(tmp_path):
+    """The button is drawn by `renderPositions` and wired by `lcWireButtons()` at the end of `paint()`. A refresh that skips the
+    wiring leaves a Sell button that does nothing: the page's whole refresh is run here, with every endpoint answering nothing,
+    and the wiring must still be asked for its buttons."""
+    from tests.page_harness import run_page
+
+    out = run_page("""
+      const asked = [];
+      document.querySelectorAll = sel => { asked.push(sel); return []; };
+      await refresh();
+      await __settle();
+      __out = {asked};
+    """, tmp_path=tmp_path, boot={})
+    assert "button.lc-act" in out["asked"], out
+
+
 # --------------------------------------------------------------------------- the archive
 def test_the_state_archive_copies_no_sidecar_file():
+    """The archive's allow-list holds none of the twelve sidecar names and nothing sweeps, copies or restores them. Since the D12 fix
+    round the names appear in ONE place, the frozen ``RETIRED_NAMES`` set, which ``verify`` and ``forget`` read (their locked versions
+    are history, not unknown files): the guard cuts that literal out of the text and demands the names are nowhere else."""
+    import ast
+
     from tbot.ops import state_archive
 
-    text = pathlib.Path(state_archive.__file__).read_text(encoding="utf-8")
-    for name in ("council_nightly.json", "daily_review_nightly.json", "llm_board.json",
-                 "llm_trade_board.json", "llm_daily_review_board.json",
-                 "llm_daily_discussion_board.json", "llm_console_history.json", "llm.sqlite3",
-                 "llm_daily_review_paid.sqlite3", "llm_council_paid.sqlite3", "llm_quota.sqlite3",
-                 "llm_council_quota.sqlite3"):
-        assert name not in text, name
+    path = pathlib.Path(state_archive.__file__)
+    text = path.read_text(encoding="utf-8")
+    tree = ast.parse(text)
+    lines = text.splitlines()
+    cut: set[int] = set()
+    for node in tree.body:
+        if (isinstance(node, ast.AnnAssign) and getattr(node.target, "id", "") == "RETIRED_NAMES") or (
+                isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "RETIRED_NAMES" for t in node.targets)):
+            cut.update(range(node.lineno - 1, node.end_lineno))
+    assert cut, "the RETIRED_NAMES literal was not found"
+    rest = "\n".join(line for i, line in enumerate(lines) if i not in cut)
+    names = ("council_nightly.json", "daily_review_nightly.json", "llm_board.json",
+             "llm_trade_board.json", "llm_daily_review_board.json",
+             "llm_daily_discussion_board.json", "llm_console_history.json", "llm.sqlite3",
+             "llm_daily_review_paid.sqlite3", "llm_council_paid.sqlite3", "llm_quota.sqlite3",
+             "llm_council_quota.sqlite3")
+    for name in names:
+        assert name not in rest, name
+    assert frozenset(names) == state_archive.RETIRED_NAMES
+    assert not ({t.name for t in state_archive.tracked_for()} & set(names)), "a sidecar name is on the allow-list again"
     assert "--sidecar-stopped" not in text
     assert "ARCHIVE_SIDECAR_FILES" not in text
     assert "_SIDECAR_DAILY" not in text

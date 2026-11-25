@@ -294,10 +294,12 @@ def test_a_variable_this_host_sets_is_not_overruled_by_a_shared_settings_row(
     dropped rather than obeyed. Without this the one place the operator had
     deliberately spoken about this machine was silently outranked.
     """
-    a = _overlaid(tmp_path, monkeypatch, {"llm_timeout_s": 25},
-                  TBOT_LLM_TIMEOUT_S="7")
+    # D12 (25 Nov 2026): this used `llm_timeout_s`, whose `TBOT_LLM_TIMEOUT_S` is no longer read (the key is retired and has no
+    # environment name). Any other int key with a range does the same job.
+    a = _overlaid(tmp_path, monkeypatch, {"max_underlying_staleness_s": 600},
+                  TBOT_MAX_UNDERLYING_STALENESS_S="7")
     try:
-        assert a.config["llm_timeout_s"] == 7
+        assert a.config["max_underlying_staleness_s"] == 7
     finally:
         a.close()
 
