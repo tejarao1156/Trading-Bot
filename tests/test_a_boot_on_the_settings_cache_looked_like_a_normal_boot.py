@@ -20,7 +20,6 @@ import json
 import logging
 import pathlib
 import statistics
-import sys
 import textwrap
 import threading
 import time
@@ -136,10 +135,44 @@ def test_a_recovery_with_no_difference_said_so(tmp_path, clock, caplog):
     caplog.clear()
     with caplog.at_level(logging.DEBUG, logger=LOGGER):
         table.load(DEFAULTS)
-    assert said(caplog, logging.WARNING) == [], "a recovery with nothing to apply is not a warning"
-    (line,) = [m for m in said(caplog, logging.INFO) if m.startswith("settings:")]
+    (line,) = [m for m in said(caplog) if m.startswith("settings:")]
     assert "Postgres is back after 30 min" in line and "no row differs" in line
     assert "no restart is needed" in line
+    assert said(caplog, logging.WARNING) == [line], (
+        "the boot was announced at WARNING, so its end is too: the page's quiet filter drops INFO and the page's read is the one that sees "
+        "Postgres return")
+
+
+def test_the_end_of_a_spell_that_said_nothing_was_called_a_warning(tmp_path, clock, caplog):
+    """A mirror blip under 300 s wrote nothing, so its end is an INFO line at most; and a spell that WAS announced is closed at WARNING,
+    inside the page's own read too."""
+    from tbot.app import _quiet_page_read
+
+    cache = tmp_path / "config_cache.json"
+    mirror = FakeMirror(COPY)
+    table = ConfigTable(mirror=mirror, cache_path=cache)
+    table.load(DEFAULTS)
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        write_copy(cache, COPY, clock, age_s=10)
+        mirror.connects = False
+        table.load(DEFAULTS)
+        clock.advance(100)
+        mirror.connects = True
+        table.load(DEFAULTS)                                       # a 100 s blip, then Postgres, nothing differs
+        assert [r.levelno for r in records(caplog) if r.getMessage().startswith("settings:")] == [logging.INFO]
+        caplog.clear()
+        write_copy(cache, COPY, clock, age_s=10)
+        mirror.connects = False
+        with _quiet_page_read():
+            table.load(DEFAULTS)
+            clock.advance(ct.SPELL_WARN_AFTER_S + 1)
+            table.load(DEFAULTS)                                   # announced at WARNING
+            mirror.connects = True
+            clock.advance(60)
+            table.load(DEFAULTS)                                   # and closed at WARNING, in the page's read
+    lines = [(r.levelno, r.getMessage()) for r in records(caplog) if r.getMessage().startswith("settings:")]
+    assert [level for level, _ in lines] == [logging.WARNING, logging.WARNING], lines
+    assert "tiers have been read" in lines[0][1] and "Postgres is back" in lines[1][1] and "no row differs" in lines[1][1]
 
 
 def test_a_process_that_booted_on_postgres_was_told_to_restart(tmp_path, clock, caplog):
@@ -333,15 +366,16 @@ def test_a_recovered_spell_was_never_closed(tmp_path, clock, caplog):
             assert table.status()["since"] is not None and table.status()["degraded"] is True
             clock.advance(400)
             table.load(DEFAULTS)
-            assert len(said(caplog, logging.WARNING)) == spell, "each spell warns by itself, even within an hour of the last"
+            spell_lines = [m for m in said(caplog, logging.WARNING) if "tiers have been read" in m]
+            assert len(spell_lines) == spell, "each spell warns by itself, even within an hour of the last"
             mirror.connects = True
             clock.advance(60)
             table.load(DEFAULTS)
             status = table.status()
             assert status["since"] is None and status["degraded"] is False and status["source"] == "postgres"
             assert status["recovered_at"] is not None
-    infos = [m for m in said(caplog, logging.INFO) if m.startswith("settings: Postgres is back")]
-    assert len(infos) == 2, "the first good Postgres load after a spell writes exactly one line"
+    closing = [m for m in said(caplog) if m.startswith("settings: Postgres is back")]
+    assert len(closing) == 2, "the first good Postgres load after a spell writes exactly one line"
 
 
 def test_a_recovery_line_was_written_with_no_spell(tmp_path, clock, caplog):
@@ -725,33 +759,44 @@ def test_the_source_watch_slowed_the_load(tmp_path, clock, monkeypatch):
 
 
 # ---------------------------------------------------------------- 14. threads
-def test_the_cache_warning_took_the_lock_from_another_thread(tmp_path, clock, caplog):
-    """Two threads load at once on a table that has never loaded: exactly one is the boot, and exactly one boot line is written."""
-    old_interval = sys.getswitchinterval()
-    sys.setswitchinterval(1e-6)
-    try:
-        extra_boot_lines = 0
-        with caplog.at_level(logging.DEBUG, logger=LOGGER):
-            for round_ in range(120):
-                caplog.clear()
-                cache = tmp_path / f"copy{round_}.json"
-                write_copy(cache, COPY, clock, age_s=60)
-                barrier = threading.Barrier(6)
-                table = ConfigTable(mirror=FakeMirror(connects=False, barrier=barrier), cache_path=cache)
-                results = []
-                threads = [threading.Thread(target=lambda r=results, t=table: r.append(t.load(DEFAULTS))) for _ in range(6)]
-                for t in threads:
-                    t.start()
-                for t in threads:
-                    t.join()
-                assert results == [COPY] * 6
-                boots = [m for m in said(caplog, logging.WARNING) if "started on" in m]
-                extra_boot_lines += max(0, len(boots) - 1)
-                assert len(boots) == 1, f"round {round_}: {len(boots)} boot lines from six threads"
-                assert table.status()["loads"] == 6
-        assert extra_boot_lines == 0
-    finally:
-        sys.setswitchinterval(old_interval)
+class _SlowLoads:
+    """The count of loads, as a descriptor that yields the processor for 2 ms after every read.
+
+    Whatever critical section reads the count then holds its thread there long enough for another thread to arrive: with the lock, the
+    others wait and the decision "is this the first load?" is made once; without it, or with the read taken before the lock, two
+    threads both read 0 and both write the boot line. A deterministic seam where a race would otherwise show once in a thousand runs."""
+
+    def __get__(self, obj, owner=None):
+        if obj is None:
+            return 0
+        value = obj.__dict__.get("_loads", 0)
+        time.sleep(0.002)
+        return value
+
+    def __set__(self, obj, value):
+        obj.__dict__["_loads"] = value
+
+
+def test_the_cache_warning_took_the_lock_from_another_thread(tmp_path, clock, caplog, monkeypatch):
+    """Six threads load at once on a table that has never loaded: exactly one is the boot, and exactly one boot line is written."""
+    monkeypatch.setattr(ct._SourceWatch, "loads", _SlowLoads())
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        for round_ in range(8):
+            caplog.clear()
+            cache = tmp_path / f"copy{round_}.json"
+            write_copy(cache, COPY, clock, age_s=60)
+            barrier = threading.Barrier(6)
+            table = ConfigTable(mirror=FakeMirror(connects=False, barrier=barrier), cache_path=cache)
+            results = []
+            threads = [threading.Thread(target=lambda r=results, t=table: r.append(t.load(DEFAULTS))) for _ in range(6)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            assert results == [COPY] * 6
+            boots = [m for m in said(caplog, logging.WARNING) if "started on" in m]
+            assert len(boots) == 1, f"round {round_}: {len(boots)} boot lines from six threads"
+            assert table.status()["loads"] == 6
 
 
 # ---------------------------------------------------------------- status()

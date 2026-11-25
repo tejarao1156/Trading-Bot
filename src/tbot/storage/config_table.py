@@ -1399,13 +1399,16 @@ class ConfigTable:
     def _close_spell(w: _SourceWatch, accepted: dict[str, Any], now: dt.datetime, mono: float) -> tuple[int, str]:
         """The first Postgres load after a spell: one line with its length and the rows that differ, then the spell is over.
 
-        WARNING when any row differs or when this process started with no settings at all; INFO when the copy it served equals Postgres.
-        A process that STARTED on the copy (or on the built-in defaults) is told to restart, because the boot rows are never read
-        again; a spell inside a process that started on Postgres only meant the strategy tiers read the copy for a while."""
+        WARNING when any row differs, when this process started with no settings at all, or when the spell had already been announced
+        at WARNING or ERROR (its end is said at a level the page's quiet filter cannot drop: in an outage the page's own tier read is
+        the one that sees Postgres return); INFO when a short spell that said nothing ends with nothing to differ. A process that STARTED
+        on the copy (or on the built-in defaults) is told to restart, because the boot rows are never read again; a spell inside a
+        process that started on Postgres only meant the strategy tiers read the copy for a while."""
         spell = duration_words(mono - (w.spell_mono if w.spell_mono is not None else mono))
         booted_copy = w.boot_expected and w.boot_source == "local cache"
         booted_none = w.boot_expected and w.boot_source == "none"
         boot_here = w.in_boot_spell
+        announced = w.warned_mono is not None or w.none_warned_mono is not None
         copy_served = w.spell_rows is not None
         diff = _differing_rows(w.spell_rows, accepted) if w.spell_rows is not None else []
         w.differing_rows = len(diff) if copy_served else None
@@ -1423,7 +1426,7 @@ class ConfigTable:
             text = (f"settings: Postgres is back after {spell} on the local copy. {len(diff)} row(s) differ between what the "
                     f"copy served and what Postgres holds now: {named}{more}.")
         else:
-            level = logging.INFO
+            level = logging.WARNING if announced else logging.INFO
             text = f"settings: Postgres is back after {spell} on the local copy; no row differs from what the copy served."
         if boot_here and booted_none:
             level = logging.WARNING
