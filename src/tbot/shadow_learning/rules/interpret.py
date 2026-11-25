@@ -437,8 +437,9 @@ def plan_for(rule: Rule, *, float_dollars: float | None = None) -> Plan:
         labels.append("long_term: not as live: no profit floor or its pause, no entry read or re-send, no "
                       "10-minute last-entry buffer (see the gate table)")
         labels.append(f"long_term: virtual float {_float_words(plain.get('capital'))} for this run (the nightly's "
-                      "default is $5,000; the live float was $2,000 on 24 Nov 2026); R14, R15 and R21 bind on "
-                      "the float, so a result at another float is not comparable")
+                      "default is $5,000; the live float was $2,000 on 24 Nov 2026); R14 and R15 are judged against "
+                      "the float, and R21 against the fixed long_term_capital_dollars, so a result at another "
+                      "float is not comparable")
     if base == "signal_desk":
         labels.append("signal_desk: 3 bar-only signals, accuracy approximated (a declared "
                       f"{DESK_ACCURACY_SCORE}, not measured); the picker is select_contract, "
