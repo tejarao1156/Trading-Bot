@@ -260,6 +260,14 @@ def in_session_routes(*, potential_rows: int = 30) -> dict:
         "rules": [{**x, "plain": "nothing worth buying was found"
                    if x["rule_code"] == "NO_CANDIDATE" else None}
                   for x in r["/api/refusals"]["rules"]]}
+    # MONEY-FIGURES (25 Nov 2026): the live /api/pnl serves the mean, the SE and a one-sided 95% t bound on every window (a one-session
+    # window serves `se: null` and the reason), so the page's width tests measure the real texts and not an older server's.
+    _one = {"mean": -5.29, "se": None, "lower": None, "sessions": 1, "se_sessions": None, "lower_sessions": None,
+            "se_why": "one session: the lots of one day are not independent"}
+    _all = {"mean": -1.0, "se": 4.12, "lower": -7.95, "sessions": 7, "se_sessions": 5.31, "lower_sessions": -10.77, "se_why": None}
+    r["/api/pnl"] = {**r["/api/pnl"], "today": {**r["/api/pnl"]["today"], **_one}, "week": {**r["/api/pnl"]["week"], **_one},
+                     "all_time": {**r["/api/pnl"]["all_time"], **_all},
+                     "by_day": [{**x, "se": None, "se_why": _one["se_why"]} for x in r["/api/pnl"]["by_day"]]}
     r["/api/pnl"] = {**r["/api/pnl"], "orphan_orders": [
         {"order_id": "sim-20dd", "occ_symbol": "TSLA260925C00400000", "contracts": 3,
          "price": 0.8, "venue": "simulator", "closed_at": "2026-09-22T09:32:41-04:00",

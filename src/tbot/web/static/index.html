@@ -2610,26 +2610,34 @@ function signed(v){
 // words "SE n/a (why)"; a payload with neither key is an older server's and the page says "SE not served". The numbers are
 // tbot.research.pnl_summary's (a one-sided 95% t bound, lots counted as independent, and the session-clustered figure). Display
 // only: nothing here decides, colours or hides a figure by its SE, and an under-30 sample is "a reading, not a finding".
+// ONE reading on every surface: the net beside these words is a SUM; the SE is the SE of the MEAN of one lot, and every bound is a
+// bound per lot ("mean +$20.07 a lot, SE ±$28.51", "lower bound -$27.99 per lot"). The chip FACES carry none of it (a longer face
+// wrapped the header to three rows): the words are in the chip's title, the Home block and the days note.
+// tbot.research.pnl_summary.TOO_FEW_SESSIONS: a by-session figure of fewer sessions is "too few to trust" (a test pins the two equal).
+const SE_TOO_FEW_SESSIONS=10;
 function seWhyShort(why){
   return String(why==null?"":why).split(":")[0].trim()||"no reason served";
 }
-// A /api/pnl window (`se`, `se_why`, `sessions`, `se_sessions`). Plain text: a caller that writes markup escapes it.
+// A /api/pnl window (`mean`, `se`, `se_why`, `sessions`, `se_sessions`). Plain text: a caller that writes markup escapes it.
 function seClause(w){
   if(!w||typeof w!=="object"||(w.se===undefined&&w.se_why===undefined)) return "SE not served";
-  if(chN(w.se)==null) return `SE n/a (${seWhyShort(w.se_why)})`;
+  const m=chN(w.mean);
+  const head=m==null?"mean unknown":`mean ${signed(m)} a lot`;
+  if(chN(w.se)==null) return `${head}, SE n/a (${seWhyShort(w.se_why)})`;
   const ns=chN(w.sessions), ss=chN(w.se_sessions);
-  const sess=ns==null?"":`${ns} session${ns===1?"":"s"}`;
-  return `SE ±${money(w.se)} (${sess?sess+"; ":""}lots counted as independent`
-    +(ss==null?"":`; by session ±${money(ss)}`)+")";
+  return `${head}, SE ±${money(w.se)} (lots counted as independent`
+    +(ns==null?"":`; ${ns} session${ns===1?"":"s"}`)
+    +(ss==null?"":`; by session ±${money(ss)}${ns!=null&&ns<SE_TOO_FEW_SESSIONS?", too few to trust":""}`)+")";
 }
-// The chip's title: each bound with its method, and what the figure is (a reading, not a finding). `floor` is the payload's
+// The chip's title: each bound per lot, with its method, and what the figure is (a reading, not a finding). `floor` is the payload's
 // sample floor (null when the caller has none: the words then leave the floor out).
 function seTitle(w,floor){
   if(!w||typeof w!=="object") return "";
   const lo=chN(w.lower), los=chN(w.lower_sessions), tr=chN(w.trades), ns=chN(w.sessions), fl=chN(floor);
   const parts=[];
-  if(lo!=null&&tr!=null) parts.push(`lower bound ${signed(lo)} (one-sided 95%, t, ${tr-1} df, lots counted as independent)`);
-  if(los!=null&&ns!=null) parts.push(`by session ${signed(los)} (one-sided 95%, t, ${ns-1} df)`);
+  if(lo!=null&&tr!=null) parts.push(`lower bound ${signed(lo)} per lot (one-sided 95%, t, ${tr-1} df, lots counted as independent)`);
+  if(los!=null&&ns!=null) parts.push(`by session ${signed(los)} per lot (one-sided 95%, t, ${ns-1} df`
+    +(ns<SE_TOO_FEW_SESSIONS?`; ${ns} sessions: too few to trust`:"")+")");
   if(!parts.length&&w.se_why) parts.push(`no SE: ${w.se_why}`);
   if(!parts.length) return "";
   const why = fl!=null&&tr!=null&&tr<fl ? `${tr} of ${fl} trades is insufficient`
@@ -2646,8 +2654,8 @@ function sumWords(s,unit){
   const head=m==null?"mean unknown":`mean ${signed(m)} a ${unit}`;
   if(fin(s.se)==null) return `${head}, SE n/a (${seWhyShort(s.se_why)})`;
   const ns=fin(s.sessions), ss=fin(s.se_sessions);
-  return `${head} ±${money(s.se)} SE (n ${n(s.n)}${ns==null?"":`, ${ns} session${ns===1?"":"s"}`}`
-    +(ss==null?"":`; by session ±${money(ss)}`)+")";
+  return `${head}, SE ±${money(s.se)} (n ${n(s.n)}${ns==null?"":`, ${ns} session${ns===1?"":"s"}`}`
+    +(ss==null?"":`; by session ±${money(ss)}${ns!=null&&ns<SE_TOO_FEW_SESSIONS?", too few to trust":""}`)+")";
 }
 
 function renderPnl(d){
@@ -2685,9 +2693,7 @@ function renderPnl(d){
       return;
     }
     const word = (!w.tier||w.tier==="recorded") ? "closed" : w.tier;
-    // INV-11: the net's n is `trades`; its SE follows, or the words that say it has none. The all-time chip pools every
-    // strategy that ever closed a lot, and says so.
-    el.textContent=`${label}: ${w.trades} ${word} ${signed(w.net)}`+(label==="all time"?" · all strategies":"")+" · "+seClause(w);
+    el.textContent=`${label}: ${w.trades} ${word} ${signed(w.net)}`;
     el.className="chip "+(w.net>0?"live":w.net<0?"dead":"");
     const own=(w.tiers||[]).find(t=>t.tier===w.tier)||{};
     const venues=(own.venues||[]).join(", ")||"an unrecorded venue";
@@ -2704,6 +2710,10 @@ function renderPnl(d){
           `${t.trades} ${t.tier} at ${signed(t.net)}`).join(", ")+`.`;
     if(apart.length||left)
       title+=` The book's own total across ${bt.tiers} tier(s) is ${signed(bt.net)}.`;
+    // INV-11: the net's n is `trades`; its SE is in the title, with the mean it belongs to (the net on the face is a sum). The
+    // all-time total pools every strategy that ever closed a lot, and says so.
+    title+=(label==="all time"?" This total pools all strategies: every strategy that ever closed a lot is in it.":"")
+      +" "+seClause(w)+".";
     const seWords=seTitle(w,d.sample_floor);
     if(seWords) title+=" "+seWords;
     el.title=title;
@@ -2767,7 +2777,7 @@ function renderPnl(d){
   // to be on the page or the two figures disagree in silence.
   // INV-11 (MONEY-FIGURES): a day row is one session, and the lots of one day are not independent draws, so it has no SE of its own.
   $("daysnote").textContent+=` Each row above is one session: its lots are not independent, so a day has no standard error of its own.`
-    +(at.net==null?"":` All closed trades: ${seClause(at)}.`);
+    +(at.net==null?"":` All closed trades (all strategies): ${seClause(at)}.`);
   const apart=(at.held_apart||[]);
   if(apart.length){
     const others=(at.tiers||[]).filter(t=>t.tier!==at.tier)

@@ -33,28 +33,36 @@ def _chips(tmp_path, pnl: dict) -> dict:
     return run_page(f"""
 renderPnl({js(pnl)});
 __out={{day:__els['c-pnl-day'].textContent, week:__els['c-pnl-week'].textContent, all:__els['c-pnl-all'].textContent,
-        allTitle:__els['c-pnl-all'].title, dayTitle:__els['c-pnl-day'].title, note:__els['daysnote'].textContent}};
+        allTitle:__els['c-pnl-all'].title, dayTitle:__els['c-pnl-day'].title, weekTitle:__els['c-pnl-week'].title,
+        note:__els['daysnote'].textContent}};
 """, tmp_path=tmp_path)
 
 
 def test_the_page_drew_a_bare_net_where_the_payload_had_no_se(tmp_path):
-    """A total whose SE is null says why; a total whose SE is served shows it; a payload with neither key is an older server
-    and the chip says so. None of the three is a bare net."""
+    """A total whose SE is null says why; a total whose SE is served shows it; a payload with neither key is an older server and
+    the chip says so. None of the three is a bare net. The FACE of the chip is the base text (a longer face wrapped the header to
+    three rows); the words are in the title, the Home block and the days note."""
     one = _chips(tmp_path, _pnl(today=_window(3, -150.0, **ONE_SESSION)))
-    assert one["day"].startswith("today: 3 closed -$150.00"), one["day"]
-    assert "SE n/a (one session)" in one["day"], one["day"]
+    assert one["day"] == "today: 3 closed -$150.00", one["day"]
+    assert "SE n/a (one session)" in one["dayTitle"], one["dayTitle"]
     many = _chips(tmp_path, _pnl(all_time=_window(106, 324.26, **MANY_SESSIONS)))
-    assert "±$10.77" in many["all"] and "12 sessions" in many["all"] and "by session ±$16.30" in many["all"], many["all"]
+    assert many["all"] == "all time: 106 closed +$324.26", many["all"]
+    t = many["allTitle"]
+    assert "±$10.77" in t and "12 sessions" in t and "by session ±$16.30" in t, t
     bare = _chips(tmp_path, _pnl(week=_window(6, -31.72)))
-    assert "SE not served" in bare["week"], bare["week"]
+    assert bare["week"] == "week: 6 closed -$31.72" and "SE not served" in bare["weekTitle"], bare
 
 
 def test_the_all_time_chip_pooled_four_strategies_and_did_not_say_so(tmp_path):
     """`pnl_summary(trips)["all_time"]` on the live ledger is 106 lots across four strategies (62 opening_drive, 39 long_term,
-    4 mean_reversion, 1 macd_rsi). An SE beside that chip is the SE of a pool, and the chip says "all strategies"."""
-    out = _chips(tmp_path, _pnl(today=_window(3, -150.0, **ONE_SESSION), all_time=_window(106, 324.26, **MANY_SESSIONS)))
-    assert "all strategies" in out["all"], out["all"]
-    assert "all strategies" not in out["day"], "the day chip was relabelled"
+    4 mean_reversion, 1 macd_rsi). An SE beside that figure is the SE of a pool, and the title and the days note say "all
+    strategies" (the face is the base text)."""
+    pnl = _pnl(today=_window(3, -150.0, **ONE_SESSION), all_time=_window(106, 324.26, **MANY_SESSIONS))
+    pnl["by_day"] = [{"day": "2026-11-24", "trades": 3, "wins": 1, "gross": -150.0, "fees": 0.0, "net": -150.0, "tier": "recorded",
+                      "tiers": ["recorded"], "se": None, "se_why": ONE_SESSION["se_why"]}]
+    out = _chips(tmp_path, pnl)
+    assert "all strategies" in out["allTitle"] and "all strategies" in out["note"], (out["allTitle"], out["note"])
+    assert "all strategies" not in out["dayTitle"], "the day chip was relabelled"
 
 
 def test_a_chip_title_drew_a_bound_with_no_method(tmp_path):
@@ -62,8 +70,8 @@ def test_a_chip_title_drew_a_bound_with_no_method(tmp_path):
     says the figure is a reading, not a finding."""
     out = _chips(tmp_path, _pnl(all_time=_window(106, 324.26, **MANY_SESSIONS)))
     t = out["allTitle"]
-    assert "-$14.70 (one-sided 95%, t, 105 df" in t, t
-    assert "by session -$25.90 (one-sided 95%, t, 11 df" in t, t
+    assert "-$14.70 per lot (one-sided 95%, t, 105 df" in t, t
+    assert "by session -$25.90 per lot (one-sided 95%, t, 11 df" in t, t
     assert "a reading, not a finding" in t, t
     sess = _chips(tmp_path, _pnl(today=_window(3, -150.0, **ONE_SESSION)))
     assert "one session" in sess["dayTitle"], sess["dayTitle"]
@@ -76,7 +84,7 @@ def test_the_days_table_note_said_nothing_about_a_days_own_se(tmp_path):
                       "se_why": "one session: the lots of one day are not independent"}]
     out = _chips(tmp_path, pnl)
     assert "Each row above is one session" in out["note"] and "no standard error of its own" in out["note"], out["note"]
-    assert "SE ±$10.77" in out["note"], out["note"]
+    assert "mean +$3.06 a lot, SE ±$10.77" in out["note"], out["note"]
 
 
 def test_the_home_figures_drew_a_net_without_its_n_and_se(tmp_path):
@@ -85,8 +93,8 @@ __out={{one: figBlock("Today","2026-11-24",{js(_window(3, -150.0, **ONE_SESSION)
         many: figBlock("This week","since 2026-11-23",{js(_window(6, 30.0, **MANY_SESSIONS))},true),
         bare: figBlock("Today","x",{js(_window(2, 5.0))},true)}};
 """, tmp_path=tmp_path)
-    assert "3 trades" in out["one"] and "SE n/a (one session)" in out["one"], out["one"]
-    assert "±$10.77" in out["many"], out["many"]
+    assert "3 trades" in out["one"] and "mean -$50.00 a lot, SE n/a (one session)" in out["one"], out["one"]
+    assert "mean +$3.06 a lot, SE ±$10.77" in out["many"], out["many"]
     assert "SE not served" in out["bare"], out["bare"]
     nothing = run_page(f"__out=figBlock('Today','x',{js({'trades': 0, 'net': None, 'tiers': []})},true);", tmp_path=tmp_path)
     assert "0 trades" in nothing and "SE" not in nothing, "a window with no trade has no net to give an SE"
