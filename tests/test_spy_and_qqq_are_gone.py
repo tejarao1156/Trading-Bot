@@ -34,7 +34,6 @@ import dataclasses
 import datetime as dt
 import importlib.util
 import inspect
-import json
 import logging
 import pathlib
 import re
@@ -294,13 +293,13 @@ def test_the_eight_registered_rules_stopped_loading_after_the_removal():
     from tbot.shadow_learning.rules import schema as sc
     from tbot.shadow_learning.rules.frozen import FrozenConfig
 
-    assert TWELVE_DIALS <= set(DEFAULTS), sorted(TWELVE_DIALS - set(DEFAULTS))
+    assert set(DEFAULTS) >= TWELVE_DIALS, sorted(TWELVE_DIALS - set(DEFAULTS))
     files = sorted(FIXTURES.glob("*.json"))
     assert len(files) == 8, [f.name for f in files]
     for path in files:
         raw = sc.parse_rule_text(path.read_text(encoding="utf-8"))
         values = raw["frozen_config"]["values"]
-        assert TWELVE_DIALS <= set(values), f"{path.name}: the premise is wrong (it froze no SPY/QQQ dial)"
+        assert set(values) >= TWELVE_DIALS, f"{path.name}: the premise is wrong (it froze no SPY/QQQ dial)"
         FrozenConfig.from_record(raw["frozen_config"])
         rule = sc.validate_rule(raw, registered=True)
         assert isinstance(rule, sc.Rule), (path.name, getattr(rule, "reasons", rule))
@@ -322,7 +321,7 @@ def test_the_removal_moved_the_live_freeze():
     assert with_row == without_row, {k: (with_row.get(k), without_row.get(k)) for k in set(with_row) | set(without_row)
                                       if with_row.get(k) != without_row.get(k)}
     assert with_row[KEY] is False
-    assert TWELVE_DIALS <= set(with_row), "a dial left the freeze"
+    assert set(with_row) >= TWELVE_DIALS, "a dial left the freeze"
 
 
 def test_the_retired_market_switch_was_true_by_default():
@@ -334,7 +333,7 @@ def test_the_retired_market_switch_was_true_by_default():
     from tbot.storage import config_sync
 
     config_sync._NAMED_ONCE.clear()
-    assert KEY not in cfg.standing_rollback_rows({KEY: False}), "a rollback clause for the removed lane came back"
+    assert KEY not in cfg.standing_rollback_rows(load_config(env={}), {KEY: False}), "a rollback clause for the removed lane came back"
     import logging as _logging
 
     records: list[_logging.LogRecord] = []

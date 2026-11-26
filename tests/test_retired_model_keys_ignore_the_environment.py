@@ -63,9 +63,11 @@ def test_a_retired_keys_environment_name_was_still_generated():
 
 def test_every_other_environment_name_is_still_generated():
     """Nothing else moved: each key but the six keeps its ``TBOT_<KEY>`` name, and no new name appeared."""
-    expected = {f"TBOT_{k.upper()}": k for k in DEFAULTS if k not in RETIRED}
+    # S1 (25 Nov 2026): the removed market lane's switch is retired the same way (``RETIRED_MARKET_KEYS``), so it has no name either.
+    left_out = RETIRED | cfgmod.RETIRED_MARKET_KEYS
+    expected = {f"TBOT_{k.upper()}": k for k in DEFAULTS if k not in left_out}
     assert expected == ENV_OVERRIDES
-    assert len(ENV_OVERRIDES) == len(DEFAULTS) - len(RETIRED)
+    assert len(ENV_OVERRIDES) == len(DEFAULTS) - len(left_out)
     for name in ("TBOT_MAX_COST_PER_CONTRACT", "TBOT_PROFILE", "TBOT_LONG_TERM_STOP_FRACTION",
                  "TBOT_SHADOW_AUTO_PROMOTION_ENABLED", "TBOT_LEARNING_ARCHIVE_ENABLED", "TBOT_RULE_LOOP_ENABLED"):
         assert name in ENV_OVERRIDES, name
