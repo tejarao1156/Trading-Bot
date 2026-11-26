@@ -12303,8 +12303,15 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                                         MIN_POLL_INTERVAL_S)))
     standby_stockanalysis = _standby_on(_merged_env, TBOT_STANDBY_STOCKANALYSIS)
     if not standby_stockanalysis:
+        # The consequence is said here because nothing else says it now (P1, review SF1): `b1c52a8e` said it for the Pyth-off case ("the rotation
+        # holds no source at all ... no mark is corrected") and P1 deleted that with the Pyth code. The stockanalysis quote is the one independent
+        # reading the rotation can hold, so switching it off empties the rotation.
         log.warning("%s=0: the stockanalysis quote no longer votes in the spot "
-                    "consensus (its five-minute/daily bar chart is unaffected).",
+                    "consensus (its five-minute/daily bar chart is unaffected). It was the "
+                    "only independent reading left when the Pyth source was removed "
+                    "(P1, 26 Nov 2026), so the spot rotation now holds no source at all: "
+                    "`refusal_reason` reads every mark as uncorroborated and no mark is "
+                    "ever corrected (design §3).",
                     TBOT_STANDBY_STOCKANALYSIS)
     bars_client = YahooBarClient()
     daily_client = StockAnalysisBarClient()
