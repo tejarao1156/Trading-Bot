@@ -8,7 +8,7 @@ end of the build. A name that is not on the list and is missing from the tree st
 typo or a rename elsewhere is still caught.
 
 S1 (25 Nov 2026) adds a second list, ``tests/fixtures/removed_with_the_market_lane.json``, for the SPY and QQQ market lane that the operator
-removed the next day (its module and four test files, since ``58cd44ec``). The two lists are merged here, so every meta test that reads
+removed the next day (its module and four test files, and the hand-run ETF probe with its test file, since ``58cd44ec``). The two lists are merged here, so every meta test that reads
 ``removed_path`` and ``removed_test`` tolerates both removals. ``tests/test_spy_and_qqq_are_gone.py`` pins that nothing on the second list
 is still on the tree. The module keeps its name because five test files import it.
 """

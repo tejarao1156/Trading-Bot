@@ -422,8 +422,8 @@ def test_the_watcher_did_nothing_outside_its_hours(tmp_path):
 def test_a_shadow_trade_sent_an_order():
     """The watcher's import closure reaches no broker, engine, risk rule or app, defines nothing
     that places, cancels or previews an order, and spells no order call. The scan is the one the
-    pre-market probe is held to."""
-    from test_probe_webull_premarket import order_capability_findings, tbot_closure
+    pre-market probe was held to (``tests/_order_scan_support.py`` since S1)."""
+    from tests._order_scan_support import order_capability_findings, tbot_closure
 
     for module in ("shadow_learning/research/macd_rsi_watcher.py", "shadow_learning/compute/macd_rsi_watch.py",
                    "data/watch_bars.py", "storage/watch_log.py", "web/macd_rsi_watch_view.py"):
@@ -441,7 +441,7 @@ def test_a_shadow_trade_sent_an_order():
 
 
 def test_the_order_scan_can_say_no(tmp_path):
-    from test_probe_webull_premarket import order_capability_findings
+    from tests._order_scan_support import order_capability_findings
 
     bad = tmp_path / "bad.py"
     bad.write_text("import tbot.broker.base\n\ndef f():\n    client.place_order(1)\n")
