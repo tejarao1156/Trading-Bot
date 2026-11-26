@@ -174,7 +174,7 @@ def test_an_unreadable_switch_showed_off(tmp_path, monkeypatch):
     def boom(env, key):
         raise RuntimeError("cannot read")
     monkeypatch.setattr(app_mod, "_standby_on", boom)
-    standby = row(served(tmp_path), "standby_pyth")
+    standby = row(served(tmp_path), "standby_stockanalysis")
     assert standby["state"] == "UNKNOWN" and "could not be read" in standby["detail"]
 
     nothing = api_mod._switches_payload(DashboardState(config={}), NOW)
@@ -228,8 +228,8 @@ def test_the_env_line_for_a_switch_changed_the_wrong_way(tmp_path, monkeypatch):
     assert {"ON", "OFF"} <= seen, "the default environment has no switch of one state to check"
     # By spelling, not by the registry the panel reads from: an ON switch tells the
     # operator to write the OFF line.
-    assert by_name["TBOT_STANDBY_PYTH"]["state"] == "ON"
-    assert by_name["TBOT_STANDBY_PYTH"]["change_line"] == "TBOT_STANDBY_PYTH=0"
+    assert by_name["TBOT_STANDBY_STOCKANALYSIS"]["state"] == "ON"
+    assert by_name["TBOT_STANDBY_STOCKANALYSIS"]["change_line"] == "TBOT_STANDBY_STOCKANALYSIS=0"
     assert by_name["TBOT_ALLOW_YAHOO"]["state"] == "OFF"
     assert by_name["TBOT_ALLOW_YAHOO"]["change_line"] == "TBOT_ALLOW_YAHOO=1"
     assert by_name["TBOT_WEBULL_BARS"]["change_line"] == "TBOT_WEBULL_BARS=on"
@@ -247,9 +247,9 @@ def test_the_env_line_for_a_switch_changed_the_wrong_way(tmp_path, monkeypatch):
     def boom(env, key):
         raise RuntimeError("cannot read")
     monkeypatch.setattr(app_mod, "_standby_on", boom)
-    unknown = row(served(tmp_path), "standby_pyth")
+    unknown = row(served(tmp_path), "standby_stockanalysis")
     assert unknown["state"] == "UNKNOWN"
-    assert unknown["change_line"] == "TBOT_STANDBY_PYTH=1 or TBOT_STANDBY_PYTH=0"
+    assert unknown["change_line"] == "TBOT_STANDBY_STOCKANALYSIS=1 or TBOT_STANDBY_STOCKANALYSIS=0"
 
 
 # ------------------------------------------------------------ drawn
