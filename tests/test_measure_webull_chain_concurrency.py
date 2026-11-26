@@ -169,8 +169,7 @@ def test_run_with_the_default_built_the_bots_own_builder_not_the_script_subclass
             built.append("script-subclass")
 
     monkeypatch.setattr(mwc, "_build_reader", lambda: (_ThreadedReader(), None))
-    monkeypatch.setattr(mwc, "_build_pyth_client", lambda: (None, "no key"))
-    monkeypatch.setattr(mwc, "_pyth_underlying", lambda: None)
+    monkeypatch.setattr(mwc, "_dashboard_spot", lambda: None)
     monkeypatch.setattr(mwc, "WebullChainBuilder", _Plain)
     monkeypatch.setattr(mwc, "_ConcurrentChainBuilder", _Wrong)
 
@@ -309,8 +308,7 @@ def test_the_measurement_run_counted_in_a_ledger_of_its_own(mwc, monkeypatch, tm
         last_cycle_stats = None
 
     monkeypatch.setattr(mwc, "_build_reader", lambda: (_ThreadedReader(), None))
-    monkeypatch.setattr(mwc, "_build_pyth_client", lambda: (None, "no key"))
-    monkeypatch.setattr(mwc, "_pyth_underlying", lambda: None)
+    monkeypatch.setattr(mwc, "_dashboard_spot", lambda: None)
     monkeypatch.setattr(mwc, "WebullChainBuilder", _Recorder)
     monkeypatch.setattr(mwc, "_ConcurrentChainBuilder", _Recorder)
 
@@ -731,8 +729,7 @@ def test_the_report_did_not_say_how_many_requests_ran_at_once(mwc, monkeypatch, 
             return _Snap()
 
     monkeypatch.setattr(mwc, "_build_reader", lambda: (_SleepyReader(), None))
-    monkeypatch.setattr(mwc, "_build_pyth_client", lambda: (None, "no key"))
-    monkeypatch.setattr(mwc, "_pyth_underlying", lambda: None)
+    monkeypatch.setattr(mwc, "_dashboard_spot", lambda: None)
     monkeypatch.setattr(mwc, "_ConcurrentChainBuilder", _ParallelBuilder)
 
     report = mwc.run(cycles=1, interval_s=0.0, data_dir=tmp_path, concurrency=3)

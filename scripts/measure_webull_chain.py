@@ -17,7 +17,7 @@ Per-row age on HOT rows only (M1); the share of hot rows where the vendor's
 ``quote_time`` equals its own ``last_trade_time``, and field presence --
 volume, open interest, IV and vega known -- among quotable hot rows (M2,
 M3); requests, seconds and any rate-limit ("breaker open") event per cycle
-(M4); the stock print's own age and its gap to Pyth's *actual* dashboard key,
+(M4); the stock print's own age and its gap to the dashboard's consensus spot,
 when the dashboard is reachable (M5); the listing's total size and whether a
 near (<=60 DTE) expiry is present (M6); and the parity spot against the
 stock print at the book's own instant (M7). **What it does NOT measure
@@ -131,36 +131,21 @@ REQUIRED_READER_METHODS = ("list_contracts", "stock_snapshot", "breaker_reason")
 they exist, this script has nothing to measure and says so rather than
 guessing at a different shape."""
 
-PYTH_KEY = "realtime_spot"
-"""The key the live ``/api/market`` endpoint actually serves. The prior
-version of this script read ``underlying_realtime`` -- a boolean freshness
-flag on the WEBULL book itself, not a Pyth price -- so this key's own gap was
+DASHBOARD_SPOT_KEY = "realtime_spot"
+"""The key the live ``/api/market`` endpoint actually serves for the bot's own
+real-time spot. An earlier version of this script read ``underlying_realtime`` --
+a boolean freshness flag on the WEBULL book itself, not a price -- so its gap was
 always computed against a number that could never be there (n=0 forever).
 ``test_measure_webull_chain.py::
-test_the_pyth_gap_read_the_freshness_flag_instead_of_the_dashboards_own_spot_key``
+test_the_consensus_gap_read_the_freshness_flag_instead_of_the_dashboards_own_spot_key``
 guards this.
 
-This key is ``RotatingSpot.consensus()`` (``src/tbot/data/spot.py``): the
-MEDIAN of every source that answered fresh this cycle -- today Pyth AND
-stockanalysis -- read off the bot's own last cycle, not fetched at this
-script's instant. It is **not** a Pyth price by itself, so it no longer feeds
-``m5_pyth_gap_usd_median`` (survivor 6, VALIDATE-0927-FINDINGS.json); it now
-feeds only the separately-named, explicitly-labelled
-``m5_consensus_gap_usd_median``, which is informational and never asserted
-against the design's G5 Pyth bar."""
-
-PYTH_GAP_MAX_PAIR_SKEW_S = 10.0
-"""M5's pairing bound between the stock print's own ``quote_time``
-(``ChainSnapshot.underlying_last_ts``) and Pyth's own ``publish_time``. Pyth
-ticks continuously -- this module's docstring elsewhere in the codebase
-(``src/tbot/data/spot.py``) measured a distinct ``publish_time`` on every
-single one of twelve consecutive polls -- so two stamps more than this many
-seconds apart are not describing the same instant, and a gap computed from
-them would be noise dressed as a measurement (CLAUDE.md: "never mix sources
-inside one snapshot" applies to one source read twice at two different
-times, not only to two different sources). An operator's stated assumption,
-not a live measurement; reported alongside every run so it can be revisited
-against real pairing latency."""
+This key is ``RotatingSpot.consensus()`` (``src/tbot/data/spot.py``): the MEDIAN
+of every source that answered fresh this cycle -- since 26 Nov 2026 (P1) the
+stockanalysis quote alone, once the Pyth source was removed -- read off the bot's
+own last cycle, not fetched at this script's instant. It feeds only the
+informational ``m5_consensus_gap_usd_median``. M5 used to hold a second gap, to
+Pyth's own price, with a client of its own; it went with the source."""
 
 NEAR_EXPIRY_MAX_DTE = 60
 """M6's "near expiries present" bar: the design's own warm-band ceiling
@@ -433,17 +418,14 @@ def _percentiles(values: list[float], pct: tuple[float, ...]) -> dict[str, float
     return out
 
 
-def _pyth_underlying() -> float | None:
+def _dashboard_spot() -> float | None:
     """The bot's own dashboard consensus spot -- read-only, and absent
     (rather than assumed) when the bot is not reachable or the key is not
     the one the dashboard actually serves.
 
-    Despite the name (kept for the existing tests that pin the key-reading
-    behaviour), this is ``RotatingSpot.consensus()``: the median of every
-    fresh source the dashboard's last cycle saw, not a Pyth reading by
-    itself. It feeds only ``m5_consensus_gap_usd_median`` -- see
-    :func:`_build_pyth_client` and :func:`_m5_pyth_gap_usd` for the actual
-    Pyth-vs-print measurement."""
+    This is ``RotatingSpot.consensus()``: the median of every fresh source the
+    dashboard's last cycle saw (the stockanalysis quote, since P1). It feeds only
+    ``m5_consensus_gap_usd_median``."""
     import urllib.request
 
     try:
@@ -454,44 +436,8 @@ def _pyth_underlying() -> float | None:
         return None
     if not isinstance(body, dict):
         return None
-    v = body.get(PYTH_KEY)
+    v = body.get(DASHBOARD_SPOT_KEY)
     return float(v) if isinstance(v, int | float) and v > 0 else None
-
-
-def _build_pyth_client():
-    """The real Pyth client (``tbot.data.spot.pyth_source``), armed from the
-    process environment, or ``(None, reason)`` when no key is configured.
-
-    This -- not the dashboard's own consensus key above -- is what M5's gap
-    to Pyth must be measured against: a reading fetched at (approximately)
-    this script's own instant, from Pyth alone, never blended with any other
-    source (CLAUDE.md: "never mix sources inside one snapshot")."""
-    from tbot.data.spot import pyth_source
-
-    result = pyth_source(os.environ)
-    if result is None:
-        return None, "no Pyth key configured (PYTH / PYTH_API_KEY unset)"
-    _name, client = result
-    return client, None
-
-
-def _m5_pyth_gap_usd(underlying_last: float, underlying_last_ts: dt.datetime,
-                     pyth_quote, max_skew_s: float,
-                     ) -> tuple[float | None, str | None]:
-    """M5: ``|stock print - Pyth price|``, counted only when the print's own
-    stamp and Pyth's ``publish_time`` are within ``max_skew_s`` of each
-    other. ``(None, reason)`` when no usable pair could be formed --
-    CLAUDE.md's "missing data must never become invented data" applies to a
-    gap computed from two stamps that are not describing the same instant as
-    much as it applies to a gap with nothing on one side at all."""
-    if pyth_quote is None:
-        return None, "no Pyth reading this cycle"
-    skew = abs((pyth_quote.at - underlying_last_ts).total_seconds())
-    if skew > max_skew_s:
-        return None, (
-            f"pyth stamp skew {skew:.1f}s exceeds the {max_skew_s:.0f}s "
-            "pairing bound")
-    return abs(underlying_last - pyth_quote.price), None
 
 
 def _hot_quotes(quotes, hot_symbols: frozenset[str] | None) -> list:
@@ -603,12 +549,9 @@ def run(cycles: int, interval_s: float, data_dir: pathlib.Path, *,
         builder = WebullChainBuilder(counting, data_dir)
     else:
         builder = _ConcurrentChainBuilder(counting, data_dir, concurrency=concurrency)
-    pyth_client, pyth_client_reason = _build_pyth_client()
 
     hot_row_ages_s: list[float] = []
     stock_ages_s: list[float] = []
-    pyth_gaps: list[float] = []
-    pyth_gap_drop_reasons: list[str] = []
     consensus_gaps: list[float] = []
     requests_per_cycle: list[int] = []
     seconds_per_cycle: list[float] = []
@@ -699,16 +642,7 @@ def run(cycles: int, interval_s: float, data_dir: pathlib.Path, *,
             if snap.underlying_last_ts is not None:
                 stock_ages_s.append(
                     max(0.0, (now - snap.underlying_last_ts).total_seconds()))
-                pyth_quote = (pyth_client.fetch(dt.datetime.now(dt.UTC))
-                             if pyth_client is not None else None)
-                gap, drop_reason = _m5_pyth_gap_usd(
-                    snap.underlying_last, snap.underlying_last_ts,
-                    pyth_quote, PYTH_GAP_MAX_PAIR_SKEW_S)
-                if gap is not None:
-                    pyth_gaps.append(gap)
-                elif drop_reason is not None:
-                    pyth_gap_drop_reasons.append(drop_reason)
-                consensus = _pyth_underlying()
+                consensus = _dashboard_spot()
                 if consensus is not None and consensus > 0:
                     consensus_gaps.append(abs(snap.underlying_last - consensus))
             print(f"  cycle {k}: {len(snap.quotes)} quotes, age "
@@ -767,22 +701,15 @@ def run(cycles: int, interval_s: float, data_dir: pathlib.Path, *,
         "m4_snapshot_requests": totals["snapshot_requests"],
         "m4_snapshot_empty_answers": totals["snapshot_empty_answers"],
         "m5_stock_age_s": _percentiles(stock_ages_s, (0.50, 0.90)),
-        "m5_pyth_gap_usd_median": statistics.median(pyth_gaps) if pyth_gaps else None,
-        "m5_pyth_gap_n": len(pyth_gaps),
-        "m5_pyth_gap_max_pair_skew_s": PYTH_GAP_MAX_PAIR_SKEW_S,
-        "m5_pyth_gap_reason": (
-            pyth_client_reason if pyth_client is None
-            else (pyth_gap_drop_reasons[-1]
-                 if not pyth_gaps and pyth_gap_drop_reasons else None)),
-        "m5_pyth_gap_pairs_dropped": len(pyth_gap_drop_reasons),
         "m5_consensus_gap_usd_median": (
             statistics.median(consensus_gaps) if consensus_gaps else None),
         "m5_consensus_gap_n": len(consensus_gaps),
-        "m5_consensus_gap_is_not_pyth": (
+        "m5_consensus_gap_note": (
             "this dashboard-served value is RotatingSpot.consensus() -- the "
-            "median of every fresh source (today Pyth and stockanalysis) "
-            "read off the bot's own last cycle, informational only. "
-            "m5_pyth_gap_usd_median above is the real Pyth comparison"),
+            "median of every fresh source (the stockanalysis quote, since the "
+            "Pyth source was removed on 26 Nov 2026) read off the bot's own "
+            "last cycle, informational only, not fetched at this script's "
+            "instant"),
         "m6_listing_size_last": listing_sizes[-1] if listing_sizes else None,
         "m6_near_expiry_present": near_expiry_seen,
         "m7_parity_gap_usd_median": (

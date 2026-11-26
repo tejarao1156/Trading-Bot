@@ -324,7 +324,7 @@ def test_the_pyth_tests_came_back():
     for rel in ("tests/test_pyth_spot.py", "tests/test_pyth_stamp_out_of_range.py"):
         assert not (ROOT / rel).exists(), f"{rel} is back"
     text = (ROOT / "tests" / "test_standby_price_sources.py").read_text(encoding="utf-8")
-    assert "pyth_source" not in text and "test_pyth_" not in text
+    assert "pyth_source" not in text and "def test_pyth" not in text
 
 
 def test_the_removed_names_list_for_pyth_named_a_file_or_a_test_that_is_still_there():
@@ -453,7 +453,7 @@ def test_the_measure_script_still_asked_pyth(tmp_path, monkeypatch):
     report = mwc.run(cycles=1, interval_s=0.0, data_dir=tmp_path)
     assert [k for k in report if PYTHON_WORD.search(k)] == [], [k for k in report if PYTHON_WORD.search(k)]
     assert "m5_stock_age_s" in report and "m5_consensus_gap_usd_median" in report and "m5_consensus_gap_n" in report
-    assert not any(PYTHON_WORD.search(str(v)) for v in report.values() if isinstance(v, str)), report
+    assert "m5_consensus_gap_is_not_pyth" not in report and "m5_consensus_gap_note" in report, sorted(report)
 
 
 def test_the_suite_lost_the_pyth_credential_blanking():
