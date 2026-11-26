@@ -34,6 +34,7 @@ import dataclasses
 import datetime as dt
 import importlib.util
 import inspect
+import json
 import logging
 import pathlib
 import re
@@ -503,3 +504,23 @@ def test_the_lane_files_came_back_in_the_tests():
     """The four test files of the lane are deleted with it (their own mutants lived in ``market_lane.py``)."""
     for name in ("test_market_lane.py", "test_market_lane_fix_round.py", "test_market_lane_wiring.py", "test_market_bars_fetch.py"):
         assert not (ROOT / "tests" / name).exists(), name
+
+
+def test_the_removed_names_list_named_a_file_or_a_test_that_is_still_there():
+    """CLAUDE.md is append-only: its older entries still name the lane's module and tests (the F16 entry lists them), and the meta tests that
+    check every cited name against the tree read ``tests/fixtures/removed_with_the_market_lane.json`` through ``tests/_model_layer_removed.py``
+    so that a removal made on purpose does not fail them. A name on that list that is still on the tree would hide a rename or a restore from
+    those tests: every file on it is gone, and no test on it is defined anywhere."""
+    data = json.loads((ROOT / "tests" / "fixtures" / "removed_with_the_market_lane.json").read_text())
+    assert data["base"] == "58cd44ec" and len(data["files"]) == 5 and len(data["tests"]) >= 90, (data["base"], len(data["files"]), len(data["tests"]))
+    still_there = [f for f in data["files"] if (ROOT / f).exists()]
+    assert not still_there, still_there
+    defined: set[str] = set()
+    for path in (ROOT / "tests").rglob("*.py"):
+        defined |= set(re.findall(r"def (test_[A-Za-z0-9_]+)\(", path.read_text(encoding="utf-8")))
+    alive = sorted(set(data["tests"]) & defined)
+    assert not alive, alive
+    from tests._model_layer_removed import removed_path, removed_test
+
+    assert removed_path("src/tbot/data/market_lane.py") and removed_path("src/tbot/llm/jev_inputs.py")
+    assert removed_test(data["tests"][0]) and not removed_test("test_a_name_nobody_removed")

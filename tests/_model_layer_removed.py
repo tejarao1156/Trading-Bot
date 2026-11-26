@@ -6,16 +6,23 @@ and the meta tests that check those names against the tree must not fail on a re
 removed since ``af6915bf`` (the live head before the removal), written from git by one script run at the
 end of the build. A name that is not on the list and is missing from the tree still fails the test, so a
 typo or a rename elsewhere is still caught.
+
+S1 (25 Nov 2026) adds a second list, ``tests/fixtures/removed_with_the_market_lane.json``, for the SPY and QQQ market lane that the operator
+removed the next day (its module and four test files, since ``58cd44ec``). The two lists are merged here, so every meta test that reads
+``removed_path`` and ``removed_test`` tolerates both removals. ``tests/test_spy_and_qqq_are_gone.py`` pins that nothing on the second list
+is still on the tree. The module keeps its name because five test files import it.
 """
 from __future__ import annotations
 
 import json
 import pathlib
 
-_DATA = json.loads((pathlib.Path(__file__).parent / "fixtures" / "removed_with_the_model_layer.json").read_text())
+_FIXTURES = pathlib.Path(__file__).parent / "fixtures"
+_DATA = json.loads((_FIXTURES / "removed_with_the_model_layer.json").read_text())
+_MARKET = json.loads((_FIXTURES / "removed_with_the_market_lane.json").read_text())
 BASE = _DATA["base"]
-FILES: frozenset[str] = frozenset(_DATA["files"])
-TESTS: frozenset[str] = frozenset(_DATA["tests"])
+FILES: frozenset[str] = frozenset(_DATA["files"]) | frozenset(_MARKET["files"])
+TESTS: frozenset[str] = frozenset(_DATA["tests"]) | frozenset(_MARKET["tests"])
 FOLDERS = ("src/tbot/llm/", "src/tbot/agents/")
 
 
