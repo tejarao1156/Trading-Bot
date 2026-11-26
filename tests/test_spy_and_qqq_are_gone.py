@@ -392,16 +392,19 @@ def test_a_host_variable_reached_the_retired_market_switch():
 
 
 class _PurgeSpy:
-    """A mirror whose cursor records the keys ``purge_excluded`` deletes from the shared settings table."""
+    """A mirror whose cursor holds the shared settings table's keys and records the keys ``purge_excluded`` deletes: it reads every stored
+    key (``SELECT key``), and deletes the NEVER_SHARED ones and every stored key that ``DEFAULTS`` lacks (``DELETE ... ANY``)."""
 
     enabled = True
 
-    def __init__(self) -> None:
+    def __init__(self, stored: list[str]) -> None:
         self.deleted: list[str] = []
         spy = self
+        keys = list(stored)
 
         class _Cur:
             rowcount = 0
+            last = ""
 
             def __enter__(self):
                 return self
@@ -410,11 +413,12 @@ class _PurgeSpy:
                 return False
 
             def execute(self, sql, params=None):
+                self.last = sql
                 if sql.startswith("DELETE"):
                     spy.deleted = list(params[0])
 
             def fetchall(self):
-                return []
+                return [(k,) for k in keys] if self.last.startswith("SELECT") else []
 
         from types import SimpleNamespace
 
@@ -430,8 +434,9 @@ def test_the_boot_purged_the_lane_row_without_his_yes():
     his shared row ``market_reading_enabled`` = false survives, and so do the twelve dial rows."""
     from tbot.storage.config_table import ConfigTable
 
-    spy = _PurgeSpy()
+    spy = _PurgeSpy([KEY, *sorted(TWELVE_DIALS), "max_cost_per_contract", "a_key_no_build_ever_had"])
     ConfigTable(mirror=spy).purge_excluded(DEFAULTS)
+    assert "a_key_no_build_ever_had" in spy.deleted, "the spy never saw the stored keys: this test proves nothing"
     assert KEY not in spy.deleted, sorted(spy.deleted)
     assert not TWELVE_DIALS & set(spy.deleted), sorted(TWELVE_DIALS & set(spy.deleted))
 
