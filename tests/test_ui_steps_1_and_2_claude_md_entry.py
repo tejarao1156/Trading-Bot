@@ -337,6 +337,79 @@ def test_the_entry_left_out_a_limit_it_knew():
         assert needle in limits, f"the limits do not say {needle!r}"
 
 
+# ---------------------------------------------------------------------------------------------- the fix round (review of 26 Nov 2026)
+FIX_ROUND_LEAD = "**Fix round 1 (26 Nov 2026, after the adversarial review).**"
+FIX_ROUND_TESTS = (
+    "test_rows_that_had_left_the_page_closed_a_row_the_reader_had_just_opened",
+    "test_the_cap_dropped_the_key_that_left_last_and_kept_the_one_that_left_first",
+    "test_the_cap_with_more_than_200_open_on_the_page_closed_the_wrong_ones",
+    "test_the_step_two_order_left_the_entry_naming_a_test_file_it_took_out",
+    "test_a_server_string_in_a_key_reached_the_page_as_markup",
+    "test_a_reopened_row_showed_the_caret_of_a_closed_row",
+    "test_a_list_scrolled_a_few_pixels_was_put_back_at_its_top",
+    "test_two_switch_groups_shared_one_scroll_key",
+    "test_a_lab_book_list_scrolled_lost_its_place",
+    "test_a_quotation_of_part_of_a_message_was_given_as_the_whole_of_it",
+)
+"""The tests the fix round added, each named in the fix-round paragraph."""
+
+
+def _fix_round_paragraph() -> str:
+    entry = _entry()
+    assert FIX_ROUND_LEAD in entry, "the entry has no paragraph for the fix round that answered the review"
+    begin = entry.index(FIX_ROUND_LEAD)
+    return entry[begin:entry.index("**Rollback.**", begin)]
+
+
+def test_the_entry_had_no_fix_round_paragraph_for_the_review():
+    """The review of 26 Nov 2026 said MERGE AFTER FIXES. The entry says what it found (S1 the cap, S2 the step 2 order, S3 the tests that could
+    not fail, and the notes), what was done and each new test by name, says which notes were not changed and why, and says that nothing in
+    the fix round was reviewed again."""
+    para = _fix_round_paragraph()
+    for name in FIX_ROUND_TESTS:
+        assert f"`{name}`" in para, f"the fix-round paragraph does not name {name}"
+    for needle in ("(S1)", "(S2)", "(S3)", "MERGE AFTER FIXES", "Not changed, said plainly", "has not been reviewed again",
+                   "the independent verifier and the full suite are the coordinator's"):
+        assert needle in para, f"the fix-round paragraph does not say {needle!r}"
+
+
+def test_the_entry_gave_the_cap_a_limit_the_page_does_not_have():
+    """Limit (2) said 'the oldest keys are dropped at the next refresh and those folds close', and the page's comment said a key that never
+    returns ages out: both false of the first build (S1). The entry now says which keys the cap drops, in both places."""
+    entry = _entry()
+    limits = entry[entry.index("**What the page does not do, said plainly.**"):entry.index("**Not claimed.**")]
+    assert "the oldest keys are dropped at the next refresh and those folds close" not in limits
+    for needle in ("More than 200 folds open in one panel at once", "the ones drawn first (highest in the panel) close",
+                   "no key that has left the page is kept in their place", "left the page longest ago are dropped first"):
+        assert needle in limits, f"the cap's limit does not say {needle!r}"
+    step2 = entry[entry.index("**What changes, step 2"):entry.index("**Measured, before and after")]
+    assert "the one that left longest ago first" in step2 and "never closed for one that left" in step2, \
+        "the step 2 text does not say which keys the cap drops"
+    page = _page()
+    comment = page[page.index("// ---- B3 and B3b"):page.index("const OPEN_KEEP_MAX=")]
+    assert "the one that left longest ago first" in comment and "AT ONCE: then the ones drawn first close" in comment
+
+
+def test_the_entry_called_a_real_shadow_cost_noise():
+    """The reviewer measured about +5 ms (+8%) on the Shadow tab's paint in two runs. The entry called the difference the noise of a loaded
+    host. It says the Shadow cost is small and real, gives the reviewer's figures as the reviewer's, and says Paper is within noise."""
+    entry = _entry()
+    cost = entry[entry.index("Cost, the median of 15 calls"):entry.index("The notes measured on the LIVE page")]
+    assert "noise of a loaded host" not in cost, "the entry still calls the Shadow cost the noise of a loaded host"
+    for needle in ("The reviewer's own run", "about +5 ms (+8%) in both runs", "small and real, not only noise", "on Paper it is within noise"):
+        assert needle in cost, f"the cost paragraph does not say {needle!r}"
+
+
+def test_the_entry_left_out_what_a_reload_does_after_a_rollback():
+    """After a rollback a tab that already had the new page open still opens at the top on a reload, because its history entry stays on
+    `manual` (measured: new page, then the old page, in one tab). The rollback paragraph says so and says it was measured."""
+    entry = _entry()
+    paragraph = entry[entry.index("**Rollback.**"):entry.index("**Deployment.**")]
+    for needle in ("After a rollback, a reload in a browser tab that already had the new page open still opens at the top",
+                   "its history entry stays on `manual`", "until the tab is closed or opened again", "measured"):
+        assert needle in paragraph, f"the rollback paragraph does not say {needle!r}"
+
+
 # ---------------------------------------------------------------------------------------------- the rollback order
 def _clean_env():
     return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
