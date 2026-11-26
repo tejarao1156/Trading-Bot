@@ -11,6 +11,11 @@ heading; (2) the stated revert order is applied in a throwaway shared clone chec
 and nothing of what joined later, so the order applies whatever the join head is; and (3) a sha that is not in the repository FAILS when a
 ``.git`` exists (a skip is for an export with no git at all).
 
+**Moved by S1 (25 Nov 2026).** Removing the SPY and QQQ market lane took reader R6 out of the rehearsal, so this file changed (13 readers, not
+14). That made "the commit that last edited this file" a commit of S1, whose tree is the live head and not the tree of the entry's own
+commit, and the order below would no longer give the base. So the clone is checked out at a CONSTANT, ``ENTRY_COMMIT``: the commit that last
+edited this file before S1 (the precedent of the what-if grader's entry, which moved its commit the same way when E2 edited its test).
+
 Each test is named after the mistake it prevents.
 """
 from __future__ import annotations
@@ -30,6 +35,9 @@ LEAD = "- **The half-day rehearsal: every stage of a 13:00 early close on the re
 BASE = "20529576"
 """The live ``base_tsla`` this branch was built on (the wave-5 go-live record, 24 Nov 2026)."""
 ENTRY_TEST = "tests/test_half_day_rehearsal_claude_md_entry.py"
+ENTRY_COMMIT = "0d979a7b2739701e6ab3bfa75491b048e2f4119c"
+"""The commit that last edited this file before S1 moved it: the entry as it stood after its fix round. The order below is applied in a clone
+checked out here (see the module docstring)."""
 TEST_FILES = ("tests/test_rehearse_half_day_script.py", "tests/test_half_day_application_steps.py",
               "tests/test_the_drive_window_label_said_1530_on_a_1300_close.py", ENTRY_TEST)
 
@@ -130,7 +138,9 @@ def test_the_entry_named_a_flag_or_an_exit_code_the_script_does_not_have():
 
 
 def test_the_entry_counted_a_cell_the_tool_does_not_print(tmp_path):
-    """182 stage cells (14 stages x 13 clocks), 182 reader cells (14 readers x 13), 5 closed-day cells and 4 calendar rows."""
+    """182 stage cells (14 stages x 13 clocks), 182 reader cells (14 readers x 13), 5 closed-day cells and 4 calendar rows. S1 (25 Nov 2026):
+    reader R6 (the market lane's window) went with the lane, so the readers are 13 and the reader cells 169; the entry keeps the first
+    counts as the record of 25 Nov and says the new ones in its dated note."""
     from tests.test_rehearse_half_day_script import CLOCKS, load_script
 
     rh = load_script("rehearse_half_day_entry_counts")
@@ -138,9 +148,10 @@ def test_the_entry_counted_a_cell_the_tool_does_not_print(tmp_path):
 
     entry = _entry()
     assert len(CLOCKS) == len(rh.DEFAULT_TIMES) + len(rh.EDGE_TIMES) == 13
-    assert len(w.STAGES) == 14 and len(rh.readers()) == 14 and len(rh.THURSDAY_TIMES) == 5
+    assert len(w.STAGES) == 14 and len(rh.readers()) == 13 and len(rh.THURSDAY_TIMES) == 5
     for words in ("182 stage cells", "182 reader cells", "5 closed-day cells", "4 calendar rows", "54 defects put back"):
         assert words in entry, words
+    assert len(rh.readers()) * len(CLOCKS) == 169 and "169 reader cells" in entry, "the dated S1 note does not say the new count"
     world = w.make_world(rh.dt.date(2026, 11, 27), tmp_path / "cache.json", tmp_path / "scratch")
     assert len(rh.calendar_rows(world)) == 4
     absent = [s.id for s in w.STAGES if s.id in ("S8", "S8d", "S9")]
@@ -258,9 +269,8 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
     assert _git(ROOT, "rev-parse", "--verify", f"{BASE}^{{commit}}").returncode == 0, f"the base {BASE} is not in this repository"
     for sha in shas:
         assert _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0, f"{sha} (named in the entry) is not a commit here"
-    last = _git(ROOT, "log", "-1", "--format=%H", "--", ENTRY_TEST)
-    assert last.returncode == 0 and last.stdout.strip(), f"git knows no commit that edited {ENTRY_TEST}: commit this test before running it"
-    entry_commit = last.stdout.strip()
+    assert _git(ROOT, "cat-file", "-e", f"{ENTRY_COMMIT}^{{commit}}").returncode == 0, f"{ENTRY_COMMIT} (the pinned entry commit) is not a commit here"
+    entry_commit = ENTRY_COMMIT
     clone = tmp_path / "clone"
     made = _git(tmp_path, "clone", "--shared", "--no-checkout", "-q", str(ROOT), str(clone))
     assert made.returncode == 0, f"git clone --shared failed: {made.stderr.strip()[:200]}"
@@ -287,9 +297,8 @@ def test_the_stated_d2_only_revert_did_not_apply(tmp_path):
         pytest.skip("not a git checkout (no .git)")
     for sha in shas:
         assert _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0, f"{sha} (named in the entry) is not a commit here"
-    last = _git(ROOT, "log", "-1", "--format=%H", "--", ENTRY_TEST)
-    assert last.returncode == 0 and last.stdout.strip(), f"git knows no commit that edited {ENTRY_TEST}: commit this test before running it"
-    entry_commit = last.stdout.strip()
+    assert _git(ROOT, "cat-file", "-e", f"{ENTRY_COMMIT}^{{commit}}").returncode == 0, f"{ENTRY_COMMIT} (the pinned entry commit) is not a commit here"
+    entry_commit = ENTRY_COMMIT
     clone = tmp_path / "clone"
     made = _git(tmp_path, "clone", "--shared", "--no-checkout", "-q", str(ROOT), str(clone))
     assert made.returncode == 0, f"git clone --shared failed: {made.stderr.strip()[:200]}"
@@ -315,13 +324,17 @@ def _git_calls_of(test) -> list[list]:
 
 
 def test_the_revert_order_was_tried_at_head_and_not_at_the_commit_that_last_edited_the_test():
-    """The order test must not use HEAD: at the join HEAD holds other items' commits, which this order does not revert. A check of that
-    test's own calls, since the harm shows only after the join."""
+    """The order test must not use HEAD: at the join HEAD holds other items' commits, which this order does not revert. It must not use "the
+    commit that last edited this file" either, since S1 edited this file (module docstring): it uses the pinned ``ENTRY_COMMIT``. A check of
+    that test's own calls, since the harm shows only after the join."""
+    assert re.fullmatch(r"[0-9a-f]{40}", ENTRY_COMMIT), ENTRY_COMMIT
     for name in ORDER_TESTS:
         calls = _git_calls_of(globals()[name])
-        assert ["log", "-1", "--format=%H", "--", None] in calls, f"{name}: the order is not applied at the commit that last edited this test"
-        assert ["checkout", "--detach", "-q", None] in calls, f"{name}: the clone is not checked out at that commit"
+        assert ["checkout", "--detach", "-q", None] in calls, f"{name}: the clone is not checked out at the entry commit"
+        assert ["cat-file", "-e", None] in calls, f"{name}: the pinned entry commit is not checked to exist"
         assert not [c for c in calls if "HEAD" in c], f"{name}: the order was tried at HEAD"
+        assert not [c for c in calls if c[:1] == ["log"]], f"{name}: the clone commit is read from the history of this file again"
+        assert "entry_commit = ENTRY_COMMIT" in inspect.getsource(globals()[name]), f"{name}: the clone is not at the pinned entry commit"
 
 
 def test_a_sha_that_was_not_in_the_repository_was_skipped_instead_of_failing():

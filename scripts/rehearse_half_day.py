@@ -231,12 +231,6 @@ def _ask_watch_note(_world, now):
     return _yn(_watch_exchange_note(now) is None)
 
 
-def _ask_lane(_world, now):
-    from tbot.data.market_lane import MarketLane
-
-    return _yn(MarketLane.in_window(now))
-
-
 def _ask_phase(_world, now):
     from tbot.data.session_phase import session_phase
 
@@ -331,13 +325,11 @@ def _pin(delta: dt.timedelta, e: W.Edges) -> str:
 def readers() -> tuple[Reader, ...]:
     """The pure readers, each with the value the calendar says it must give. Constants come from the owning module only where the
     code's own delay is the thing being added to the close (a margin, a lead); the CLOSE always comes from the calendar."""
-    from tbot.data import market_lane
     from tbot.engine import Engine
     from tbot.research import eod_review, rule_review
     from tbot.shadow_learning.research import macd_rsi_watcher
     from tbot.storage import postmortem
 
-    lane_after = dt.timedelta(seconds=float(market_lane._LATE_AFTER_CLOSE_S))
     margin = dt.timedelta(seconds=float(postmortem.SESSION_OVER_MARGIN_CYCLES) * 60.0)
     watcher_after = macd_rsi_watcher._AFTER_CLOSE
     watcher_from = macd_rsi_watcher.PREMARKET_FROM
@@ -353,7 +345,6 @@ def readers() -> tuple[Reader, ...]:
         Reader("R3", "long_term same-day sale due", _ask_sale_due, lambda w, e, n: _yn(e.sale_from <= n <= e.close)),
         Reader("R4", "exchange in session (held read, Sell lane)", _ask_in_session, lambda w, e, n: _yn(in_session(e, n))),
         Reader("R5", "watch reads the exchange as open", _ask_watch_note, lambda w, e, n: _yn(in_session(e, n))),
-        Reader("R6", "market lane window", _ask_lane, lambda w, e, n: _yn(e.open <= n < e.close + lane_after)),
         Reader("R7", "session phase", _ask_phase,
                lambda w, e, n: "session" if in_session(e, n) else ("post" if e.close <= n < e.close + dt.timedelta(hours=4) else "-")),
         Reader("R8", "bar opening one minute earlier is regular session", _ask_bar,

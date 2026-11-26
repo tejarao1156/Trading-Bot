@@ -2,7 +2,7 @@
 
 ``tests/test_rehearse_half_day_script.py`` runs the real ENGINE through a half day. This file runs the layer above it, the loop's
 ``run_once``, which holds the once-a-day steps (the parameter tuner, shadow auto-promotion, the drive's earn-back readiness, the big
-moves record) and the record-only steps after the tick (the MACD/RSI watcher, the market lane). Each of those decides "after the close"
+moves record) and the record-only step after the tick (the MACD/RSI watcher; the market lane was the second until S1, 25 Nov 2026). Each of those decides "after the close"
 from the exchange calendar inside its own module; this file proves the whole loop reaches them at 13:00:08 and not at 12:59:08, once,
 and that a closed Thursday runs none of them.
 
@@ -45,7 +45,7 @@ class Recorder:
 
 
 class SpyStep:
-    """A stand-in for a record-only step object (the watcher or the lane): remembers every cycle it was handed."""
+    """A stand-in for a record-only step object (the watcher): remembers every cycle it was handed."""
 
     def __init__(self) -> None:
         self.cycles: list[dt.datetime] = []
@@ -81,9 +81,7 @@ def app(tmp_path, monkeypatch, offline_world):
         monkeypatch.setattr(app_mod, name, wrapper)
     a.recorder = rec
     a.watcher_spy = SpyStep()
-    a.lane_spy = SpyStep()
     a.macd_rsi_watcher = a.watcher_spy
-    a.market_lane = a.lane_spy
     yield a
     a.close()
 
@@ -139,12 +137,13 @@ def test_a_closed_thursday_cycle_ran_a_session_step(app):
 
 # ============================================================================== the loop did not gate a record-only step itself
 def test_the_loop_gated_a_record_only_step_by_a_literal_1600(app):
-    """The watcher and the lane are asked every cycle, including after the 13:00 close: their own hours (the watcher's ten minutes,
-    the lane's five) are the calendar's and are covered by ``check`` (readers R6 and R12). A literal 16:00 in the loop would have
-    stopped asking at 13:00 and the books of the last minutes would never have been finalised."""
+    """The watcher is asked every cycle, including after the 13:00 close: its own hours (ten minutes after the bell) are the calendar's and
+    are covered by ``check`` (reader R12). A literal 16:00 in the loop would have stopped asking at 13:00 and the book of the last minutes
+    would never have been finalised. (The market lane, which was asked the same way with five minutes of its own, was removed on 25 Nov
+    2026, S1; so was its reader R6.)"""
     clocks = [at(HALF, 12, 59), at(HALF, 13, 0), at(HALF, 13, 5), at(HALF, 13, 9), at(HALF, 13, 14), at(HALF, 16, 0)]
     run(app, *clocks)
-    assert app.watcher_spy.cycles == clocks and app.lane_spy.cycles == clocks
+    assert app.watcher_spy.cycles == clocks
 
 
 # ============================================================================== the learning archive's daily set

@@ -87,7 +87,6 @@ GOLDEN_READERS = {
     "R3": row(("no", 5), ("yes", 5), ("no", 3)),       # the same-day sale is due: 12:40:00 to 13:00:00
     "R4": row(("yes", 9), ("no", 4)),                  # the exchange is in session: [09:30, 13:00)
     "R5": row(("yes", 9), ("no", 4)),                  # the watch reads the exchange as open
-    "R6": row(("yes", 10), ("no", 3)),                 # the market lane: to 13:05
     "R7": row(("session", 9), ("post", 4)),            # the recorded session phase
     "R8": row(("yes", 10), ("no", 3)),                 # the bar one minute before the clock is regular session
     "R9": row(("yes", 10), ("no", 3)),                 # the end-of-day review is refused until 13:05
@@ -466,7 +465,6 @@ READERS_WITH_THEIR_OWN_CALENDAR = [
     ("tbot.paper_trading.risk.long_term_exits", "R3"),
     ("tbot.app", "R4"),
     ("tbot.app", "R5"),
-    ("tbot.data.market_lane", "R6"),
     ("tbot.data.bars", "R8"),         # reads the calendar through the cached ``_regular_bounds`` (see below)
     ("tbot.research.eod_review", "R9"),
     ("tbot.storage.postmortem", "R10"),
@@ -687,15 +685,17 @@ def test_a_stage_that_differed_from_its_expectation_exited_zero(rh, tmp_path, mo
 
 def test_a_reader_that_raised_was_a_traceback_or_a_pass(rh, tmp_path, monkeypatch):
     """A reader that raises is a ROW (``RAISED``), and a failing one: never a traceback out of the tool and never a silent pass."""
-    from tbot.data import market_lane
+    import tbot.app as app_mod
 
     def boom(_at):
         raise RuntimeError("the calendar could not answer")
 
-    monkeypatch.setattr(market_lane.MarketLane, "in_window", staticmethod(boom))
+    # S1 (25 Nov 2026): the reader this test used to break, R6 (the market lane's window), is gone with the lane; R5 (the watch's
+    # reading of the exchange) is another reader that calls one function of the application.
+    monkeypatch.setattr(app_mod, "_watch_exchange_note", boom)
     code, out, err = go(rh, tmp_path, "check", "--times", "12:28,13:05")
     assert code == 1 and "Traceback" not in err, err
-    assert "RAISED RuntimeError" in out and "DIFFERS R6 " in out, out[-2000:]
+    assert "RAISED RuntimeError" in out and "DIFFERS R5 " in out, out[-2000:]
 
 
 def test_an_absent_stage_was_called_a_pass_when_the_build_has_the_feature(rh, tmp_path):
