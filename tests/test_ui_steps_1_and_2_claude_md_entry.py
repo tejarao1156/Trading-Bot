@@ -1,0 +1,396 @@
+"""The CLAUDE.md entry of dashboard steps 1 and 2 (the page stops moving on its own and keeps what the reader opened, 26 Nov 2026), held to
+the code, the repository and the transcript.
+
+The entry is "The page stops moving on its own and keeps what the reader opened (dashboard steps 1 and 2: B1 to B4, 26 Nov 2026)", filed in
+section 7 after the half-day rehearsal entry and its dated note. These tests read text. They keep an edit from putting a paraphrase in his
+mouth, tie each claim about a file, a test, a count, a constant and a rollback to the tree, and keep the entry from claiming a gate nobody
+ran. Each test is named after the mistake it prevents.
+
+**Join-safe by construction.** Other items' entries land beside this one at the join. So (1) the entry's text ends at the first following
+top-level bullet (``"\\n- **"``) or the next section heading, never at a fixed next-entry heading; (2) the stated revert order is APPLIED in
+a throwaway shared clone checked out at the commit that LAST EDITED THIS TEST FILE (``git log -1 --format=%H -- <this file>``), never at
+HEAD: that commit's tree holds this build and the base and nothing of what joined later; and (3) a sha that is not a commit FAILS when a
+``.git`` exists (a skip is for an export with no git at all).
+"""
+from __future__ import annotations
+
+import ast
+import datetime as dt
+import json
+import mmap
+import os
+import pathlib
+import re
+import subprocess
+from zoneinfo import ZoneInfo
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+CLAUDE = (ROOT / "CLAUDE.md").read_text()
+ET = ZoneInfo("America/New_York")
+ENTRY_TEST = "tests/test_ui_steps_1_and_2_claude_md_entry.py"
+LEAD = "- **The page stops moving on its own and keeps what the reader opened (dashboard steps 1 and 2: B1 to B4, 26 Nov 2026)"
+HALF = "- **The half-day rehearsal: every stage of a 13:00 early close on the real `Engine.tick`"
+BASE = "b1c52a8e"
+"""The live ``base_tsla`` this build was made on (the SPY and QQQ removal went live on it, 26 Nov 2026)."""
+CODE_COMMITS = ("e0669a3c", "c0792562", "332ab310", "c1d8a7e2", "be1d5d91")
+"""The commits of this build, newest first. The commit that adds this entry and its test comes before them."""
+STEP2_COMMITS = ("e0669a3c", "c0792562", "332ab310")
+"""The commits of step 2 alone, newest first."""
+PAGE = ROOT / "src/tbot/web/static/index.html"
+NEW_TESTS = ("tests/test_the_page_moved_on_its_own.py", "tests/test_what_the_reader_opened_stayed_open.py")
+
+# His words, as he typed them, with the Eastern time the transcript gives each message.
+WORDS = (
+    ("2026-11-25 19:34:14", "i want to enhance the ui it is so confusing what do you suggest do a research on this and expandable, collasable, and "
+                            "give me sample screenhots so that i can choose. and what all features are you showing in ui from the is there where i "
+                            "can merge or add filters so that it donot cluster etc"),
+    ("2026-11-26 13:34:06", "i have added my answers to the claude tab you look and add in this. and add to the build plan and before you do make "
+                            "sure you are 100% sure, do research and make sure you find all gaps make sure ni mistakes before you start builidng "
+                            "just like you do it for all features"),
+    ("2026-11-26 13:40:02", "Layout: A"),
+    ("2026-11-26 13:40:02", "Take C's row that opens in place: yes"),
+    ("2026-11-26 14:16:20", "follow the regular process what we follow every day. Do research, find 100% sure, find all the gaps, then start "
+                            "implementation. Safe merge."),
+)
+
+
+def _flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _bounds(claude: str, lead: str = LEAD) -> tuple[int, int]:
+    """An entry runs from its lead to the first top-level bullet after it, or to the next section heading."""
+    begin = claude.index(lead)
+    after = claude.find("\n- **", begin + 1)
+    heading = claude.find("\n## ", begin + 1)
+    return begin, min(x for x in (after, heading, len(claude)) if x != -1)
+
+
+def _raw(claude: str = CLAUDE, lead: str = LEAD) -> str:
+    begin, end = _bounds(claude, lead)
+    return claude[begin:end]
+
+
+def _entry(claude: str = CLAUDE) -> str:
+    return _flat(_raw(claude))
+
+
+def _words_paragraph() -> str:
+    entry = _entry()
+    return entry[entry.index("**His words"):entry.index("**Readings, said plainly.**")]
+
+
+# ---------------------------------------------------------------------------------------------- where it is filed
+def test_the_entry_was_written_in_the_wrong_section():
+    """Section 7 (interface), after the half-day rehearsal entry (the last entry of the section when this was written) and before section 8:
+    the only position that survives other entries landing beside it."""
+    at = CLAUDE.index
+    assert at("## 7. Interface") < at(HALF) < at(LEAD) < at("## 8. Honesty")
+
+
+def test_a_neighbouring_entry_was_read_as_part_of_this_one():
+    """The entry is cut at the first top-level bullet that follows it. Plant a neighbour after it (another build merged into the join) and
+    require the same text, the same names and the same revert order."""
+    _begin, end = _bounds(CLAUDE)
+    neighbour = ("\n- **ZZPLANTED-NEIGHBOUR (join test).** Not this entry.\n\n"
+                 "  Files: `src/tbot/zz_not_this.py`. Tests: `tests/test_zz_not_this.py`. Tests named after the mistake: "
+                 "`test_zz_not_this_one`, `test_zz_nor_this_one`.\n")
+    planted = CLAUDE[:end] + neighbour + CLAUDE[end:]
+    assert _entry(planted) == _entry(CLAUDE)
+    assert "ZZPLANTED" not in _entry(planted) and "zz_not_this" not in _entry(planted)
+
+
+# ---------------------------------------------------------------------------------------------- his words
+def _transcript() -> pathlib.Path | None:
+    env = os.environ.get("TBOT_TRANSCRIPT")
+    if env:
+        path = pathlib.Path(env)
+        return path if path.exists() else None
+    found = sorted(pathlib.Path.home().glob(".claude/projects/*/bac5f3c9-f843-4f92-9562-e6d5652e3ae0.jsonl"))
+    return found[0] if found else None
+
+
+def _text_of(content) -> str | None:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list) and all(isinstance(x, dict) and x.get("type") == "text" for x in content):
+        return "\n".join(x.get("text", "") for x in content)
+    return None
+
+
+def _message_text(record: dict) -> str | None:
+    """The text of a message of his, or None for any other record: one typed between turns (a `user` record), or one typed while a turn runs
+    (a `queue-operation` `enqueue`, and an `attachment` of type `queued_command`)."""
+    kind = record.get("type")
+    if kind == "queue-operation":
+        content = record.get("content")
+        return content if record.get("operation") == "enqueue" and isinstance(content, str) else None
+    if kind == "attachment":
+        attachment = record.get("attachment") or {}
+        return _text_of(attachment.get("prompt")) if attachment.get("type") == "queued_command" else None
+    if kind != "user":
+        return None
+    return _text_of((record.get("message") or {}).get("content"))
+
+
+def _found_in_transcript(mm: mmap.mmap, words: str, stamp: str) -> bool:
+    """True when a message of his holds ``words`` and its Eastern time is ``stamp``."""
+    needle = json.dumps(words, ensure_ascii=False)[1:-1].encode()
+    seen: set[int] = set()
+    at = mm.find(needle)
+    while at != -1:
+        start = mm.rfind(b"\n", 0, at) + 1
+        end = mm.find(b"\n", at)
+        end = len(mm) if end == -1 else end
+        if start not in seen:
+            seen.add(start)
+            head = mm[start:start + 3000]
+            if (b'"type":"user"' in head or b'"type":"queue-operation"' in head
+                    or b'"queued_command"' in mm[start:min(end, start + 20000)]):
+                try:
+                    record = json.loads(mm[start:end])
+                except ValueError:
+                    record = {}
+                text = _message_text(record)
+                when = record.get("timestamp")
+                if text is not None and words in text and when:
+                    moment = dt.datetime.fromisoformat(when.replace("Z", "+00:00")).astimezone(ET)
+                    if moment.strftime("%Y-%m-%d %H:%M:%S") == stamp:
+                        return True
+        at = mm.find(needle, end)
+    return False
+
+
+def test_a_quotation_of_his_is_not_in_the_transcript():
+    """Each quotation of his in the entry is in a message of his, at the time the entry gives (Eastern). A paraphrase inside quote marks
+    reached this file as his words more than once (RULES-6). Skipped where the session transcript is not on the machine (set
+    TBOT_TRANSCRIPT to use another copy)."""
+    path = _transcript()
+    if path is None:
+        pytest.skip("the session transcript is not on this machine")
+    missing = []
+    with open(path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        for stamp, words in WORDS:
+            if not _found_in_transcript(mm, words, stamp):
+                missing.append((stamp, words[:60]))
+    assert not missing, f"a message of his is not in the transcript at the time the entry gives: {missing}"
+
+
+def test_the_entry_put_a_paraphrase_in_his_mouth():
+    """The entry quotes his messages as he typed them, at the time he typed them, and quotes nothing else as his: every quotation in the words
+    paragraph is one of WORDS, each time named once, and the last was typed while a turn ran, and says so."""
+    words = _words_paragraph()
+    for _stamp, text in WORDS:
+        assert f'"{text}"' in words, f"his words {text[:50]!r} are not in the entry as he typed them"
+    stamps = {(s[:10], s[11:]) for s, _ in WORDS}
+    assert "Wed 25 Nov 2026, 19:34:14 ET" in words and "Thu 26 Nov 2026, 13:34:06 ET" in words
+    assert "13:40:02 ET" in words and "14:16:20 ET" in words and len(stamps) == 4
+    quoted = re.findall(r'"([^"]{6,})"', words)
+    allowed = [text for _stamp, text in WORDS]
+    assert sorted(quoted) == sorted(allowed), f"a quotation in the words paragraph is not one of his messages: {quoted}"
+    assert "typed while a turn ran" in words and "the transcript holds it as a queued message" in words
+    assert "two of them are quoted here" in words, "the entry does not say that only two of the nine answers are quoted"
+
+
+def test_the_entry_said_a_reading_was_his_word():
+    """The readings are readings: his answers chose a layout and said yes to nine questions; this build is the part that fixes how the page
+    moves; the defaults of the notes' open questions are the coordinator's, not his; the layout is later steps and NOT built."""
+    entry = _entry()
+    readings = entry[entry.index("**Readings, said plainly.**"):entry.index("**What changes, step 1")]
+    for needle in ("is read as", "steps 1 and 2", "by the coordinator's instruction and not by him", "a reload opens at the top",
+                   "does nothing", "no per-tab depth memory", "NOT kept open across a reload", "Working practice", "Safe merge",
+                   "This builder did the build and its own mutation run only"):
+        assert needle in readings, f"the readings do not say {needle!r}"
+    assert "is NOT built here" in entry[:entry.index("**His words")], "the lead does not say that the layout is NOT built"
+
+
+# ---------------------------------------------------------------------------------------------- the code and the tree
+def _page() -> str:
+    return PAGE.read_text(encoding="utf-8")
+
+
+def test_the_entry_stated_a_constant_the_page_does_not_hold():
+    """The numbers the entry gives for the page are the page's: the cap of kept keys, the new id, the panels the helper wraps and the
+    attributes it reads."""
+    entry, page = _entry(), _page()
+    cap = re.search(r"const OPEN_KEEP_MAX=(\d+);", page)
+    assert cap and f"`OPEN_KEEP_MAX` ({cap.group(1)})" in entry, "the entry's cap is not the page's"
+    assert 'id="top-picks"' in page and "`id=\"top-picks\"`" in entry
+    for panel in ("trades", "strategy-boxes-paper", "strategy-boxes-shadow", "lab", "switches", "switch-modes", "shadow-stats",
+                  "shadow-auto-promotions"):
+        assert f'keepOpen("{panel}"' in page, f"the entry says {panel} is wrapped and the page does not wrap it"
+        assert f"`{panel}`" in entry, f"{panel} is wrapped by the page and the entry does not name it"
+    for attribute in ("data-keep", "data-keep-scroll"):
+        assert attribute in entry and attribute in page
+    assert "`tradeKeys`" in entry and "function tradeKeys(" in page
+
+
+def test_the_entry_named_a_renderer_that_has_a_caller():
+    """The three renderers the entry says build scroll boxes and are never drawn are on the page, and nothing on the page calls them
+    (``esTable`` is the table helper of ``renderEventStudy`` and of the helpers only that renderer uses)."""
+    page = _page()
+    for name in ("renderCostAlt", "renderResearchDaily", "renderEventStudy"):
+        assert f"function {name}(" in page, f"{name} is not on the page"
+        assert not re.search(rf"(?<!function )\b{name}\(", page), f"{name} has a caller: the entry says it is never drawn"
+        assert f"`{name}`" in _entry()
+    assert "function esTable(" in page and "`esTable`" in _entry()
+    callers = {m.start() for m in re.finditer(r"(?<!function )\besTable\(", page)}
+    event_study = (page.index("function esKind("), page.index("function renderEventStudy("))
+    assert callers and all(event_study[0] <= at < event_study[1] for at in callers), (
+        "esTable is called from outside the event-study helpers the entry names")
+
+
+def test_the_page_gained_a_control_a_route_or_a_listener():
+    """The entry says the counts of the page are those of the base. Compared with the base page (git), and the page lock's own test is the
+    authority; this one keeps the entry from saying it without the numbers."""
+    if not (ROOT / ".git").exists():
+        pytest.skip("not a git checkout (no .git)")
+    shown = _git(ROOT, "show", f"{BASE}:src/tbot/web/static/index.html")
+    assert shown.returncode == 0, f"{BASE} is not a commit here"
+    base = shown.stdout
+    for pattern in ("<button", "<form", "<input", "addEventListener(", "fetch(", "method:", "body:", "headers:", "<a ", "href="):
+        assert _page().count(pattern) == base.count(pattern), f"the count of {pattern!r} moved since {BASE}"
+    assert re.search(r"function onHashChange\(\)\{\s*applyTab\(\);\s*if\(lastD\) paint\(lastD\);\s*\}", _page())
+
+
+def test_the_entry_named_a_test_that_does_not_exist():
+    """Every test name in the entry's last sentence is a real test function of the two new test files (or of this file), none is listed twice,
+    all of the new files' tests are listed, and every file in the Files line is on the tree."""
+    entry = _entry()
+    tail = entry[entry.index("Tests named after the mistake:"):]
+    names = re.findall(r"`(test_[a-z0-9_]+)`", tail)
+    assert len(names) >= 30, names
+    assert len(names) == len(set(names)), "a test name is listed twice"
+    defined: set[str] = set()
+    for rel in (*NEW_TESTS, ENTRY_TEST):
+        defined |= set(re.findall(r"^def (test_[a-z0-9_]+)\(", (ROOT / rel).read_text(), re.M))
+    for name in names:
+        assert name in defined, f"{name} is not a test of this build"
+    new_only: set[str] = set()
+    for rel in NEW_TESTS:
+        new_only |= set(re.findall(r"^def (test_[a-z0-9_]+)\(", (ROOT / rel).read_text(), re.M))
+    assert new_only <= set(names), f"the entry leaves out tests of the two new files: {sorted(new_only - set(names))}"
+    files = entry[entry.rindex("Files:"):]
+    listed = re.findall(r"`((?:tests|src|scripts)/[A-Za-z0-9_/]+\.py|src/tbot/web/static/index\.html)`", files)
+    assert len(listed) >= 8, listed
+    for rel in listed:
+        assert (ROOT / rel).exists(), rel
+
+
+def test_the_entry_claimed_a_gate_nobody_ran():
+    """The adversarial review, the independent verifier and the full suite are the coordinator's. The entry says so, and says of the run
+    that it is the builder's own."""
+    entry = _entry()
+    assert "VERIFIED" not in entry.replace("NOT claimed", "") and "MERGE AFTER FIXES" not in entry, (
+        "the entry claims a verdict that nobody has given")
+    claimed = entry[entry.index("**Not claimed.**"):entry.index("**Not locked to paper in code, said plainly.**")]
+    for needle in ("The adversarial review, the independent verifier and the full suite are the coordinator's and are NOT claimed here",
+                   "That is this builder's own run, not an independent verifier's", "the full suite passes: it was not run",
+                   "no live request was made"):
+        assert needle in claimed, f"the not-claimed paragraph does not say {needle!r}"
+
+
+def test_the_entry_called_the_page_locked_to_paper_in_code():
+    """The page has no switch and no profile check; the entry says it runs on every profile."""
+    entry = _entry()
+    paragraph = entry[entry.index("**Not locked to paper in code, said plainly.**"):entry.index("**Rollback.**")]
+    assert "no setting, no pin and no profile check" in paragraph and "every profile" in paragraph
+
+
+def test_the_entry_left_out_a_limit_it_knew():
+    """The limits the builder met are in the entry: the hidden pane, the cap, the shared key, what is left out, the link of the tab shown and
+    the first reload."""
+    entry = _entry()
+    limits = entry[entry.index("**What the page does not do, said plainly.**"):entry.index("**Not claimed.**")]
+    for needle in ("whose pane is hidden", "More than 200 folds", "share one fold state", "`overflow-x:auto`", "`renderCostAlt`",
+                   "static scroll containers", "does nothing now", "restores once", "Back and Forward were not measured"):
+        assert needle in limits, f"the limits do not say {needle!r}"
+
+
+# ---------------------------------------------------------------------------------------------- the rollback order
+def _clean_env():
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
+def _git(cwd, *args, timeout=300):
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=timeout, env=_clean_env(), check=False)
+
+
+def _orders() -> tuple[list[str], list[str]]:
+    entry = _entry()
+    paragraph = entry[entry.index("**Rollback.**"):entry.index("**Deployment.**")]
+    assert f"`git log --oneline -- {ENTRY_TEST}`" in paragraph
+    whole = re.search(r"`git revert --no-commit ((?:[0-9a-f]{8} ?)+)`", paragraph)
+    step2 = re.search(r"Step 2 alone: the commits of step 2 only, `((?:[0-9a-f]{8} ?)+)`", paragraph)
+    assert whole and step2, "the entry states no `git revert --no-commit ...` order for the whole build and for step 2"
+    return whole.group(1).split(), step2.group(1).split()
+
+
+def test_the_entry_named_a_commit_that_does_not_exist():
+    whole, step2 = _orders()
+    assert tuple(whole) == CODE_COMMITS, f"the entry's order {whole} is not the commits of the build {CODE_COMMITS}"
+    assert tuple(step2) == STEP2_COMMITS and set(step2) <= set(whole)
+    assert len(whole) == len(set(whole)) >= 4
+    if not (ROOT / ".git").exists():
+        pytest.skip("not a git checkout (no .git)")
+    for sha in (BASE, *whole):
+        assert _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0, f"{sha} (named by the entry) is not a commit here"
+
+
+def _clone_at_the_last_edit(tmp_path):
+    last = _git(ROOT, "log", "-1", "--format=%H", "--", ENTRY_TEST)
+    assert last.returncode == 0 and last.stdout.strip(), f"git knows no commit that edited {ENTRY_TEST}: commit this test before running it"
+    entry_commit = last.stdout.strip()
+    clone = tmp_path / "clone"
+    made = _git(tmp_path, "clone", "--shared", "--no-checkout", "-q", str(ROOT), str(clone))
+    assert made.returncode == 0, f"git clone --shared failed: {made.stderr.strip()[:200]}"
+    assert _git(clone, "checkout", "--detach", "-q", entry_commit).returncode == 0, f"could not check out {entry_commit} in the clone"
+    return clone, entry_commit
+
+
+def test_the_stated_revert_order_did_not_apply(tmp_path):
+    """The order is APPLIED, in a throwaway ``git clone --shared`` checked out at the commit that LAST EDITED THIS TEST (not at HEAD: see the
+    module docstring), with that commit reverted first as the entry says. It applies with no conflict and the whole tree is the base's afterwards,
+    with nothing left behind. A sha that is not a commit FAILS here when a ``.git`` exists; with no ``.git`` (an export) the test is skipped."""
+    whole, _ = _orders()
+    if not (ROOT / ".git").exists():
+        pytest.skip("not a git checkout (no .git)")
+    for sha in (BASE, *whole):
+        assert _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0, f"{sha} is not a commit here"
+    clone, entry_commit = _clone_at_the_last_edit(tmp_path)
+    done = _git(clone, "revert", "--no-commit", entry_commit, *whole)
+    assert done.returncode == 0, f"git revert --no-commit {entry_commit[:8]} {' '.join(whole)} failed: {done.stdout[-300:]} {done.stderr[-300:]}"
+    assert _git(clone, "diff", "--quiet", BASE).returncode == 0, f"the tree is not the text of {BASE} after the revert order"
+    assert _git(clone, "diff", "--cached", "--quiet", BASE).returncode == 0, f"the index is not the text of {BASE}"
+    stray = _git(clone, "ls-files", "--others", "--exclude-standard").stdout.split()
+    assert not stray, f"the revert order left files behind: {stray}"
+    for rel in (*NEW_TESTS, ENTRY_TEST):
+        assert not (clone / rel).exists(), f"{rel} is still there after the revert order"
+    assert 'id="shadow"' in (clone / "src/tbot/web/static/index.html").read_text(encoding="utf-8")
+
+
+def test_the_step_two_revert_order_did_not_apply(tmp_path):
+    """Step 2 alone comes out clean and leaves the page of step 1: the Top picks id is renamed and the helper is gone."""
+    _, step2 = _orders()
+    if not (ROOT / ".git").exists():
+        pytest.skip("not a git checkout (no .git)")
+    clone, _entry_commit = _clone_at_the_last_edit(tmp_path)
+    done = _git(clone, "revert", "--no-commit", *step2)
+    assert done.returncode == 0, f"git revert --no-commit {' '.join(step2)} failed: {done.stdout[-300:]} {done.stderr[-300:]}"
+    page = (clone / "src/tbot/web/static/index.html").read_text(encoding="utf-8")
+    assert 'id="top-picks"' in page and "function keepOpen(" not in page and 'scrollRestoration="manual"' in page
+    assert not (clone / "tests/test_what_the_reader_opened_stayed_open.py").exists()
+    assert (clone / "tests/test_the_page_moved_on_its_own.py").exists()
+
+
+def test_the_order_test_was_tried_at_head_and_not_at_the_commit_that_last_edited_the_test():
+    """The order test must not use HEAD: at the join HEAD holds other items' commits, which this order does not revert."""
+    tree = ast.parse(pathlib.Path(__file__).read_text())
+    func = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_clone_at_the_last_edit")
+    calls = [[a.value if isinstance(a, ast.Constant) else None for a in c.args[1:]]
+             for c in ast.walk(func) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == "_git"]
+    assert ["log", "-1", "--format=%H", "--", None] in calls, "the order is not applied at the commit that last edited this test"
+    assert ["checkout", "--detach", "-q", None] in calls
+    assert not [c for c in calls if "HEAD" in c], "the order was tried at HEAD"
