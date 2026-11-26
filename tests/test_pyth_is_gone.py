@@ -333,7 +333,8 @@ def test_the_removed_names_list_for_pyth_named_a_file_or_a_test_that_is_still_th
     defined anywhere (a name that is still there would hide a restore from those tests); the helper reads it beside the model layer's and the market
     lane's lists."""
     data = json.loads(REMOVED_LIST.read_text(encoding="utf-8"))
-    assert data["base"] == "b1c52a8e" and len(data["files"]) == 2 and len(data["tests"]) >= 36, (data["base"], len(data["files"]), len(data["tests"]))
+    assert data["base"] == "b1c52a8e" and len(data["tests"]) >= 36, (data["base"], len(data["tests"]))
+    assert data["files"] == ["tests/test_pyth_spot.py", "tests/test_pyth_stamp_out_of_range.py"], data["files"]
     assert [f for f in data["files"] if (ROOT / f).exists()] == []
     defined: set[str] = set()
     for path in (ROOT / "tests").rglob("*.py"):
@@ -474,9 +475,13 @@ def test_the_runbook_still_described_a_live_pyth_switch():
     """``docs/RUNBOOK-enable-webull-data.md`` told the operator that ``TBOT_STANDBY_PYTH=0`` removes Pyth's vote. A dated line says the source was
     removed on 26 Nov 2026 and the variable is ignored."""
     text = (ROOT / "docs" / "RUNBOOK-enable-webull-data.md").read_text(encoding="utf-8")
-    assert re.search(r"Pyth.{0,200}removed.{0,200}26 Nov 2026|26 Nov 2026.{0,200}Pyth.{0,200}removed", text, re.S), (
-        "the runbook has no dated line that says the Pyth source was removed")
-    assert "IGNORED" in text
+    row = next(line for line in text.splitlines() if line.startswith("| `TBOT_STANDBY_PYTH`"))
+    assert "Read nowhere" in row and "removed on 26 Nov 2026" in row and "IGNORED" in row, row
+    assert "0` removes Pyth's independent spot vote entirely" not in text, "the runbook still describes the switch as live"
+    section = text[text.index("## 4. The remaining standby switches"):]
+    assert re.search(r"26 Nov 2026 \(P1\).{0,80}Pyth spot source was removed", section, re.S), (
+        "section 4 of the runbook has no dated line that says the Pyth source was removed")
+    assert "IGNORED" in section
 
 
 def test_the_app_still_read_the_pyth_switch_outside_the_ignored_line():
