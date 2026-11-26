@@ -6,9 +6,9 @@ category="US_STOCK")` reached the SDK (the N13 entry in CLAUDE.md says so in its
 Nothing called it, and nothing stopped it. The operator did not want SPY or QQQ requests
 (his 19 Nov 2026 words), and the lane is the last door.
 
-*24 Nov 2026 (F16):* the market lane is a different method (``market_bars_fetch``) with its own list,
-its own category and its own breaker, built on his approval of 24 Nov 2026 at 03:04:26 ET; this door
-stays TSLA-only and every assertion below is unchanged.
+*24 Nov 2026 (F16), removed 25 Nov 2026 (S1):* the market lane was a different method (``market_bars_fetch``) with
+its own list, its own category and its own breaker, built on his approval of 24 Nov 2026 at 03:04:26 ET; the
+operator removed it the next evening. This door stays TSLA-only and every assertion below is unchanged.
 """
 from __future__ import annotations
 

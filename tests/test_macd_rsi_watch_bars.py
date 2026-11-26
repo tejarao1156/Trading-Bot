@@ -137,9 +137,9 @@ def test_the_watcher_lane_asked_for_an_etf_category():
     2026) the ETF category is not asked, whoever calls, so a future edit cannot revive the request
     by naming it. The reader's constant is G-chain's file; this test activates once its edit joins.
 
-    *24 Nov 2026 (F16):* the market lane asks ``US_ETF`` through ``market_bars_fetch``, a method of its
-    own with its own list and breaker (approved by the operator at 03:04:26 ET); this door stays closed to
-    the ETF category, and every assertion here is unchanged."""
+    *24 Nov 2026 (F16), removed 25 Nov 2026 (S1):* a market lane asked ``US_ETF`` through ``market_bars_fetch``,
+    a method of its own with its own list and breaker (approved by the operator at 03:04:26 ET, removed by him
+    the next evening); this door stays closed to the ETF category, and every assertion here is unchanged."""
     q, market = _quotes(_Market(watcher_status=None))
     assert q.shadow_bars_fetch("SPY", 200, now=_NOW, category="US_ETF") is None
     assert q.shadow_bars_fetch("QQQ", 200, now=_NOW, category="US_ETF", sessions="PRE,RTH") is None

@@ -612,15 +612,16 @@ def test_the_heldread_change_added_a_request_site():
     """No new request: ``webull_quotes.py`` makes eight SDK calls, as it did before row 19 (the
     option snapshot in ``snapshot``, ``snapshot_attempt`` and ``_held_batches``, the listing, the stock
     print in ``stock_snapshot`` and ``watch_stock_snapshot``, the bars in ``stock_bars_fetch`` and
-    ``shadow_bars_fetch``), and a ninth since F16 (24 Nov 2026): the market lane's one batched SPY and
-    QQQ bars request in ``market_bars_fetch``, which has nothing to do with the held read. The held read
+    ``shadow_bars_fetch``). (A ninth, the market lane's one batched SPY and QQQ bars request in
+    ``market_bars_fetch``, stood from F16, 24 Nov 2026, to S1, 25 Nov 2026, when the lane was removed; it had
+    nothing to do with the held read.) The held read
     sends through the SAME ``_held_batches`` call; the flag only changes whether the gate lets it."""
     tree = ast.parse(Path(wq.__file__).read_text())
     calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
              and isinstance(n.func, ast.Attribute)
              and n.func.attr in {"get_option_snapshot", "get_snapshot", "list_option_contracts",
                                  "get_batch_history_bar"}]
-    assert len(calls) == 9, [c.lineno for c in calls]
+    assert len(calls) == 8, [c.lineno for c in calls]
 
 
 # ============================================================ S5: what the INFO line says is true

@@ -9,8 +9,9 @@ SPY and QQQ all session).
 *24 Nov 2026 (F16):* the operator's 19 Nov words removed SPY and QQQ from the WATCHER, and the watcher is
 unchanged: its modules still hold no SPY, QQQ or US_ETF string and it still sends no request in session.
 His approval of 24 Nov 2026 at 03:04:26 ET added a separate record-only market lane
-(``tbot.data.market_lane``, ``WebullQuotes.market_bars_fetch``) that the watcher never holds
-(``tests/test_market_lane_wiring.py::test_the_market_lane_guard_lists_disagreed``).
+(``tbot.data.market_lane``, ``WebullQuotes.market_bars_fetch``) that the watcher never held; the operator
+removed that lane on 25 Nov 2026 (S1: the module, the method and the lane's tests are gone, and
+``tests/test_spy_and_qqq_are_gone.py`` pins that no SPY, QQQ or ``US_ETF`` constant stands in the bot's code).
 """
 from __future__ import annotations
 
