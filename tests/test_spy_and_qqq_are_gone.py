@@ -17,8 +17,9 @@ What these guards pin, each named after the mistake it catches:
 * the lane module, its methods on the reader, its field and step on the application, or its switch's pin come back;
 * ``webull_quotes.py`` makes a ninth SDK call, or the bars endpoint is asked by anything but the TSLA bar book and the TSLA-only
   watcher door;
-* the eight registered rule files stop loading, because a retired key or one of the twelve inert SPY/QQQ dials left ``DEFAULTS``
-  (they froze them: ``FrozenConfig`` raises for a stored key that ``DEFAULTS`` lacks);
+* the eight registered rule files stop loading, because one of the twelve inert SPY/QQQ dials left ``DEFAULTS`` (they froze the twelve:
+  ``FrozenConfig`` raises for a stored key that ``DEFAULTS`` lacks; none of the eight holds the retired switch, which they were
+  registered before the lane existed, so it stays for the purge guard and for a freeze made now);
 * the live rule-loop freeze moves because the switch went (Path A of the brief: it stays in ``DEFAULTS``, at false, retired, read by
   nothing, with no ``TBOT_*`` name, no prod pin and no rollback row, and the shared settings row is never purged);
 * the Switches page still says a prod profile pins a lane that no longer exists;
@@ -163,64 +164,142 @@ def test_the_watcher_door_still_refuses_an_etf_symbol_and_category():
 
 
 # =====================================================================================  a whole in-session day
+SDK_OWNERS = ("snapshot", "snapshot_attempt", "list_contracts", "stock_snapshot", "_held_request", "watch_stock_snapshot",
+              "stock_bars_fetch", "shadow_bars_fetch")
+"""The eight methods of ``WebullQuotes`` that own an SDK call (one each, the eight sites the entry counts). A test below reads them from the
+source, so a ninth cannot be added without this list moving."""
+HELD_OCC = "TSLA261218C00400000"
+
+
+def _occ(expiry: str, right: str, strike: int) -> str:
+    return f"TSLA{expiry}{right}{strike * 1000:08d}"
+
+
 class _Sdk:
-    """The SDK as the bot reaches it: three clients in one fake. Every request is recorded with the symbols and the category it carries;
-    every answer is empty, which the reader treats as an answer with no rows."""
+    """The SDK as the bot reaches it: three clients in one fake, answering as a working venue does (a TSLA listing, a TSLA print, option rows for
+    every contract asked, no bars). Every request is recorded with the symbols and the category it carries."""
+
+    EXPIRIES = ("261204", "261211", "261218")
+    STRIKES = (370, 380, 390, 400, 410, 420, 430)
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, list[str], str | None]] = []
 
-    def _record(self, method: str, args: tuple, kwargs: dict) -> dict:
+    def _record(self, method: str, args: tuple, kwargs: dict) -> None:
         first = args[0] if args else kwargs.get("symbols", kwargs.get("underlying_symbols", ""))
         symbols = [str(s) for s in first] if isinstance(first, (list, tuple)) else [str(first)]
         category = args[1] if len(args) > 1 else kwargs.get("category")
         self.calls.append((method, symbols, category))
-        return {}
-
-    def get_option_snapshot(self, *args, **kwargs):
-        return self._record("get_option_snapshot", args, kwargs)
-
-    def get_snapshot(self, *args, **kwargs):
-        return self._record("get_snapshot", args, kwargs)
 
     def list_option_contracts(self, *args, **kwargs):
-        return self._record("list_option_contracts", args, kwargs)
+        self._record("list_option_contracts", args, kwargs)
+        rows = [{"symbol": _occ(e, r, k), "root_symbol": "TSLA", "def_type": "STANDARD", "multiplier": 100, "status": "LISTING"}
+                for e in self.EXPIRIES for r in "CP" for k in self.STRIKES]
+        return {"instruments": rows}
+
+    def get_snapshot(self, *args, **kwargs):
+        self._record("get_snapshot", args, kwargs)
+        return {"data": [{"symbol": "TSLA", "price": 400.0, "bid": 399.95, "ask": 400.05, "open": 399.0}]}
+
+    def get_option_snapshot(self, *args, **kwargs):
+        self._record("get_option_snapshot", args, kwargs)
+        symbols = args[0] if args else kwargs.get("symbols", [])
+        now_ms = int(dt.datetime.now(dt.UTC).timestamp() * 1000)
+        return [{"symbol": s, "bid": 5.0, "ask": 5.2, "price": 5.1, "bid_size": 10, "ask_size": 10, "volume": 100, "open_interest": 1000,
+                 "imp_vol": 0.6, "delta": 0.5 if "C" in s[4:] else -0.5, "gamma": 0.01, "theta": -0.1, "vega": 0.2,
+                 "quote_time": now_ms, "last_trade_time": now_ms} for s in symbols]
 
     def get_batch_history_bar(self, *args, **kwargs):
-        return self._record("get_batch_history_bar", args, kwargs)
+        self._record("get_batch_history_bar", args, kwargs)
+        return {}
 
 
 def _session(day: dt.date, hour: int, minute: int, second: int = 8) -> dt.datetime:
     return dt.datetime(day.year, day.month, day.day, hour, minute, second, tzinfo=ET)
 
 
-def test_a_symbol_other_than_tsla_was_requested_in_a_session(tmp_path, monkeypatch, offline_world):
-    """A real ``Application`` over a real ``WebullQuotes`` whose SDK is a recording fake (the bars book on, the chain armed, the watcher
-    built): a pre-market cycle and in-session cycles ask the venue, and EVERY symbol asked is TSLA or a TSLA option, and every category is
-    ``US_STOCK`` or ``US_OPTION``. On ``58cd44ec`` the market lane asked ``["SPY", "QQQ"]`` in ``US_ETF`` once a cycle after the tick."""
-    for name in [n for n in __import__("os").environ if n.startswith("TBOT_") and n != "TBOT_CHAIN_RATE_DIR"]:
-        monkeypatch.delenv(name)
+def _spy_on_the_owners(quotes) -> list[str]:
+    """Wrap each SDK-owning method of ``quotes`` so that a call is noted, then made as before. The names noted are the methods reached."""
+    reached: list[str] = []
+    for name in SDK_OWNERS:
+        def noted(*args, _original=getattr(quotes, name), _name=name, **kwargs):
+            reached.append(_name)
+            return _original(*args, **kwargs)
+
+        setattr(quotes, name, noted)
+    return reached
+
+
+def _a_tesla_day(tmp_path, monkeypatch, concurrency: int) -> tuple[_Sdk, list[str]]:
+    """One real ``Application`` over a real ``WebullQuotes`` whose SDK is the fake above: two pre-market cycles, eight in-session cycles with
+    one held ``long_term`` lot, one held-watch tick between cycles, and one entry read of the held contract (the callable ``Engine._entry_read``
+    calls, over the real reader). The chain reads ``concurrency`` requests at a time."""
+    import tbot.data.webull_chain as webull_chain
+    from tbot.broker.base import Fill
+
+    monkeypatch.setattr(webull_chain, "CHAIN_CONCURRENCY", concurrency)
     sdk = _Sdk()
     quotes = wq.WebullQuotes(app_key="k", app_secret="s")
     quotes._api = quotes._instrument_api = quotes._market_api = sdk
+    reached = _spy_on_the_owners(quotes)
     app = app_mod.build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "false", "TBOT_WEBULL_BARS": "on",
                          "TBOT_WEBULL_CHAIN": "on"}, quotes_source=quotes)
     try:
         app.engine.reconciled = True
         app.engine.fetch_news = lambda now: []
+        app.engine.long_term_lot = lambda pos: True        # the held lot below is a `long_term` lot for the held read
         day = dt.date(2026, 11, 24)
-        clocks = [_session(day, 8, 5), _session(day, 8, 10)] + [_session(day, 9, 30 + i) for i in range(1, 9)]
-        for clock in clocks:
+        for clock in (_session(day, 8, 5), _session(day, 8, 10)):
             app.run_once(clock)
-        # the cycles must have asked for something, or the guard proves nothing
-        kinds = {c[0] for c in sdk.calls}
-        assert "get_batch_history_bar" in kinds, sdk.calls
-        asked = [(m, s, cat) for m, symbols, cat in sdk.calls for s in symbols]
-        not_tsla = sorted({(m, s, cat) for m, s, cat in asked if not (s == "TSLA" or re.fullmatch(r"TSLA\d{6}[CP]\d{8}", s))})
-        assert not_tsla == [], not_tsla
-        assert {cat for _m, _s, cat in asked} <= {"US_STOCK", "US_OPTION"}, {cat for _m, _s, cat in asked}
+        app.engine.portfolio.apply_fill(Fill(occ_symbol=HELD_OCC, quantity=1, price=5.0, fees=0.0, filled_at=_session(day, 9, 31),
+                                             spread_at_fill=0.2, venue="simulator"))     # the venue this broker is
+        for minute in range(1, 9):
+            app.run_once(_session(day, 9, 30 + minute))
+        assert app.held_watch is not None and app.engine.entry_reads is not None and app.engine.held_reads is not None, (
+            "the application built no held watch, held reader or entry reader: the guard would prove nothing")
+        app._watch_tick()
+        app.engine.entry_reads([HELD_OCC])
     finally:
         app.close()
+    return sdk, reached
+
+
+def test_the_session_guard_listed_the_sdk_owners_by_hand():
+    """``SDK_OWNERS`` is the set of ``WebullQuotes`` methods that hold an SDK call, read from the source: a method that gains one (a ninth site)
+    or loses one changes the set, and the in-session guard below must be told."""
+    tree = ast.parse(QUOTES.read_text(encoding="utf-8"))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "WebullQuotes")
+    sdk = {"get_option_snapshot", "get_snapshot", "list_option_contracts", "get_batch_history_bar"}
+    owners = sorted(f.name for f in cls.body if isinstance(f, ast.FunctionDef)
+                    and any(isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and c.func.attr in sdk for c in ast.walk(f)))
+    assert owners == sorted(SDK_OWNERS), owners
+
+
+def test_a_symbol_other_than_tsla_was_requested_in_a_session(tmp_path, monkeypatch, offline_world):
+    """A real ``Application`` over a real ``WebullQuotes`` whose SDK is a recording fake that answers as a working venue (a TSLA listing and
+    print, option rows for every contract asked). It runs two days of calls: the chain read one request at a time (``snapshot``) and six at a
+    time (``snapshot_attempt``). Each day is two pre-market cycles, eight in-session cycles with one held ``long_term`` lot, one held-watch
+    tick and one entry read. **First it asserts that EACH of the eight SDK-owning methods of the reader was reached** (the listing, the stock
+    print, both option-snapshot calls, the held request, the watch's stock print, the bar book and the watcher's door), **then that every symbol
+    asked is TSLA or a TSLA option and every category is ``US_STOCK`` or ``US_OPTION``.**
+
+    What it covers: every request the chain scan, the held read, the held watch, the entry read, the TSLA bar book and the watcher send.
+    What it does not cover: a name built at run time that no cycle reaches (a request behind a branch these cycles do not take), the
+    entry read called through a candidate (it is called as the engine calls it, with one contract), and the scripts (the constant scans do that,
+    and they cannot see a computed name). On ``58cd44ec`` the market lane asked ``["SPY", "QQQ"]`` in ``US_ETF`` once a cycle after the tick."""
+    for name in [n for n in __import__("os").environ if n.startswith("TBOT_") and n != "TBOT_CHAIN_RATE_DIR"]:
+        monkeypatch.delenv(name)
+    one_at_a_time_sdk, one_at_a_time = _a_tesla_day(tmp_path / "one", monkeypatch, 1)
+    six_at_a_time_sdk, six_at_a_time = _a_tesla_day(tmp_path / "six", monkeypatch, 6)
+    reached = set(one_at_a_time) | set(six_at_a_time)
+    assert reached == set(SDK_OWNERS), (
+        f"the guard did not reach {sorted(set(SDK_OWNERS) - reached)}: a request sent from there is invisible to it")
+    asked = [(m, s, cat) for sdk in (one_at_a_time_sdk, six_at_a_time_sdk) for m, symbols, cat in sdk.calls for s in symbols]
+    assert {m for m, _s, _c in asked} == {"get_option_snapshot", "get_snapshot", "list_option_contracts", "get_batch_history_bar"}, (
+        "the guard did not see all four SDK calls")
+    not_tsla = sorted({(m, s, cat) for m, s, cat in asked if not (s == "TSLA" or re.fullmatch(r"TSLA\d{6}[CP]\d{8}", s))})
+    assert not_tsla == [], not_tsla
+    assert {cat for _m, _s, cat in asked} <= {"US_STOCK", "US_OPTION"}, {cat for _m, _s, cat in asked}
 
 
 # =====================================================================================  the code is gone
@@ -286,10 +365,11 @@ def test_the_bars_endpoint_was_asked_for_a_symbol_other_than_tsla():
 # =====================================================================================  what stays, and does not move
 @pytest.mark.skipif(not FIXTURES.exists(), reason="no registered-rule fixtures")
 def test_the_eight_registered_rules_stopped_loading_after_the_removal():
-    """A guard on what STAYS (it passes on ``58cd44ec`` too). Each of the eight registered rule files froze the twelve inert SPY/QQQ dials
-    and the switch ``market_reading_enabled`` is a key of the freeze of 25 Nov; ``FrozenConfig`` raises for a stored key that ``DEFAULTS``
-    lacks, and a stale rule is dropped from the nightly loop. So the twelve dials stay in ``DEFAULTS`` (G1 of the brief), and every file
-    loads with the hash its name carries."""
+    """A guard on what STAYS (it passes on ``58cd44ec`` too). Each of the eight registered rule files froze the twelve inert SPY/QQQ dials;
+    ``FrozenConfig`` raises for a stored key that ``DEFAULTS`` lacks, and a stale rule is dropped from the nightly loop. So the twelve dials
+    stay in ``DEFAULTS`` (G1 of the brief), and every file loads with the hash its name carries. **None of the eight holds the switch
+    ``market_reading_enabled``** (they were registered on 19 Nov 2026, before the lane of 24 Nov): the switch stays for another reason, the purge
+    guard of the shared settings row (``test_the_boot_purged_the_lane_row_without_his_yes``), and so that a freeze made now reads it."""
     from tbot.shadow_learning.rules import schema as sc
     from tbot.shadow_learning.rules.frozen import FrozenConfig
 
@@ -300,6 +380,7 @@ def test_the_eight_registered_rules_stopped_loading_after_the_removal():
         raw = sc.parse_rule_text(path.read_text(encoding="utf-8"))
         values = raw["frozen_config"]["values"]
         assert set(values) >= TWELVE_DIALS, f"{path.name}: the premise is wrong (it froze no SPY/QQQ dial)"
+        assert KEY not in values, f"{path.name}: the premise is wrong (it holds the retired switch, which the docstring says none does)"
         FrozenConfig.from_record(raw["frozen_config"])
         rule = sc.validate_rule(raw, registered=True)
         assert isinstance(rule, sc.Rule), (path.name, getattr(rule, "reasons", rule))
@@ -328,7 +409,7 @@ def test_the_retired_market_switch_was_true_by_default():
     """Path A keeps the key, at false. With the default left true and the rollback dict gone (gap G5), the operator's false row would be a drift
     row warned about at every settings refresh, and a bare ``config_sync --apply`` would delete it. With the default false the row equals
     the default: no warning, nothing to clear."""
-    assert KEY in DEFAULTS, "the key left DEFAULTS: eight registered rules froze it and the shared row would be purged"
+    assert KEY in DEFAULTS, "the key left DEFAULTS: the first boot of the code would purge the operator's shared row"
     assert DEFAULTS[KEY] is False
     from tbot.storage import config_sync
 
@@ -358,14 +439,12 @@ def test_the_retired_market_switch_was_true_by_default():
 
 
 def test_the_retired_market_switch_was_read():
-    """Nothing reads the key: it exists so that eight registered rules still load. A subscript or a ``.get`` of the literal name anywhere in
-    the bot or its scripts is a reader (``config.py`` and ``config_table.py`` hold the declaration and the tables). On ``58cd44ec`` the
+    """Nothing reads the key: it exists so that the shared row survives. A subscript or a ``.get`` of the literal name anywhere in the bot or
+    its scripts is a reader, ``config.py`` and ``config_table.py`` included (the first form of this guard skipped both files). On ``58cd44ec`` the
     lane's ``market_lane_allowed`` read it."""
     readers = []
     for path in _py(SRC, SCRIPTS):
         rel = _rel(path)
-        if rel in {"src/tbot/config.py", "src/tbot/storage/config_table.py"}:
-            continue
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             name = None
@@ -378,6 +457,39 @@ def test_the_retired_market_switch_was_read():
             if name == KEY:
                 readers.append(f"{rel}:{node.lineno}")
     assert not readers, "\n".join(readers)
+
+
+#: The only places the literal name of the retired key may stand in the bot's code or its scripts: where it is declared (``DEFAULTS`` and
+#: ``RETIRED_MARKET_KEYS`` in ``config.py``) and where the Switches page says it is retired (``_SWITCH_WHAT`` in ``web/api.py``).
+KEY_SITES = {("src/tbot/config.py", "DEFAULTS"), ("src/tbot/config.py", "RETIRED_MARKET_KEYS"), ("src/tbot/web/api.py", "_SWITCH_WHAT")}
+
+
+def _key_literals() -> list[tuple[str, str | None, int]]:
+    """Every string constant equal to the key's name, as ``(file, the module-level name it sits under or None, line)``."""
+    found = []
+    for path in _py(SRC, SCRIPTS):
+        rel = _rel(path)
+        for stmt in ast.parse(path.read_text(encoding="utf-8")).body:
+            owner = None
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                owner = stmt.targets[0].id
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                owner = stmt.target.id
+            for node in ast.walk(stmt):
+                if isinstance(node, ast.Constant) and node.value == KEY:
+                    found.append((rel, owner, node.lineno))
+    return found
+
+
+def test_the_retired_market_switch_was_named_where_it_may_not_be():
+    """The key's literal name stands only where it is declared or described. A module that reads the key through a named constant
+    (``_KEY = "market_reading_enabled"; config.get(_KEY)``) passes the subscript and ``.get`` scan above, so this one looks for the literal
+    itself in every module of ``src/`` and ``scripts/``, ``config_table.py`` included. **A stated limit:** a name built at run time
+    (``"market_" + "reading_enabled"``) is not a constant and is not seen; only a test that runs the code can catch it."""
+    sites = _key_literals()
+    assert {(rel, owner) for rel, owner, _line in sites} == KEY_SITES, sites
+    stray = [f"{rel}:{line}" for rel, owner, line in sites if (rel, owner) not in KEY_SITES]
+    assert not stray, "\n".join(stray)
 
 
 def test_a_host_variable_reached_the_retired_market_switch():
@@ -439,6 +551,29 @@ def test_the_boot_purged_the_lane_row_without_his_yes():
     assert "a_key_no_build_ever_had" in spy.deleted, "the spy never saw the stored keys: this test proves nothing"
     assert KEY not in spy.deleted, sorted(spy.deleted)
     assert not TWELVE_DIALS & set(spy.deleted), sorted(TWELVE_DIALS & set(spy.deleted))
+
+
+def test_a_retired_switch_offered_a_line_that_does_nothing():
+    """A retired key has no ``TBOT_*`` name (``ENV_OVERRIDES`` leaves it out), so a Switches row that offers ``TBOT_<KEY>=true`` offers a line that
+    changes nothing. The row of every retired key, the model layer's (``RETIRED_MODEL_KEYS``) and the market lane's (``RETIRED_MARKET_KEYS``),
+    names no ``TBOT_`` variable in its env, its change line or anywhere else. Every other config row still names a line that exists."""
+    import datetime as dt
+
+    from tbot.web.api import DashboardState, _switches_payload
+
+    body = _switches_payload(DashboardState(config=load_config({})), dt.datetime(2026, 11, 26, 12, 0, tzinfo=dt.UTC))
+    by_name = {r["name"]: r for r in body["rows"]}
+    booleans = {k for k, v in DEFAULTS.items() if isinstance(v, bool)}
+    retired = (cfg.RETIRED_MODEL_KEYS | cfg.RETIRED_MARKET_KEYS) & booleans
+    assert KEY in retired and "llm_enabled" in retired and "run_now_trigger_enabled" in retired, sorted(retired)
+    for key in sorted(retired):
+        row = by_name[key]
+        assert "TBOT_" not in json.dumps(row), (key, row)
+        assert row["env"] == "" and "retired" in row["change_line"], (key, row)
+        assert row["what"].startswith("Retired."), (key, row["what"])
+    for row in body["rows"]:
+        if row["kind"] == "config" and row["name"] not in retired and row["mirror_of"] is None:
+            assert row["env"] in ENV_OVERRIDES, f"{row['name']} offers {row['env']}, which no environment reader holds"
 
 
 def test_the_switches_page_said_a_prod_pin_the_config_no_longer_holds():

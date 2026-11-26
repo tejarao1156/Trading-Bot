@@ -208,7 +208,13 @@ def test_the_env_line_for_a_switch_changed_the_wrong_way(tmp_path, monkeypatch):
     unknown = api_mod._switches_payload(DashboardState(config={}), NOW)
     line = row(unknown, "dry_run")["change_line"]
     assert "TBOT_DRY_RUN=true" in line and "TBOT_DRY_RUN=false" in line
+    from tbot.config import RETIRED_MARKET_KEYS, RETIRED_MODEL_KEYS
+
     for r in body["rows"]:
+        if r["name"] in RETIRED_MODEL_KEYS | RETIRED_MARKET_KEYS:
+            # S1 (26 Nov 2026): a retired key has no `TBOT_*` name, so its row offers no line (a line for it would change nothing).
+            assert r["change_line"].startswith("no .env line") and "TBOT_" not in r["change_line"], r
+            continue
         assert re.fullmatch(r"TBOT_[A-Z0-9_]+=\S+", r["change_line"]) or " or " in r["change_line"], r
     body = served(tmp_path)
     by_name = {r["env"]: r for r in body["rows"] if r["kind"] == "environment"}
