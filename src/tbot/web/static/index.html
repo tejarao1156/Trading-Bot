@@ -2947,7 +2947,10 @@ function renderBalanceNote(d){
 // only record of what the reader opened. The key is the TRADE and never its place in the list: the list is newest first, so a key
 // by place opens the WRONG trade as soon as a new trade closes. A key on the page takes the page's state (a fold the reader closed
 // stays closed). A key that is not on the page this time (a read that failed and drew "did not answer") keeps its state, so it
-// opens again when it comes back; at most OPEN_KEEP_MAX keys are kept for a panel, and a key that never returns ages out. Memory
+// opens again when it comes back. At most OPEN_KEEP_MAX keys are kept for a panel. The keys that are not on the page come first,
+// in the order they left it, and the keys open on the page now come last, in the order they are drawn, and the cap keeps the LAST
+// OPEN_KEEP_MAX: so a key that never returns ages out, the one that left longest ago first, and a fold the reader has open now is
+// never dropped for one that left, unless more than OPEN_KEEP_MAX are open on the page AT ONCE: then the ones drawn first close. Memory
 // only: a reload starts every row and fold closed and every list at its top. A list that is not shown (a hidden tab) has no layout,
 // so its position is not read and cannot be put back: it is rebuilt at its top. The node tests have no querySelectorAll, and
 // there keepOpen is a plain pass-through.
@@ -2963,9 +2966,10 @@ function keepOpen(id,rebuild,isOpen,open){
   const el=$(id);
   if(!el||typeof el.querySelectorAll!=="function"){ rebuild(); return; }
   const was=openKept.get(id)||new Set();
-  const onPage=new Set(), keep=new Set(), scroll=new Map();
-  for(const n of el.querySelectorAll("[data-keep]")){ onPage.add(n.dataset.keep); if(isOpen(n)) keep.add(n.dataset.keep); }
-  for(const k of was) if(!onPage.has(k)) keep.add(k);
+  const onPage=new Set(), openNow=[], keep=new Set(), scroll=new Map();
+  for(const n of el.querySelectorAll("[data-keep]")){ onPage.add(n.dataset.keep); if(isOpen(n)) openNow.push(n.dataset.keep); }
+  for(const k of was) if(!onPage.has(k)) keep.add(k);     // keys not drawn this time, the longest gone first (the cap drops these first)
+  for(const k of openNow) keep.add(k);                    // what is open on the page now goes last, so the cap drops it last
   for(const n of el.querySelectorAll("[data-keep-scroll]")) if(n.scrollTop>0) scroll.set(n.dataset.keepScroll,n.scrollTop);
   const kept=new Set([...keep].slice(-OPEN_KEEP_MAX));
   openKept.set(id,kept);
