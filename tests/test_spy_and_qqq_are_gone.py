@@ -236,12 +236,16 @@ def _session(day: dt.date, hour: int, minute: int, second: int = 8) -> dt.dateti
 def _spy_on_the_owners(quotes) -> list[str]:
     """Wrap each SDK-owning method of ``quotes`` so that a call is noted, then made as before. The names noted are the methods reached."""
     reached: list[str] = []
-    for name in SDK_OWNERS:
-        def noted(*args, _original=getattr(quotes, name), _name=name, **kwargs):
-            reached.append(_name)
-            return _original(*args, **kwargs)
 
-        setattr(quotes, name, noted)
+    def noting(original, name):
+        def noted(*args, **kwargs):
+            reached.append(name)
+            return original(*args, **kwargs)
+
+        return noted
+
+    for name in SDK_OWNERS:
+        setattr(quotes, name, noting(getattr(quotes, name), name))
     return reached
 
 
