@@ -8,9 +8,12 @@ end of the build. A name that is not on the list and is missing from the tree st
 typo or a rename elsewhere is still caught.
 
 S1 (25 Nov 2026) adds a second list, ``tests/fixtures/removed_with_the_market_lane.json``, for the SPY and QQQ market lane that the operator
-removed the next day (its module and four test files, and the hand-run ETF probe with its test file, since ``58cd44ec``). The two lists are merged here, so every meta test that reads
-``removed_path`` and ``removed_test`` tolerates both removals. ``tests/test_spy_and_qqq_are_gone.py`` pins that nothing on the second list
-is still on the tree. The module keeps its name because five test files import it.
+removed on the evening of 25 Nov 2026, after D12 had gone live (its module and four test files, and the hand-run ETF probe with its test file, since
+``58cd44ec``). The two lists are merged here, so every meta test that reads ``removed_path`` and ``removed_test`` tolerates both removals.
+``tests/test_spy_and_qqq_are_gone.py`` pins that nothing on the second list is still on the tree. The module keeps its name, and six test files
+import it: the five CLAUDE.md entry tests that check the names an old entry cites (``test_capability_level_claude_md_entry.py``,
+``test_learning_loop_claude_md_entry.py``, ``test_night_21_nov_claude_md_entries.py``, ``test_operator_set_rows_claude_md_entry.py`` and
+``test_state_archive_claude_md_entry.py``) and ``test_spy_and_qqq_are_gone.py``.
 """
 from __future__ import annotations
 

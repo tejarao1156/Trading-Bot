@@ -2577,7 +2577,7 @@ DEFAULTS: dict[str, Any] = {
     # dont need any of those"): the module, the venue reader's lane methods, the loop's step, the prod pin and the rollback row are gone, and
     # NOTHING reads this key. It stays, at FALSE, retired, for one reason: a key that leaves `DEFAULTS` is DELETED from the shared settings
     # table by `ConfigTable.purge_excluded` at the first boot of the code that drops it (the blue-green check included), and the operator
-    # did not say to delete his row `market_reading_enabled` (false since 25 Nov 2026, 20:02:51 ET). The default is false so that the row
+    # did not say to delete his row `market_reading_enabled` (false since the evening of 25 Nov 2026). The default is false so that the row
     # equals the default: no drift warning, nothing for a bare `config_sync --apply` to clear, and the rule loop's freeze reads false whether
     # the row exists or not. It has no `TBOT_*` name (:data:`RETIRED_MARKET_KEYS`), no prod pin and no rollback row.
     "market_reading_enabled": False,
