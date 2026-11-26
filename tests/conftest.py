@@ -973,21 +973,27 @@ def credential_shaped_env_names_read_under(root: Path) -> frozenset[str]:
     return frozenset(names)
 
 
-KNOWN_UNSHAPED_CREDENTIAL_ALIASES = ("DATABENTO", "PYTH")
+KNOWN_UNSHAPED_CREDENTIAL_ALIASES = ("DATABENTO", "PYTH", "PYTH_API_KEY")
 """Real credential names the scan above cannot find on its own.
 
 ``tbot.data.databento.api_key`` accepts the bare ``DATABENTO`` (the name the
-operator's ``.env`` used before ``DATABENTO_API_KEY`` existed) and
-``tbot.data.spot.pyth_key`` accepts the bare ``PYTH``, "because a key present
-under the wrong name is not a reason to behave as though there is none." Both
-are real, live-reachable credentials -- but neither carries a ``*_KEY``,
-``*_SECRET``, ``*_TOKEN``, ``*_URL``, ``*_ENDPOINT`` or ``*_ACCOUNT_ID*``
-suffix, and neither starts with ``TBOT_ALLOW_``, so no shape-based scan can
-derive them from the source. Kept as a short, named, cited exception rather
-than widening the shape patterns to match two words that happen to be short
-company names, which would start matching things that are not credentials at
-all. ``test_a_new_credential_name_was_not_blanked_in_tests`` holds this list
-to account, the same as it holds the scan.
+operator's ``.env`` used before ``DATABENTO_API_KEY`` existed). That one is a
+real, live-reachable credential, and it carries no ``*_KEY``, ``*_SECRET``,
+``*_TOKEN``, ``*_URL``, ``*_ENDPOINT`` or ``*_ACCOUNT_ID*`` suffix and does not
+start with ``TBOT_ALLOW_``, so no shape-based scan can derive it from the source.
+Kept as a short, named, cited exception rather than widening the shape patterns
+to match a word that happens to be a short company name, which would start
+matching things that are not credentials at all.
+``test_a_new_credential_name_was_not_blanked_in_tests`` holds this list to
+account, the same as it holds the scan.
+
+``PYTH`` and ``PYTH_API_KEY`` are the two names the Pyth spot source read
+(``tbot.data.spot.pyth_key``, removed on 26 Nov 2026: P1). Nothing in ``src``
+reads either now, and the scan finds ``PYTH_API_KEY`` by shape only while a
+literal of it stands in the source, which none does. The operator's ``.env`` still
+holds a key, and a test that built the app must never be handed it, so both stay
+here: fail-safe only, with no reader to guard. ``tests/test_pyth_is_gone.py``
+holds them to account.
 """
 
 

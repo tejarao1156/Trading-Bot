@@ -10,7 +10,8 @@ operator's address was in the User-Agent of the stockanalysis quote client
 Tesla IR feed and the backfill script; the operator's GitHub repository URL
 was in the agent sent to about sixteen news publishers and in the
 ``HTTP-Referer`` sent to OpenRouter. (D12, 25 Nov 2026: the model layer's two clients, and the tests
-that held them to this rule, went with that layer.)
+that held them to this rule, went with that layer. P1, 26 Nov 2026: the Pyth client, and the two checks that held it to this rule, went
+with the source; the table below keeps its 3 Oct measurement.)
 
 Every request below is made by a client built exactly as the code builds it,
 through a fake transport that records the request, so the headers asserted on
@@ -111,11 +112,9 @@ def test_an_outbound_request_carried_the_operators_email(wire):
     )
     from tbot.data.quote import StockAnalysisQuoteClient
     from tbot.data.rates import TreasuryRates
-    from tbot.data.spot import PythSpotClient
 
     built = {
         "quote (stockanalysis)": StockAnalysisQuoteClient()._http(),
-        "spot (pyth)": PythSpotClient()._http(),
         "rates (treasury)": TreasuryRates()._client,
         "bars (stockanalysis daily)": StockAnalysisBarClient()._client,
         "bars (stockanalysis intraday)": StockAnalysisIntradayClient()._client,
@@ -244,7 +243,6 @@ def _drive_every_client_method(wire) -> dict[str, list[httpx.Request]]:
     )
     from tbot.data.quote import StockAnalysisQuoteClient
     from tbot.data.rates import TreasuryRates
-    from tbot.data.spot import PythSpotClient
 
     now = dt.datetime(2026, 10, 5, 14, 0, tzinfo=dt.UTC)
     seen: dict[str, list[httpx.Request]] = {}
@@ -269,10 +267,6 @@ def _drive_every_client_method(wire) -> dict[str, list[httpx.Request]]:
         lambda: intraday.fetch("TSLA", now=now), intraday.close)
     yahoo = YahooBarClient()
     run("bars (yahoo) fetch", lambda: yahoo.fetch("TSLA"), yahoo.close)
-    # A fake key: with none, fetch() asks nothing, and this client also makes a
-    # directory lookup before the price call, so both requests are recorded.
-    pyth = PythSpotClient(key="fake-key-for-the-wire-test")
-    run("spot (pyth) fetch", lambda: pyth.fetch(now), pyth.close)
     rates = TreasuryRates()
     run("rates (treasury) refresh", lambda: rates.refresh(year=2026), rates.close)
     fetcher = Fetcher(registry=SourceRegistry())
@@ -302,12 +296,10 @@ def test_a_header_built_inside_a_client_method_slipped_past_the_wire_test(wire):
         for request in requests:
             _assert_request_anonymous(label, request)
             total += 1
-    # Pyth asks the directory and then the price; Treasury follows an empty year
-    # file with the previous year's. A client that quietly stopped making its
-    # second request would shrink this.
-    assert len(seen["spot (pyth) fetch"]) == 2, seen["spot (pyth) fetch"]
+    # Treasury follows an empty year file with the previous year's. A client that
+    # quietly stopped making its second request would shrink this.
     assert len(seen["rates (treasury) refresh"]) >= 2
-    assert total >= 7 + len(NEWS_SOURCES)
+    assert total >= 5 + len(NEWS_SOURCES)
 
 
 def test_a_client_method_sends_the_shared_agent_not_a_private_copy(wire):
