@@ -51,9 +51,16 @@ WORDS = (
                             "just like you do it for all features"),
     ("2026-11-26 13:40:02", "Layout: A"),
     ("2026-11-26 13:40:02", "Take C's row that opens in place: yes"),
-    ("2026-11-26 14:16:20", "follow the regular process what we follow every day. Do research, find 100% sure, find all the gaps, then start "
-                            "implementation. Safe merge."),
+    ("2026-11-26 14:16:20", "Once everything is done, just in sequence, I can use just start everything. Can you start everything if you have any "
+                            "questions, ask me right now because I'll not be available for next 1 or 2 hours. So if you're okay, just follow the "
+                            "regular process what we follow every day. Do research, find 100% sure, find all the gaps, then start implementation. "
+                            "Safe merge. Once everything is done, just whatever you're doing, you have to update in the plan as well. I mean the we "
+                            "have a .md file, right? Evening build.md file, right? Add in that."),
 )
+WHOLE_MESSAGES = frozenset({"2026-11-25 19:34:14", "2026-11-26 13:34:06", "2026-11-26 14:16:20"})
+"""The messages the entry quotes WHOLE. The two answers of 13:40:02 are single lines of a longer pasted message and are quoted as lines
+(the entry says so); every other quotation is the whole of what he sent. A quotation of the middle of a message, given as if it were the
+whole, passed the first check of this file because it asked only whether the words are INSIDE a message of his (review note 1, 26 Nov 2026)."""
 
 
 def _flat(text: str) -> str:
@@ -135,8 +142,8 @@ def _message_text(record: dict) -> str | None:
     return _text_of((record.get("message") or {}).get("content"))
 
 
-def _found_in_transcript(mm: mmap.mmap, words: str, stamp: str) -> bool:
-    """True when a message of his holds ``words`` and its Eastern time is ``stamp``."""
+def _found_in_transcript(mm: mmap.mmap, words: str, stamp: str, whole: bool = False) -> bool:
+    """True when a message of his holds ``words`` and its Eastern time is ``stamp``; with ``whole`` the message IS ``words`` and nothing more."""
     needle = json.dumps(words, ensure_ascii=False)[1:-1].encode()
     seen: set[int] = set()
     at = mm.find(needle)
@@ -155,7 +162,7 @@ def _found_in_transcript(mm: mmap.mmap, words: str, stamp: str) -> bool:
                     record = {}
                 text = _message_text(record)
                 when = record.get("timestamp")
-                if text is not None and words in text and when:
+                if text is not None and ((text.strip() == words) if whole else (words in text)) and when:
                     moment = dt.datetime.fromisoformat(when.replace("Z", "+00:00")).astimezone(ET)
                     if moment.strftime("%Y-%m-%d %H:%M:%S") == stamp:
                         return True
@@ -176,6 +183,27 @@ def test_a_quotation_of_his_is_not_in_the_transcript():
             if not _found_in_transcript(mm, words, stamp):
                 missing.append((stamp, words[:60]))
     assert not missing, f"a message of his is not in the transcript at the time the entry gives: {missing}"
+
+
+def test_a_quotation_of_part_of_a_message_was_given_as_the_whole_of_it():
+    """The entry quotes each of these messages WHOLE (review note 1): the words in the entry are the message, and the message in the
+    transcript is those words and nothing more, at the Eastern time the entry gives. A quotation of the middle of a longer message, in
+    quote marks and with nothing to say it is a part, reads as the whole of what he wrote. Skipped where the transcript is not on the machine."""
+    path = _transcript()
+    if path is None:
+        pytest.skip("the session transcript is not on this machine")
+    words_paragraph = _words_paragraph()
+    not_whole, not_in_entry = [], []
+    with open(path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        for stamp, words in WORDS:
+            if stamp not in WHOLE_MESSAGES:
+                continue
+            if f'"{words}"' not in words_paragraph:
+                not_in_entry.append((stamp, words[:50]))
+            if not _found_in_transcript(mm, words, stamp, whole=True):
+                not_whole.append((stamp, words[:50]))
+    assert not not_in_entry, f"the entry does not quote the whole message: {not_in_entry}"
+    assert not not_whole, f"a message is not in the transcript as the whole of these words at the time the entry gives: {not_whole}"
 
 
 def test_the_entry_put_a_paraphrase_in_his_mouth():
