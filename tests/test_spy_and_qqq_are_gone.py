@@ -414,7 +414,8 @@ def _freeze(rows: dict) -> dict:
 
 def test_the_removal_moved_the_live_freeze():
     """The rule loop freezes the configuration the bot runs on. The live settings table holds the row ``market_reading_enabled`` = false
-    (the operator's 20:02:51 ET command); a cache without the row must freeze to the SAME values, or every seed's live hash moves with
+    (the coordinator's ``config_sync --set`` of the evening of 25 Nov 2026, run on his answer of 20:02:08 ET: his 20:02:51 ET message is the
+    research-first rule, not a command to set a row); a cache without the row must freeze to the SAME values, or every seed's live hash moves with
     the removal. On ``58cd44ec`` the built-in default was true, so the two differed in this one key. Path A: the default is false."""
     with_row = _freeze({KEY: False})
     without_row = _freeze({})
@@ -425,10 +426,10 @@ def test_the_removal_moved_the_live_freeze():
 
 
 def test_the_retired_market_switch_was_true_by_default():
-    """Path A keeps the key, at false. With the default left true and the rollback dict gone (gap G5), the operator's false row would be a drift
+    """Path A keeps the key, at false. With the default left true and the rollback dict gone (gap G5), the shared false row (set by the coordinator on his answer) would be a drift
     row warned about at every settings refresh, and a bare ``config_sync --apply`` would delete it. With the default false the row equals
     the default: no warning, nothing to clear."""
-    assert KEY in DEFAULTS, "the key left DEFAULTS: the first boot of the code would purge the operator's shared row"
+    assert KEY in DEFAULTS, "the key left DEFAULTS: the first boot of the code would purge the shared row"
     assert DEFAULTS[KEY] is False
     from tbot.storage import config_sync
 
