@@ -8699,9 +8699,9 @@ _SWITCH_WHAT: dict[str, str] = {
         "refused access (HTTP 401 or 403) holds it for 60 seconds. The chain scan keeps its own pause. It "
         "places no order. Off holds the read as before. A prod profile always sets this switch to OFF."),
     "market_reading_enabled": (
-        "Retired. The market lane was removed on 25 Nov 2026. Nothing reads this switch, and the bot sends no "
-        "request for any symbol but Tesla. It stays, at OFF, only so that the first start of the new code does not "
-        "delete the settings row from the shared table."),
+        "Retired. The market lane was removed: the decision was made on 25 Nov 2026 and the code went live on "
+        "Thu 26 Nov 2026 at 14:31 ET. Nothing reads this switch, and the bot sends no request for any symbol but "
+        "Tesla. It stays, at OFF, only so that a start does not delete the settings row from the shared table."),
     "premarket_recorder_enabled": (
         "Pre-market recorder. It records a gap reading before the open. It ships OFF because "
         "its price source is not a live Webull feed. It only records."),

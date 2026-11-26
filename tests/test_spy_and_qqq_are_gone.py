@@ -619,6 +619,10 @@ def test_the_switches_page_said_a_prod_pin_the_config_no_longer_holds():
     assert text.startswith("Retired."), text
     assert "always sets this switch" not in text and "SPY" not in text and "QQQ" not in text, text
     assert "Nothing reads this switch" in text, text
+    # P1 (26 Nov 2026), note N-text of the verifier of S1: the decision was made on 25 Nov 2026, but the code went live on Thu 26 Nov 2026 at
+    # 14:31 ET. The text said "was removed on 25 Nov 2026", which a reader takes for the day the code left the bot.
+    assert "the decision was made on 25 Nov 2026" in text and "went live on Thu 26 Nov 2026 at 14:31 ET" in text, text
+    assert "removed on 25 Nov 2026" not in text, text
     assert _prod_claim_errors({KEY: text}, _pins()) == []
     assert KEY not in _pins(), "a *_PINNED dict still names the retired switch"
 
