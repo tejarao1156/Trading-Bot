@@ -598,8 +598,9 @@ class ExitRules:
     trail_max_quote_age_s: float = 30.0
     """How old a quote may be and still be trusted to *ratchet* the trail.
 
-    30 seconds, matching ``MAX_PYTH_STAMP_AGE_S`` and the real-time gate M1
-    in DESIGN-webull-primary-chain section 7. This governs only whether the
+    30 seconds, matching ``webull_chain.MAX_STOCK_PRINT_REALTIME_AGE_S`` (once
+    ``MAX_PYTH_STAMP_AGE_S``) and the real-time gate M1 in
+    DESIGN-webull-primary-chain section 7. This governs only whether the
     stop may move (freeze rather than guess, section 2.5); it has no effect
     on whether the trail *fires* -- see F11 at the top of this module and
     ``test_a_stale_trail_quote_stopped_the_trail_exit_from_firing``, which

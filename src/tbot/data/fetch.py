@@ -220,7 +220,7 @@ BOT_USER_AGENT = "TSLA-PaperBot/0.1 (research)"
 **It names a product and nobody else.** CLAUDE.md: "Outbound requests carry no
 identity. No email address, name, account id or other personal identifier goes
 into a User-Agent, URL, header or payload sent to a third party." The agent used
-to carry the operator's email (stockanalysis, Pyth, Treasury, sec.gov, Tesla IR)
+to carry the operator's email (stockanalysis, Pyth (removed 26 Nov 2026), Treasury, sec.gov, Tesla IR)
 or a repository URL naming the operator's GitHub account (about sixteen news
 publishers), and OpenRouter was sent the same URL as its referer.
 
@@ -234,7 +234,7 @@ the table is here::
       benzinga, pr_newswire, inside_evs,
       cleantechnica, not_a_tesla_app, motley_fool,
       stocktwits, nasdaq_halts, nhtsa (3),
-      ir_tesla, stockanalysis_quote, pyth_hermes,
+      ir_tesla, stockanalysis_quote, pyth_hermes (removed 26 Nov 2026),
       treasury_rates
     globe_newswire                                200                 000 (reset)
     bing_news                                     200, 361 B HTML     200, 1,666 B RSS

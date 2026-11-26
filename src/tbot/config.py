@@ -928,12 +928,14 @@ DEFAULTS: dict[str, Any] = {
     # tbot.data.sources.NewsPoller, which app.py hands to the engine.
     "news_max_concurrency": 8,
     "news_stage_deadline_s": 5.0,
-    # The floor on how often any ONE real-time spot source is asked. The
-    # rotation already asks a single source per cycle, so with Pyth the only
-    # keyed source a 60-second loop asks it about 390 times across a 6.5-hour
-    # session. The operator states Pyth's bandwidth is limited and asked for the
-    # interval to be doubled so the quota lasts the day: 120 seconds is about
-    # 195 asks a session.
+    # The floor on how often any ONE real-time spot source is asked. It was
+    # the operator's bandwidth decision for Pyth, the one keyed source (a
+    # 60-second loop would have asked it about 390 times across a 6.5-hour
+    # session; at 120 seconds, about 195). That source was removed on 26 Nov
+    # 2026 (P1): no source is polled now, so nothing is asked at this interval.
+    # The key stays, with its value, because eight registered rules froze it
+    # and the rule loop's FrozenConfig raises for a stored key that DEFAULTS
+    # lacks; a source added later would use it again.
     #
     # It is honoured by *skipping* a source that is not yet due and trying the
     # next in rotation, never by sleeping. Read by tbot.data.spot.RotatingSpot,
