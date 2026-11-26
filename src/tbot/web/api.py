@@ -9357,10 +9357,12 @@ def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]
     """
     import os
 
-    from tbot.config import env_set_keys
+    from tbot.config import RETIRED_MARKET_KEYS, RETIRED_MODEL_KEYS, env_set_keys
 
     cfg = state.config or {}
     env = os.environ
+    # A retired key has no `TBOT_*` name (`ENV_OVERRIDES` leaves it out), so a line that names one would be a line that does nothing.
+    retired = RETIRED_MODEL_KEYS | RETIRED_MARKET_KEYS
     try:
         pinned = env_set_keys(dict(env))
     except Exception:                              # pragma: no cover - defensive
@@ -9372,7 +9374,7 @@ def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]
     for key, default in DEFAULTS.items():
         if not isinstance(default, bool):
             continue
-        env_name = f"TBOT_{key.upper()}"
+        env_name = "" if key in retired else f"TBOT_{key.upper()}"
         # A mirrored key says what the REAL key says, and offers the real key's line.
         real = _MIRRORED_SWITCHES.get(key)
         if real is not None and isinstance(cfg.get(real), bool):
@@ -9411,7 +9413,8 @@ def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]
                      if key in unread_keys else
                      _SWITCH_WHAT_BUILT[key](cfg) if key in _SWITCH_WHAT_BUILT else
                      _SWITCH_WHAT.get(key, "no description has been written for this switch yet")),
-            "change_line": (off_line if label == "ON" else on_line if label == "OFF"
+            "change_line": ("no .env line: this switch is retired and nothing reads it" if key in retired else
+                            off_line if label == "ON" else on_line if label == "OFF"
                             else f"{on_line} or {off_line}"),
             "mirror_of": real,
             "detail": detail})
