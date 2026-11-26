@@ -494,15 +494,16 @@ def test_the_extra_warm_batches_moved_the_hot_band_or_its_floor(tmp_path, monkey
 
 
 def test_the_extra_warm_batches_were_sent_after_a_429(tmp_path):
-    """A 429 inside the warm pass stops the sending at once (item 13, 18 Nov): the 6 warm batches that went out together are all that
-    goes, and the 3 extra batches are never sent, though the read had a cap of 9. The 429 is counted in send order as before."""
+    """A 429 inside the warm pass stops the sending at once (item 13, 18 Nov): the 6 warm batches that went out together are all that goes, the 3 extra batches are never
+    sent though the read had a cap of 9, and no retry is sent. The 429 is counted toward the breaker only in send order, so the first warm request is a slow one that is still
+    in flight when the second answers 429: the breaker is still shut then, and only the stop itself keeps the extras back."""
     warm = _warm_symbols(_listing())
-    state = {"first": None}
+    seen: list[int] = []
 
     def script(n, batch):
-        if batch[0] in warm and state["first"] is None:
-            state["first"] = n
-            return "rate_limit"
+        if batch[0] in warm:
+            seen.append(n)
+            return "timeout" if len(seen) == 1 else "rate_limit" if len(seen) == 2 else "ok"
         return "ok"
 
     w = _world(tmp_path, "r429")
@@ -514,8 +515,8 @@ def test_the_extra_warm_batches_were_sent_after_a_429(tmp_path):
     stats = w.builder.last_cycle_stats
     assert stats["warm_cap_used"] == 9, "the clean read had its cap of 9 and the 429 came inside the pass"
     warm_requests = [b for b in w.reader.attempts[before:] if b[0] in warm]
-    assert state["first"] is not None
-    assert len(warm_requests) == 6, f"{len(warm_requests)} warm requests went after a 429 (6 were in flight together)"
+    assert len(seen) >= 2
+    assert len(warm_requests) == 6, f"{len(warm_requests)} warm requests went after a 429 (6 were in flight together; no extra batch and no retry may follow)"
     assert len(w.warm_calls()[-1][2]) <= 6 * SYMBOLS_PER_REQUEST
 
 
