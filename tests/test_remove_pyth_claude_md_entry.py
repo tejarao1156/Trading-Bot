@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ast
 import datetime as dt
+import itertools
 import json
 import mmap
 import os
@@ -35,8 +36,9 @@ S1 = "- **The SPY and QQQ market lane was removed: every data request the bot ma
 N13 = "- **MACD/RSI watcher, 20 Nov 2026: SPY and QQQ removed (N13) and a wall on its bars request (N3b);"
 BASE = "b1c52a8e"
 """The live ``base_tsla`` this build was made on: the head of S1, which went live on Thu 26 Nov 2026 at 14:31 ET."""
-CODE_COMMITS = ("154fec52", "3c090bf0", "ee839b45", "caa5bd80", "9e34ad25", "82d6441b", "e6851a4a", "c4205573", "23c33563", "0c5bc249", "754336ac", "199a4479")
-"""The commits of this build that are not the entry, newest first. The commit that adds this entry and its test comes before them."""
+CODE_COMMITS = ("824e795e", "57f203e4", "139b5f99", "6f74600d", "154fec52", "3c090bf0", "ee839b45", "caa5bd80", "9e34ad25", "82d6441b", "e6851a4a", "c4205573", "23c33563", "0c5bc249", "754336ac", "199a4479")
+"""The commits of this build before the commit that last edited this test, newest first: the three of fix round 1, then the commit that first added the entry and
+this test (``6f74600d``), then the others. The commit that last edited this test is reverted first and is not named (it cannot name itself)."""
 TESTS_FILE = "tests/test_pyth_is_gone.py"
 
 # His words, as he typed them, with the Eastern time the transcript gives each. The second and fourth are queued messages (typed while a turn ran).
@@ -325,7 +327,7 @@ def _collected_items() -> int:
     """The number of items pytest collects from the new file, with their parameters (a run of ``--collect-only``, so a parametrised case is counted)."""
     done = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", str(ROOT / TESTS_FILE)],
                           cwd=ROOT, capture_output=True, text=True, timeout=300, check=False)
-    found = re.search(r"(\d+) tests? collected", done.stdout)
+    found = re.search(rf"{re.escape(TESTS_FILE)}: (\d+)", done.stdout) or re.search(r"(\d+) tests? collected", done.stdout)
     assert found, done.stdout[-300:] + done.stderr[-300:]
     return int(found.group(1))
 
@@ -620,5 +622,5 @@ def test_the_stated_order_was_not_newest_first():
     shas = _order()
     if not (ROOT / ".git").exists():
         pytest.skip("not a git checkout (no .git)")
-    for newer, older in zip(shas, shas[1:], strict=False):
+    for newer, older in itertools.pairwise(shas):
         assert _git(ROOT, "merge-base", "--is-ancestor", older, newer).returncode == 0, f"{older} is not an ancestor of {newer}: the order is not newest first"
