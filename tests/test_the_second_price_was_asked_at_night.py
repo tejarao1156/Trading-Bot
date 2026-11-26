@@ -21,11 +21,11 @@ import re
 import shutil
 import subprocess
 
+import pandas as pd
 import pandas_market_calendars as mcal
 import pytest
 from fastapi.testclient import TestClient
 
-import tbot.app as app_mod
 from tbot.app import build
 from tbot.data import quote as quote_mod
 from tbot.data.quote import ExtendedQuote
@@ -125,7 +125,7 @@ def test_the_window_was_a_typed_list_not_the_exchange_calendar():
     walked = 0
     day = dt.date(2026, 1, 1)
     while day <= dt.date(2028, 12, 31):
-        key = __import__("pandas").Timestamp(day)
+        key = pd.Timestamp(day)
         if key not in schedule.index:
             for hour in (0, 4, 12, 19):
                 assert not _asked(_et(day.year, day.month, day.day, hour, 0, 0)), (day, hour)
@@ -379,7 +379,8 @@ def test_a_restart_at_six_on_a_holiday_asked_the_second_price(tmp_path, offline_
 def test_a_second_caller_asked_the_quote_outside_the_gate():
     """``self.quote_reader(`` is called once in ``app.py``, inside ``Application.run_once``, with no argument (``fetch`` must not be handed ``now=``: its
     ``fetched_at`` is the request's own start, the pre-market clock rule). ``quote_client.fetch(`` is called once, inside the ``quote_reader`` closure of
-    ``build``. No other module of ``src`` or ``scripts`` makes a ``StockAnalysisQuoteClient``. A name built at run time is not seen by this scan."""
+    ``build``. No other module of ``src`` or ``scripts`` makes a ``StockAnalysisQuoteClient``. A name built at run time is not seen by this scan.
+    It pins what STAYS: it passes on the base too."""
     tree = ast.parse((ROOT / "src/tbot/app.py").read_text())
     parents: dict[ast.AST, ast.AST] = {}
     for node in ast.walk(tree):
@@ -419,7 +420,7 @@ def test_a_second_caller_asked_the_quote_outside_the_gate():
 
 def test_the_mark_correction_decided_differently_with_the_night_gate(app, monkeypatch):
     """In session the gate says asked, so the old path runs: the same ``dashboard.quote``, the same rotation readings, the same gap against the book's
-    spot, with the gate on and off. A change here would be a trading effect, and none is claimed. It pins what STAYS, so it passes on the base too
+    spot, with the gate on and off. A change here would be a trading effect, and none is claimed. It pins what STAYS: it passes on the base too
     (the constant is created by ``raising=False`` there)."""
     at = _et(2026, 11, 30, 10, 30)
     results = []
@@ -435,10 +436,35 @@ def test_the_mark_correction_decided_differently_with_the_night_gate(app, monkey
     assert results[0][3] == 1 and results[0][1] == [("stockanalysis", 380.0)]
 
 
+def test_the_night_gate_changed_what_a_cycle_decided(tmp_path, offline_world, monkeypatch):
+    """The whole cycle, not only the quote: a fresh application per run, one cycle inside the regular session and one at night, the gate on and off. The
+    result of the cycle (level, counts, decisions, orders, exits, discoveries, errors, halt) is the same in both: nothing that decides reads the quote.
+    The reader's calls are the new part: one in session, none at night. On the base the result is the same and the night cycle asks, so the test fails
+    there on the call count alone (the constant is created by ``raising=False`` there)."""
+    def run(clock: dt.datetime, constant: bool, label: str):
+        monkeypatch.setattr(quote_mod, "ASK_ONLY_IN_EXTENDED_SESSION", constant, raising=False)
+        a = build({"TBOT_DATA_DIR": str(tmp_path / label), "TBOT_DRY_RUN": "true"})
+        try:
+            reader = _Reader(lambda t: _quote(t, extended=383.0, session="After-hours"))
+            result = _cycle(a, reader, clock)
+            return ((result.level, result.market_open, result.news_items, result.clusters, result.top_confidence, result.chain_contracts,
+                     result.candidates, len(result.decisions), [str(o) for o in result.orders], list(result.exits), list(result.discovered),
+                     list(result.venue_mismatches), list(result.errors), result.truncated, result.venue_halt), len(reader.calls))
+        finally:
+            a.close()
+
+    for name, clock in (("session", _et(2026, 11, 30, 10, 30)), ("night", _et(2026, 11, 30, 23, 0))):
+        gated, gated_calls = run(clock, True, f"{name}-on")
+        old, old_calls = run(clock, False, f"{name}-off")
+        assert gated == old, f"a cycle at the {name} decided differently with the quote gate on: {gated} against {old}"
+        assert old_calls == 1
+        assert gated_calls == (1 if name == "session" else 0)
+
+
 def test_a_quote_not_asked_at_night_turned_its_health_row_dead(app, monkeypatch):
     """The quote is not a source-health row (it uses its own client, not the Fetcher that records health), so a night with no asks cannot make any row
     stale, DEGRADED or DEAD and cannot move the capability level. No registry name is the quote; night cycles with the gate on and off leave the same
-    statuses and the same level. It pins what STAYS, so it passes on the base too."""
+    statuses and the same level. It pins what STAYS: it passes on the base too."""
     names = [n for n in app.registry.statuses(_et(2026, 11, 30, 23, 0))]
     assert names and not [n for n in names if "quote" in n.lower() or "stockanalysis" in n.lower()], names
     outcomes = []
@@ -494,7 +520,8 @@ def test_the_route_said_the_quote_is_fetched_each_cycle_at_night():
 
 
 def test_a_quote_that_exists_was_overruled_by_a_stale_reason():
-    """A real quote wins over a reason left in the field: ``asked: false`` is served only when there is NO quote."""
+    """A real quote wins over a reason left in the field: ``asked: false`` is served only when there is NO quote. It pins what STAYS: it passes on the
+    base too."""
     q = _quote(_et(2026, 11, 30, 10, 30), extended=383.0)
     body = _client(quote=q, not_asked="not asked: left over").get("/api/quote").json()
     assert body["available"] is True and "asked" not in body and body["extended"] == 383.0, body
