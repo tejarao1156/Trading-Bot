@@ -661,9 +661,13 @@ def test_parallel_batches_built_a_different_book_than_serial_order(tmp_path):
         reader = Jittery(listing_pages=[rows], answers=dict(answers),
                          stock=_stock({"t": BOOK_NOW}))
         (tmp_path / sub).mkdir()
+        # 26 Nov 2026 (R1 step 1): the same warm counts are handed to both builders. Left to its defaults the one-at-a-time
+        # path (which cannot read an outcome) asks today's 6 warm batches and the parallel path, on a clean read, asks 9, so the
+        # two books would differ by design; this test is about what the parallelism itself changes, and it changes nothing.
         b = WebullChainBuilder(
             reader, tmp_path / sub, rate_ledger_dir=tmp_path / sub / "rate",
-            concurrency=concurrency, wall_clock=lambda: BOOK_NOW)
+            concurrency=concurrency, wall_clock=lambda: BOOK_NOW,
+            warm_requests_per_cycle=6, warm_priority_batches=4)
         return b.fetch(BOOK_NOW), b, reader
 
     serial, sb, sr = book(1, "serial")
@@ -675,7 +679,13 @@ def test_parallel_batches_built_a_different_book_than_serial_order(tmp_path):
                         for q in sorted(snap.quotes, key=lambda q: q.occ_symbol)]
     assert key(parallel) == key(serial)
     assert parallel.spot == serial.spot and parallel.snapshot_ts == serial.snapshot_ts
-    assert pb.last_cycle_stats == sb.last_cycle_stats
+    # 26 Nov 2026 (R1 step 1): the record of which counts a read used says how it knew (the one-at-a-time path cannot read an
+    # outcome); every other key agrees.
+    record = ("warm_regime", "pre_warm_failed_requests")
+    assert {k: v for k, v in pb.last_cycle_stats.items() if k not in record} == {
+        k: v for k, v in sb.last_cycle_stats.items() if k not in record}
+    assert (sb.last_cycle_stats["warm_regime"], sb.last_cycle_stats["pre_warm_failed_requests"]) == ("unknown_outcomes", None)
+    assert (pb.last_cycle_stats["warm_regime"], pb.last_cycle_stats["pre_warm_failed_requests"]) == ("clean", 0)
     assert sorted(map(tuple, sr.snapshot_calls)) == sorted(map(tuple, pr.snapshot_calls))
 
 
