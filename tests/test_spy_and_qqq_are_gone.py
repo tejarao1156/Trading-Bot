@@ -80,16 +80,29 @@ def _py(*roots: pathlib.Path):
         yield from sorted(root.rglob("*.py"))
 
 
+def _folded(node: ast.AST) -> str | None:
+    """The string a node stands for when it is a constant, or constants joined with ``+`` (``"S" + "PY"``); None for anything else. A name built at run
+    time (``"".join(...)``, ``chr``, a format string, a lookup) is NOT folded: only a test that runs the code can see it."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _folded(node.left), _folded(node.right)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
 def _code_constants(path: pathlib.Path, *, skip_docstrings: bool = True) -> list[tuple[int, str]]:
-    """Every string constant of ``path`` that is part of the code: a docstring (a bare string statement) is history, not a request."""
+    """Every string constant of ``path`` that is part of the code, and every string folded from constants joined with ``+``: a docstring (a bare
+    string statement) is history, not a request."""
     tree = ast.parse(path.read_text(encoding="utf-8"))
     docs = set()
     if skip_docstrings:
         for node in ast.walk(tree):
             if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
                 docs.add(id(node.value))
-    return [(n.lineno, n.value) for n in ast.walk(tree)
-            if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in docs]
+    return [(n.lineno, value) for n in ast.walk(tree)
+            if isinstance(n, (ast.Constant, ast.BinOp)) and id(n) not in docs and (value := _folded(n)) is not None]
 
 
 def _rel(path: pathlib.Path) -> str:
@@ -124,7 +137,9 @@ def _constants_equal_to(values: set[str]) -> list[str]:
 # =====================================================================================  no way to ask for them
 def test_a_spy_or_qqq_request_was_sent():
     """No string constant equal to ``"SPY"`` or ``"QQQ"`` stands in the bot's code or its scripts (exact match: a log sentence that
-    names them is not one, and a docstring is history). The one exception is the inert dial map. On ``58cd44ec`` the constants stood in
+    names them is not one, and a docstring is history), and none is folded from constants joined with ``+`` (``"S" + "PY"``). A name built at run
+    time (``"".join(...)``, ``chr``, a format) is not seen here: the in-session guard below sees it for the code a cycle reaches, and nothing sees it
+    in a script that is not run. The one exception is the inert dial map. On ``58cd44ec`` the constants stood in
     ``market_lane.py`` (``MARKET_SYMBOLS``, ``MARKET_SOURCES``) and ``webull_quotes.py`` (``MARKET_BARS_SYMBOLS``)."""
     assert _dial_map_lines(), "the dial map moved: this guard names it by file and name"
     found = _constants_equal_to({"SPY", "QQQ"})
@@ -476,7 +491,7 @@ def _key_literals() -> list[tuple[str, str | None, int]]:
             elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
                 owner = stmt.target.id
             for node in ast.walk(stmt):
-                if isinstance(node, ast.Constant) and node.value == KEY:
+                if isinstance(node, (ast.Constant, ast.BinOp)) and _folded(node) == KEY:
                     found.append((rel, owner, node.lineno))
     return found
 
@@ -484,8 +499,9 @@ def _key_literals() -> list[tuple[str, str | None, int]]:
 def test_the_retired_market_switch_was_named_where_it_may_not_be():
     """The key's literal name stands only where it is declared or described. A module that reads the key through a named constant
     (``_KEY = "market_reading_enabled"; config.get(_KEY)``) passes the subscript and ``.get`` scan above, so this one looks for the literal
-    itself in every module of ``src/`` and ``scripts/``, ``config_table.py`` included. **A stated limit:** a name built at run time
-    (``"market_" + "reading_enabled"``) is not a constant and is not seen; only a test that runs the code can catch it."""
+    itself in every module of ``src/`` and ``scripts/``, ``config_table.py`` included, and a name folded from constants joined with ``+``
+    (``"market_" + "reading_enabled"``) is seen too. **A stated limit:** a name built at run time (``"".join(...)``, a format, a lookup) is not
+    a constant and is not seen; only a test that runs the code can catch it."""
     sites = _key_literals()
     assert {(rel, owner) for rel, owner, _line in sites} == KEY_SITES, sites
     stray = [f"{rel}:{line}" for rel, owner, line in sites if (rel, owner) not in KEY_SITES]
