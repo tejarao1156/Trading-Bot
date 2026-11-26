@@ -924,7 +924,7 @@
       <table><thead><tr><th>Strategy</th><th>Rows</th><th>Non-overlapping holds</th>
         <th>Sessions</th><th>Result</th><th>Unknown</th><th>Set aside</th>
         <th>Last graded</th></tr></thead>
-        <tbody id="shadow"></tbody></table>
+        <tbody id="top-picks"></tbody></table>
     </div>
     <div id="shadowstatus" style="font-size:10.5px;margin-top:6px;line-height:1.6"></div>
   </section>
@@ -4672,7 +4672,7 @@ function renderPositions(pos, acct, mk, fr, st, cy){
 // split at all, so nothing here can be a finding the sample does not support.
 const TOP_PICKS_QUIET_DAYS=7;
 function renderShadow(d){
-  const tb=$("shadow"); if(!tb) return;
+  const tb=$("top-picks"); if(!tb) return;
   const plural=(k,one,many)=>`${k} ${k===1?one:(many||one+"s")}`;
   const tag=$("t-shadow"), note=$("shadownote"), st=$("shadowstatus");
   const row=(msg,style)=>`<tr><td colspan="8" class="empty"${style?` style="${style}"`:""}>${esc(msg)}</td></tr>`;
@@ -5710,7 +5710,7 @@ function changesColumnHtml(name,pp){
 // with no fuller version elsewhere, so only signal_desk is special-cased.
 function potentialBlockHtml(name,box){
   if(name==="signal_desk"){
-    return '<span class="muted">see "What it ranked this cycle" above for '
+    return '<span class="muted">see "What it ranked this cycle" for '
       +'the desk\'s full per-signal reads</span>';
   }
   // UIS-7 (20 Nov 2026): a null potential with a served `potential_note` means the feed is not wired,
@@ -6879,7 +6879,7 @@ function capitalAccountRows(acct){
     if(cb.enabled===false)
       rows.push(["Capital ledger",warn("SWITCHED OFF — money added or taken out is ignored")]);
     else if(chN(cb.not_applied)>0)
-      rows.push(["Capital rows not applied",warn(`${esc(cb.not_applied)} recorded and not applied — see the Trades tab`)]);
+      rows.push(["Capital rows not applied",warn(`${esc(cb.not_applied)} recorded and not applied — see the capital rows in "Every trade"`)]);
   }
   if(acct.per_trade_cap!==undefined){
     rows.push(["Trading base → per-trade cap",
@@ -7424,6 +7424,7 @@ function chooseTab(loc){
 }
 function applyTab(){
   const t=chooseTab(typeof window!=="undefined"?window.location:null);
+  const prev=currentTab;          // the tab shown before this call (null at boot)
   currentTab=t;
   if(!t) return null;
   try{ window.localStorage.setItem(TAB_KEY,t); }catch(e){ /* a convenience only */ }
@@ -7439,6 +7440,17 @@ function applyTab(){
     if(!tabFromHash(window.location.hash)&&window.history&&window.history.replaceState)
       window.history.replaceState(null,"","#"+t);
   }catch(e){ /* the tab still shows; only its highlight failed */ }
+  // B1 (b) and B2 (26 Nov 2026): the page moved on its own. A reload restored the old depth while every panel
+  // was still empty, and scroll anchoring then followed the panels as the first refresh filled them (a reload
+  // opened 2,426 px down on the fixture and about 20,000 px down on the live page); a tab change kept the
+  // depth of the last tab. So the browser's own restoration is turned off once, at boot (a reload opens at the
+  // top), and the window goes to the top only when the TAB changes. A hash that keeps the tab (a filter
+  // address) and the 5-second repaint never come through here with a new tab, so they never scroll.
+  try{
+    if(prev===null&&window.history&&"scrollRestoration" in window.history)
+      window.history.scrollRestoration="manual";
+    if(prev!==null&&prev!==t&&typeof window.scrollTo==="function") window.scrollTo(0,0);
+  }catch(e){ /* the tab still shows */ }
   setPairTop();
   return t;
 }
@@ -8791,7 +8803,7 @@ function renderMacdWatch(mr,sym){
   const el=$("mw-body-"+low); if(!el) return;
   const tag=$("t-mw-"+low), asof=$("mw-asof-"+low), note=$("mw-note-"+low);
   const cap=(text,cls)=>{ asof.textContent=text; asof.className="cap"+(cls?" "+cls:""); };
-  note.textContent="Read only: this tab has no control. Every figure is served by /api/watch_macd_rsi from files the "
+  note.textContent="Read only: this panel has no control. Every figure is served by /api/watch_macd_rsi from files the "
     +"record-only watcher writes. Evidence: docs/audit/research/macd-rsi-2026-10-18.md.";
   const by=(mr&&typeof mr==="object"&&mr.symbols&&typeof mr.symbols==="object")?mr.symbols:{};
   const p=by[sym];
@@ -8895,8 +8907,8 @@ function renderDataTab(mk){
     return;
   }
   if(gexNote){
-    gexNote.textContent="Read from the same chain snapshot as the Market tab's "
-      +"gamma-by-strike chart.";
+    gexNote.textContent="Read from the same chain snapshot as the option flow and the near-the-money "
+      +"option chain.";
     gexNote.className="cap";
   }
   const dAge=dataChainAge(mk), gexTag=$("data-gex-tag");
@@ -9130,7 +9142,7 @@ function paint(D){
   draw("c-ext",()=>renderQuote(qt));
   dr("shadow","signals",()=>renderSignals(sg,marketOpen,pageCycleS),"row");
   dr("paper","refusals",()=>renderRefusals(rf),"row");
-  dr("shadow","shadow",()=>renderShadow(sh),"row");
+  dr("shadow","top-picks",()=>renderShadow(sh),"row");
   dr("shadow","exitarms",()=>renderExitArms(ea),"row");
   dr("shadow","premarket",()=>renderPremarket(pm));
   dr("shadow","mw-body-tsla",()=>renderMacdWatch(D.mw,"TSLA"));

@@ -51,7 +51,7 @@ def test_the_new_page_against_the_old_api_did_not_blank_every_panel(tmp_path):
     routes = load_pre_ui7_fixture()
     out = run(tmp_path, routes, "Object.fromEntries("
               "['c-live','c-open','c-cal','c-ext','c-chain','c-pnl-day','c-pnl-all',"
-              "'pairasof','positions','shadow','deskline','refusalwriter',"
+              "'pairasof','positions','top-picks','deskline','refusalwriter',"
               "'daysorphans','floatbasis','account',"
               "'trades','t-trades','refusals','blockers'].map("
               "id=>[id,{t:__els[id].textContent,h:__els[id].innerHTML,"
@@ -60,7 +60,7 @@ def test_the_new_page_against_the_old_api_did_not_blank_every_panel(tmp_path):
         "the header did not get drawn")
     # New blocks say "not served" or keep their old behaviour -- never a bare
     # number, never a "0", never hidden.
-    assert "did not answer" in out["shadow"]["h"]
+    assert "did not answer" in out["top-picks"]["h"]
     assert "not served by this process yet" in out["deskline"]["h"]
     assert "not classified by this process" in out["daysorphans"]["h"]
     assert out["c-cal"]["t"] == "calendar: not checked by this process"
@@ -94,7 +94,7 @@ def test_one_panel_that_threw_blanked_the_header(tmp_path):
               "/api/shadow": {"available": True, "by_signal": [None], "definition": 1}}
     out = run(tmp_path, routes,
               "{live:__els['c-live'].textContent, upd:__els['c-updated'].textContent,"
-              " sh:__els['shadow'].innerHTML}")
+              " sh:__els['top-picks'].innerHTML}")
     assert out["live"] == "live", "one malformed panel blanked the header"
     assert out["upd"].endswith(" ET")
     assert "failed to draw" in out["sh"]
@@ -177,7 +177,7 @@ def test_every_id_the_page_writes_exists_in_the_markup():
     # "potential-scroll"/"potlearned" (the candidates column) and "calendar" (the News tab)
     # were cut with their tabs in the same redesign; they are no longer must-exist ids.
     for new in ("pair", "pairasof", "t-pos", "positions-scroll",
-                "c-open", "c-cal", "deskline", "daysorphans", "shadow",
+                "c-open", "c-cal", "deskline", "daysorphans", "top-picks",
                 "t-shadow", "shadownote", "shadowstatus", "refusalwriter",
                 "floatbasis"):
         assert f'id="{new}"' in html, new
