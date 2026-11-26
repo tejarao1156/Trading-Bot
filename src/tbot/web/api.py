@@ -692,6 +692,10 @@ class CycleView:
     before it: this cycle's ``propose`` never reached the ranker, and the list
     is an earlier cycle's. ``None`` is unknown and is treated as current."""
     quote: object | None = None
+    quote_not_asked: str | None = None
+    """Why the loop did NOT ask the stockanalysis quote this cycle (N1, 26 Nov 2026), or ``None`` when it asked. Writer: ``Application.run_once``
+    through the dashboard, before the reader is called; reader: ``/api/quote``. It is on the VIEW, beside ``quote``, so a route never pairs one
+    cycle's ``None`` quote with the next cycle's flag."""
     regime: object | None = None
     intraday: object | None = None
 
@@ -929,6 +933,7 @@ def _capture_view(state: DashboardState, *, reads: int = 2) -> CycleView:
             signals_cap=getattr(state, "signals_cap", None),
             signals_current=getattr(state, "_signals_current", None),
             quote=getattr(state, "quote", None),
+            quote_not_asked=getattr(state, "quote_not_asked", None),
             regime=getattr(state, "regime", None),
             intraday=getattr(state, "intraday", None),
             captured_at=dt.datetime.now(dt.UTC),
@@ -1416,6 +1421,16 @@ class DashboardState:
     into that book is exactly what the never-mix-sources rule forbids. What it
     answers is the question the chain cannot -- what the stock has done since
     the close, when the options that would tell you stopped trading.
+    """
+    quote_not_asked: str | None = None
+    """Why the loop did not ask the quote this cycle (N1, 26 Nov 2026), or ``None``.
+
+    Written by ``Application.run_once`` BEFORE it calls the reader, so a reader
+    that raises leaves ``None`` ("asked, no reading") and not the night's reason.
+    While it is a string, ``quote`` is ``None`` by design: the page draws "closed,
+    not asked", never the amber "no reading" it draws for a failed ask. Declared
+    here and not only assigned: an undeclared attribute is fine to write and an
+    AttributeError to read (``tests/test_merge_gaps.py``).
     """
 
     signals: list = field(default_factory=list)
@@ -11244,16 +11259,30 @@ def create_app(state: DashboardState) -> FastAPI:
     def quote() -> dict[str, Any]:
         """The underlying, including the extended session.
 
-        Absent is absent. Between the after-hours close and the pre-market open
-        no venue quotes this, the vendor's own flag goes false, and `extended`
-        comes back None rather than the regular close wearing an extended
-        label. A stale price shown as current reads as information and is not,
-        so the age travels with it and the panel says when it is old.
+        Absent is absent. The loop asks this quote only inside the exchange
+        calendar's extended session (N1, 26 Nov 2026): outside it, and on a
+        weekend or a market holiday, there is NO quote, and the answer says
+        ``asked: false`` with the reason, never a price. The vendor's own flag
+        does not go false overnight (it replays the 19:59 print until the next
+        morning: `tbot.data.quote`, measured 9 Sep 2026), so a quote that was
+        asked is still dated and the age travels with it: a stale price shown
+        as current reads as information and is not, and the panel says when it
+        is old.
+
+        The reason is read from the same VIEW as the quote: one cycle's `None`
+        quote is never paired with the next cycle's flag.
         """
-        q = state.view.quote
+        view = state.view
+        q = view.quote
         if q is None:
+            why = view.quote_not_asked
+            if isinstance(why, str) and why:
+                return {"available": False, "asked": False, "why": why,
+                        "regular_session_now": _regular_session_now(
+                            dt.datetime.now(dt.UTC))}
             return {"available": False,
-                    "note": "no quote yet; the underlying is fetched each cycle"}
+                    "note": "no quote yet; the quote is asked each cycle "
+                            "inside the exchange's extended session"}
         # Whether the regular session is on RIGHT NOW, from the exchange
         # calendar and this request's clock. It is what lets the header hide an
         # extended-hours chip in session without trusting the vendor's flag

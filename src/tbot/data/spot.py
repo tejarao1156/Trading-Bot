@@ -242,8 +242,9 @@ class RotatingSpot:
              conf: float | None = None) -> SpotReading | None:
         """Record a reading this process already holds, without asking anybody.
 
-        The dashboard fetches the stockanalysis quote every cycle for its own
-        panel. Adding that host to :attr:`sources` would ask it a *second* time
+        The dashboard fetches the stockanalysis quote every cycle inside the
+        exchange's extended session (N1, 26 Nov 2026) for its own panel. Adding
+        that host to :attr:`sources` would ask it a *second* time
         for a price already in memory -- more requests for no more information,
         from the project that has already been 429'd off a vendor for exactly
         that behaviour. Rotation is about asking; this is a reading that costs
