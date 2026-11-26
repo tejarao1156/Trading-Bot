@@ -62,8 +62,9 @@ QUOTES = SRC / "data" / "webull_quotes.py"
 #: symbol the watcher passes to ``profile_for``, and the watcher passes TSLA alone.
 DIAL_MAP_FILE = "src/tbot/shadow_learning/compute/macd_rsi_watch.py"
 DIAL_MAP_NAME = "SYMBOL_DIAL_KEYS"
-#: The hand-run probe of 5 Oct 2026 asks ETFs when a PERSON runs it; the bot never runs it. Deleting it waits for his word (O1 of the brief).
+#: The hand-run ETF probe of 5 Oct 2026 and its test (deleted on his "Delete it" of 26 Nov 2026, 11:40:00 ET: O1 of the brief).
 PROBE = "scripts/probe_webull_premarket.py"
+PROBE_TEST = "tests/test_probe_webull_premarket.py"
 
 TWELVE_DIALS = {f"macd_rsi_{sym}_{dial}" for sym in ("spy", "qqq")
                 for dial in ("rsi_low", "rsi_high", "rsi_exit", "adx_flat", "first_signal_min", "last_signal_min")}
@@ -111,8 +112,6 @@ def _constants_equal_to(values: set[str]) -> list[str]:
     found = []
     for path in _py(SRC, SCRIPTS):
         rel = _rel(path)
-        if rel == PROBE:
-            continue
         for line, value in _code_constants(path):
             if value in values:
                 if rel == DIAL_MAP_FILE and line in allowed_lines:
@@ -132,7 +131,7 @@ def test_a_spy_or_qqq_request_was_sent():
 
 
 def test_a_us_etf_request_was_sent():
-    """No string constant equal to ``"US_ETF"`` stands in the bot's code or its scripts (the probe aside). On ``58cd44ec`` it stood in
+    """No string constant equal to ``"US_ETF"`` stands in the bot's code or its scripts (the scripts too, with no exception). On ``58cd44ec`` it stood in
     ``market_lane.py`` (``MARKET_CATEGORY``) and ``webull_quotes.py`` (``MARKET_BARS_CATEGORY``)."""
     found = _constants_equal_to({"US_ETF"})
     assert not found, "\n".join(found)
@@ -512,7 +511,7 @@ def test_the_removed_names_list_named_a_file_or_a_test_that_is_still_there():
     so that a removal made on purpose does not fail them. A name on that list that is still on the tree would hide a rename or a restore from
     those tests: every file on it is gone, and no test on it is defined anywhere."""
     data = json.loads((ROOT / "tests" / "fixtures" / "removed_with_the_market_lane.json").read_text())
-    assert data["base"] == "58cd44ec" and len(data["files"]) == 5 and len(data["tests"]) >= 90, (data["base"], len(data["files"]), len(data["tests"]))
+    assert data["base"] == "58cd44ec" and len(data["files"]) == 7 and len(data["tests"]) >= 150, (data["base"], len(data["files"]), len(data["tests"]))
     still_there = [f for f in data["files"] if (ROOT / f).exists()]
     assert not still_there, still_there
     defined: set[str] = set()
@@ -524,3 +523,34 @@ def test_the_removed_names_list_named_a_file_or_a_test_that_is_still_there():
 
     assert removed_path("src/tbot/data/market_lane.py") and removed_path("src/tbot/llm/jev_inputs.py")
     assert removed_test(data["tests"][0]) and not removed_test("test_a_name_nobody_removed")
+
+
+def test_the_hand_run_etf_probe_came_back():
+    """The hand-run probe of 5 Oct 2026 asked Webull for SPY, QQQ and VIXY in ``US_ETF`` when a person ran it. He answered "Delete it" (26 Nov
+    2026, 11:40:00 ET), so the script and its test are gone, and nothing in ``tests/`` or ``scripts/`` names the script (an importer of its test, a
+    path, a comment): the constant scans above no longer have a hole for it, and they fail with the file back. The recorded 5 Oct ETF answer
+    stays as test data (the watcher's pre-market parser test reads it)."""
+    assert not (ROOT / PROBE).exists(), "scripts/probe_webull_premarket.py is back"
+    assert not (ROOT / PROBE_TEST).exists(), "tests/test_probe_webull_premarket.py is back"
+    here = {pathlib.Path(__file__).resolve(), (ROOT / "tests" / "test_remove_spy_qqq_claude_md_entry.py").resolve()}
+    naming = [_rel(p) for p in _py(ROOT / "tests", SCRIPTS, SRC) if p.resolve() not in here and "probe_webull_premarket" in p.read_text(encoding="utf-8")]
+    assert not naming, naming
+    assert (ROOT / "tests" / "fixtures" / "webull_etf_bars_pre_rth_recorded_2026-10-05.json").exists()
+
+
+def test_the_order_scan_helpers_were_left_in_a_deleted_test():
+    """``order_capability_findings`` and ``tbot_closure`` (the scan that holds a module to "no order path in its import closure") lived in the
+    probe's test and two other test files imported them from there. They live in ``tests/_order_scan_support.py`` now, the importers read them
+    there, and the scan still works: it passes a real watcher module and finds a module that reaches the broker."""
+    support = ROOT / "tests" / "_order_scan_support.py"
+    assert support.exists(), "the helpers have no home"
+    for rel in ("tests/test_kronos_order_boundary.py", "tests/test_macd_rsi_watch_logic.py"):
+        text = (ROOT / rel).read_text(encoding="utf-8")
+        assert "from test_probe_webull_premarket" not in text, rel
+        assert "tests._order_scan_support" in text, rel
+    from tests._order_scan_support import order_capability_findings, tbot_closure
+
+    root = ROOT / "src"
+    assert order_capability_findings(root / "tbot" / "data" / "watch_bars.py", root) == []
+    assert "tbot.data.watch_bars" in tbot_closure(root / "tbot" / "shadow_learning" / "research" / "macd_rsi_watcher.py", root)
+    assert order_capability_findings(root / "tbot" / "app.py", root), "the scan passed the application, which reaches the broker"
