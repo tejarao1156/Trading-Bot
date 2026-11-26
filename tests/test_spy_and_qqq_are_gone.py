@@ -553,6 +553,18 @@ def test_the_boot_purged_the_lane_row_without_his_yes():
     assert not TWELVE_DIALS & set(spy.deleted), sorted(TWELVE_DIALS & set(spy.deleted))
 
 
+def test_a_pin_for_the_retired_switch_came_back_under_another_name():
+    """The retired key has no prod pin, whatever the pin dictionary is called: a prod profile leaves the key as it was given (the name test
+    ``test_the_market_lane_code_came_back`` sees ``MARKET_READING_PINNED`` and not a pin under another name). A key that prod does pin
+    (``long_term_enabled``) is clamped in the same call, so the call proves it ran."""
+    for env, profile in (({}, "paper"), ({"TBOT_PROFILE": "prod"}, "prod")):
+        base = load_config(env=env)
+        assert base["profile"] == profile, base["profile"]
+        out = cfg.enforce_profile({**base, KEY: True, "long_term_enabled": True}, env)
+        assert out[KEY] is True, f"a {profile} profile pinned the retired switch"
+        assert out["long_term_enabled"] is (profile == "paper"), "the profile clamp did not run, so the check above proves nothing"
+
+
 def test_a_retired_switch_offered_a_line_that_does_nothing():
     """A retired key has no ``TBOT_*`` name (``ENV_OVERRIDES`` leaves it out), so a Switches row that offers ``TBOT_<KEY>=true`` offers a line that
     changes nothing. The row of every retired key, the model layer's (``RETIRED_MODEL_KEYS``) and the market lane's (``RETIRED_MARKET_KEYS``),
