@@ -482,12 +482,14 @@ def test_a_lab_book_list_scrolled_lost_its_place(browser, width, height):
     page.evaluate("""() => { const rows = [...document.querySelectorAll('#lab tr')];
         for (const n of ['B1', 'B0_inv']) rows.find(r => r.cells[0] && r.cells[0].textContent.trim().startsWith(n))
             .querySelector('details').open = true; }""")
-    sel = lambda book: f"#lab [data-keep-scroll='lab:{book}:all:Losing']"
-    assert page.evaluate(PROBE, [sel("B1"), 0, 70]) == 70, "the Losing list of the book B1 is not scrollable here"
+    def losing_list(book: str) -> str:
+        return f"#lab [data-keep-scroll='lab:{book}:all:Losing']"
+
+    assert page.evaluate(PROBE, [losing_list("B1"), 0, 70]) == 70, "the Losing list of the book B1 is not scrollable here"
     for _ in (1, 2):
         refresh_now(page)
-        assert page.evaluate(PROBE, [sel("B1"), 0, None]) == 70, "a Strategy lab book's list jumped back to its top"
-        assert page.evaluate(PROBE, [sel("B0_inv"), 0, None]) == 0, "a list took the depth of its inverted twin's list"
+        assert page.evaluate(PROBE, [losing_list("B1"), 0, None]) == 70, "a Strategy lab book's list jumped back to its top"
+        assert page.evaluate(PROBE, [losing_list("B0_inv"), 0, None]) == 0, "a list took the depth of its inverted twin's list"
     page.close()
     assert not errors, errors
 
@@ -500,7 +502,8 @@ HOSTILE = "Q\"><img id=pwn src=x onerror=\"window.__pwn=(window.__pwn||0)+1\">]\
 def hostile_routes() -> dict:
     """The step 2 answers with the hostile value in EVERY server string that becomes a key: the order ids and a contract of the
     trades, a strategy name, the contracts of its entries (which carry ``features``, so each draws a keyed fold), the book ids of
-    the Strategy lab in both reads (``/api/lab`` and the keys of ``lab_books``), and a Switches group title."""
+    the Strategy lab in both reads (``/api/lab`` and the keys of ``lab_books``), and a Switches group title. The strategy with the hostile name
+    also has proposals, so its changes column (a scroll box keyed by the strategy name) is drawn."""
     r = step2_routes()
     trades = r["/api/trades"]["trades"]
     for i, t in enumerate(trades[:6]):
@@ -512,6 +515,11 @@ def hostile_routes() -> dict:
         for e in lst[:4]:
             e["occ_symbol"] = HOSTILE + e["occ_symbol"]
     boxes["shadow"][HOSTILE + "strat"] = sbox
+    # a strategy with proposals draws its changes column, keyed by the strategy name
+    r["/api/parameter_proposals"]["proposals"] = [
+        *r["/api/parameter_proposals"]["proposals"],
+        *[{"strategy": HOSTILE + "strat", "key": f"hostile_key_{i}", "status": "insufficient", "reason": "too few",
+           "proposed_at": S._iso(S.TODAY, "12:00")} for i in range(14)]]
     boxes["lab_books"] = {HOSTILE + k: v for k, v in boxes["lab_books"].items()}
     for b in r["/api/lab"]["books"]:
         b["book"] = b["name"] = HOSTILE + b["book"]
