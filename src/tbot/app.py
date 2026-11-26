@@ -126,7 +126,7 @@ from tbot.data.events import (
 from tbot.data.fetch import Fetcher
 from tbot.data.held_read import MAX_STAMP_AHEAD_S
 from tbot.data.news import SOCIAL_SOURCES, NewsCluster, NewsItem
-from tbot.data.quote import StockAnalysisQuoteClient
+from tbot.data.quote import StockAnalysisQuoteClient, quote_ask, quote_hours_boot_line
 from tbot.data.quote_overlay import apply_overlay as apply_quote_overlay
 from tbot.data.rates import refresh_rates
 from tbot.data.sources import (
@@ -138,7 +138,6 @@ from tbot.data.sources import (
 from tbot.data.spot import (
     MIN_POLL_INTERVAL_S,
     RotatingSpot,
-    pyth_source,
 )
 from tbot.data.watch_bars import RequestGate as MacdRsiWatchGate
 from tbot.data.webull_bars import WebullBarBook
@@ -1814,7 +1813,12 @@ class Application:
     ``fetched_at`` BEFORE the request, so the vendor's last print can be stamped after
     ``fetched_at`` and before the response; the pre-market call clock is the request
     start plus this (:func:`_premarket_clock`). Measured, never assumed, and monotonic:
-    a duration is the same in a replay's synthetic clock and the wall clock."""
+    a duration is the same in a replay's synthetic clock and the wall clock. ``None``
+    too in a cycle that did not ask the quote (N1)."""
+    _quote_asked_last: bool | None = None
+    """Whether the last cycle ASKED the stockanalysis quote (N1, 26 Nov 2026), or ``None`` before the first cycle of this process. Memory only: it
+    exists so that ``stockanalysis quote: ...`` is written when the state FLIPS (about twice a trading day) and once at the first cycle, never a line
+    a cycle. It is compared on the boolean and not on the sentence, which changes at midnight."""
     _stop: bool = False
     """Shut the process down. Set once and never cleared."""
     _restart_loop: bool = False
@@ -2221,6 +2225,23 @@ class Application:
         except Exception:
             log.debug("the cycle's step line could not be written", exc_info=True)
 
+    def _quote_gate(self, at: dt.datetime) -> bool:
+        """Whether this cycle asks the stockanalysis quote (N1). Writes the reason to ``dashboard.quote_not_asked`` (``None`` when asked) and one INFO
+        line when the answer differs from the last cycle's, and returns the answer. A fault in the gate asks (today's behaviour); it never raises."""
+        try:
+            asked, why = quote_ask(at)
+        except Exception:
+            log.debug("the quote gate failed; the quote is asked", exc_info=True)
+            asked, why = True, "asked: the quote gate failed"
+        try:
+            self.dashboard.quote_not_asked = None if asked else why
+        except Exception:
+            log.debug("the quote gate could not record its reason on the dashboard", exc_info=True)
+        if asked != self._quote_asked_last:
+            self._quote_asked_last = asked
+            log.info("stockanalysis quote: %s", why)
+        return asked
+
     def run_once(self, now: dt.datetime | None = None) -> CycleResult:
         at = now or dt.datetime.now(dt.UTC)
         # The cycle's own stopwatch, for the one stage that must not add to a
@@ -2313,13 +2334,22 @@ class Application:
         # forbids. It answers the question the chain cannot: options stop
         # trading at the close, so the parity spot is frozen from 16:00 until
         # the next open while the stock keeps moving.
+        #
+        # N1 (26 Nov 2026): asked only inside the exchange calendar's extended session of the cycle's Eastern date (`quote_ask`, on the CYCLE clock:
+        # `fetch` is not handed `now`, its `fetched_at` stays the request's own start). Outside it nothing reads the answer, and the last print of
+        # the evening would read "one minute old" all night, so the dashboard's quote is CLEARED and the reason is kept for the page. The reason is
+        # written BEFORE the reader is called: a reader that raises at 04:00 must leave "asked, no reading", not the night's "not asked".
         if self.dashboard is not None and self.quote_reader is not None:
             self._quote_read_s = None
             try:
-                read_started = time.monotonic()
-                with self._step("quote"):
-                    self.dashboard.quote = self.quote_reader()
-                self._quote_read_s = time.monotonic() - read_started
+                asked = self._quote_gate(at)
+                if asked:
+                    read_started = time.monotonic()
+                    with self._step("quote"):
+                        self.dashboard.quote = self.quote_reader()
+                    self._quote_read_s = time.monotonic() - read_started
+                else:
+                    self.dashboard.quote = None
             except Exception:
                 log.exception("quote read failed; the cycle continues without it")
 
@@ -2337,7 +2367,7 @@ class Application:
         if self.spot_rotation is not None:
             try:
                 with self._step("spot"):
-                    self.spot_rotation.poll(at)      # exactly one request
+                    self.spot_rotation.poll(at)      # asks the next due polled source; none since P1 (26 Nov 2026), so this asks nobody
                 if self.standby_stockanalysis_spot:
                     q = (getattr(self.dashboard, "quote", None)
                         if self.dashboard else None)
@@ -6595,9 +6625,9 @@ def _record_quote_spot(rotation, quote, at: dt.datetime) -> None:
     * a price with no extended print is the vendor's regular-session price.
       It is noted, stamped with the moment it was fetched, only while the
       exchange's regular session is open -- the case measured live
-      2026-09-23, `realtime_sources` ['pyth', 'stockanalysis'], where it is
-      the second opinion the correction needs and dropping it would switch the
-      correction off. Outside the session it is a closing price of unknown
+      2026-09-23, `realtime_sources` ['pyth', 'stockanalysis'] (Pyth was removed
+      on 26 Nov 2026: P1), where it is the second opinion the correction needs
+      and dropping it would switch the correction off. Outside the session it is a closing price of unknown
       age, and it is not noted.
 
     Never raises: this runs inside the cycle's spot stage.
@@ -10920,26 +10950,34 @@ fires.
 """
 
 TBOT_STANDBY_PYTH = "TBOT_STANDBY_PYTH"
+"""Read NOWHERE any more. Kept only so a host that still sets it is told so.
+
+The Pyth spot source this switch used to gate is removed entirely (P1, 26 Nov 2026): its feed answered HTTP 403 to every price request from
+28 Sep 2026, so no Pyth price had voted for 59 days. ``build`` logs one boot WARNING naming this variable, and nothing else, when it finds it
+set -- the same treatment ``TBOT_STANDBY_CBOE`` above gets, and for the same reason: a switch that used to matter and now does nothing is
+said out loud, not discovered later.
+"""
 TBOT_STANDBY_STOCKANALYSIS = "TBOT_STANDBY_STOCKANALYSIS"
 """Design §11.3 (2026-09-24 evening, operator decision -- overrides §2/§4/§8).
 
-Webull is the primary spot source. Every OTHER source of the same spot data
-still gets its own explicit switch, read at construction in ``build``, never
-buried in a config-table row: ``TBOT_STANDBY_PYTH`` (Pyth's independent spot
-vote) and ``TBOT_STANDBY_STOCKANALYSIS`` (the stockanalysis quote noted into
-the spot consensus -- NOT the stockanalysis five-minute/daily bar chart,
-which is a separate concern, `bars.py`, out of scope here per design §8-D4).
-``TBOT_STANDBY_CBOE``, the option-chain counterpart of these two, is above:
+Webull is the primary spot source. The one OTHER source of the same spot data
+still has its own explicit switch, read at construction in ``build``, never
+buried in a config-table row: ``TBOT_STANDBY_STOCKANALYSIS`` (the stockanalysis
+quote noted into the spot consensus -- NOT the stockanalysis five-minute/daily
+bar chart, which is a separate concern, `bars.py`, out of scope here per design
+§8-D4). There was a second, ``TBOT_STANDBY_PYTH`` (Pyth's independent spot
+vote); it is above, read nowhere (P1, 26 Nov 2026).
+``TBOT_STANDBY_CBOE``, the option-chain counterpart of these, is also above:
 unlike spot, the option chain has no remaining alternative for a standby
 switch to choose between (design §0), so it is read nowhere rather than kept
 functional.
 
-**Default: ON.** A standby stays in the rotation and is used only when Webull
+**Default: ON.** The standby stays in the vote and is used only when Webull
 is not the better measured source this cycle -- "no single point of failure"
 (CLAUDE.md §6). Writing the switch as ``0`` (or ``false``/``no``/``off``)
-removes that source **entirely**: it is never constructed and never asked,
-which is a stronger statement than "usually loses" and is what an operator
-who wants to *prove* Webull-only spot behaviour, or shed a paid feed, needs.
+removes that source **entirely**: it is never asked, which is a stronger
+statement than "usually loses" and is what an operator who wants to *prove*
+Webull-only spot behaviour needs.
 
 There is a fourth existing switch this design names, ``TBOT_ALLOW_MARKETDATA``
 (marketdata.app) -- see ``docs/RUNBOOK-enable-webull-data.md`` for why it is
@@ -12242,6 +12280,13 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                 "(docs/audit/DESIGN-webull-only-2026-09-27.md §0). Webull "
                 "is the only option-chain source now, armed or not.",
                 _removed_switch, _removed_what)
+    # P1 (26 Nov 2026): the Pyth spot source is removed, so its switch is read nowhere. Said once at boot when a host still sets it, for any
+    # value (the same test as the loop above: unset and empty say nothing).
+    if _merged_env.get(TBOT_STANDBY_PYTH) not in (None, ""):
+        log.warning(
+            "%s is set but IGNORED: the Pyth spot source was removed (P1, 26 Nov 2026). It answered HTTP 403 to every price "
+            "request from 28 Sep 2026, so it had voted in no mark since. Nothing reads this variable; the line can be deleted.",
+            TBOT_STANDBY_PYTH)
 
     # The news stage: every enabled feed at once, under one wall clock.
     #
@@ -12273,60 +12318,32 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                           read_only=read_only)
     intraday_client = StockAnalysisIntradayClient()
     quote_client = StockAnalysisQuoteClient()
+    log.info("%s", quote_hours_boot_line(dt.datetime.now(dt.UTC)))
 
-    # The corroborating real-time spot. One source is asked per cycle, in turn,
-    # and every source's last reading keeps voting between its own turns -- so
-    # the consensus is computed from all of them while the *asking* stays at one
-    # request a cycle. Pyth is the only permitted keyed source and is simply
-    # absent when the operator has configured no key, which costs the mark
-    # correction and is a stated degraded mode rather than a failure.
+    # The corroborating real-time spot. The rotation holds no polled source: the Pyth source it used to ask (one request a cycle, gated to one
+    # in 120 s by `spot_poll_min_interval_s`) answered HTTP 403 from 28 Sep 2026 and was removed (P1, 26 Nov 2026). The one independent reading is
+    # the stockanalysis quote, which the cycle NOTES into the rotation while the exchange is in session (`_record_quote_spot`; the quote is asked only
+    # inside the extended session, N1) and so costs no request. With no fresh reading `refusal_reason` reads the mark as uncorroborated and nothing is corrected: a stated degraded mode, as it
+    # has been since 28 Sep.
     #
-    # `spot_poll_min_interval_s` is the operator's bandwidth decision: at the
-    # 60-second loop Pyth would be asked ~390 times a session, and 120 seconds
-    # halves that to ~195. The rotation honours it by *skipping* a source that
-    # is not yet due and trying the next one, never by sleeping -- a
-    # `time.sleep` honouring a crawl delay once stopped this whole loop for ten
+    # `spot_poll_min_interval_s` is kept, and still handed to the rotation, because eight registered rules froze it (the rule loop's
+    # `FrozenConfig` raises for a stored key that `DEFAULTS` lacks). Nothing is asked at that interval now. The rotation honours an interval by
+    # *skipping* a source that is not yet due, never by sleeping -- a `time.sleep` honouring a crawl delay once stopped this whole loop for ten
     # minutes.
     spot_rotation = RotatingSpot(
         min_interval_s=float(config.get("spot_poll_min_interval_s",
                                         MIN_POLL_INTERVAL_S)))
-    standby_pyth = _standby_on(_merged_env, TBOT_STANDBY_PYTH)
-    # Read before the Pyth warning below: what that warning says is true depends on it.
     standby_stockanalysis = _standby_on(_merged_env, TBOT_STANDBY_STOCKANALYSIS)
-    # Design §11.3: `0` removes Pyth entirely -- it is never constructed, so a
-    # host with no key configured and a host that switched it off deliberately
-    # both read the same way downstream ("no independent vote"), and neither
-    # holds a connection open for nothing.
-    pyth = pyth_source() if standby_pyth else None
-    spot_closers = []
-    if pyth is not None:
-        spot_rotation.sources.append(pyth)
-        spot_closers.append(pyth[1].close)
-    elif not standby_pyth:
-        # N14 (20 Nov 2026). The PREFIX is pinned: the go-live check counts it
-        # (`~/tbot-wt/phase1_spy_pyth.py`, `PYTH_OFF`). The tail used to say "with the rotation
-        # empty ... no mark is ever corrected", which is true only when the stockanalysis quote is
-        # off too: while the exchange is in session that quote is noted into the rotation each
-        # cycle and corroborates the spot (`_record_quote_spot`), so the old sentence overclaimed.
-        # It also said nothing of why the source is switched off: every request was refused
-        # (HTTP 403) from 28 Sep 2026, so it had corrected no mark since
-        # (docs/PLAN-2026-11-19-REMOVE-SPY-QQQ-PYTH.md).
-        if standby_stockanalysis:
-            rest = ("The independent reading the mark correction needs now comes from the "
-                    "stockanalysis quote noted into the rotation each cycle while the exchange is "
-                    "in session; with no fresh reading `refusal_reason` reads the mark as "
-                    "uncorroborated and nothing is corrected (design §3).")
-        else:
-            rest = ("The stockanalysis quote is off too, so the rotation holds no source at all: "
-                    "`refusal_reason` reads every mark as uncorroborated and no mark is corrected "
-                    "(design §3).")
-        log.warning("%s=0: Pyth's independent spot vote is removed entirely. It is never "
-                    "constructed and never asked. It was refused (HTTP 403) on every request from "
-                    "28 Sep 2026, so it has corrected no mark since (N14). %s",
-                    TBOT_STANDBY_PYTH, rest)
     if not standby_stockanalysis:
+        # The consequence is said here because nothing else says it now (P1, review SF1): `b1c52a8e` said it for the Pyth-off case ("the rotation
+        # holds no source at all ... no mark is corrected") and P1 deleted that with the Pyth code. The stockanalysis quote is the one independent
+        # reading the rotation can hold, so switching it off empties the rotation.
         log.warning("%s=0: the stockanalysis quote no longer votes in the spot "
-                    "consensus (its five-minute/daily bar chart is unaffected).",
+                    "consensus (its five-minute/daily bar chart is unaffected). It was the "
+                    "only independent reading left when the Pyth source was removed "
+                    "(P1, 26 Nov 2026), so the spot rotation now holds no source at all: "
+                    "`refusal_reason` reads every mark as uncorroborated and no mark is "
+                    "ever corrected (design §3).",
                     TBOT_STANDBY_STOCKANALYSIS)
     bars_client = YahooBarClient()
     daily_client = StockAnalysisBarClient()
@@ -13823,8 +13840,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                        _closers=[bars_client.close,
                                  intraday_client.close, daily_client.close,
                                  quote_client.close,
-                                 mirror.close, option_book.flush,
-                                 *spot_closers])
+                                 mirror.close, option_book.flush])
     # N16: hand the engine its re-read hook and tell the page whether the Sell fast lane is on and
     # wired, at boot (and again when `run` starts). Never raises.
     app._wire_manual_close_lane()

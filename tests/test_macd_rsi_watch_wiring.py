@@ -321,25 +321,17 @@ def _boot_pyth(tmp_path, env):
     return seen
 
 
-def test_the_pyth_warning_still_said_the_rotation_was_empty(tmp_path):
-    """N14 (20 Nov 2026): with ``TBOT_STANDBY_PYTH=0`` the WARNING said "with the rotation empty ... no
-    mark is ever corrected". The rotation is not empty while the stockanalysis quote votes in session,
-    so the line overclaimed; and it said nothing of why pyth was switched off. The prefix stays exactly
-    (the go-live check ``phase1_spy_pyth.py`` counts it), the tail says what is true."""
+def test_the_n14_pyth_warning_was_still_written_after_the_source_was_removed(tmp_path):
+    """N14 (20 Nov 2026): with ``TBOT_STANDBY_PYTH=0`` the boot wrote "Pyth's independent spot vote is removed entirely", and the coordinator's
+    go-live check counted its prefix. The Pyth source itself was removed on 26 Nov 2026 (P1), so that sentence describes a switch that no
+    longer exists. The prefix is never written again, with the variable at ``0``, at ``1`` or unset and whatever the stockanalysis switch says;
+    a host that still sets the variable gets the one "set but IGNORED" line instead (``tests/test_pyth_is_gone.py`` pins its words)."""
     prefix = "TBOT_STANDBY_PYTH=0: Pyth's independent spot vote is removed entirely"
-    lines = _boot_pyth(tmp_path / "a", {"TBOT_STANDBY_PYTH": "0"})
-    pyth = [m for m in lines if m.startswith(prefix)]
-    assert len(pyth) == 1, [m for m in lines if "yth" in m]
-    text = pyth[0]
-    assert "never constructed" in text and "never asked" in text, text
-    assert "28 Sep 2026" in text and "403" in text, text
-    assert "with the rotation empty" not in text, text
-    assert "stockanalysis quote" in text and "in session" in text, text
-
-    both = _boot_pyth(tmp_path / "b", {"TBOT_STANDBY_PYTH": "0", "TBOT_STANDBY_STOCKANALYSIS": "0"})
-    two = [m for m in both if m.startswith(prefix)]
-    assert len(two) == 1, both
-    assert "holds no source at all" in two[0] and "uncorroborated" in two[0], two[0]
-
-    on = _boot_pyth(tmp_path / "c", {})
-    assert not [m for m in on if m.startswith(prefix)], "pyth was reported removed with the switch on"
+    for name, env in (("a", {"TBOT_STANDBY_PYTH": "0"}),
+                      ("b", {"TBOT_STANDBY_PYTH": "0", "TBOT_STANDBY_STOCKANALYSIS": "0"}),
+                      ("c", {"TBOT_STANDBY_PYTH": "1"}),
+                      ("d", {})):
+        lines = _boot_pyth(tmp_path / name, env)
+        assert not [m for m in lines if m.startswith(prefix)], (env, [m for m in lines if "yth" in m])
+        told = [m for m in lines if m.startswith("TBOT_STANDBY_PYTH is set but IGNORED")]
+        assert len(told) == (1 if "TBOT_STANDBY_PYTH" in env else 0), (env, told)

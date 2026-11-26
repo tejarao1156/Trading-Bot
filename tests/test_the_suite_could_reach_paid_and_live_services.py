@@ -10,7 +10,9 @@ operator's `.env` also defines `DATABENTO`, `PYTH`, `MARKETDATA_API_TOKEN`,
 `WEBULL_DATA_ENDPOINT`, and grep found no blanking of most of these. `build()`
 calls `load_dotenv()`, which fills every name that is *absent*, so a test that
 builds the app could pick up a real key -- spending the Databento budget,
-calling Pyth, or handing real paper keys to code under test.
+calling a paid vendor, or handing real paper keys to code under test. (`PYTH`
+was one of them until P1, 26 Nov 2026 removed the Pyth source; it is still
+blanked, with nothing left to read it.)
 
 Each test below reproduces the mechanism exactly: write an operator-shaped
 `.env`, call the bot's own `load_dotenv` (never python-dotenv, which this repo
@@ -99,7 +101,8 @@ def test_a_new_credential_name_was_not_blanked_in_tests(tmp_path):
     real source happens to contain); or the two names the scan structurally
     cannot find -- `DATABENTO` and `PYTH`, real credentials with no
     `*_KEY`/`*_SECRET`/`*_TOKEN`/`*_URL`/`*_ENDPOINT`/`*_ACCOUNT_ID*` shape and
-    no `TBOT_ALLOW_` prefix -- could quietly drop out of the hand-kept
+    no `TBOT_ALLOW_` prefix, and `PYTH_API_KEY`, which has the shape but no
+    literal in `src` since P1 -- could quietly drop out of the hand-kept
     exception list.
     """
     fake_root = tmp_path / "tbot"

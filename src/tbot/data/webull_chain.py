@@ -118,7 +118,6 @@ from tbot.compute.timeto import market_date, years_to_expiry
 from tbot.data.chain import ChainSnapshot, OptionQuote, parse_occ_symbol
 from tbot.data.chain_router import SourceNotDue
 from tbot.data.quote import MAX_CLOCK_AHEAD_S
-from tbot.data.spot import MAX_PYTH_STAMP_AGE_S
 
 log = logging.getLogger(__name__)
 
@@ -135,6 +134,7 @@ __all__ = [
     "LISTING_MAX_AGE_S",
     "LISTING_REQUESTS_PER_60S",
     "LONG_REQUEST_S",
+    "MAX_STOCK_PRINT_REALTIME_AGE_S",
     "SLOW_READ_LINE_S",
     "SNAPSHOT_REQUESTS_PER_60S",
     "SOURCE_NAME",
@@ -586,6 +586,17 @@ _WARM_LISTING_PAGES_PER_CYCLE = 2
 """Pages of a listing refresh fetched per cycle while an older listing keeps
 serving requests. Small on purpose: a warm refresh must never compete with the
 hot band for the cycle's budget."""
+
+MAX_STOCK_PRINT_REALTIME_AGE_S = 30.0
+"""How old the stock print's own stamp may be, in seconds, and still be labelled real-time (``ChainSnapshot.underlying_realtime``).
+
+True at or under this age, False past it, None when the vendor sent no usable stamp. That label sets ``correction_available``, so it decides
+whether a held mark may be corrected toward the book's own print; the number is the exits' 30-second bound for a fresh quote.
+
+History: this module used to import the number as ``MAX_PYTH_STAMP_AGE_S`` from ``tbot.data.spot``, where it was the age bound of a Pyth
+price (measured 14 Sep 2026: p50 0.56 s, max 1.09 s, so 30 s is about 27 times the worst reading seen). The Pyth source was removed on
+26 Nov 2026 (P1). The value did not change and is kept here under a name of its own, so removing the source did not move the label
+(``tests/test_pyth_is_gone.py`` pins the label at 30.0 s and at 30.001 s)."""
 
 _AGE_CONTRADICTION_S = 60.0
 """A measured stamp age and a declared delay further apart than this are a
@@ -2650,7 +2661,7 @@ class WebullChainBuilder:
                         "of this machine's clock; it is not labelled "
                         "real-time", -stock_age_s)
                 else:
-                    underlying_realtime = stock_age_s <= MAX_PYTH_STAMP_AGE_S
+                    underlying_realtime = stock_age_s <= MAX_STOCK_PRINT_REALTIME_AGE_S
 
         self._last_book_spot = (spot, now)
         # A book is shipping: any refusal reason from an earlier cycle is

@@ -506,11 +506,24 @@ def test_an_hour_old_extended_print_voted_as_a_fresh_spot_reading(app):
 @pytest.mark.usefixtures("offline_world")
 def test_a_closing_price_of_unknown_age_was_noted_as_a_fresh_reading(app):
     """Same wiring proof as above: run through `run_once`, so a regression at
-    the call site -- not only inside the helper -- makes this fail."""
-    at = dt.datetime(2026, 9, 23, 7, 0, tzinfo=dt.UTC)        # 03:00 ET, shut
+    the call site -- not only inside the helper -- makes this fail.
+
+    The clock is 05:00 ET on a Wednesday: inside the exchange's extended session
+    (04:00-20:00) and outside the regular one. It was 03:00 ET, which since N1
+    (26 Nov 2026) is outside the window the quote is asked in, so the reader was
+    never called and the test passed without reaching the call site it exists to
+    guard. The reader's calls are counted: exactly one."""
+    at = dt.datetime(2026, 9, 23, 9, 0, tzinfo=dt.UTC)        # 05:00 ET, shut
     app.spot_rotation = RotatingSpot()
-    app.quote_reader = lambda: _q(fetched_at=at)
+    calls = []
+
+    def reader():
+        calls.append(at)
+        return _q(fetched_at=at)
+
+    app.quote_reader = reader
     app.run_once(at)
+    assert len(calls) == 1, "the quote was not asked at 05:00 ET: the test did not reach its call site"
     assert app.spot_rotation.fresh(at) == [], (
         "a price with no timestamp, read while no session was open, voted as "
         "a zero-age reading")

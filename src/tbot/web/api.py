@@ -692,6 +692,10 @@ class CycleView:
     before it: this cycle's ``propose`` never reached the ranker, and the list
     is an earlier cycle's. ``None`` is unknown and is treated as current."""
     quote: object | None = None
+    quote_not_asked: str | None = None
+    """Why the loop did NOT ask the stockanalysis quote this cycle (N1, 26 Nov 2026), or ``None`` when it asked. Writer: ``Application.run_once``
+    through the dashboard, before the reader is called; reader: ``/api/quote``. It is on the VIEW, beside ``quote``, so a route never pairs one
+    cycle's ``None`` quote with the next cycle's flag."""
     regime: object | None = None
     intraday: object | None = None
 
@@ -929,6 +933,7 @@ def _capture_view(state: DashboardState, *, reads: int = 2) -> CycleView:
             signals_cap=getattr(state, "signals_cap", None),
             signals_current=getattr(state, "_signals_current", None),
             quote=getattr(state, "quote", None),
+            quote_not_asked=getattr(state, "quote_not_asked", None),
             regime=getattr(state, "regime", None),
             intraday=getattr(state, "intraday", None),
             captured_at=dt.datetime.now(dt.UTC),
@@ -1416,6 +1421,16 @@ class DashboardState:
     into that book is exactly what the never-mix-sources rule forbids. What it
     answers is the question the chain cannot -- what the stock has done since
     the close, when the options that would tell you stopped trading.
+    """
+    quote_not_asked: str | None = None
+    """Why the loop did not ask the quote this cycle (N1, 26 Nov 2026), or ``None``.
+
+    Written by ``Application.run_once`` BEFORE it calls the reader, so a reader
+    that raises leaves ``None`` ("asked, no reading") and not the night's reason.
+    While it is a string, ``quote`` is ``None`` by design: the page draws "closed,
+    not asked", never the amber "no reading" it draws for a failed ask. Declared
+    here and not only assigned: an undeclared attribute is fine to write and an
+    AttributeError to read (``tests/test_merge_gaps.py``).
     """
 
     signals: list = field(default_factory=list)
@@ -8699,9 +8714,9 @@ _SWITCH_WHAT: dict[str, str] = {
         "refused access (HTTP 401 or 403) holds it for 60 seconds. The chain scan keeps its own pause. It "
         "places no order. Off holds the read as before. A prod profile always sets this switch to OFF."),
     "market_reading_enabled": (
-        "Retired. The market lane was removed on 25 Nov 2026. Nothing reads this switch, and the bot sends no "
-        "request for any symbol but Tesla. It stays, at OFF, only so that the first start of the new code does not "
-        "delete the settings row from the shared table."),
+        "Retired. The market lane was removed: the decision was made on 25 Nov 2026 and the code went live on "
+        "Thu 26 Nov 2026 at 14:31 ET. Nothing reads this switch, and the bot sends no request for any symbol but "
+        "Tesla. It stays, at OFF, only so that a start does not delete the settings row from the shared table."),
     "premarket_recorder_enabled": (
         "Pre-market recorder. It records a gap reading before the open. It ships OFF because "
         "its price source is not a live Webull feed. It only records."),
@@ -8862,9 +8877,6 @@ _ENV_SWITCHES: tuple[tuple[str, str, str, str], ...] = (
     ("TBOT_ALLOW_DATABENTO",
      "Lets this host spend its Databento grant on historical data.",
      "TBOT_ALLOW_DATABENTO=1", "TBOT_ALLOW_DATABENTO=0"),
-    ("TBOT_STANDBY_PYTH",
-     "Pyth as a standby vote on the underlying's price (default on).",
-     "TBOT_STANDBY_PYTH=1", "TBOT_STANDBY_PYTH=0"),
     ("TBOT_STANDBY_STOCKANALYSIS",
      "stockanalysis as a standby quote on the underlying's price (default on).",
      "TBOT_STANDBY_STOCKANALYSIS=1", "TBOT_STANDBY_STOCKANALYSIS=0"),
@@ -8949,7 +8961,7 @@ def _env_switch_value(name: str, env: Mapping[str, str]) -> tuple[bool | None, s
             from tbot.data.sources import _yahoo_allowed
 
             return _yahoo_allowed(), None
-        if name in ("TBOT_STANDBY_PYTH", "TBOT_STANDBY_STOCKANALYSIS"):
+        if name == "TBOT_STANDBY_STOCKANALYSIS":
             from tbot.app import _standby_on
 
             return _standby_on(env, name), None
@@ -11247,16 +11259,30 @@ def create_app(state: DashboardState) -> FastAPI:
     def quote() -> dict[str, Any]:
         """The underlying, including the extended session.
 
-        Absent is absent. Between the after-hours close and the pre-market open
-        no venue quotes this, the vendor's own flag goes false, and `extended`
-        comes back None rather than the regular close wearing an extended
-        label. A stale price shown as current reads as information and is not,
-        so the age travels with it and the panel says when it is old.
+        Absent is absent. The loop asks this quote only inside the exchange
+        calendar's extended session (N1, 26 Nov 2026): outside it, and on a
+        weekend or a market holiday, there is NO quote, and the answer says
+        ``asked: false`` with the reason, never a price. The vendor's own flag
+        does not go false overnight (it replays the 19:59 print until the next
+        morning: `tbot.data.quote`, measured 9 Sep 2026), so a quote that was
+        asked is still dated and the age travels with it: a stale price shown
+        as current reads as information and is not, and the panel says when it
+        is old.
+
+        The reason is read from the same VIEW as the quote: one cycle's `None`
+        quote is never paired with the next cycle's flag.
         """
-        q = state.view.quote
+        view = state.view
+        q = view.quote
         if q is None:
+            why = view.quote_not_asked
+            if isinstance(why, str) and why:
+                return {"available": False, "asked": False, "why": why,
+                        "regular_session_now": _regular_session_now(
+                            dt.datetime.now(dt.UTC))}
             return {"available": False,
-                    "note": "no quote yet; the underlying is fetched each cycle"}
+                    "note": "no quote yet; the quote is asked each cycle "
+                            "inside the exchange's extended session"}
         # Whether the regular session is on RIGHT NOW, from the exchange
         # calendar and this request's clock. It is what lets the header hide an
         # extended-hours chip in session without trusting the vendor's flag
@@ -11982,12 +12008,13 @@ def create_app(state: DashboardState) -> FastAPI:
             # `spot` is the CHAIN's underlying, carried at an assumed 900s and
             # with `age_is_measured` False, so it only moves when the chain
             # refreshes -- which reads on the page as a frozen ticker, and was
-            # reported as exactly that. Meanwhile the bot polls two independent
-            # real-time sources every cycle and they agree to pennies: measured
-            # this session, pyth $363.22 +/-$0.084 against stockanalysis
-            # $363.20, while the chain still said $365.54. A $2.34 divergence
-            # the system already measures and already prices conservatively
-            # against, shown to the operator as a live quote.
+            # reported as exactly that. Meanwhile the bot holds an independent
+            # real-time reading every cycle: measured one session in September
+            # 2026, when a second source (Pyth, removed on 26 Nov 2026) was still
+            # answering, pyth $363.22 +/-$0.084 against stockanalysis $363.20,
+            # while the chain still said $365.54. A $2.34 divergence the system
+            # already measures and already prices conservatively against, shown
+            # to the operator as a live quote.
             #
             # "Stale data is always visibly stale" is rule 7, and a header that
             # renders a fifteen-minute-old number with no age beside it is the

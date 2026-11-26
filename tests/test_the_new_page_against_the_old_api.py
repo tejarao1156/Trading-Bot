@@ -216,7 +216,7 @@ def test_every_key_ui7_adds_has_a_reader_in_the_page():
     readers = {
         "/api/positions": {("renderPositions",): ["dte"]},
         "/api/potential": {("renderPositions", "pairCaption"): ["cycle_at"]},
-        "/api/quote": {("renderQuote",): ["regular_session_now"]},
+        "/api/quote": {("renderQuote",): ["regular_session_now", "asked", "why"]},
         "/api/account": {("renderAccount",): [
             ("label", r"\bfb\.label\b"), "mandate_basis", "counted"]},
         "/api/pnl": {("orphanBlock",): ["orphan_orders"]},

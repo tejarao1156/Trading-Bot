@@ -4176,6 +4176,16 @@ function renderFreshness(f){
 
 function renderQuote(q){
   const el=$("c-ext"); if(!el) return;
+  // N1 (26 Nov 2026): not asked by design -- outside the exchange's extended session, or on a day the exchange is closed. Said, never drawn as a
+  // failure, and no price on its face: the last price asked is not current. The reason is set as text and as a title, never as markup.
+  if(q && q.available===false && q.asked===false){
+    el.hidden=false;
+    el.textContent="extended hours: closed, not asked";
+    el.className="chip";
+    el.title=(typeof q.why==="string"&&q.why?q.why:"not asked by design")
+      +". The live price is the TSLA chip to the left.";
+    return;
+  }
   // A quote that did not answer is not a quote of nothing.
   if(!q||!q.available){
     el.hidden=false; el.textContent="extended hours: no reading";
@@ -4194,10 +4204,11 @@ function renderQuote(q){
     : q.session==="Pre-market" ? "pre-market" : "extended hours";
   const close = q.close==null ? "—" : "$"+q.close.toFixed(2);
   if(q.extended==null){
-    // No extended session at all -- between about 20:00 and 04:00 ET this
-    // vendor quotes nothing. Say so, rather than showing the close wearing an
-    // after-hours label. (TSLA does trade then, on Blue Ocean ATS; this source
-    // simply does not quote it, so "no trades" would also have been false.)
+    // The answer carries no extended print although the extended session is
+    // open (the bot asks only inside it, N1 -- the night has its own state at
+    // the top). Say so, rather than showing the close wearing an after-hours
+    // label. (TSLA trades overnight on Blue Ocean ATS; this source does not
+    // quote it, so "no trades" would also have been false.)
     el.textContent="extended hours: no quote";
     el.className="chip";
     el.title="This source has no extended-hours print right now (it does not "
