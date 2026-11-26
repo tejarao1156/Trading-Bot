@@ -34,10 +34,15 @@ LEAD = "- **The page stops moving on its own and keeps what the reader opened (d
 HALF = "- **The half-day rehearsal: every stage of a 13:00 early close on the real `Engine.tick`"
 BASE = "b1c52a8e"
 """The live ``base_tsla`` this build was made on (the SPY and QQQ removal went live on it, 26 Nov 2026)."""
-CODE_COMMITS = ("e0669a3c", "c0792562", "332ab310", "c1d8a7e2", "be1d5d91")
-"""The commits of this build, newest first. The commit that adds this entry and its test comes before them."""
-STEP2_COMMITS = ("e0669a3c", "c0792562", "332ab310")
-"""The commits of step 2 alone, newest first."""
+CODE_COMMITS = ("e666ad34", "6b32395a", "621c1cc4", "d3b38f5d", "ce2d5400", "0b96ed39", "e0669a3c", "c0792562", "332ab310", "c1d8a7e2", "be1d5d91")
+"""The commits of this build, newest first, after the commit that LAST edited this test (the entry cannot name that one: a commit cannot name
+itself): the fix round's tests and its fix (``e666ad34``, ``6b32395a``, ``621c1cc4``, ``d3b38f5d``, ``ce2d5400``), the commit that added this
+entry and its test (``0b96ed39``), step 2 and step 1."""
+STEP2_COMMITS = ("e666ad34", "6b32395a", "621c1cc4", "d3b38f5d", "ce2d5400", "0b96ed39", "e0669a3c", "c0792562", "332ab310")
+"""What takes step 2 out alone, newest first, after the commit that last edited this test: the entry goes with it (a revert of step 2's three
+commits by themselves leaves an entry that names the test file they took out: review S2)."""
+STEP1_HEAD = "c1d8a7e2"
+"""The commit of step 1's page. The tree after the step 2 order is this commit's tree."""
 PAGE = ROOT / "src/tbot/web/static/index.html"
 NEW_TESTS = ("tests/test_the_page_moved_on_its_own.py", "tests/test_what_the_reader_opened_stayed_open.py")
 
@@ -218,7 +223,8 @@ def test_the_entry_put_a_paraphrase_in_his_mouth():
     quoted = re.findall(r'"([^"]{6,})"', words)
     allowed = [text for _stamp, text in WORDS]
     assert sorted(quoted) == sorted(allowed), f"a quotation in the words paragraph is not one of his messages: {quoted}"
-    assert "typed while a turn ran" in words and "the transcript holds it as a queued message" in words
+    assert "a message he sent while a turn ran" in words and "not when he typed it" in words and "quoted whole" in words, (
+        "the entry does not say that the last message was sent while a turn ran, that its time is the delivery time and that it is quoted whole")
     assert "two of them are quoted here" in words, "the entry does not say that only two of the nine answers are quoted"
 
 
@@ -311,10 +317,12 @@ def test_the_entry_claimed_a_gate_nobody_ran():
     """The adversarial review, the independent verifier and the full suite are the coordinator's. The entry says so, and says of the run
     that it is the builder's own."""
     entry = _entry()
-    assert "VERIFIED" not in entry.replace("NOT claimed", "") and "MERGE AFTER FIXES" not in entry, (
-        "the entry claims a verdict that nobody has given")
+    assert "VERIFIED" not in entry.replace("NOT claimed", ""), "the entry claims a verdict that nobody has given"
+    assert entry.count("MERGE AFTER FIXES") == 1 and "MERGE AFTER FIXES" in _fix_round_paragraph(), (
+        "the review's verdict is claimed outside the fix-round paragraph, or more than once")
     claimed = entry[entry.index("**Not claimed.**"):entry.index("**Not locked to paper in code, said plainly.**")]
-    for needle in ("The adversarial review, the independent verifier and the full suite are the coordinator's and are NOT claimed here",
+    for needle in ("The independent verifier and the full suite are the coordinator's and are NOT claimed here",
+                   "the adversarial review has run and the fix round below answers it",
                    "That is this builder's own run, not an independent verifier's", "the full suite passes: it was not run",
                    "no live request was made"):
         assert needle in claimed, f"the not-claimed paragraph does not say {needle!r}"
@@ -422,21 +430,23 @@ def _git(cwd, *args, timeout=300):
 def _orders() -> tuple[list[str], list[str]]:
     entry = _entry()
     paragraph = entry[entry.index("**Rollback.**"):entry.index("**Deployment.**")]
-    assert f"`git log --oneline -- {ENTRY_TEST}`" in paragraph
+    assert f"`git log -1 --format=%H -- {ENTRY_TEST}`" in paragraph
     whole = re.search(r"`git revert --no-commit ((?:[0-9a-f]{8} ?)+)`", paragraph)
-    step2 = re.search(r"Step 2 alone: the commits of step 2 only, `((?:[0-9a-f]{8} ?)+)`", paragraph)
-    assert whole and step2, "the entry states no `git revert --no-commit ...` order for the whole build and for step 2"
-    return whole.group(1).split(), step2.group(1).split()
+    assert whole, "the entry states no `git revert --no-commit ...` order for the whole build"
+    prefixed, step2 = _stated_step_two()
+    assert prefixed, "the entry's order for step 2 alone does not start with the commit that last edited this test"
+    return whole.group(1).split(), step2
 
 
 def test_the_entry_named_a_commit_that_does_not_exist():
     whole, step2 = _orders()
     assert tuple(whole) == CODE_COMMITS, f"the entry's order {whole} is not the commits of the build {CODE_COMMITS}"
-    assert tuple(step2) == STEP2_COMMITS and set(step2) <= set(whole)
+    assert tuple(step2) == STEP2_COMMITS and set(step2) <= set(whole) and tuple(whole[:len(step2)]) == tuple(step2)
     assert len(whole) == len(set(whole)) >= 4
+    assert tuple(whole[len(step2):]) == ("c1d8a7e2", "be1d5d91"), "the whole order is the step 2 order and then step 1"
     if not (ROOT / ".git").exists():
         pytest.skip("not a git checkout (no .git)")
-    for sha in (BASE, *whole):
+    for sha in (BASE, STEP1_HEAD, *whole):
         assert _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0, f"{sha} (named by the entry) is not a commit here"
 
 
@@ -473,17 +483,23 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
 
 
 def test_the_step_two_revert_order_did_not_apply(tmp_path):
-    """Step 2 alone comes out clean and leaves the page of step 1: the Top picks id is renamed and the helper is gone."""
-    _, step2 = _orders()
+    """Step 2 alone comes out clean WITH the entry and its test, and leaves exactly the tree of step 1's head: the Top picks id is renamed, the
+    scroll restoration is set, the keep-open helper is gone, step 2's test file is gone, and no entry is left to describe code that is not there."""
+    prefixed, step2 = _stated_step_two()
+    assert prefixed
     if not (ROOT / ".git").exists():
         pytest.skip("not a git checkout (no .git)")
-    clone, _entry_commit = _clone_at_the_last_edit(tmp_path)
-    done = _git(clone, "revert", "--no-commit", *step2)
-    assert done.returncode == 0, f"git revert --no-commit {' '.join(step2)} failed: {done.stdout[-300:]} {done.stderr[-300:]}"
+    clone, entry_commit = _clone_at_the_last_edit(tmp_path)
+    done = _git(clone, "revert", "--no-commit", entry_commit, *step2)
+    assert done.returncode == 0, f"git revert --no-commit {entry_commit[:8]} {' '.join(step2)} failed: {done.stdout[-300:]} {done.stderr[-300:]}"
+    assert _git(clone, "diff", "--quiet", STEP1_HEAD).returncode == 0, f"the tree is not the tree of {STEP1_HEAD} after the step 2 order"
+    assert _git(clone, "diff", "--cached", "--quiet", STEP1_HEAD).returncode == 0
+    assert not _git(clone, "ls-files", "--others", "--exclude-standard").stdout.split(), "the step 2 order left files behind"
     page = (clone / "src/tbot/web/static/index.html").read_text(encoding="utf-8")
     assert 'id="top-picks"' in page and "function keepOpen(" not in page and 'scrollRestoration="manual"' in page
     assert not (clone / "tests/test_what_the_reader_opened_stayed_open.py").exists()
-    assert (clone / "tests/test_the_page_moved_on_its_own.py").exists()
+    assert (clone / "tests/test_the_page_moved_on_its_own.py").exists() and not (clone / ENTRY_TEST).exists()
+    assert LEAD not in (clone / "CLAUDE.md").read_text(), "the entry is still in CLAUDE.md after the step 2 order"
 
 
 def _stated_step_two() -> tuple[bool, list[str]]:
