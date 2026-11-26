@@ -248,6 +248,26 @@ def test_a_row_opened_on_paper_closed_while_the_reader_was_on_shadow(browser, wi
     assert not errors, errors
 
 
+@pytest.mark.parametrize("width,height", SIZES)
+def test_a_reopened_row_showed_the_caret_of_a_closed_row(browser, width, height):
+    """A row the page opens again after a repaint is a NEW element: its caret is drawn "+" like a closed row's. ``openTradeRow``
+    sets it to "-" (the minus sign) as the click handler does. Read only ``hidden`` of the row below, a row that stayed open
+    showed the caret of a closed one (review mutant X01)."""
+    page, errors, _, _ = open_the_page(browser, width, height, "paper")
+    caret = "(i) => document.querySelector(`#trades tr.trade[data-i='${i}'] .caret`).textContent"
+    click_row(page, 0)
+    after_click = page.evaluate(caret, 0)
+    assert after_click == "\u2212", "the click handler does not draw the minus sign: the test reads the wrong thing"
+    refresh_now(page)
+    assert why_open(page, 0)
+    assert page.evaluate(caret, 0) == after_click, "a row that stayed open after a repaint showed the caret of a closed row"
+    assert page.evaluate(caret, 1) == "+", "a row that is closed lost its plus"
+    click_row(page, 0)                                       # the reader closes it again
+    assert page.evaluate(caret, 0) == "+" and not why_open(page, 0)
+    page.close()
+    assert not errors, errors
+
+
 def test_a_reload_kept_rows_open(browser):
     """By design (rule 5 of the note): memory only. After a reload no row and no script-built fold is open."""
     page, errors, _, _ = open_the_page(browser, 1440, 900, "paper")
@@ -409,6 +429,140 @@ def test_the_helper_moved_the_page_or_sent_a_request(browser, width, height):
     assert not errors, errors
 
 
+@pytest.mark.parametrize("width,height", SIZES)
+def test_a_list_scrolled_a_few_pixels_was_put_back_at_its_top(browser, width, height):
+    """Any scroll above zero is kept: the helper has no threshold (a list scrolled 20 px came back at its top in a build that
+    kept only those scrolled more than 60 px, and every other scroll test used 100 px or more)."""
+    page, errors, _, _ = open_the_page(browser, width, height, "paper")
+    boxes = SCROLL_BOXES["paper"]
+    for label, sel, nth in boxes:
+        assert page.evaluate(PROBE, [sel, nth, 20]) == 20, f"{label}: no scrollable box {nth} of {sel!r} here"
+    refresh_now(page)
+    after = {label: page.evaluate(PROBE, [sel, nth, None]) for label, sel, nth in boxes}
+    assert all(v == 20 for v in after.values()), f"a list scrolled 20 px jumped back to its top at the next refresh: {after}"
+    page.close()
+    assert not errors, errors
+
+
+@pytest.mark.parametrize("width,height", SIZES)
+def test_two_switch_groups_shared_one_scroll_key(browser, width, height):
+    """Each Switches group has its own scroll box, keyed by the group's title. A key shared by all groups would put one
+    group's depth into every box; the fixture of the first build had one group, so no test could tell."""
+    routes = step2_routes()
+    rows = [switch_row(f"alpha_{i}", "ON" if i % 2 else "OFF", group="g1") for i in range(60)]
+    rows += [switch_row(f"beta_{i}", "ON" if i % 2 else "OFF", group="g2") for i in range(60)]
+    sw = routes["/api/switches"]
+    sw.update(rows=rows, counts={"ON": 60, "OFF": 60, "UNKNOWN": 0},
+              groups=[{"id": "g1", "title": "Shared switches", "counts": {"ON": 30, "OFF": 30, "UNKNOWN": 0}, "rule": "a rule"},
+                      {"id": "g2", "title": "Paper-only switches", "counts": {"ON": 30, "OFF": 30, "UNKNOWN": 0}, "rule": "b rule"}])
+    page, errors, _, _ = open_the_page(browser, width, height, "paper", routes=routes)
+    sel = "#switches .swbox"
+    assert page.evaluate("(sel) => document.querySelectorAll(sel).length", sel) == 2
+    assert page.evaluate(PROBE, [sel, 0, 100]) == 100 and page.evaluate(PROBE, [sel, 1, 40]) == 40, \
+        "the two Switches boxes are not both scrollable here"
+    for _ in (1, 2):
+        refresh_now(page)
+        got = [page.evaluate(PROBE, [sel, 0, None]), page.evaluate(PROBE, [sel, 1, None])]
+        assert got == [100, 40], f"a Switches group took the depth of another group: {got}"
+    page.close()
+    assert not errors, errors
+
+
+@pytest.mark.parametrize("width,height", SIZES)
+def test_a_lab_book_list_scrolled_lost_its_place(browser, width, height):
+    """The trade lists inside a Strategy lab book are keyed by the book too, but the fixture's lab lists held three trades
+    each and could not scroll, so no test read them. Here one book has long lists: the list the reader scrolled keeps its
+    place across two refreshes, and the same list of the book's inverted twin, which trades the same contracts at the same
+    times, stays at its top."""
+    routes = step2_routes()
+    books = routes["/api/strategy_boxes"]["lab_books"]
+    for name, first in (("B1", 530), ("B0_inv", 500)):
+        books[name]["all"] = {"wins": entries(first, 30, 1.0), "losses": entries(first + 100, 30, -1.0)}
+    page, errors, _, _ = open_the_page(browser, width, height, "shadow", routes=routes)
+    page.evaluate("""() => { const rows = [...document.querySelectorAll('#lab tr')];
+        for (const n of ['B1', 'B0_inv']) rows.find(r => r.cells[0] && r.cells[0].textContent.trim().startsWith(n))
+            .querySelector('details').open = true; }""")
+    sel = lambda book: f"#lab [data-keep-scroll='lab:{book}:all:Losing']"
+    assert page.evaluate(PROBE, [sel("B1"), 0, 70]) == 70, "the Losing list of the book B1 is not scrollable here"
+    for _ in (1, 2):
+        refresh_now(page)
+        assert page.evaluate(PROBE, [sel("B1"), 0, None]) == 70, "a Strategy lab book's list jumped back to its top"
+        assert page.evaluate(PROBE, [sel("B0_inv"), 0, None]) == 0, "a list took the depth of its inverted twin's list"
+    page.close()
+    assert not errors, errors
+
+
+# ----------------------------------------------------------------------------- a server string in a key
+HOSTILE = "Q\"><img id=pwn src=x onerror=\"window.__pwn=(window.__pwn||0)+1\">]\\'</script><b id=pwnb>Z"
+"""A value with a quote, a closing tag, a backslash, a script end and an element whose ``onerror`` counts its own runs."""
+
+
+def hostile_routes() -> dict:
+    """The step 2 answers with the hostile value in EVERY server string that becomes a key: the order ids and a contract of the
+    trades, a strategy name, the contracts of its entries (which carry ``features``, so each draws a keyed fold), the book ids of
+    the Strategy lab in both reads (``/api/lab`` and the keys of ``lab_books``), and a Switches group title."""
+    r = step2_routes()
+    trades = r["/api/trades"]["trades"]
+    for i, t in enumerate(trades[:6]):
+        t["entry_order_id"], t["exit_order_id"] = HOSTILE + f"E{i}", HOSTILE + f"X{i}"
+    trades[1]["occ_symbol"] = HOSTILE + trades[1]["occ_symbol"]
+    boxes = r["/api/strategy_boxes"]
+    sbox = boxes["shadow"].pop("macd_rsi")
+    for lst in (sbox["open"], sbox["all"]["wins"], sbox["all"]["losses"]):
+        for e in lst[:4]:
+            e["occ_symbol"] = HOSTILE + e["occ_symbol"]
+    boxes["shadow"][HOSTILE + "strat"] = sbox
+    boxes["lab_books"] = {HOSTILE + k: v for k, v in boxes["lab_books"].items()}
+    for b in r["/api/lab"]["books"]:
+        b["book"] = b["name"] = HOSTILE + b["book"]
+    r["/api/switches"]["groups"][0]["title"] = HOSTILE + "group"
+    return r
+
+
+@pytest.mark.parametrize("width,height", SIZES)
+def test_a_server_string_in_a_key_reached_the_page_as_markup(browser, width, height):
+    """Every key the page writes into ``data-keep`` and ``data-keep-scroll`` goes through ``esc()``. The hostile-leaf test of
+    the page prefixes VALUES, and the Strategy lab, the feature folds and the Switches boxes are keyed by a map key, a contract
+    or a title, so it could not reach three of the four unescaped keys of the review (X03 to X06: the ``onerror`` ran 12, 318 and
+    30 times with ``esc()`` taken off). Here each is hostile, every fold is opened, the page is refreshed twice and a tab
+    is left and come back to: nothing is injected, ``onerror`` never runs, and every fold and row kept its state."""
+    page, errors, requests, _ = open_the_page(browser, width, height, "paper", routes=hostile_routes())
+    for i in (0, 1, 2):
+        click_row(page, i)
+    page.evaluate("() => document.querySelectorAll('#strategy-boxes-paper details').forEach(d => { d.open = true; })")
+    page.evaluate("() => { const s = document.querySelector('#switches .swbox'); if (s) s.scrollTop = 90; }")
+    follow_tab_link(page, "shadow")
+    page.evaluate("() => document.querySelectorAll('#pane-shadow details').forEach(d => { d.open = true; })")
+    folds_before = page.evaluate(SCRIPT_FOLDS, "#pane-shadow")
+    keys = page.evaluate("() => [...document.querySelectorAll('[data-keep]')].map(n => n.dataset.keep).filter(k => k.includes('<img'))")
+    scroll_keys = page.evaluate(
+        "() => [...document.querySelectorAll('[data-keep-scroll]')].map(n => n.dataset.keepScroll).filter(k => k.includes('<img'))")
+    assert len(keys) > 40 and len(scroll_keys) >= 8, \
+        f"the fixture drew too few hostile keys ({len(keys)} folds, {len(scroll_keys)} lists) for this test to see a defect"
+    assert all(HOSTILE in k for k in keys[:5]), "a hostile key did not read back intact from the page"
+    refresh_now(page)
+    refresh_now(page)
+    assert page.evaluate(SCRIPT_FOLDS, "#pane-shadow") == folds_before and all(folds_before), \
+        "a fold with a hostile key was not kept open"
+    follow_tab_link(page, "paper")
+    refresh_now(page)
+    assert open_trades_by_index(page) == [0, 1, 2], "a trade row with a hostile key was not kept open"
+    page.wait_for_timeout(400)
+    seen = page.evaluate("""() => ({ran: window.__pwn || 0, img: !!document.getElementById('pwn'),
+                                    bold: !!document.getElementById('pwnb')})""")
+    assert seen == {"ran": 0, "img": False, "bold": False}, f"a server string in a key reached the page as markup: {seen}"
+    assert {m for m, _u in requests} == {"GET"}
+    page.close()
+    assert not errors, errors
+
+
+def open_trades_by_index(page) -> list[int]:
+    return page.evaluate(
+        """() => [...document.querySelectorAll('#trades tr.trade')]
+            .filter(r => { const p = document.getElementById('why-' + r.dataset.i); return p && p.hidden === false; })
+            .map(r => Number(r.dataset.i))""")
+
+
 # ----------------------------------------------------------------------------- the key (node, no layout)
 def test_a_row_was_reopened_by_its_place_in_the_list_and_not_by_its_trade(tmp_path):
     """The key of a trade row is the trade (its two orders, the contract, both times and the lot). The list is
@@ -492,8 +646,59 @@ __out={empty,empty2,back:states()};""")
     assert out["back"] == {"a": True, "b": True, "z": False}
 
 
+def test_rows_that_had_left_the_page_closed_a_row_the_reader_had_just_opened(tmp_path):
+    """Once 200 keys the reader opened have left the page (a trade that closed out of the list, a fold of a strategy that
+    went), the cap must drop the key that left LONGEST AGO and never a fold that is open on the page now. The first build put
+    the keys open on the page first and the departed keys last, so ``slice(-200)`` dropped the fold the reader had just opened:
+    it closed itself at the next refresh (B3 again) and the page acted as before the fix."""
+    out = fake_panel_run(tmp_path, """
+nodes=Array.from({length:200},(_,i)=>mk('gone'+i,true));
+keepOpen('p',()=>{ nodes=[]; });                                   // 200 opened rows leave the page
+keepOpen('p',()=>{ nodes=[mk('later',false)]; });                  // a later refresh
+nodes=[mk('later',true)];                                          // the reader opens one more
+keepOpen('p',()=>{ nodes=[mk('later',false)]; });                  // the next refresh
+const kept=openKept.get('p');
+__out={later:states().later,size:kept.size,gone0:kept.has('gone0'),gone199:kept.has('gone199')};""")
+    assert out["later"] is True, "a row the reader had just opened closed itself: 200 keys that had left the page filled the memory"
+    assert out["size"] == 200 and not out["gone0"] and out["gone199"], out
+
+
+def test_the_cap_dropped_the_key_that_left_last_and_kept_the_one_that_left_first(tmp_path):
+    """Among the keys that are not on the page the cap drops the OLDEST first: 150 keys leave, then 150 more; of the 300 the
+    first 100 to leave go and the 200 that left last stay. The first build dropped the 100 that left most recently."""
+    out = fake_panel_run(tmp_path, """
+nodes=Array.from({length:150},(_,i)=>mk('old'+i,true));
+keepOpen('p',()=>{ nodes=[]; });                                   // the first 150 leave
+nodes=Array.from({length:150},(_,i)=>mk('new'+i,true));
+keepOpen('p',()=>{ nodes=[]; });                                   // 150 more leave
+const kept=openKept.get('p');
+__out={size:kept.size,old99:kept.has('old99'),old100:kept.has('old100'),old149:kept.has('old149'),
+       new0:kept.has('new0'),new149:kept.has('new149'),order:[...kept].slice(0,2).concat([...kept].slice(-2))};""")
+    assert out["size"] == 200, out
+    assert not out["old99"] and out["old100"] and out["old149"] and out["new0"] and out["new149"], out
+    assert out["order"] == ["old100", "old101", "new148", "new149"], "the memory is not in the order the keys left the page"
+
+
+def test_the_cap_with_more_than_200_open_on_the_page_closed_the_wrong_ones(tmp_path):
+    """The one case in which a fold the reader has open now is closed: more than 200 open on the page AT ONCE. Then the ones
+    drawn first (highest in the panel) close and the last 200 stay open, and no key that had left the page is kept in their
+    place. The page says so (the code comment and the entry)."""
+    out = fake_panel_run(tmp_path, """
+nodes=[mk('departed',true)];
+keepOpen('p',()=>{ nodes=[]; });                                   // one key that left the page
+nodes=Array.from({length:250},(_,i)=>mk('k'+i,true));
+keepOpen('p',()=>{ nodes=Array.from({length:250},(_,i)=>mk('k'+i,false)); });
+const kept=openKept.get('p');
+__out={size:kept.size,departed:kept.has('departed'),k49:kept.has('k49'),k50:kept.has('k50'),k249:kept.has('k249'),
+       closed:nodes.filter(n=>!n.open).length,firstClosed:nodes.findIndex(n=>!n.open)};""")
+    assert out["size"] == 200 and not out["departed"], "a key that had left the page was kept in place of a fold that is open now"
+    assert not out["k49"] and out["k50"] and out["k249"], out
+    assert out["closed"] == 50 and out["firstClosed"] == 0, "the 50 that close are not the 50 drawn first"
+
+
 def test_the_kept_keys_were_never_bounded(tmp_path):
-    """At most 200 keys are kept for one panel (a key that never returns must age out); the newest 200 stay."""
+    """At most 200 keys are kept for one panel (a key that never returns must age out). With 250 open on the page at once
+    the 200 drawn last stay open and the 50 drawn first close."""
     out = fake_panel_run(tmp_path, """
 nodes=Array.from({length:250},(_,i)=>mk('k'+i,true));
 keepOpen('p',()=>{ nodes=Array.from({length:250},(_,i)=>mk('k'+i,false)); });

@@ -315,7 +315,9 @@ out.calls=calls; out.set=set; __out=out;"""
     out = run_page(f"__responses={js({})};\n{pre}\nawait refresh();\n{body}", tmp_path=tmp_path)
     assert out["first"] == "paper" and out["same"] == "paper" and out["changed"] == "shadow" and out["again"] == "shadow"
     assert out["calls"] == [[0, 0]], f"scrollTo ran when it should not have (or did not run): {out['calls']}"
-    assert out["set"] == ["manual"] or out["set"] == [], out["set"]
+    # The boot call is the first ``applyTab()`` of the body (the harness never calls it before), and it turns the browser's own
+    # restoration off ONCE. An empty list is the defect (restoration left on ``auto``), not a pass.
+    assert out["set"] == ["manual"], f"scroll restoration was not set to manual exactly once, at boot: {out['set']}"
 
 
 def test_the_node_harness_without_scroll_or_history_returned_the_tab(tmp_path):

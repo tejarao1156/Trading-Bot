@@ -385,6 +385,42 @@ def test_the_step_two_revert_order_did_not_apply(tmp_path):
     assert (clone / "tests/test_the_page_moved_on_its_own.py").exists()
 
 
+def _stated_step_two() -> tuple[bool, list[str]]:
+    """The entry's own words for taking step 2 out alone: whether the commit that last edited this test is reverted first (the entry cannot
+    name it: a commit cannot name itself), and the commits it names after that."""
+    entry = _entry()
+    paragraph = entry[entry.index("**Rollback.**"):entry.index("**Deployment.**")]
+    found = re.search(r"Step 2 alone[^`]*?(?P<first>the commit that last edited [^`]*?)?`(?:git revert --no-commit )?(?P<shas>(?:[0-9a-f]{8} ?)+)`",
+                      paragraph)
+    assert found, "the entry states no order for step 2 alone"
+    return bool(found.group("first")), found.group("shas").split()
+
+
+def _paths_the_entry_names(claude: str) -> list[str]:
+    """Every file path the entry names in its Files line, and every test file it names in its text (a path under tests/, src/ or scripts/)."""
+    raw = _raw(claude)
+    return sorted(set(re.findall(r"`((?:tests|src|scripts)/[A-Za-z0-9_/.\-]+\.(?:py|html))`", raw)))
+
+
+def test_the_step_two_order_left_the_entry_naming_a_test_file_it_took_out(tmp_path):
+    """The review of 26 Nov 2026 (S2): the stated order for step 2 alone applied cleanly, and then the entry and its test still named step 2's
+    test file and its cap, so two tests of this file failed on the tree it left. After the stated order is applied (in a clone checked out at the
+    commit that last edited this test), every file the entry still names must be on the tree, or the entry must be gone from CLAUDE.md with it:
+    an entry never describes code that is not there."""
+    prefixed, step2 = _stated_step_two()
+    if not (ROOT / ".git").exists():
+        pytest.skip("not a git checkout (no .git)")
+    clone, entry_commit = _clone_at_the_last_edit(tmp_path)
+    order = ([entry_commit] if prefixed else []) + step2
+    done = _git(clone, "revert", "--no-commit", *order)
+    assert done.returncode == 0, f"git revert --no-commit {' '.join(order)} failed: {done.stdout[-300:]} {done.stderr[-300:]}"
+    claude = (clone / "CLAUDE.md").read_text()
+    if LEAD not in claude:
+        return                                                  # the entry went with step 2: nothing left to name a missing file
+    missing = [rel for rel in _paths_the_entry_names(claude) if not (clone / rel).exists()]
+    assert not missing, f"the stated order for step 2 alone leaves an entry that names files it took out: {missing}"
+
+
 def test_the_order_test_was_tried_at_head_and_not_at_the_commit_that_last_edited_the_test():
     """The order test must not use HEAD: at the join HEAD holds other items' commits, which this order does not revert."""
     tree = ast.parse(pathlib.Path(__file__).read_text())
