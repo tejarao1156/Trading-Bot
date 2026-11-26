@@ -98,11 +98,12 @@ def test_the_live_payloads_regular_stamp_is_read_and_timezone_aware():
 def test_a_vendor_clock_ahead_of_ours_read_as_the_freshest_possible_print():
     """``age_s`` clamped at zero, so a stamp from the future was age 0.
 
-    The sibling source already knows better: ``PythQuote.stamp_age_s`` is
-    signed deliberately, because a stamp ahead of our clock is a broken clock,
-    not a fresh print. Measured on the live endpoint 2026-09-23: ``ets`` sat 3s
-    *behind* our clock, so a thirty-second tolerance -- Pyth's own bound --
-    leaves ordinary skew alone and catches the fault.
+    The sibling source (Pyth, removed on 26 Nov 2026, P1) already knew better:
+    its ``PythQuote.stamp_age_s`` was signed deliberately, because a stamp ahead
+    of our clock is a broken clock, not a fresh print. Measured on the live
+    endpoint 2026-09-23: ``ets`` sat 3s *behind* our clock, so a thirty-second
+    tolerance -- Pyth's own bound -- leaves ordinary skew alone and catches the
+    fault.
     """
     at = dt.datetime(2026, 9, 22, 18, 0, tzinfo=ET)
 
@@ -177,7 +178,8 @@ def test_an_unreachable_quote_host_was_dialled_again_every_cycle():
     Live ``tbot.err.log``: 28 consecutive per-cycle failures from 23:08 to
     23:35 ET, each one dialled, 9 of the 104 failures a 10-second ReadTimeout
     on the serial path before the tick. "Every network call has a timeout and a
-    per-host breaker" -- the Pyth client beside it has had one all along.
+    per-host breaker" -- the Pyth client that sat beside it (removed on 26 Nov
+    2026, P1) had one all along.
     """
     t0 = dt.datetime(2026, 9, 22, 23, 8, tzinfo=dt.UTC)
     host = _Host([ConnectionError("down")] * 3 + [_Resp(429)] * 2)

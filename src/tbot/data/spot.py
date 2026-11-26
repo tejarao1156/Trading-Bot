@@ -116,8 +116,8 @@ the *voting* too. The arithmetic, for the loop this runs in:
   after that, so a cycle landing at 119s finds it not due and the next one asks
   at 179s: **120 + one cycle = 180s** in the worst alignment.
 * One ask per cycle, so with ``N`` sources in the rotation a due source can wait
-  another cycle behind one of its peers: **120 + N x 60**, which is 240s at the
-  two sources this deployment can configure.
+  another cycle behind one of its peers: **120 + N x 60**, which was 240s at
+  the two sources this deployment could configure (Pyth was the second; P1).
 * 300s leaves one further cycle of margin on that 240.
 
 Five minutes was three before the gate existed, when rotation alone meant a
