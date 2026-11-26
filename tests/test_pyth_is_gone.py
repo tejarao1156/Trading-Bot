@@ -196,11 +196,12 @@ def test_the_webull_stock_print_lost_its_real_time_bound_with_the_pyth_constant(
     assert imports == [], [n.lineno for n in imports]
 
 
-@pytest.mark.parametrize("age_s,expected", [(5.0, True), (30.0, True), (30.001, False), (120.0, False), (None, None)])
+@pytest.mark.parametrize("age_s,expected", [(5.0, True), (30.0, True), (30.000001, False), (30.001, False), (120.0, False), (None, None)])
 def test_the_stock_print_real_time_label_moved_when_the_constant_did(tmp_path, age_s, expected):
     """A guard on what STAYS (it passes on ``b1c52a8e``): ``underlying_realtime`` is True for a stamped print at most 30.0 s old, False past it
-    (30.001 s is past), and None when the vendor sent no stamp. That label sets ``correction_available``, so it decides whether a held mark may be
-    corrected toward the book's own print."""
+    (30.000001 s is past: the review's mutant R02 compared against the bound plus half a millisecond, and no case between 30.0 and 30.001 s caught
+    it), and None when the vendor sent no stamp. That label sets ``correction_available``, so it decides whether a held mark may be corrected toward
+    the book's own print."""
     from tbot.data.webull_quotes import StockPrint
     from tests.test_webull_chain_builder import NOW, FakeReader, _builder, _paired_book, _stock
 
@@ -213,32 +214,90 @@ def test_the_stock_print_real_time_label_moved_when_the_constant_did(tmp_path, a
 
 
 # =====================================================================================  a leftover switch, a page row
-@pytest.mark.parametrize("value", ["0", "1", "true", "off"])
+@pytest.mark.parametrize("value", ["0", "1", "true", "off", "   "])
 def test_a_host_that_still_sets_tbot_standby_pyth_was_not_told(tmp_path, value):
     """The variable is read nowhere now, and a switch that used to matter and quietly stopped working is believed to still work. The boot writes
     ONE WARNING that says the variable is set but IGNORED and that the source was removed, for every value, and builds no source (the
-    ``TBOT_STANDBY_CBOE`` precedent). On ``b1c52a8e`` the value 0 gave a different sentence (the N14 line) and the others gave nothing."""
+    ``TBOT_STANDBY_CBOE`` precedent). On ``b1c52a8e`` the value 0 gave a different sentence (the N14 line) and the others gave nothing.
+
+    Fix round 1 (the review's N2 and N4). The sentence is held strictly: it names ``TBOT_STANDBY_PYTH``, says the Pyth spot source was removed and
+    says nothing reads the variable, and it is NOT the sentence of the option-chain loop ("Webull is the only option-chain source now": mutant R07
+    folded the line into that loop and passed a check for the words "removed" and "Pyth"). A value of spaces is warned about too, as the
+    ``TBOT_STANDBY_CBOE`` line warns about it (mutant R08 stripped the value and went silent). And whatever the old switch says, the stockanalysis
+    vote stays ON: a set ``TBOT_STANDBY_PYTH`` must never remove the only independent reading (mutant R21b read it under a split name)."""
     with _listening() as records:
         app = build(_env(tmp_path, **{SWITCH: value}))
         try:
             assert app.spot_rotation.sources == []
+            assert app.standby_stockanalysis_spot is True, "a set TBOT_STANDBY_PYTH turned the stockanalysis vote off"
         finally:
             app.close()
     told = [r for r in records if f"{SWITCH} is set but IGNORED" in r.getMessage()]
     assert len(told) == 1, _messages(records)
     assert told[0].levelno == logging.WARNING
-    assert "removed" in told[0].getMessage() and "Pyth" in told[0].getMessage(), told[0].getMessage()
+    text = told[0].getMessage()
+    assert text.startswith(f"{SWITCH} is set but IGNORED"), text
+    assert "the Pyth spot source was removed" in text and "Nothing reads this variable" in text, text
+    assert "option" not in text.lower() and "Webull" not in text, f"the line speaks of the option chain: {text}"
     others = [m for m in _messages(records) if SWITCH in m and f"{SWITCH} is set but IGNORED" not in m]
     assert others == [], others
 
 
 @pytest.mark.parametrize("env", [{}, {SWITCH: ""}])
 def test_a_host_that_never_set_tbot_standby_pyth_was_told_it_was_ignored(tmp_path, env):
-    """Nothing is set, or the variable is empty: no line at all about it (the CBOE precedent reads ``not in (None, "")``)."""
+    """A guard on what STAYS (it passes on ``b1c52a8e``, where nothing read the variable when it was unset or empty). Nothing is set, or the variable
+    is empty: no line at all about it (the CBOE precedent reads ``not in (None, "")``)."""
     with _listening() as records:
         app = build(_env(tmp_path, **env))
         app.close()
     assert [m for m in _messages(records) if SWITCH in m] == [], _messages(records)
+
+
+@pytest.mark.parametrize("extra", [{}, {SWITCH: "0"}])
+def test_the_boot_did_not_say_what_an_empty_spot_rotation_means(tmp_path, extra):
+    """Fix round 1, the review's SF1. With ``TBOT_STANDBY_STOCKANALYSIS=0`` the spot rotation holds no source at all (the stockanalysis quote was the
+    only independent reading left once the Pyth source went), so ``refusal_reason`` reads every mark as uncorroborated and no mark is ever corrected.
+    ``b1c52a8e`` said so in two places for a host that switched Pyth off or had no key ("so the rotation holds no source at all ... no mark is
+    corrected", and "no Pyth key configured; ... an uncorroborated spot means marks are not corrected"); P1 deleted both with the Pyth code and carried
+    the consequence nowhere, so the one case where it now applies got only "no longer votes in the spot consensus". The WARNING says it, once, with
+    the Pyth switch set or not (section 6: a degraded mode is stated, not discovered)."""
+    with _listening() as records:
+        app = build(_env(tmp_path, TBOT_STANDBY_STOCKANALYSIS="0", **extra))
+        try:
+            assert app.standby_stockanalysis_spot is False and app.spot_rotation.sources == []
+        finally:
+            app.close()
+    told = [r for r in records if "TBOT_STANDBY_STOCKANALYSIS=0" in r.getMessage()]
+    assert len(told) == 1 and told[0].levelno == logging.WARNING, _messages(records)
+    text = told[0].getMessage()
+    for words in ("no longer votes in the spot consensus", "holds no source", "uncorroborated", "no mark is ever corrected"):
+        assert words in text, f"the stockanalysis-off WARNING does not say {words!r}: {text}"
+    on = _quiet_boot_lines(tmp_path / "on")
+    assert not [m for m in on if "holds no source" in m or "no mark is ever corrected" in m], on
+
+
+def _quiet_boot_lines(data_dir) -> list[str]:
+    """Every message of every ``tbot`` logger during a boot with the stockanalysis switch at its default."""
+    with _listening() as records:
+        app = build(_env(data_dir))
+        app.close()
+    return _messages(records)
+
+
+def test_a_poll_interval_row_stopped_reaching_the_spot_rotation(tmp_path):
+    """Fix round 1, the review's N3 (mutant R10). The entry says ``spot_poll_min_interval_s`` is "still handed to the rotation" although nothing is
+    asked at that interval now; only the default was compared, so a rotation built without it passed every test. A value the key allows (60 to 180,
+    from ``TBOT_SPOT_POLL_MIN_INTERVAL_S``) reaches the rotation, and the default is 120.0."""
+    app = build(_env(tmp_path / "default"))
+    try:
+        assert app.spot_rotation.min_interval_s == 120.0
+    finally:
+        app.close()
+    app = build(_env(tmp_path / "set", TBOT_SPOT_POLL_MIN_INTERVAL_S="90"))
+    try:
+        assert app.spot_rotation.min_interval_s == 90.0, app.spot_rotation.min_interval_s
+    finally:
+        app.close()
 
 
 def test_the_switches_page_offered_a_line_for_a_source_that_no_longer_exists(tmp_path, monkeypatch):
@@ -445,13 +504,36 @@ def test_the_measure_script_still_asked_pyth(tmp_path, monkeypatch):
         def last_cycle_stats(self):
             return {"hot_asked": 0, "hot_answered": 0, "warm_asked": 0, "warm_answered": 0, "listing_size": 1, "hot_symbols": frozenset()}
 
-    def _no_dashboard(*args, **kwargs):
+    asked: list[str] = []                # every URL or host the run reaches for, at the three places a Python program asks: urlopen, lookup, dial
+
+    def _no_dashboard(url, *args, **kwargs):
+        asked.append(str(getattr(url, "full_url", url)))
         raise OSError("no dashboard in this test")
+
+    def _no_lookup(host, *args, **kwargs):
+        asked.append(f"lookup {host}")
+        raise OSError("no name lookup in this test")
+
+    def _no_dial(address, *args, **kwargs):
+        asked.append(f"dial {address[0]}")
+        raise OSError("no dial in this test")
 
     monkeypatch.setattr(mwc, "_build_reader", lambda: (object(), None))
     monkeypatch.setattr(mwc, "WebullChainBuilder", _Builder)
     monkeypatch.setattr("urllib.request.urlopen", _no_dashboard)
+    monkeypatch.setattr("socket.getaddrinfo", _no_lookup)
+    monkeypatch.setattr("socket.create_connection", _no_dial)
+    import urllib.request
+
+    with contextlib.suppress(OSError):               # the recorder itself: a host split in an f-string is still recorded
+        urllib.request.urlopen(f"https://{'hermes'}.{'pyth'}.network/v2/updates")
+    assert asked and re.search(r"hermes\.pyth", asked[0]), f"the recorder missed a request built from split parts: {asked}"
+    asked.clear()
     report = mwc.run(cycles=1, interval_s=0.0, data_dir=tmp_path)
+    assert [a for a in asked if re.search(r"pyth|hermes", a, re.IGNORECASE)] == [], (
+        f"the measurement script reached for a Pyth host (the review's mutant R16 split it as 'hermes.pyth' in an f-string, which the name scan "
+        f"cannot see): {asked}")
+    assert "127.0.0.1:8787" in " ".join(asked), "the recorder did not see the one request the script does make (the dashboard's consensus spot)"
     assert [k for k in report if PYTHON_WORD.search(k)] == [], [k for k in report if PYTHON_WORD.search(k)]
     assert "m5_stock_age_s" in report and "m5_consensus_gap_usd_median" in report and "m5_consensus_gap_n" in report
     assert "m5_consensus_gap_is_not_pyth" not in report and "m5_consensus_gap_note" in report, sorted(report)
@@ -493,3 +575,37 @@ def test_the_app_still_read_the_pyth_switch_outside_the_ignored_line():
     standby = [c for c in ast.walk(tree) if isinstance(c, ast.Call) and getattr(c.func, "id", None) == "_standby_on"]
     assert standby and not [c for c in standby if any(isinstance(a, ast.Name) and a.id == "TBOT_STANDBY_PYTH" for a in c.args)]
     assert callable(app_mod._standby_on)
+
+
+# =====================================================================================  texts that still said Pyth is there (fix round 1, N6)
+STALE_TEXTS = (
+    ("tests/test_quote_age_calendar_and_breaker.py", "The sibling source already knows better"),
+    ("tests/test_quote_age_calendar_and_breaker.py", "the Pyth client beside it has had one all along"),
+    ("src/tbot/data/spot.py", "two sources this deployment can configure"),
+    ("tests/_model_layer_removed.py", "six test files import it"),
+    ("tests/_model_layer_removed.py", "the Pyth tests inside four others"),
+)
+"""Present-tense sentences that the removal made false. No code reads them: a reader of the file is told a source is there that is not."""
+
+
+@pytest.mark.parametrize("rel,phrase", STALE_TEXTS)
+def test_a_text_still_described_the_pyth_source_as_live(rel, phrase):
+    """The review's N6. A docstring in a test of the quote client called the Pyth client "the sibling source" that "already knows better" and the
+    client that "has had one all along" (a breaker); the ``MAX_READING_AGE_S`` docstring counted "the two sources this deployment can configure";
+    and the removed-names helper said "six test files import it" and "the Pyth tests inside four others" (seven import it now, and three others
+    lost Pyth tests). Each says what the removal did. (``src/tbot/web/static/index.html`` keeps a stale comment at line 9220 on purpose: another
+    branch edits that page; the entry says so.)"""
+    text = " ".join((ROOT / rel).read_text(encoding="utf-8").split())
+    assert phrase not in text, f"{rel} still says {phrase!r}"
+
+
+def test_the_helper_said_the_wrong_number_of_importers_and_of_files_with_pyth_tests():
+    """The helper ``tests/_model_layer_removed.py`` counts its importers and the files that lost Pyth tests. Held to the tree: seven test files
+    import it, and the Pyth tests removed from files that stay were three files' (``test_measure_webull_chain.py``,
+    ``test_standby_price_sources.py`` and ``test_macd_rsi_watch_wiring.py``)."""
+    text = " ".join((ROOT / "tests" / "_model_layer_removed.py").read_text(encoding="utf-8").split())
+    importers = [p.name for p in sorted((ROOT / "tests").glob("*.py"))
+                 if p.name != "_model_layer_removed.py" and "_model_layer_removed" in p.read_text(encoding="utf-8")]
+    assert len(importers) == 7, importers
+    assert "seven test files import it" in text, text[:1600]
+    assert "the Pyth tests inside three others" in text, text[:1600]
