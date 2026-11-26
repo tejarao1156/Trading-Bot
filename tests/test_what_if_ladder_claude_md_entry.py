@@ -8,15 +8,19 @@ rollback to the tree.
   skipped when the transcript is not on this machine.
 * **The entry's text range ends at the first top-level bullet after its heading** (`"\\n- **"`), never at a fixed next heading: other
   items' entries land beside this one at the join.
-* **The rollback order is applied at the commit that last edited THIS test** (`git log -1 --format=%H -- <this file>`), not at HEAD:
-  later items' commits edit the lines this branch wrote, so a later head may not take the order, and a later build comes out first
-  (the rollback paragraphs at the top of CLAUDE.md). Where `.git` exists a missing sha FAILS (a squash or a rebase makes the shas of
-  the order vanish, and a skip would hide it); with no git (an export) the test skips.
+* **The rollback order is applied at the commit it was written for** (`ORDER_WRITTEN_AT`), not at HEAD: later items' commits edit the
+  lines this branch wrote, so a later head may not take the order, and a later build comes out first (the rollback paragraphs at the
+  top of CLAUDE.md). Until 25 Nov 2026 the anchor was "the commit that last edited THIS test" (`git log -1 --format=%H -- <this
+  file>`). The dated dials row of 25 Nov 2026 (E2) edits this test (its table assertion) in a commit that is NOT in the order, so
+  "last edited" moved past the entry and the order could no longer be read as the commit's own: the anchor is pinned to the commit
+  the order was written for. Where `.git` exists a missing sha FAILS (a squash or a rebase makes the shas of the order vanish, and a
+  skip would hide it); with no git (an export) the test skips.
 
 Each test is named after the mistake it prevents.
 """
 from __future__ import annotations
 
+import datetime as dt
 import mmap
 import os
 import pathlib
@@ -36,6 +40,8 @@ BASE_HEAD = "20529576"
 """The head the entry's order was written for: the live branch of 24 Nov 2026 (the wave-5 go-live record). `src` and `scripts` equal it
 after the order."""
 THIS = "tests/test_what_if_ladder_claude_md_entry.py"
+ORDER_WRITTEN_AT = "f4b5d770"
+"""The commit the rollback order was written for: the entry as it stood after its fix round (25 Nov 2026). The order applies there."""
 REGISTRIES = ("tests/test_long_term_prediction_readers.py", "tests/test_learn_rich_shadow.py")
 """Two guards that list every reader of the prediction tables. The commits of the order add this feature's two readers to them (a revert
 takes the lines out); at a later head another item's lines may sit beside them, so these two are checked for the ABSENCE of this feature's
@@ -127,7 +133,7 @@ def test_the_entry_named_a_constant_or_a_function_the_code_does_not_have():
         assert text in entry, text
     assert wl.SAME_DAY_REGIME_START.strftime("%H:%M:%S") == "06:18:23"
     assert [r.effective_from.strftime("%d %b %H:%M:%S") for r in wl.GRADER_DIALS_BY_DATE[wl.LONG_TERM_LADDER]] == [
-        "19 Nov 06:18:23", "24 Nov 06:03:58", "24 Nov 07:03:24"]
+        "19 Nov 06:18:23", "24 Nov 06:03:58", "24 Nov 07:03:24", "25 Nov 19:00:02"]
 
 
 def test_the_entry_named_a_file_or_a_test_that_does_not_exist():
@@ -157,7 +163,7 @@ def _git(cwd, *args, timeout=300):
 
 
 def test_the_stated_revert_order_did_not_apply(tmp_path):
-    """Applied in a throwaway shared clone, at the commit that last edited this test (see the header): the order applies with no
+    """Applied in a throwaway shared clone, at the commit the order was written for (`ORDER_WRITTEN_AT`, see the header): the order applies with no
     conflict; the files this branch added are gone and the files it changed read as the base's (the two reader guards: without this
     feature's names); `src` and `scripts` equal the live head of 24 Nov (`20529576`) in every path the order touches; no commit that
     touches those paths is missing from the order."""
@@ -168,10 +174,12 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
     assert len(shas) >= 6, shas
     if not (ROOT / ".git").exists():
         pytest.skip("not a git checkout (no .git)")
-    where = _git(ROOT, "log", "-1", "--format=%H", "--", THIS)
+    where = _git(ROOT, "rev-parse", "--verify", f"{ORDER_WRITTEN_AT}^{{commit}}")
     assert where.returncode == 0 and where.stdout.strip(), (
-        f"git has no commit that edited {THIS}: the entry test is not committed, or history was squashed: {where.stderr[-200:]}")
+        f"{ORDER_WRITTEN_AT} is not a commit of this repository: history was squashed or rebased; restate the order and its anchor: "
+        f"{where.stderr[-200:]}")
     entry_head = where.stdout.strip()
+    assert _git(ROOT, "merge-base", "--is-ancestor", entry_head, "HEAD").returncode == 0, f"{entry_head[:8]} is not under HEAD"
     for sha in (BASE_HEAD, *shas):
         assert _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0, (
             f"{sha} is not a commit of this repository: a squash or a rebase makes the order of the entry vanish; "
@@ -220,3 +228,27 @@ def test_the_entry_dropped_a_finding_of_the_review_or_the_verifier():
                  "true of a `long_term` row only", "VERIFIED WITH NOTES", "MERGE AFTER FIXES"):
         assert text in entry, f"the entry no longer says {text!r}"
     assert "writes only a file it creates, and only when asked: `--out` is refused" in entry, "the sentence the verifier found false is back"
+
+
+# ------------------------------------------------------------- the dials row of 25 Nov 2026 19:00:02 ET (E2, the amendment)
+AMENDMENT_LEAD = "*Amended 25 Nov 2026 (E2, the grader's dials gain a row from the boot of 25 Nov 2026 19:00:02 ET with the floor level 0.05"
+
+
+def test_the_dials_row_amendment_was_missing_or_said_what_the_code_does_not_hold():
+    """The amendment is the last paragraph of the entry (after its Files line, before section 6), and every figure and name it gives
+    is the code's: the boot instant, the level, the list, the label that stays, the anchor of the order."""
+    assert CLAUDE.index(LEAD) < CLAUDE.index("Files: `src/tbot/research/what_if_ladder.py`") < CLAUDE.index(AMENDMENT_LEAD) < CLAUDE.index(
+        "## 6. Failure and resilience"), "the amendment is not at the end of the entry"
+    text = _flat(CLAUDE[CLAUDE.index(AMENDMENT_LEAD):CLAUDE.index("## 6. Failure and resilience")])
+    last = wl.GRADER_DIALS_BY_DATE[wl.LONG_TERM_LADDER][-1]
+    assert last.effective_from.astimezone(dt.UTC).isoformat() == "2026-11-26T00:00:02.671447+00:00"
+    assert last.effective_from.astimezone(wl.ET).strftime("%H:%M:%S.%f") == "19:00:02.671447"
+    assert last.values["long_term_profit_floor_level"] == 0.05 and wl.SETTINGS_ROWS_OVER_DEFAULTS["long_term_profit_floor_level"] == 0.05
+    assert wl.GRADER_VERSION == "wl2" and ORDER_WRITTEN_AT in text
+    for words in ("2026-11-26T00:00:02.671447+00:00", "19:00:02.671447 ET", "`capability_event` row 1847", "`long_term_profit_floor_level` 0.05",
+                  "`SETTINGS_ROWS_OVER_DEFAULTS`", "`tbot.config.OPERATOR_SET_ROWS`", "The label stays `wl2`", "the builder's reading",
+                  "A break, said plainly", "Not claimed", "Rollback", "Never delete the 25 Nov row", "Fri 27 Nov",
+                  "join fix J2 (`43bdd09a`"):
+        assert words in text, f"the amendment no longer says {words!r}"
+    assert not re.search(r"git revert --no-commit [0-9a-f]{8}", text), (
+        "the entry's order is the first one (the test reads the first); this amendment names its own commit by search")

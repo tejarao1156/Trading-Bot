@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "what_if_regrade.py"
 AFTER_CLOSE = dt.datetime(2026, 11, 25, 2, 0, 0, tzinfo=ET)          # a Wednesday, 02:00 ET
 IN_SESSION = dt.datetime(2026, 11, 25, 11, 0, 0, tzinfo=ET)
+AFTER_FLOOR_BOOT = dt.datetime(2026, 11, 25, 20, 30, 0, tzinfo=ET)  # after the boot of 25 Nov 19:00:02 ET that loaded the floor level 0.05
 OCC_REFUSED = "TSLA261218C00410000"
 OCC_DRIVE = "TSLA261125C00395000"
 UTC = dt.UTC
@@ -191,6 +192,20 @@ def test_the_dials_table_hid_a_drift_from_the_settings_cache_in_the_report(data_
     assert _run("--data-dir", str(data_dir), "--from", "2026-11-19", "--to", "2026-11-24") == 0
     out = capsys.readouterr().out
     assert "long_term_stop_fraction" in out and "STALE" in out
+
+
+def test_the_regrade_printed_stale_for_the_floor_level_row_the_bot_runs(data_dir, capsys):
+    """After tonight's boot (25 Nov 19:00:02 ET) the settings cache holds the operator's two rows, the 15% stop and the floor level
+    0.05 (E2). The table had no row for the level: the command printed STALE for the `long_term` ladder and graded rows after the
+    boot at level 0.0. With the dated row it says the table is in step."""
+    import json
+
+    (data_dir / "config_cache.json").write_text(json.dumps({"long_term_stop_fraction": 0.15,
+                                                            "long_term_profit_floor_level": 0.05}))
+    assert _run("--data-dir", str(data_dir), "--from", "2026-11-19", "--to", "2026-11-24", now=AFTER_FLOOR_BOOT) == 0
+    out = capsys.readouterr().out
+    assert "STALE" not in out, out
+    assert "Dials table (long_term): in step with the settings" in out
 
 
 def test_the_regrade_never_names_a_write_to_the_ledger():

@@ -23,6 +23,8 @@ LT = shadow_db.LONG_TERM_PREDICTION_TABLE
 SH = shadow_db.SHADOW_PREDICTION_TABLE
 T0 = dt.datetime(2026, 11, 20, 10, 0, 0, tzinfo=ET)          # a Friday of the same-day regime; stop 0.20, no floor
 T24 = dt.datetime(2026, 11, 24, 10, 0, 0, tzinfo=ET)         # after the 15% stop (06:03:58) and the floor (07:03:24)
+BOOT_25_NOV = dt.datetime.fromisoformat("2026-11-26T00:00:02.671447+00:00")   # the bot's own `process start` row (capability_event 1847): 19:00:02.671447 ET
+T27 = dt.datetime(2026, 11, 27, 10, 0, 0, tzinfo=ET)         # the first session after that boot (Thu 26 Nov is closed): floor level 0.05
 OCC = "TSLA261218C00400000"
 
 
@@ -280,12 +282,95 @@ def test_the_grader_dials_table_disagreed_with_the_live_config():
 
 def test_the_dials_table_hid_a_drift_from_the_live_settings_cache():
     """The script lays the data folder's settings cache over the defaults and asks the table: any key that differs is named."""
-    when = dt.datetime(2026, 11, 25, 10, 0, tzinfo=ET)
+    when = dt.datetime(2026, 11, 25, 20, 0, tzinfo=ET)           # after the boot of 25 Nov 19:00:02 ET (E2: the floor level row)
     live = {**DEFAULTS, **wl.SETTINGS_ROWS_OVER_DEFAULTS}
     assert wl.dials_drift(wl.LONG_TERM_LADDER, live, when) == []
     drifted = {**live, "long_term_stop_fraction": 0.25}
     lines = wl.dials_drift(wl.LONG_TERM_LADDER, drifted, when)
     assert len(lines) == 1 and "long_term_stop_fraction" in lines[0] and "0.25" in lines[0] and "0.15" in lines[0]
+
+
+# ------------------------------------------- the floor level row of 25 Nov 2026 19:00:02 ET (E2, the dated dials row)
+FLOOR_PATH = [10.4, 11.05, 10.8, 10.55, 10.45, 10.4, 10.4, 10.4]     # arms at +10% (11.05); +5% is 10.50: 10.45 is at or under it
+
+
+def test_a_row_after_the_25_nov_boot_was_graded_at_floor_level_zero():
+    """From the boot of Wed 25 Nov 2026 19:00:02 ET the bot's profit floor sells an armed lot at +5% of the price paid
+    (`long_term_profit_floor_level` 0.05, E2). The grader judged a row after that boot at level 0.0, so the same path that the
+    bot sold at 10.45 was graded as held (no exit): an armed lot that came back to +4.5% was a hold in the replay."""
+    after = wl.grade_row(row(at=T27), path(T27, FLOOR_PATH), schedule=[])
+    assert after.exit_reason == "long_term_profit_floor", after
+    assert after.decided_at == (T27 + dt.timedelta(minutes=5)).astimezone(dt.UTC), "the 10.45 bid decides, at minute 5"
+    assert after.exit_price == pytest.approx(10.40), "the next observation's bid fills it"
+    before = wl.grade_row(row(at=T24), path(T24, FLOOR_PATH), schedule=[])
+    assert before.exit_reason is None, "a row from the 24 Nov floor (level 0.0) holds the same path: 10.45 is above the price paid"
+    assert before.dials_hash != after.dials_hash
+
+
+def test_the_dials_changed_at_the_boot_that_loaded_the_floor_row():
+    """The row is dated from the bot's own `process start` record (19:00:02.671447 ET on 25 Nov), not from a rounded clock:
+    one microsecond before it the level is 0.0, at it 0.05."""
+    one_us = dt.timedelta(microseconds=1)
+    before = wl.dials_at(wl.LONG_TERM_LADDER, BOOT_25_NOV - one_us)
+    at = wl.dials_at(wl.LONG_TERM_LADDER, BOOT_25_NOV)
+    assert before.values["long_term_profit_floor_level"] == 0.0
+    assert at.values["long_term_profit_floor_level"] == 0.05
+    assert at.effective_from == BOOT_25_NOV and at.effective_from.utcoffset() is not None
+    assert at.effective_from.astimezone(ET).strftime("%d %b %H:%M:%S.%f") == "25 Nov 19:00:02.671447"
+    assert before.effective_from == dt.datetime(2026, 11, 24, 7, 3, 24, tzinfo=ET)
+    assert before.hash != at.hash
+
+
+def test_the_floor_row_changed_one_key_and_moved_no_earlier_row():
+    """The new row copies every key of the one before it and changes only the level: the stop stays 0.15, the floor stays on, the
+    arm stays 0.10. A row before the boot keeps its dials and its hash, so no grade written before it changes."""
+    rows = wl.GRADER_DIALS_BY_DATE[wl.LONG_TERM_LADDER]
+    previous, last = rows[-2], rows[-1]
+    assert last.effective_from == BOOT_25_NOV and previous.effective_from < last.effective_from
+    assert dict(last.values) == {**previous.values, "long_term_profit_floor_level": 0.05}
+    assert last.values["long_term_stop_fraction"] == 0.15 and last.values["long_term_profit_floor_enabled"] is True
+    assert last.values["long_term_profit_floor_arm"] == 0.10
+    morning = wl.dials_at(wl.LONG_TERM_LADDER, dt.datetime(2026, 11, 25, 10, 0, tzinfo=ET))
+    assert morning.values["long_term_profit_floor_level"] == 0.0
+    assert morning.hash == wl._hash_of(wl.LONG_TERM_LADDER, previous.values), "the 25 Nov session grades as before"
+    assert "19:00:02" in last.source and "long_term_profit_floor_level" in last.source and "E2" in last.source
+    assert len(rows) == 4 and wl.GRADER_VERSION == "wl2", "a dated row changes grades of rows after its date only: the label stays"
+
+
+def test_the_dials_table_disagreed_with_the_live_settings_once_the_floor_row_existed():
+    """The live settings after tonight's boot: the defaults under the operator's two rows (`tbot.config.OPERATOR_SET_ROWS`: the
+    15% stop and the floor level 0.05). The table's last row must be the same as them; the command prints STALE otherwise."""
+    from tbot.config import OPERATOR_SET_ROWS
+
+    live = {**DEFAULTS, **{key: value for key, (value, _why) in OPERATOR_SET_ROWS.items()}}
+    assert live["long_term_stop_fraction"] == 0.15 and live["long_term_profit_floor_level"] == 0.05
+    after = dt.datetime(2026, 11, 25, 20, 0, tzinfo=ET)
+    assert wl.dials_drift(wl.LONG_TERM_LADDER, live, after) == [], "STALE: the table does not say what the bot runs"
+    lines = wl.dials_drift(wl.LONG_TERM_LADDER, live, dt.datetime(2026, 11, 25, 10, 0, tzinfo=ET))
+    assert len(lines) == 1 and "long_term_profit_floor_level" in lines[0] and "0.0" in lines[0] and "0.05" in lines[0], (
+        "before the boot the table says level 0.0 and a drift check names it")
+
+
+def test_the_grader_list_of_settings_rows_disagreed_with_the_operator_list():
+    """`SETTINGS_ROWS_OVER_DEFAULTS` (the grader's own list) and `tbot.config.OPERATOR_SET_ROWS` hold the same rows at the same
+    values for every key the grader pins: a row set on the operator list and missing here made the last-row test read the shipped
+    default (0.0) and say the table was right while the bot ran 0.05."""
+    from tbot.config import OPERATOR_SET_ROWS
+
+    pinned = {key for rows in wl.GRADER_DIALS_BY_DATE.values() for r in rows for key in r.values}
+    for key, (value, _why) in OPERATOR_SET_ROWS.items():
+        if key in pinned:
+            assert wl.SETTINGS_ROWS_OVER_DEFAULTS.get(key) == value, f"{key}: on the operator list at {value!r}, not in the grader's list"
+    for key, value in wl.SETTINGS_ROWS_OVER_DEFAULTS.items():
+        assert key in OPERATOR_SET_ROWS and OPERATOR_SET_ROWS[key][0] == value, f"{key}: in the grader's list, not on the operator list"
+
+
+def test_the_last_rows_level_differed_from_what_the_settings_rows_over_defaults_says():
+    """The last row's level, the exception list and the shipped default are three numbers: 0.05, 0.05 and 0.0."""
+    last = wl.GRADER_DIALS_BY_DATE[wl.LONG_TERM_LADDER][-1]
+    assert last.values["long_term_profit_floor_level"] == wl.SETTINGS_ROWS_OVER_DEFAULTS["long_term_profit_floor_level"] == 0.05
+    assert DEFAULTS["long_term_profit_floor_level"] == 0.0
+    assert set(wl.SETTINGS_ROWS_OVER_DEFAULTS) == {"long_term_stop_fraction", "long_term_profit_floor_level"}
 
 
 # ----------------------------------------------------------------------------------- regime and unknowns (pitfall 8)

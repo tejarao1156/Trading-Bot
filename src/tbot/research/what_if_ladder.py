@@ -25,7 +25,8 @@ and :func:`tbot.risk.exits.should_exit` for every other. A decision taken on an 
    ``quote_age_s`` and a lot with no age on any observation is never sold (the grade is ``unknown``, never a sale).
 3. The book root is the ``parquet`` folder, not ``parquet/option_book``: the loader returns an empty frame for the second
    without a word. :func:`load_observations` raises.
-4. The dials change by date (stop 0.20, then 0.15 from the boot of 24 Nov; the floor from the next boot): a dated table,
+4. The dials change by date (stop 0.20, then 0.15 from the boot of 24 Nov; the floor from the next boot; the floor's sell level
+   0.05 from the boot of 25 Nov 19:00:02 ET): a dated table,
    one row per change, every graded key pinned in every row, and a test that the last row equals the live
    configuration. A grade carries the hash of the dials it was made with.
 5. ``independent_rows`` reads ``resolve_after``: :func:`ladder_windows` hands it rows whose ``resolve_after`` is the
@@ -246,6 +247,13 @@ GRADER_DIALS_BY_DATE: Mapping[str, tuple[DialsRow, ...]] = {
                  "the wave-5 boot of Tue 24 Nov 07:03:24 ET that loaded the profit floor (LONG-TERM-PROFIT-FLOOR): arm 10%, "
                  "level 0%",
                  {**_LONG_TERM_BASE, "long_term_stop_fraction": 0.15, "long_term_profit_floor_enabled": True}),
+        DialsRow(dt.datetime(2026, 11, 25, 19, 0, 2, 671447, tzinfo=ET),
+                 "the boot of Wed 25 Nov 2026 19:00:02 ET (the bot's own process start, 2026-11-26T00:00:02.671447+00:00) that "
+                 "loaded the settings row long_term_profit_floor_level 0.05 (E2, LONG-TERM-PROFIT-FLOOR amendment of 25 Nov "
+                 "2026; the row was written with config_sync --set at about 18:58 ET): the floor sells an armed lot at the first "
+                 "later fresh printed bid at or below its price paid plus 5%; arm 10% and the 15% stop unchanged",
+                 {**_LONG_TERM_BASE, "long_term_stop_fraction": 0.15, "long_term_profit_floor_enabled": True,
+                  "long_term_profit_floor_level": 0.05}),
     ),
     SHARED_LADDER: (
         DialsRow(dt.datetime(2026, 10, 20, 0, 0, 0, tzinfo=ET),
@@ -262,7 +270,7 @@ row equal to the live configuration says the table is stale. The ``long_term`` r
 the freshness bound of the exit rules; the shared row keys are the config-sourced fields of ``ExitRules`` as ``app.build``
 builds them, plus the ``ExitRules`` defaults that no setting reaches."""
 
-SETTINGS_ROWS_OVER_DEFAULTS: Mapping[str, object] = {"long_term_stop_fraction": 0.15}
+SETTINGS_ROWS_OVER_DEFAULTS: Mapping[str, object] = {"long_term_stop_fraction": 0.15, "long_term_profit_floor_level": 0.05}
 """The keys whose live value is a settings row the operator set, not the shipped default: the last row of the table holds the
 row's value and the test holds ``DEFAULTS`` different from it, so the entry leaves this list the day the default catches up."""
 
