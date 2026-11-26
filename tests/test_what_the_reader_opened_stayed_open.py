@@ -302,7 +302,8 @@ def test_an_opened_section_closed_itself_at_the_next_refresh(browser, width, hei
 @pytest.mark.parametrize("width,height", SIZES)
 def test_a_fold_opened_in_one_book_opened_the_same_fold_of_its_inverted_twin(browser, width, height):
     """A Strategy lab book and its inverted twin trade the same contract at the same time (62 keys are shared
-    ACROSS books on the live answer). The key of an entry fold holds the book id, so opening one leaves the other."""
+    ACROSS books on the live answer). The key of a book's fold and of an entry fold holds the book id, so opening
+    a fold in one book leaves the same fold of the twin, and of every other book, closed."""
     page, errors, _, _ = open_the_page(browser, width, height, "shadow")
     page.evaluate("""() => { const rows = [...document.querySelectorAll('#lab tr')];
         const row = n => rows.find(r => r.cells[0] && r.cells[0].textContent.trim().startsWith(n));
@@ -311,9 +312,10 @@ def test_a_fold_opened_in_one_book_opened_the_same_fold_of_its_inverted_twin(bro
     refresh_now(page)
     state = page.evaluate("""() => { const rows = [...document.querySelectorAll('#lab tr')];
         const row = n => rows.find(r => r.cells[0] && r.cells[0].textContent.trim().startsWith(n));
-        return ['B0', 'B0_inv'].map(n => [row(n).querySelector('details').open,
-                                          row(n).querySelector('details details').open]); }""")
-    assert state == [[True, True], [True, False]], f"the inner fold of the twin book followed the first: {state}"
+        return ['B0', 'B0_inv', 'B1'].map(n => [row(n).querySelector('details').open,
+                                                row(n).querySelector('details details').open]); }""")
+    assert state == [[True, True], [True, False], [False, False]], \
+        f"a fold opened in one book opened a fold of another: {state}"
     page.close()
     assert not errors, errors
 
