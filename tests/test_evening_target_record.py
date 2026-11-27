@@ -139,7 +139,7 @@ def test_the_target_record_reached_the_live_desk():
     """Offline research code: no engine, app, broker, dashboard, storage, config, I/O, clock or random number."""
     tree = ast.parse(MODULE.read_text())
     imported = {(n.module or "") for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)} | {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
-    banned = ("tbot.engine", "tbot.app", "tbot.broker", "tbot.web", "tbot.paper_trading.web", "tbot.storage", "tbot.paper_trading.storage", "tbot.config", "tbot.ops", "sqlite3", "subprocess", "socket", "random", "scipy")
+    banned = ("tbot.engine", "tbot.app", "tbot.broker", "tbot.web", "tbot.paper_trading.web", "tbot.storage", "tbot.paper_trading.storage", "tbot.shadow_learning.storage", "tbot.config", "tbot.ops", "sqlite3", "subprocess", "socket", "random", "scipy")
     assert not [i for i in imported if i.startswith(banned)], imported
     names = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)} | {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
     assert not names & {"read_text", "read_bytes", "open", "loads", "now", "today", "utcnow"}, names

@@ -154,7 +154,7 @@ def test_the_entry_said_a_reading_was_his_word():
     assert "not his words" in readings, "the readings do not say they are not his words"
     stray = [q for q in re.findall(r'"([^"]+)"', readings) if not _is_his(q)]
     assert not stray, f"a reading puts words in quotation marks that are not his: {stray}"
-    for needle in ("(1)", "(11)", "less loses", "his question stays open", "the stop tester", "30 independent windows AND 15 clean sessions", "Mon 30 Nov"):
+    for needle in ("(1)", "(11)", "less loses", "is still his", "the stop tester", "30 independent windows AND 15 clean sessions", "Mon 30 Nov"):
         assert needle in readings, f"the readings do not say {needle!r}"
 
 

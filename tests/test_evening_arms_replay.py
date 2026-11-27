@@ -648,7 +648,7 @@ def test_the_arm_table_reached_the_live_desk():
     """Offline research code: it imports no engine, app, broker, dashboard, settings writer or storage module."""
     tree = ast.parse(MODULE.read_text())
     imported = {(n.module or "") for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)} | {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
-    banned = ("tbot.engine", "tbot.app", "tbot.broker", "tbot.web", "tbot.paper_trading.web", "tbot.storage", "tbot.paper_trading.storage", "tbot.config", "sqlite3", "subprocess", "socket", "tbot.ops")
+    banned = ("tbot.engine", "tbot.app", "tbot.broker", "tbot.web", "tbot.paper_trading.web", "tbot.storage", "tbot.paper_trading.storage", "tbot.shadow_learning.storage", "tbot.config", "sqlite3", "subprocess", "socket", "tbot.ops")
     assert not [i for i in imported if i.startswith(banned)], imported
     src = MODULE.read_text()
     assert "broker.submit" not in src and "OrderIntent" not in src and "datetime.now(" not in src
