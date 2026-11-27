@@ -220,6 +220,10 @@ def render_change_lines(resp: ChangeResponse) -> list[str]:
         return out
     out.append("  - " + _stats_text("Before", resp.before))
     out.append("  - " + _stats_text("After", resp.after))
+    if resp.after.lots == 0:
+        out.append("  - no lot was opened while this change was the newest loaded (an hour, a weekend or a holiday between two restarts): nothing to compare, and "
+                   "nothing is credited to it; the next period holds the lots that ran under it.")
+        return out
     if resp.paired is None or not resp.paired.replayable:
         out.append(f"  - {AIM_ONLY}.")
     else:

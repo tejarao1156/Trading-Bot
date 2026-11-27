@@ -137,3 +137,33 @@ def test_the_response_table_depended_on_a_file_or_the_live_desk():
     names = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)} | {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
     assert not names & {"read_text", "read_bytes", "open", "loads", "sqlite3"}
     assert dataclasses.is_dataclass(cr().ChangeResponse) and ET is not None
+
+
+def test_a_period_with_no_lot_vanished_from_the_response_table():
+    """A change that was the newest loaded for an hour, a weekend or a holiday has no lot of its own (stop 15% on 24 Nov, 06:03 to 07:03 ET). The real
+    ledger of 27 Nov showed the first build leaving it out without a word, as if it had never been made. It prints a line that says why nothing is compared,
+    and no 'same 0 lots replayed' figure."""
+    m = cr()
+    pc = __import__("tbot.research.paper_changes", fromlist=["x"])
+    change = next(c for c in pc.PAPER_CHANGES if c.replay is not None)
+    paired = m.paired_effect([], change, "next")
+    text = "\n".join(m.render_change_lines(m.ChangeResponse(
+        change=change, before=m.period_stats([lot(net=10.0)]), after=m.period_stats([]), paired=paired, market_after=(), unlisted=False)))
+    assert "After: no lot" in text and "nothing to compare" in text and "replayed under the previous value" not in text
+    assert "(new) minus (old)" not in text
+
+
+def test_the_direction_share_counted_a_lot_with_no_price_at_the_decision_as_wrong():
+    """``direction_share`` leaves a lot with no recorded price at the decision (or a day with no close) out of the count: it is neither right nor wrong. With
+    none judged it is ``None`` (unknown), never 0 of 0 or a share of zero."""
+    m = cr()
+    day = MON
+    call = lot(occ="TSLA261218C00420000", entry_spot=390.0)
+    put = lot(occ="TSLA261218P00355000", entry_spot=390.0)
+    blind = lot(occ="TSLA261218C00425000", entry_spot=None)
+    assert m.direction_share([call, put, blind], {day: 395.0}) == (1, 2)          # the call right, the put wrong, the blind lot left out
+    assert m.direction_share([blind], {day: 395.0}) is None and m.direction_share([call], {day: None}) is None and m.direction_share([], {day: 395.0}) is None
+    text = "\n".join(m.render_change_lines(m.ChangeResponse(
+        change=__import__("tbot.research.paper_changes", fromlist=["x"]).PAPER_CHANGES[-1], before=m.period_stats([]), after=m.period_stats([call, put]),
+        paired=None, market_after=(), unlisted=False, direction=(1, 2))))
+    assert "Direction by the close: 1 of 2 lot(s) right" in text

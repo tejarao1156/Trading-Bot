@@ -511,8 +511,6 @@ def _arms_report(day: dt.date, *, trips: Sequence | None, lot_paths: dict | None
     responses: list[cr.ChangeResponse] = []
     closes = {d: (float(b[-1][4]) if b else None) for d, b in (inputs.bars or {}).items()}
     for i, (period, lots_after) in enumerate(by_period):
-        if not lots_after:
-            continue
         before_lots = by_period[i - 1][1] if i > 0 else []
         market = tuple(cr.market_day(d, (inputs.bars or {}).get(d), previous_close=(inputs.previous_close or {}).get(d))
                        for d in sorted({lot.day for lot in lots_after}))
