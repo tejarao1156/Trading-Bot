@@ -38,9 +38,9 @@ HONESTY = "## 8. Honesty"
 BASE = "9539e89f"
 """The base this build was made on: dashboard steps 1 and 2 (``bfd474b6``) joined with the night-quote change N1 (``e55fbb21``) and the Pyth
 removal (``1590431c``)."""
-BUILD_COMMITS = ("dc9f9d8a", "209aa25d", "f895cfa1", "a0ff6390", "ae267079", "f95383f9", "f3df4cc5", "42cfe234", "1ecabe2c", "d5799671",
-                 "bfef52e6", "2001a082", "b467174d", "f985b2d9", "75f282cc", "281d175b", "cf59ec4c", "62760373", "36172f88", "c5ce4f89",
-                 "1b40f7ad", "4cdde9bd", "109b19f0", "0d63a3f6", "da2ca1f4", "b7437c3d", "3b60aae9", "25b4a4c0")
+BUILD_COMMITS = ("cba6cd18", "dc9f9d8a", "209aa25d", "f895cfa1", "a0ff6390", "ae267079", "f95383f9", "f3df4cc5", "42cfe234", "1ecabe2c",
+                 "d5799671", "bfef52e6", "2001a082", "b467174d", "f985b2d9", "75f282cc", "281d175b", "cf59ec4c", "62760373", "36172f88",
+                 "c5ce4f89", "1b40f7ad", "4cdde9bd", "109b19f0", "0d63a3f6", "da2ca1f4", "b7437c3d", "3b60aae9", "25b4a4c0")
 """The commits of this build, newest first, after the commit that LAST edited this test (the entry cannot name that one: a commit cannot name
 itself). The test below compares this tuple with ``git rev-list --no-merges BASE..<last edit>^``."""
 PAGE = ROOT / "src/tbot/web/static/index.html"
