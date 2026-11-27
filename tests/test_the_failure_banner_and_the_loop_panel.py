@@ -32,6 +32,8 @@ from tests.test_no_control_exists_anywhere_on_the_page import PAGE, violations
 from tests.ui7_support import status
 
 TABS = ("paper", "shadow", "data")
+OPEN_LINKS = tuple("open=" + sid for sid in ("sec-trades", "sec-strategies", "sec-why", "sec-money", "sec-learning", "sec-health",
+                                              "sec-market", "sec-switches", "sec-logs"))
 STRIP = "__out=[__els.gstrip.hidden, __els.gstrip.innerHTML];"
 TIERS_ACT = {"opening_drive": "paper", "macd_rsi": "paper", "signal_desk": "paper",
              "long_term": "paper"}
@@ -552,7 +554,8 @@ def test_the_banner_had_a_control(tmp_path):
     for link in links:
         tab = re.search(r'data-tab="([^"]+)"', link)
         href = re.search(r'href="#([^"]+)"', link)
-        assert tab and href and tab.group(1) == href.group(1) and tab.group(1) in TABS, link
+        # Layout C (26 Nov 2026): a strip link opens a SECTION (`open=sec-...`; it named a tab before), and the target is still the name.
+        assert tab and href and tab.group(1) == href.group(1) and tab.group(1) in OPEN_LINKS, link
 
 
 def test_a_server_authored_string_in_the_strip_is_escaped(tmp_path):

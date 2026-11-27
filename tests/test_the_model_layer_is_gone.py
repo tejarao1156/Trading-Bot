@@ -352,10 +352,15 @@ def test_the_page_names_no_model_panel_or_action(needle):
 
 
 def test_the_page_has_three_tabs_and_the_llm_one_is_not_among_them():
+    """Layout C, group 1 (26 Nov 2026): the page has no tabs; it has nine sections, and the model layer is none of them (the LLM tab was
+    removed on 25 Nov 2026 and is not back as a section)."""
     import re
 
-    tabs = re.findall(r'<a class="tab" data-tab="([\w-]+)" href="#', PAGE_TEXT)
-    assert tabs == ["paper", "shadow", "data"], tabs
+    assert not re.findall(r'<a class="tab" data-tab="([\w-]+)" href="#', PAGE_TEXT), "a tab link is back"
+    sections = re.findall(r'<details class="sec" id="(sec-[a-z]+)"', PAGE_TEXT)
+    assert sorted(sections) == sorted(["sec-trades", "sec-strategies", "sec-why", "sec-money", "sec-learning", "sec-health", "sec-market",
+                                       "sec-switches", "sec-logs"]), sections
+    assert not [s for s in sections if re.search(r"llm|council|model|jev", s)], sections
 
 
 def test_sell_still_renders_and_posts_to_its_own_route(tmp_path):

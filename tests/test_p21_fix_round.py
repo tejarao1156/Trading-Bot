@@ -265,35 +265,32 @@ def test_an_unstamped_watch_quote_was_drawn_as_live(tmp_path):
     cycle_only = _client(_state()).get("/api/account").json()
     assert "quote_stamp" not in cycle_only, "a cycle mark has no venue stamp to serve"
 
-    # page half
-    home = {"symbol": OCC, "quantity": 1, "cost_basis": 100.0, "bought_at": 1.0, "mark": 1.3, "unrealised": 30.0,
-            "hours_held": 1.0, "mark_age_s": 3.0, "mark_stale": False, "mark_source": "watch"}
+    # page half. LAYOUT C, group 1, step 3 (26 Nov 2026): the "Current trades" mini table of Home (`renderHomePositions`) is gone, so its half
+    # of this test is gone with it; the same rule on the one list of held lots that is left, Open positions, is pinned by
+    # test_an_unstamped_watch_quote_said_live_on_the_positions_table (tests/test_the_one_page_frame.py). The Equity cell is still here.
     acct = {"available": True, "equity": 964.15, "cash": 800.0, "fees_paid": 1.0, "realised_pnl": 0.0,
             "open_positions": 1, "unpriceable": [], "friction_today": 0.0, "friction_budget": 50.0,
             "mark_age_s": 3.0, "mark_stale": False, "mark_source": "watch"}
 
     def drawn(stamp):
-        row = {**home, **({} if stamp is None else {"quote_stamp": stamp})}
         a = {**acct, **({} if stamp is None else {"quote_stamp": stamp})}
         return _run(tmp_path, f"""
-renderHomePositions([{js(row)}], {{available:true}}, null, null, null);
-const h=__els['homepos'].innerHTML;
 renderAccount({js(a)});
-__out={{home:h, equity: __els['account'].innerHTML}};
+__out={{equity: __els['account'].innerHTML}};
 """)
 
     unstamped = drawn("unstamped")
-    for where in ("home", "equity"):
+    for where in ("equity",):
         assert "live" not in unstamped[where], (where, "an unstamped watch quote was drawn as live")
         assert "not stamped" in unstamped[where] and "received 3 s ago" in unstamped[where], (where, unstamped[where])
     future = drawn("future")
-    for where in ("home", "equity"):
+    for where in ("equity",):
         assert "live" not in future[where] and "stamped in the future" in future[where], where
     stamped = drawn("stamped")
-    for where in ("home", "equity"):
+    for where in ("equity",):
         assert "live 3 s old" in stamped[where] and "not stamped" not in stamped[where], where
     unserved = drawn(None)
-    for where in ("home", "equity"):
+    for where in ("equity",):
         assert "live" not in unserved[where], (where, "an unknown stamp was drawn as live")
 
 

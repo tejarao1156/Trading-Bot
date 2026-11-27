@@ -149,23 +149,21 @@ def _hiding_rules(html: str, names: list[str]) -> list[str]:
 
 
 def test_the_money_banner_sat_below_the_panels_it_should_lead():
-    """The banner is on screen and leads Paper Trading (UI-3, folded from Home by UI-8 step 1,
-    2026-11-05): under <body> after the header, inside the Paper Trading pane -- the pane that
-    shows by default -- and the first thing in it, with nothing hiding it. Read off the parsed
-    page, not off where a string sits in the source -- ``hidden`` on the wrapper leaves the
-    source order untouched.
+    """The banner leads its section and nothing hides it. LAYOUT C, group 1 (26 Nov 2026): the Paper Trading pane is gone; the banner is the
+    first panel of the section "Money and risk" (`sec-money`), which is shut on a first visit, and the line under that section's title says
+    the money-confidence reading while the section is shut (`SEC_LINE.money`; the section line says "money confidence: no reading" and goes
+    amber when there is none: stale data is visibly stale). Read off the parsed page, not off where a string sits in the source: ``hidden``
+    on the wrapper leaves the source order untouched.
 
-    The Paper Trading pane is the only one the page shows before its script has run
-    (``body:not([data-tab]) #pane-paper``); every other pane is ``display:none`` on
-    purpose, so the one class the ancestor check skips is ``pane`` itself, and the
-    rule that makes Paper Trading visible by default is asserted instead."""
+    The one thing that hides the banner is the `<details>` being shut, on purpose, and that is the reader's to open; every OTHER ancestor is
+    checked for a hiding class, a hiding style and ``hidden``."""
     from tests.test_dashboard_render import INDEX
     html = INDEX.read_text(encoding="utf-8")
     t = _tree(html)
     banner = t.by_id["mcbanner"]
     header = next(n for n in t.order if n["tag"] == "header")
-    main = next(n for n in t.order if n["tag"] == "main")
-    home = t.by_id["pane-paper"]
+    section = t.by_id["sec-money"]
+    assert section["tag"] == "details" and "open" not in section["attrs"], "the section is not a shut <details> on a first visit"
     # The banner's chain of ancestors, up to (not including) <body>.
     chain, node = [], banner
     while node["tag"] != "body":
@@ -175,10 +173,12 @@ def test_the_money_banner_sat_below_the_panels_it_should_lead():
     kids = body["children"]
     assert header in kids and top in kids
     assert kids.index(header) < kids.index(top)
-    assert main in chain and home in chain, "the banner is not inside the Paper Trading pane"
-    # The first element of the Paper Trading pane.
-    assert home["children"][0] is chain[chain.index(home) - 1], (
-        "the banner is not the first thing in the Paper Trading pane")
+    assert section in chain, "the banner is not inside the section Money and risk"
+    # The first panel of the section: `summary`, then the body that holds the banner first.
+    body_div = chain[chain.index(section) - 1]
+    assert body_div["children"][0] is chain[chain.index(body_div) - 1], "the banner is not the first panel of its section"
+    summary = next(c for c in section["children"] if c["tag"] == "summary")
+    assert _within(summary, "sum-money"), "the section's title has no line under it to say the money-confidence reading while it is shut"
     classes: list[str] = []
     for n in chain:
         a = n["attrs"]
@@ -186,17 +186,12 @@ def test_the_money_banner_sat_below_the_panels_it_should_lead():
         assert a.get("aria-hidden") != "true"
         style = re.sub(r"\s+", "", a.get("style") or "").lower()
         assert not any(x in style for x in _HIDES), style
-        classes += [c for c in (a.get("class") or "").split() if c != "pane"]
+        classes += [c for c in (a.get("class") or "").split() if c not in ("sec", "cside")]
     assert _hiding_rules(html, classes) == []
-    css = re.sub(r"\s+", "", "\n".join(re.findall(r"(?is)<style\b[^>]*>(.*?)</style>", html)))
-    assert "body:not([data-tab])#pane-paper" in css and "{display:grid}" in css, (
-        "Paper Trading does not show by default")
-    first = next(n for n in home["children"] if n["tag"] == "section")
-    # UI-8 step 1: the top-of-tab stats panel (the operator's own ask, "give the statistics on
-    # what all paper trade[s]") now leads, directly under the banner; today's figures follow it.
-    assert _within(first, "paper-stats"), "the stats panel is not the first panel under the banner"
-    assert _within(home, "home-today"), "the figures left the Paper Trading pane"
-    assert _within(home, "ddkv") or _within(home, "ddhalt"), "the float left Paper Trading"
+    assert _within(section, "ddkv") or _within(section, "ddhalt"), "the float left the section Money and risk"
+    paper = t.by_id["sec-trades"]
+    assert _within(paper, "paper-stats"), "the stats panel left the section Trades and results"
+    assert _within(t.by_id["attention"], "home-today"), "the money line left the always-visible block"
 
 
 def test_a_stale_money_confidence_looked_current(tmp_path):

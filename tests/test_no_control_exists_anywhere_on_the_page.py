@@ -277,12 +277,14 @@ def test_a_comment_naming_the_forbidden_tags_is_not_a_control():
 
 # ---- UI-3: navigation is allowed, and ONLY navigation --------------------------
 def test_the_tabs_are_navigation_links_and_nothing_acts():
-    """The seven tab links are the whole of what the widened lock lets in."""
-    markup, _ = _split(PAGE)
-    nav = re.search(r'<nav class="tabs".*?</nav>', markup, re.S).group(0)
-    tabs = re.findall(r'<a class="tab" data-tab="([\w-]+)" href="#([\w-]+)">', nav)
-    assert [t for t, _h in tabs] == list(TAB_NAMES)
-    assert all(t == h for t, h in tabs)
+    """LAYOUT C, group 1 (26 Nov 2026): there are no tabs. The page holds no `<nav class="tabs">` and no tab link in its markup; the only
+    links left are the ones the script builds for the global strip ("see <section>"), each an `<a data-tab="open=sec-x"
+    href="#open=sec-x">` that the lock's own navigation rule already accepts (the target is the name), and the lock is unchanged: it is
+    not widened and it is not narrowed. The widening of UI-3 (navigation, and nothing else) stands as written above."""
+    markup, script = _split(PAGE)
+    assert not re.search(r'<nav class="tabs"', markup) and not re.search(r"\sdata-tab\s*=", markup), "a tab link is back in the markup"
+    links = re.findall(r'<a data-tab="\$\{esc\(i\.link\)\}" href="#\$\{esc\(i\.link\)\}">', script)
+    assert len(links) == 1, "the strip's link is not the one the lock was shown"
     assert violations(PAGE) == []
 
 
@@ -417,8 +419,13 @@ def test_the_page_gained_a_control_that_acts_on_the_bot():
     that opens a window -- each is exactly what the widening must not have let
     through. Every one must produce a violation.
     """
+    # LAYOUT C (26 Nov 2026): the page has no tab links any more, so each mutant is a link put into the markup at a place that exists
+    # (the pair region's caption), where the tab links used to be replaced. The good link is not a violation (the lock is unchanged);
+    # every bad one is.
     nav_link = '<a class="tab" data-tab="paper" href="#paper">Paper Trading</a>'
-    assert nav_link in PAGE, "premise: the markup the mutations replace is still there"
+    anchor = '<div class="cap" id="pairasof">'
+    assert anchor in PAGE, "premise: the markup the mutations are put into is still there"
+    assert violations(PAGE.replace(anchor, anchor + nav_link, 1)) == [], "the lock's rule for a navigation link changed"
     mutants = {
         "a tab link to a path": nav_link.replace('href="#paper"', 'href="/api/halt/clear"'),
         "a tab link to another site": nav_link.replace('href="#paper"', 'href="https://x.test/#paper"'),
@@ -433,7 +440,7 @@ def test_the_page_gained_a_control_that_acts_on_the_bot():
         "a tab link that opens a window": nav_link.replace("<a ", '<a target="_blank" '),
     }
     for what, tag in mutants.items():
-        mutated = PAGE.replace(nav_link, tag, 1)
+        mutated = PAGE.replace(anchor, anchor + tag, 1)
         assert mutated != PAGE, what
         assert violations(mutated), f"the lock let this through: {what}"
     # And in the script: a second listener, a hashchange handler that does more,

@@ -6,6 +6,9 @@ tabs only are 3.7 s of it: `/api/lab` 2.1 s, `/api/llm_console` 0.65 s, `/api/dr
 `/api/shadow_pnl` 0.46 s. (D12, 25 Nov 2026: the LLM Council tab and its three routes were removed; the
 Shadow tab's own routes keep this rule.) The bot's own process serves the API, and a poll that outlasts its interval piles up on it.
 
+LAYOUT C, group 1 (26 Nov 2026): the tabs are gone. Read "tab" below as "section": a route drawn in one section (`getOn(["sec-..."], ...)`)
+is read at each poll while that section is open and once a minute while it is shut; the section's age line is `sec-age-<name>`.
+
 F3 (as built): a tab's own routes are read every poll only while that tab is shown. While it is not, they are read once a
 minute and the last answer is kept. Opening a tab still sends nothing and draws at once from what is on hand (the page's
 lock: `test_the_navigation_changed_more_than_visibility`), and the shown tab says how old its figures are until the next
@@ -36,90 +39,111 @@ ALWAYS = ("/api/data/status", "/api/data/account", "/api/data/positions", "/api/
           "/api/data/parameter_proposals", "/api/shadow_learning/strategy_boxes", "/api/data/learning")
 
 
-def _counts_after(tmp_path, tab: str | None, refreshes: int, paths, *, age_between_ms: float = 0.0) -> dict[str, int]:
+SLOW_SECTION = {                                   # the section each slow route is drawn in (the page's `getOn` calls)
+    "/api/shadow_learning/lab": "sec-learning", "/api/shadow_learning/drive_earn_back": "sec-learning",
+    "/api/shadow_learning/shadow_auto_promotions": "sec-learning", "/api/shadow_learning/shadow": "sec-learning",
+    "/api/shadow_learning/exit_arms": "sec-learning", "/api/data/premarket": "sec-learning",
+    "/api/shadow_learning/shadow_pnl": "sec-strategies", "/api/shadow_learning/watch_macd_rsi": "sec-strategies",
+    "/api/shadow_learning/signals": "sec-strategies", "/api/data/strategy_status": "sec-switches"}
+assert set(SLOW_SECTION) == set(SHADOW_ONLY)
+SECTIONS_WITH_SLOW_READS = ("sec-learning", "sec-strategies", "sec-switches")
+
+
+def _counts_after(tmp_path, sections: list[str] | None, refreshes: int, paths, *, age_between_ms: float = 0.0) -> dict[str, int]:
+    """``sections`` is the list of sections that are OPEN; ``None`` is a page that cannot see its sections (the fake DOM has no
+    ``querySelectorAll``): nothing is slowed."""
+    sees = "" if sections is None else ("document.querySelectorAll=()=>[];\n"
+                                         + "".join(f"__els[{js(sid)}].open=true;\n" for sid in sections))
     return run_page(f"""
 __responses={{'/api/status':{js(STATUS)}}};
-currentTab={js(tab)};
+{sees}
 for(let i=0;i<{refreshes};i++){{
   await refresh();
-  for(const c of TAB_READS.values()) c.readAt-={age_between_ms};
+  for(const c of SLOW_READS.values()) c.readAt-={age_between_ms};
 }}
 __out=Object.fromEntries({js(list(paths))}.map(p=>[p, __fetches[__legacyOf[p]||p]||0]));""", tmp_path=tmp_path)
 
 
-# ============================================================ F3: a tab not shown is read once a minute
-def test_a_page_on_home_read_the_shadow_routes_once_a_minute_and_the_always_routes_every_poll(tmp_path):
-    counts = _counts_after(tmp_path, "paper", 4, SHADOW_ONLY + ALWAYS)
+# ============================================================ F3: a section that is shut is read once a minute (layout C: by section, not by tab)
+def test_a_page_with_every_section_shut_read_the_slow_routes_once_a_minute_and_the_always_routes_every_poll(tmp_path):
+    """LAYOUT C, group 1 (26 Nov 2026): the tab is a section. The routes drawn only in one section are read at each poll while that
+    section is open and once a minute while it is shut; the first poll of a page reads them all (nothing is kept yet)."""
+    counts = _counts_after(tmp_path, [], 4, SHADOW_ONLY + ALWAYS)
     for path in SHADOW_ONLY:
-        assert counts[path] == 1, f"{path}: {counts[path]} reads in 4 polls with another tab shown (once a minute)"
+        assert counts[path] == 1, f"{path}: {counts[path]} reads in 4 polls with every section shut (once a minute)"
     for path in ALWAYS:
-        assert counts[path] >= 4, f"{path} (Home or the header reads it) was not read every poll"
+        assert counts[path] >= 4, f"{path} (the always-visible block or the header reads it) was not read every poll"
 
 
-def test_the_shadow_tab_read_its_own_routes_every_poll(tmp_path):
-    counts = _counts_after(tmp_path, "shadow", 4, SHADOW_ONLY)
+def test_an_open_section_read_its_own_routes_every_poll(tmp_path):
+    counts = _counts_after(tmp_path, list(SECTIONS_WITH_SLOW_READS), 4, SHADOW_ONLY)
     assert all(counts[p] == 4 for p in SHADOW_ONLY), counts
 
 
-def test_the_data_tab_read_no_shadow_route_more_than_once_a_minute(tmp_path):
-    counts = _counts_after(tmp_path, "data", 4, SHADOW_ONLY)
-    assert all(counts[p] == 1 for p in SHADOW_ONLY), counts
+def test_one_open_section_read_only_its_own_routes_every_poll(tmp_path):
+    """Each slow route follows ITS section and no other: opening Learning does not make the Strategies routes poll."""
+    for opened in SECTIONS_WITH_SLOW_READS:
+        counts = _counts_after(tmp_path, [opened], 4, SHADOW_ONLY)
+        for path, sid in SLOW_SECTION.items():
+            assert counts[path] == (4 if sid == opened else 1), f"{opened} open: {path} read {counts[path]} times in 4 polls"
 
 
-def test_a_tab_not_shown_was_never_read_again(tmp_path):
+def test_a_section_not_open_was_never_read_again(tmp_path):
     """Once a minute, not never: a minute later the routes are read again."""
-    counts = _counts_after(tmp_path, "paper", 3, SHADOW_ONLY[:3], age_between_ms=61000)
+    counts = _counts_after(tmp_path, [], 3, SHADOW_ONLY[:3], age_between_ms=61000)
     assert all(c == 3 for c in counts.values()), counts
 
 
-def test_a_page_with_no_tab_still_read_every_route(tmp_path):
-    """No window, no tab (the harness, a bare page): nothing is slowed: the old behaviour."""
+def test_a_page_that_cannot_see_its_sections_still_read_every_route(tmp_path):
+    """No `querySelectorAll` (the harness, a bare page): nothing is slowed: the old behaviour."""
     counts = _counts_after(tmp_path, None, 3, SHADOW_ONLY)
     assert all(v == 3 for v in counts.values()), counts
 
 
-def test_a_failed_read_of_a_tab_not_shown_was_drawn_as_a_good_one(tmp_path):
-    """A read that failed (null) is kept as the failure it was: the tab, opened, draws what the page draws for a read that
+def test_a_failed_read_of_a_section_not_open_was_drawn_as_a_good_one(tmp_path):
+    """A read that failed (null) is kept as the failure it was: the section, opened, draws what the page draws for a read that
     did not answer. It does not invent a good answer."""
     out = run_page(f"""
 __responses={{'/api/status':{js(STATUS)}}};
-currentTab="paper";
+document.querySelectorAll=()=>[];
 await refresh();
-currentTab="shadow";
 paint(lastD);
 const opened=__els['lab'].innerHTML;
 renderLab(null,null);
-__out={{opened, direct:__els['lab'].innerHTML, kept:TAB_READS.get("lab").value}};""", tmp_path=tmp_path)
+__out={{opened, direct:__els['lab'].innerHTML, kept:SLOW_READS.get("lab").value}};""", tmp_path=tmp_path)
     assert out["kept"] is None, "the failed read was kept as something else"
     assert out["opened"] == out["direct"], out
 
 
-def test_a_tab_opened_on_old_figures_said_nothing_of_their_age(tmp_path):
+def test_a_section_opened_on_old_figures_said_nothing_of_their_age(tmp_path):
+    """The line under the title of a section says how old its figures are when they are older than two polls, shut or open
+    (stale data is always visibly stale); it goes when the section is read again."""
     out = run_page(f"""
 __responses={{'/api/status':{js(STATUS)}}};
-currentTab="paper";
+document.querySelectorAll=()=>[];
 await refresh();
-for(const c of TAB_READS.values()) c.readAt-=40000;       // read 40 s ago
-await refresh();                                       // a poll that did not read the tab again
-currentTab="shadow";
+for(const c of SLOW_READS.values()) c.readAt-=40000;       // read 40 s ago
+await refresh();                                       // a poll that did not read the section again
 paint(lastD);
-const shown={{text:__els['tab-age-shadow'].textContent, hidden:__els['tab-age-shadow'].hidden}};
-await refresh();                                       // the shown tab is read again by the next poll
+const shown={{text:__els['sec-age-learning'].textContent, hidden:__els['sec-age-learning'].hidden}};
+__els['sec-learning'].open=true;
+await refresh();                                       // the open section is read again by the next poll
 paint(lastD);
-__out={{shown, after:{{hidden:__els['tab-age-shadow'].hidden}}, age:lastD.tabAgeMs}};""", tmp_path=tmp_path)
+__out={{shown, after:{{hidden:__els['sec-age-learning'].hidden}}, age:lastD.secAgeMs['sec-learning']}};""", tmp_path=tmp_path)
     shown = out["shown"]
     assert shown["hidden"] is False and "read 4" in shown["text"] and "ago" in shown["text"], shown
-    assert out["after"]["hidden"] is True, "the banner stayed after the tab was read again"
+    assert out["after"]["hidden"] is True, "the line stayed after the section was read again"
 
 
 def test_the_navigation_sent_a_request(tmp_path):
-    """Opening a tab (a paint from what is on hand) makes no request: the page's own lock."""
+    """Opening a section (a click on a `<details>`, then a paint from what is on hand) makes no request: the page's own lock."""
     out = run_page(f"""
 __responses={{'/api/status':{js(STATUS)}}};
-currentTab="paper";
+document.querySelectorAll=()=>[];
 await refresh();
 const before=Object.values(__fetches).reduce((a,b)=>a+b,0);
-currentTab="shadow"; paint(lastD); currentTab="data"; paint(lastD); currentTab="paper"; paint(lastD);
+for(const id of ["sec-learning","sec-strategies","sec-switches"]){{ __els[id].open=true; paint(lastD); }}
+window.location={{hash:'#open=sec-health'}}; onHashChange();
 __out={{before, after:Object.values(__fetches).reduce((a,b)=>a+b,0)}};""", tmp_path=tmp_path)
     assert out["after"] == out["before"], out
 

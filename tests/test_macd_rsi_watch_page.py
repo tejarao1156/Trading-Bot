@@ -253,7 +253,9 @@ def test_the_page_markup_carries_the_experiment_line_before_any_data():
         "the MACD/RSI panel carries a control"
     for ident in ("mw-body", "mw-asof", "t-mw", "mw-note"):
         assert f'id="{ident}-tsla"' in sec, ident
-    assert '<a class="tab" data-tab="shadow" href="#shadow">' in page
+    # Layout C (26 Nov 2026): the tabs and their links are gone; the panel sits in the section "Strategies" (`sec-strategies`).
+    assert 'data-tab=' not in page and '<a class="tab"' not in page, "a tab link is back on the page"
+    assert 'id="mw-sec-tsla"' in page.split('id="sec-strategies"')[1], "the MACD/RSI panel is not in the Strategies section"
 
 
 # ------------------------------------------------------------ the endpoint and the page code
@@ -398,16 +400,15 @@ def test_the_macd_rsi_panel_is_drawn_from_the_page_refresh():
     code = script_code()
     refresh = code.split("async function refresh(")[1].split("function paint(")[0]
     assert refresh.count("/api/shadow_learning/watch_macd_rsi") == 1
-    # P-16 (21 Nov 2026): the Shadow tab's own read is made through `getOn` (once a minute while that tab is not shown)
-    assert 'D.mw=await getOn("shadow","watch_macd_rsi",()=>get("/api/shadow_learning/watch_macd_rsi?symbol=all"))' in refresh
+    # P-16 (21 Nov 2026): the Shadow tab's own read is made through `getOn` (once a minute while that tab is not shown).
+    # LAYOUT C, group 1 (26 Nov 2026): by section, not by tab: it is read at each poll while "Strategies" is open and once a minute while it is shut.
+    assert 'D.mw=await getOn(["sec-strategies"],"watch_macd_rsi",()=>get("/api/shadow_learning/watch_macd_rsi?symbol=all"))' in refresh
     paint = code.split("function paint(")[1]
-    assert re.search(r'dr\("shadow","mw-body-tsla",\(\)=>renderMacdWatch\(D\.mw,"TSLA"\)\)',
-                     paint)
+    assert re.search(r'draw\("mw-body-tsla",\(\)=>renderMacdWatch\(D\.mw,"TSLA"\)\)', paint)
     for low in ("spy", "qqq"):
         assert f'mw-body-{low}' not in paint, f"{low} should no longer be drawn"
-    # UI-8's own two-tab cut stands; 8 Nov added two more, deliberately, on top of it
-    # (LLM Council, Data) -- not a regrowth of the twelve this cut removed.
-    assert 'const TABS=["paper","shadow","data"]' in code
+    # UI-8's own two-tab cut stood; layout C (26 Nov 2026) took the tabs out altogether: no `TABS` list is left on the page.
+    assert "const TABS=" not in code
 
 
 # ------------------------------------------------------------------ N13 (20 Nov 2026): TSLA only

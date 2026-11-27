@@ -135,7 +135,7 @@ def test_the_environment_switches_were_not_visible_without_scrolling(browser, tm
     # UI-8 step 1 (2026-11-05): the Switches table now sits inside the trust strip's
     # collapsed-by-default <details>; open it to measure it, same as a reader would who
     # clicked to see it.
-    page.evaluate("() => { document.getElementById('trust-detail').open = true; }")
+    page.evaluate("() => { document.getElementById('sec-switches').open = true; }")      # layout C (26 Nov 2026): the section Switches and settings
     # SEGREGATION step 4 (11 Nov 2026): one table for each strategy inside #switches; the
     # environment-only rows lead the SHARED table, so that table's own box is the one measured.
     m = page.evaluate("""(names) => {

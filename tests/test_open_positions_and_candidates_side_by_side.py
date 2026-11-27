@@ -40,12 +40,13 @@ def _html() -> str:
 
 
 def _sections() -> list[str]:
-    """The sections of the Paper Trading pane (UI-8 step 1, 2026-11-05: the pair region's
-    "open positions" half folded here when the Market tab was cut down to just that; "what it
-    is looking at" did not survive the fold -- see
-    test_what_it_is_looking_at_no_longer_sits_beside_open_positions below)."""
-    pane = _html().split('<div class="pane" id="pane-paper"', 1)[1].split(
-        '<div class="pane" id="pane-shadow"', 1)[0]
+    """The sections of the always-visible block (UI-8 step 1, 2026-11-05: the pair region's "open positions" half folded into Paper
+    Trading when the Market tab was cut down to just that; "what it is looking at" did not survive the fold -- see
+    test_what_it_is_looking_at_no_longer_sits_beside_open_positions below).
+
+    LAYOUT C, group 1 (26 Nov 2026, step 3): the Paper Trading pane is gone and the block of what needs you now is the main column,
+    `<main class="content">`: Open positions, the standing-sell head and the money line."""
+    pane = _html().split('<main class="content">', 1)[1].split("</main>", 1)[0]
     return ["<section" + part for part in pane.split("<section")[1:]]
 
 
@@ -63,14 +64,14 @@ def test_what_it_is_looking_at_no_longer_sits_beside_open_positions():
     assert 'id="potential"' not in region, "the candidates column should be gone"
     assert 'id="potential"' not in _html(), "the candidates column's markup should be gone entirely"
     assert 'class="pair"' not in _html(), "the two-column side-by-side wrapper should be gone"
-    # Open positions is one of Paper Trading's own sections, alongside the money-confidence
-    # banner, the new top-of-tab stats panel, today's figures, the two surviving charts, the
-    # float and the trust strip -- all one pane now, so there is no longer a separate "Home" to
-    # check this against.
-    assert region in sections, "the open-positions section is not on Paper Trading"
-    joined = "".join(sections)
-    assert 'id="ddkv"' in joined and 'id="homepos"' in joined, (
-        "the float or the current-trades mini table left Paper Trading")
+    # Open positions leads the main column (layout C, step 3), above the money line. The float moved to the section "Money and risk"
+    # (the always-visible block holds what needs you now and nothing else), and the old "current trades" mini table (`homepos`) went
+    # because Open positions already is that table, now first on the page.
+    assert region in sections, "the open-positions section is not in the main column"
+    assert sections.index(region) == 0, "Open positions is not the first section of the main column"
+    assert 'id="home-today"' in "".join(sections), "the money line left the main column"
+    assert 'id="ddkv"' in _html().split('id="sec-money"', 1)[1].split('id="sec-why"', 1)[0], "the float left the section Money and risk"
+    assert 'id="homepos"' not in _html(), "the old current-trades mini table is back beside Open positions"
     # One scroll container, for the one table that is left.
     m = re.search(r'<div class="scroll[^"]*" id="positions-scroll">(.*?)</div>', region, re.S)
     assert m, "no .scroll container #positions-scroll"
