@@ -414,9 +414,10 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
     assert len(shas) >= 2, shas
     if not (ROOT / ".git").exists():
         pytest.skip("no git history here (an export): the commits cannot be looked up")
-    log = _git(ROOT, "log", "-1", "--no-merges", "--format=%H", "--", THIS)
-    item_head = log.stdout.strip()
-    assert log.returncode == 0 and item_head, f"this test file has no history in this repository: {log.stderr.strip()[:200]}"
+    # 27 Nov 2026 (W3): the commit that last edited this test is no longer the item's own head (W3 edited the grader-row check below to find the row by its
+    # instant), so the order is applied at the commit that last edited it before W3, named here (the pattern of the S1 and UI-steps entries).
+    item_head = "a234f9d984be1262dff3cf814d07c116df296ba8"
+    assert _git(ROOT, "cat-file", "-e", f"{item_head}^{{commit}}").returncode == 0, f"{item_head} (the item's head) is not a commit of this repository"
     missing = [s for s in (BASE, *shas) if _git(ROOT, "cat-file", "-e", f"{s}^{{commit}}").returncode != 0]
     assert not missing, f"the entry names {missing}, which are not commits of this repository"
     clone = tmp_path / "clone"
