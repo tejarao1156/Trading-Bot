@@ -14,12 +14,16 @@ import pathlib
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "tbot"
 NEW = ("tbot.research.rule_review", "tbot.research.rule_review_record", "tbot.ops.change_ledger", "tbot.learning.change_ledger_door",
-       "tbot.research.practice_splits", "tbot.research.trade_book", "tbot.research.promotion_freeze", "tbot.research.fair_price_null", "tbot.research.stop_pair")
+       "tbot.research.practice_splits", "tbot.research.trade_book", "tbot.research.promotion_freeze", "tbot.research.fair_price_null", "tbot.research.stop_pair",
+       "tbot.research.target_record", "tbot.research.paper_changes", "tbot.research.change_response", "tbot.research.cycle_spots")
 WRITER = "tbot.ops.change_ledger"
 REVIEW = ("tbot.research.rule_review", "tbot.research.rule_review_record", "tbot.research.practice_splits", "tbot.research.trade_book",
-          "tbot.research.promotion_freeze", "tbot.research.fair_price_null", "tbot.research.stop_pair")
+          "tbot.research.promotion_freeze", "tbot.research.fair_price_null", "tbot.research.stop_pair",
+          "tbot.research.target_record", "tbot.research.paper_changes", "tbot.research.change_response", "tbot.research.cycle_spots")
 """DR-LEARN (22 Nov 2026) added the splits, the trade book and the freeze read door: pure or read-only too. F12 (24 Nov 2026) adds the
-fair-price null and F14 the stop pair: pure, no I/O, no clock, no random numbers."""
+fair-price null and F14 the stop pair: pure, no I/O, no clock, no random numbers. W3 (27 Nov 2026) adds his target, the paper-change log, the
+before-and-after per change and the chain-rows reader (one SELECT): none imports an order path directly. The arms engine (``evening_arms``) is NOT
+listed: it imports the live exit function to replay a decision, so it has its own guard, ``tests/test_evening_arms_cannot_reach_the_live_desk.py``."""
 FORBIDDEN_FOR_THE_NEW = (
     "tbot.storage.config_sync", "tbot.capital", "tbot.money", "tbot.engine", "tbot.broker", "tbot.risk", "tbot.paper_trading",
     "tbot.app", "tbot.web",
