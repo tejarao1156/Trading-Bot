@@ -45,7 +45,8 @@ itself). The test below compares this tuple with ``git rev-list --no-merges BASE
 PAGE = ROOT / "src/tbot/web/static/index.html"
 VERIFY_UI = ROOT / "scripts/verify_ui.py"
 NEW_TESTS = ("tests/test_the_one_page_frame.py", "tests/test_the_section_lines.py", "tests/test_the_header_of_six.py",
-             "tests/test_the_page_stopped_reading_what_nothing_draws.py")
+             "tests/test_the_page_stopped_reading_what_nothing_draws.py", "tests/test_an_opened_side_section_covered_the_sell_buttons.py",
+             "tests/test_layout_c_group1_fix_round_1.py")
 SIDE = ("sec-health", "sec-money", "sec-why", "sec-learning", "sec-market", "sec-switches", "sec-logs")
 WIDE = ("sec-trades", "sec-strategies")
 TITLES = {"sec-trades": "Trades and results", "sec-strategies": "Strategies", "sec-why": "Why no trade right now",
@@ -289,9 +290,11 @@ def test_the_entry_stated_a_constant_the_page_does_not_hold():
             in entry)
     assert 'const OPEN_KEY="tbot.open";' in page and "`tbot.open`" in entry
     assert "const SLOW_EVERY_MS=60000;" in page and "(`SLOW_EVERY_MS`, 60,000)" in entry
-    for css in ("grid-template-columns:minmax(0,1fr) 380px", "margin-left:calc(398px - 100vw + var(--sbw,0px))", "max-width:1100px"):
+    for css in ("grid-template-columns:minmax(0,1fr) 380px", ".cside details.sec[open]>.secbody{overflow-x:auto}", "max-width:1100px"):
         assert css in page, f"the page's CSS lacks {css!r}"
-    assert "`minmax(0,1fr) 380px`" in entry and "margin-left:calc(398px - 100vw + var(--sbw,0px))" in entry
+    assert "var(--sbw" not in page and "100vw" not in page[page.index("<style>"):page.index("</style>")], "the overlay's margin is back"
+    assert "`minmax(0,1fr) 380px`" in entry and ".cside details.sec[open]>.secbody{overflow-x:auto}" in entry
+    assert "margin-left:calc(398px - 100vw + var(--sbw,0px))" not in _paragraph("**What changes, the frame", "**What changes, step 3")
     assert "45vh" in page and "60vh" in page and "45% of the screen high (60% under 1,100 px)" in entry
     reads = set(re.findall(r'get\("(/api/[a-z_/]+)', page))
     assert len(reads) == 42 and "reads 42 routes at each poll where it read 50" in entry
@@ -379,8 +382,13 @@ def test_the_entry_claimed_a_gate_nobody_ran():
     """The adversarial review, the independent verifier and the full suite are the coordinator's. The entry says so, and says of this
     builder's runs that they are its own."""
     entry = _entry()
-    assert "VERIFIED" not in entry.replace("NOT claimed", ""), "the entry claims a verdict that nobody has given"
-    assert "MERGE AFTER FIXES" not in entry, "the entry claims a review verdict that nobody has given"
+    # The fix round paragraph names the review's verdict (it is the review's own words, given by the coordinator); nothing else may.
+    rest = entry.replace(_paragraph("**Fix round 1 (", "**Rollback.**"), "")
+    assert "VERIFIED" not in rest.replace("NOT claimed", ""), "the entry claims a verdict that nobody has given"
+    assert "MERGE AFTER FIXES" not in rest, "the entry claims a review verdict that nobody has given"
+    fix = _paragraph("**Fix round 1 (", "**Rollback.**")
+    assert "MERGE AFTER FIXES" in fix and "VERIFIED" not in fix.replace("NOT claimed", ""), "the fix round paragraph says more than the review said"
+    assert "the independent verifier and the full suite are the coordinator's" in fix
     claimed = _paragraph("**Not claimed.**", "**Not locked to paper in code, said plainly.**")
     for needle in ("The adversarial review, the independent verifier and the full suite are the coordinator's and are NOT claimed here",
                    "the full suite passes: it was not run", "the repaint times hold on the live answers"):
@@ -402,9 +410,9 @@ def test_the_entry_left_out_a_limit_it_knew():
     repaint of closed sections, the held cell, the remembered open sections, the wrapped header on a phone, the classic scrollbar, the long
     page and the ten-lot money line."""
     limits = _paragraph("**What the page does not do, said plainly.**", "**Not claimed.**")
-    for needle in ("covers the main column", "move DOWN when a side section opens", "a closed section too", "NOT built",
-                   "marked, not realised", "`localStorage` key `tbot.open`", "7 rows at 390 px", "classic scrollbar", "`--sbw`",
-                   "15,000 px long", "1,074 px down", "scroll box at most 45% of the screen high"):
+    for needle in ("never covers the main column", "wider than the 362 px of the section", "move DOWN when a side section opens", "a closed section too", "NOT built",
+                   "marked, not realised", "`localStorage` key `tbot.open`", "7 rows at 390 px", "classic scrollbar",
+                   "15,000 px long", "1,074 px down", "scroll box at most 45% of the screen high", "759 px of an 844 px screen"):
         assert needle in limits, f"the limits do not say {needle!r}"
 
 
