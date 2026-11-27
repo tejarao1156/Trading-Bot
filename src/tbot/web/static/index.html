@@ -9109,12 +9109,11 @@ async function refresh(){
   // positions, market, potential, freshness) is read in the FIRST, so the two
   // columns and the caption come from one read. They can still straddle a
   // publish -- which is why the caption also compares the two answers' check
-  // times. 45 GETs per refresh (/api/money_confidence, then /api/intraday for
-  // the Graphs tab's TSLA chart, then UI-2b's /api/exit_arms,
-  // /api/cost_alternatives and /api/switches, then EV-2's /api/event_study,
-  // then PM-B's /api/premarket, then the daily research run's /api/research_daily, then the MACD/RSI
-  // block's /api/macd_rsi and /api/watch_macd_rsi, then LONG-TERM's /api/long_term,
-  // then the Features tab's /api/strategy_status, then the Strategies tab's /api/strategies).
+  // times. 42 GETs per refresh since layout C, group 1, step 8 (26 Nov 2026, his
+  // answer 9: "Stop the 8 unused data reads: yes"): the page no longer reads
+  // /api/contracts, /api/regime, /api/forecast, /api/watchlist, /api/precedent,
+  // /api/cost_alternatives, /api/event_study and /api/research_daily, because
+  // no panel draws them (they stay served, for scripts and their own tests).
   const [st,acct,pos,hp,mk,cy,nw,cf,lr,pt,fr]=await Promise.all([
     get("/api/data/status"),get("/api/data/account"),get("/api/data/positions"),get("/api/data/health"),
     get("/api/data/market"),get("/api/data/cycles?limit=30"),
@@ -9124,8 +9123,7 @@ async function refresh(){
     get("/api/data/resilience"),get("/api/data/features"),
     getOn(["sec-learning"],"lab",()=>get("/api/shadow_learning/lab")),get("/api/data/pnl"),get("/api/data/trades?limit=200"),
     get("/api/data/quote"),get("/api/data/webull")]);
-  // The daily research run (scripts/research_daily.py's report): one more read, started
-  // with the third batch and awaited after it, drawn from D.rd by its own panel.
+  // (The daily research run's read, /api/research_daily, is no longer made: layout C, step 8.)
   // MACD/RSI (paper): the operator's reversal rule, one more read started with the third batch and
   // awaited after it, drawn from D.mr by its own block on Home.
   const mrRead=get("/api/shadow_learning/macd_rsi");
