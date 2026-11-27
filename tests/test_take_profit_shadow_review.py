@@ -244,7 +244,7 @@ def test_a_counted_session_through_the_review_was_not_counted_or_was_counted_sta
     assert side["counted"] is True and side["not_counted"] == [] and side["close"] == "13:00 close", side["not_counted"]
     assert side["control_hash"] is not None
     assert "not yet: 1 of 15 counted sessions" in "\n".join(lines)
-    lines2, side2 = _end_to_end(tmp_path / "b", day, settings={"long_term_stop_fraction": 0.10}, bell_minutes=170)
+    lines2, side2 = _end_to_end(tmp_path / "b", day, settings={"long_term_stop_fraction": 0.12}, bell_minutes=170)   # 27 Nov 2026: 0.10 is the grader table's own stop now, so a setting that differs is 0.12
     assert side2["counted"] is False and any("STALE" in why and "long_term_stop_fraction" in why for why in side2["not_counted"])
     assert side2["stale"] and "STALE" in "\n".join(lines2)
 

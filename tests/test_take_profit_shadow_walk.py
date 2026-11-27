@@ -51,7 +51,7 @@ def test_the_real_lot_control_did_not_reproduce_the_real_exit():
     assert target.net == pytest.approx((11.5 - 10.0) * 100.0 - fees(FULL, 1, 11.5))
     assert target.at == T + dt.timedelta(minutes=3)
 
-    stop = walk(lot(opened=T, bids=[9.9, 9.0, 8.5, 8.0]))
+    stop = walk(lot(opened=T, bids=[9.9, 9.2, 8.5, 8.0]))   # 27 Nov 2026: the live stop is 0.10 (line 9.00); 9.2 is above it, so the sale is still at 8.5
     assert (stop.reason, stop.price) == ("long_term_stop", 8.5)
 
     floor = walk(lot(opened=T, bids=[10.4, 11.2, 10.5, 10.2]))
@@ -74,7 +74,7 @@ def test_the_real_lot_replay_had_no_profit_floor():
 
 def test_the_replay_sold_in_a_stale_quote():
     """A bid under the stop printed on a 45 s old quote is not a sale: the live exit sells only off a fresh printed bid."""
-    one = lot(opened=T, bids=[9.9, 7.9, 7.8, 9.0], ages={2: 45.0, 3: 45.0})
+    one = lot(opened=T, bids=[9.9, 7.9, 7.8, 9.5], ages={2: 45.0, 3: 45.0})   # 27 Nov 2026: the last bid 9.5 is above the 0.10 stop line (9.00), as 9.0 was above the 0.15 line (8.50)
     assert walk(one).status == "path_ended", "merged_path leaves the stale points out; nothing else sells"
 
 
