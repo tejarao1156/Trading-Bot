@@ -526,6 +526,23 @@ def test_the_side_column_hid_a_section_on_a_phone(browser):
     assert not errors, errors
 
 
+@pytest.mark.parametrize("width,height", [(1100, 800), (1024, 768)])
+def test_the_one_column_rule_was_taken_out_between_900_and_1100px(browser, width, height):
+    """At 1100 px or less there is one column: the side column follows the main column and is as wide as the page, and an opened side
+    section is not widened over anything (there is nothing beside it). Below 900 px another rule makes the page one column too, so a
+    test at 390 px could not see this rule go; these two widths are in the band only this rule covers."""
+    page, errors, _ = open_page(browser, width, height)
+    attn, side = _rect(page, "#attention"), _rect(page, "#cside")
+    assert side["y"] >= attn["y"] + attn["h"] - 2, f"the side column sits beside the main column at {width}px: {attn} {side}"
+    assert side["w"] >= width - 40, f"the side column is {side['w']}px wide at {width}px"
+    _open(page, "sec-health")
+    health = _rect(page, "#sec-health")
+    assert health["x"] >= 0 and health["w"] >= width - 40 and health["w"] <= width, health
+    assert page.evaluate("() => document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+    page.close()
+    assert not errors, errors
+
+
 def test_the_widening_rule_was_taken_out():
     """The rule that lets an opened side section reach over the main column is in the style sheet, and it is off at 1100 px or less
     (one column: nothing to reach over)."""

@@ -219,6 +219,9 @@ def test_a_section_line_was_drawn_green(browser):
     """Grey, amber and red only: a line has no `good` or `live` class, in the page and on the fixture."""
     css = HTML[HTML.index(".ss{color"):HTML.index(".ss{color") + 200]
     assert ".ss.warn" in css and ".ss.bad" in css and ".ss.good" not in HTML and ".ss.live" not in HTML
+    # The colours too: grey is the dim colour, amber the warn colour and red the bad colour, and no rule of a line uses the money green.
+    rules = re.findall(r"(\.ss(?:\.[a-z]+)?)\{color:var\(--([a-z]+)\)", HTML[HTML.index(".ss{color"):HTML.index(".ss{color") + 200])
+    assert rules == [(".ss", "dim"), (".ss.warn", "warn"), (".ss.bad", "bad")], rules
     page, errors, _ = open_page(browser)
     classes = page.evaluate("() => [...document.querySelectorAll('summary .ss')].map(s => s.className)")
     assert all(c in ("ss", "ss warn", "ss bad") for c in classes), classes
