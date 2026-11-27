@@ -27,11 +27,12 @@ SRC = ROOT / "src" / "tbot"
 KEY = "entry_record"
 
 WRITER = "tbot.app"
-READERS = ("tbot.research.trade_book", "tbot.research.eod_review", "tbot.research.daily_invariants")
+READERS = ("tbot.research.trade_book", "tbot.research.eod_review", "tbot.research.daily_invariants", "tbot.research.reach_lines")
 ALLOWED = {WRITER, *READERS}
 """The proposer writes the key (and drops it from the gate-first alternatives); the trade card, the end-of-day review and the
 daily invariants (INV-04, 25 Nov 2026: offline, after the close, it checks that the record is on the order and whole) read it
-back for a human. Nothing else."""
+back for a human. From 26 Nov 2026 the reach lines (``tbot.research.reach_lines``: the reach clause of the card and one line for each
+entry order in the evening review, option B) read the record's ``reach`` group the same way. Nothing else."""
 
 NEW_MODULES = (
     "tbot.paper_trading.compute.long_term_entry_record",
