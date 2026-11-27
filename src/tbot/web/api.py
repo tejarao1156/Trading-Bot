@@ -8660,7 +8660,8 @@ _SWITCH_WHAT: dict[str, str] = {
         "settings row long_term_gate_first_shadow_enabled to false, and then restart."),
     "long_term_entry_record_enabled": (
         "Entry record for long_term, record only. On writes one record on the order of each long_term buy. It holds the "
-        "gap and the climb of the day, the move the target and the stop need, and the ATM IV with its rank. It also "
+        "gap and the climb of the day, the move the target and the stop need, how far TSLA usually moves before the "
+        "same-day sale, and the ATM IV with its rank. It also "
         "copies what the drive's chart, MACD/RSI and the chart regime said. Nothing reads it to decide. To stop the "
         "record, set the settings row long_term_entry_record_enabled to false, and then restart."),
     # A template: `_profit_floor_switch_text` fills the three numbers from the configuration this process runs with (E2, 25 Nov

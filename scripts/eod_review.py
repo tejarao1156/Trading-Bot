@@ -206,7 +206,7 @@ def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -
             fate_lines = desk_fates.unbuilt_line(exc)
         review = dataclasses.replace(review, desk_silence=(*review.desk_silence, "", *fate_lines))
         # B (26 Nov 2026): the reachable range of each long_term buy, after the entry context. A module of its own (as the fates are), so
-        # `eod_review.py` is not edited; it reads this connection and never raises into the report.
+        # `src/tbot/research/eod_review.py` is not edited; it reads this connection and never raises into the report.
         try:
             from tbot.research import reach_lines
             reach = reach_lines.day_lines(conn, day)
