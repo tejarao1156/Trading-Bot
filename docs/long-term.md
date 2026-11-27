@@ -145,7 +145,12 @@ bid of today's session** instead of being held overnight.
   `MUST_FILL_REASONS` and in no re-buy set. The order goes through the same exit loop and the same order path as every other exit.
 * **What it needs.** A print from TODAY's session of known age (never one from before the open, never an unknown age), a finite
   positive printed bid and corrected bid, and a calendar that answers. With no quote object at all nothing can be sold.
-* **Not covered:** the event-flatten and max-hold holds (they return their own HOLD first); a venue that answered "no two-sided
+* **Event flatten and max hold (26 Nov 2026, his answer of 20:33:21 ET).** The event-flatten and max-hold rungs return their own
+  HOLD on "no fresh printed bid" before the same-day rung. Since 26 Nov 2026 each asks the same close sale first
+  (`_stale_sale_for_a_hold`), only when the caller passed the lead AND the lot is due for the same-day sale, so a lot that missed
+  its sale is offered off its last printed bid in the last 10 minutes instead of being carried overnight. The reason is the same
+  (`long_term_session_end_stale`); the detail says which hold it was. With the same-day rule off nothing is due, so nothing changes.
+* **Not covered:** a venue that answered "no two-sided
   market" this cycle (the old print then prices a limit the venue cannot fill: a non-fill, not a loss); a host asleep; a halted
   ladder. Nothing can be sold after 16:00.
 * **Paper only, and enforced:** `LONG_TERM_SESSION_END_STALE_PINNED` holds a prod profile at False. Rollback is one row to SET:

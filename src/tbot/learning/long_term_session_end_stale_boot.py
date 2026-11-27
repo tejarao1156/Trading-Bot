@@ -72,8 +72,9 @@ def report_long_term_session_end_stale(config: Mapping[str, Any], built_in: Mapp
                 f"from an OLD print (never a print from before today's open, never one of unknown age), six ticks under the lower "
                 f"of the print and the corrected bid, and the venue fills at its own bid. A fresh bid is always sold by the normal "
                 f"rule first, and the target and the stop keep their labels. Every offer is lower than the last one that was "
-                f"declined. A sale can still miss: nothing can be sold after 16:00. It does not cover the event flatten or the max "
-                f"hold. Paper only: a prod profile keeps it off. To stop it, set {KEY} to false and restart. {values}")
+                f"declined. A sale can still miss: nothing can be sold after 16:00. It also covers a lot that the event flatten or the max "
+                f"hold would hold for want of a fresh printed bid (such a lot is due for the same-day sale too). "
+                f"Paper only: a prod profile keeps it off. To stop it, set {KEY} to false and restart. {values}")
         else:
             line = (
                 f"long_term close sale on an old print: OFF. A long_term lot that is due for the same-day sale and has no fresh "

@@ -1955,8 +1955,8 @@ DEFAULTS: dict[str, Any] = {
     # same-day rule. **A stated exception to "long_term sells only off a fresh printed bid":** a LIMIT is struck from an old print
     # (the venue fills at its own bid; the print never is the fill). Reason `long_term_session_end_stale`, a must-fill reason (the
     # first offer is twice `exit_first_concession_ticks` under the print). One rung inside the due branch of `long_term_exits.decide`,
-    # reached only through a keyword that the live exit stage alone passes; no new order site. Not covered: the event-flatten and
-    # max-hold holds. **Paper only, and enforced**: `LONG_TERM_SESSION_END_STALE_PINNED` holds a prod profile (or any real-money
+    # reached only through a keyword that the live exit stage alone passes; no new order site. Since 26 Nov 2026 it also covers the
+    # event-flatten and max-hold holds of a lot that is due for the same-day sale. **Paper only, and enforced**: `LONG_TERM_SESSION_END_STALE_PINNED` holds a prod profile (or any real-money
     # venue's credentials) at False. Rollback is one row to SET, not clear: `long_term_session_end_stale_ok` false
     # (`LONG_TERM_SESSION_END_STALE_ROLLBACK`; `standing_rollback_rows` keeps it), then a restart. The key is NEW: no stale settings
     # row can outrank it. The defaults of this entry are the coordinator's; the operator has said nothing about this rung.
