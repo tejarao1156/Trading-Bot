@@ -378,7 +378,8 @@
      of the same fix. Each column scrolls INSIDE itself, both ways; the page
      itself never scrolls sideways. */
   .pairscroll{overflow:auto;padding-right:0;
-    max-height:max(260px,calc(100vh - var(--pair-top,560px) - 24px))}
+    max-height:max(260px,min(45vh,calc(100vh - var(--pair-top,560px) - 24px)))}
+  .attn{padding:12px 18px 0}
   /* Money confidence (MC-1). Grey while the sample is below its floor, red
      under 50%, amber 50-70%, green at or above the bar with the days behind it. */
   .mc-muted{color:var(--dim);border-color:var(--dim)}
@@ -473,6 +474,35 @@
     <a class="tab" data-tab="data" href="#data">Data</a>
   </nav>
 <main class="content">
+
+<!-- Step 3 (26 Nov 2026). His answer, Thu 26 Nov 2026, 13:40:02 ET: "1. Open now (held lots with Sell) at the top: yes".
+     What the bot holds, each lot with its one Sell button, and the money line (today, this week, all time, held now):
+     first on the page, on every tab. Both sections were moved here whole from the Paper Trading tab, and every id is the
+     one it had, so the renderers, the Sell wiring and the page lock are unchanged. Alarms stay in the strip above.
+     Read-only, like everything on this page: the one control is the pinned Sell button. -->
+<div class="pane-grid attn" id="attention" role="region" aria-label="What needs you now">
+  <!-- Open positions. The "What it is looking at" (candidate/potential) column
+       that used to sit beside this is cut (Market tab, the rest of it) -- the
+       contract-table detail belongs in the weeds, not the main view. Read-only,
+       like everything on this page: there is no control in this section and
+       there must never be one. -->
+  <section class="s12" id="pair">
+    <h2 class="big">Open positions <span class="tag" id="t-pos"></span></h2>
+    <div class="cap" id="pairasof">Prices: no reading yet</div>
+    <div class="scroll pairscroll" id="positions-scroll">
+      <table class="stick"><thead><tr><th>Contract</th><th>Qty</th>
+        <th>Paid per share</th><th>Now</th><th>P&amp;L</th><th>Sells at</th>
+        <th>Stops at</th><th>Held</th><th>Venue</th></tr></thead>
+      <tbody id="positions"></tbody></table>
+    </div>
+    <div id="targetwhy" class="muted" style="font-size:10px;margin-top:5px"></div>
+  </section>
+
+  <section class="s12" id="home-figs">
+    <h2 class="big">Money <span class="tag" id="t-home">realised, after fees, Webull trades only</span></h2>
+    <div class="homefigs" id="home-today"></div>
+  </section>
+</div>
   <div class="pane" id="pane-paper" data-pane="paper" role="region" aria-label="Paper Trading">
   <!-- Money confidence (MC-1): the first panel on this tab, above every other. A
        reading of the ledger, never a control -- eligibility is text for the
@@ -493,10 +523,6 @@
     </div>
   </section>
 
-  <section class="s12" id="home-figs">
-    <h2 class="big">Today <span class="tag" id="t-home">realised, after fees, Webull trades only</span></h2>
-    <div class="homefigs" id="home-today"></div>
-  </section>
 
   <!-- UI-8 step 1: the Graphs tab is gone; only these two charts survive,
        folded in here at their full (ex-Graphs-tab) size. The other five
@@ -525,16 +551,6 @@
     <div class="muted" style="font-size:10px;margin-top:6px" id="home-trades-note"></div>
   </section>
 
-  <section class="s6" id="home-pos-sec">
-    <h2 class="big">Current trades <span class="tag" id="t-home-pos"></span></h2>
-    <div class="cap" id="homeposasof">Prices: no reading yet</div>
-    <div class="scroll" style="max-height:300px">
-      <table><thead><tr><th>Contract</th><th>Qty</th><th>Entry</th><th>Now</th>
-        <th>Unrealised</th><th>Held</th></tr></thead>
-        <tbody id="homepos"></tbody></table>
-    </div>
-    <div class="muted" style="font-size:10px;margin-top:6px" id="homepos-note"></div>
-  </section>
 
   <!-- The float, the reserve and the halt. First on the page, above the news,
        because a halted desk is the one thing that changes how everything below
@@ -657,22 +673,6 @@
     <div id="webullnote" class="muted" style="font-size:10px;margin-top:6px"></div>
   </section>
 
-  <!-- Open positions. The "What it is looking at" (candidate/potential) column
-       that used to sit beside this is cut (Market tab, the rest of it) -- the
-       contract-table detail belongs in the weeds, not the main view. Read-only,
-       like everything on this page: there is no control in this section and
-       there must never be one. -->
-  <section class="s12" id="pair">
-    <h2 class="big">Open positions <span class="tag" id="t-pos"></span></h2>
-    <div class="cap" id="pairasof">Prices: no reading yet</div>
-    <div class="scroll pairscroll" id="positions-scroll">
-      <table class="stick"><thead><tr><th>Contract</th><th>Qty</th>
-        <th>Paid per share</th><th>Now</th><th>P&amp;L</th><th>Sells at</th>
-        <th>Stops at</th><th>Held</th><th>Venue</th></tr></thead>
-      <tbody id="positions"></tbody></table>
-    </div>
-    <div id="targetwhy" class="muted" style="font-size:10px;margin-top:5px"></div>
-  </section>
 
   <!-- The standing sell, and the rest of what used to be the System tab, now a
        thin trust strip: a stale feed is exactly the kind of thing you need to
@@ -4694,7 +4694,7 @@ function renderPositions(pos, acct, mk, fr, st, cy){
           +`${esc(p.received_at||"-")}${p.quote_age_s==null?"":`; the quote's own stamp is `
           +`${durText(p.quote_age_s)} old`}`
          :`marked at ${esc(p.marked_at||"an unrecorded time")}; ${esc(p.mark_basis||"")}`}">`
-       +`${p.mark_source==="watch"?"live ":""}${durText(p.mark_age_s)}${p.mark_stale?" old":""}`
+       +`${p.mark_source==="watch"&&p.quote_stamp==="stamped"?"live ":""}${durText(p.mark_age_s)}${p.mark_stale?" old":""}`
        +`${wStamp}</span>`;
     // Which venue is holding this. `null` is a position replayed off a ledger
     // written before the venue column existed: it reads "unknown", never
@@ -8608,7 +8608,9 @@ function renderHomeFigures(D){
   const pl=D.pl, ok=!!(pl&&pl.available);
   const dayTxt=ok&&pl.asof?pl.asof:"today";
   el.innerHTML=figBlock("Today",dayTxt,ok?pl.today:null,ok)
-    +figBlock("This week",ok&&pl.week_starts?`since ${pl.week_starts}`:"",ok?pl.week:null,ok);
+    +figBlock("This week",ok&&pl.week_starts?`since ${pl.week_starts}`:"",ok?pl.week:null,ok)
+    +figBlock("All time","every strategy that closed a lot",ok?pl.all_time:null,ok)
+    +heldBlock(D.pos);
   const tag=$("t-home");
   if(tag) tag.textContent=ok?`realised, after fees, Webull trades only · ${pl.asof||"date not served"}`:"no reading";
   // What is stopping a trade is said ONCE on Home, by the panel under the trades
@@ -8642,51 +8644,20 @@ function renderHomeTrades(D){
   if(said!=null&&said!==rec.length) bits.push(`The ledger counts ${said} trade${said===1?"":"s"} today; this list shows ${rec.length} (the trades endpoint serves the newest ${(tr.trades||[]).length} of ${tr.count}).`);
   note.textContent=bits.join(" ");
 }
-function renderHomePositions(pos,acct,st,mk,pt){
-  const tb=$("homepos"), tag=$("t-home-pos"), note=$("homepos-note"); if(!tb) return;
-  const row=(msg,style)=>`<tr><td colspan="6" class="empty"${style?` style="${style}"`:""}>${esc(msg)}</td></tr>`;
-  note.textContent="";
-  if(pos==null){ tb.innerHTML=row("Open positions did not answer — nothing here is current","color:var(--warn)"); tag.textContent="no reading"; return; }
-  if(!pos.length){
-    tb.innerHTML = acct&&acct.available===false
-      ? row("nothing is published to this page yet — not 'nothing open'","color:var(--warn)")
-      : (acct==null
-          ? row("no positions listed, and the account read did not answer, so whether the book is published is unknown","color:var(--warn)")
-          : row("Nothing is open right now."));
-    tag.textContent = acct&&acct.available===false ? "not published yet" : "nothing open";
-    return;
+// Step 3: "held now", the fourth cell of the money line. The same rows as Open positions above; a mark, not money made.
+// A lot with no price makes the sum unknown, never a smaller number (unknown is not zero).
+function heldBlock(pos){
+  const head=`<div class="hl">Held now <span class="muted">marked, not realised</span></div>`;
+  if(pos==null) return `<div class="hfig">${head}<div class="hbig muted">no reading</div><div class="muted">/api/positions did not answer — nothing here is current</div></div>`;
+  if(!pos.length) return `<div class="hfig">${head}<div class="hbig muted">0 lots</div><div class="muted">nothing is open</div></div>`;
+  let atCost=0, sum=0, known=true;
+  for(const p of pos){
+    atCost+=Number(p.cost_basis)||0;
+    const u=chN(p.unrealised); if(u==null) known=false; else sum=chCents(sum+u);
   }
-  let sum=0, known=true;
-  tb.innerHTML=pos.map(p=>{
-    const u=chN(p.unrealised), cost=chN(p.cost_basis);
-    if(u==null) known=false; else sum=chCents(sum+u);
-    const pc=u!=null&&cost>0?` <span class="muted" style="font-size:9.5px">${u>=0?"+":"−"}${Math.abs(u/cost*100).toFixed(0)}%</span>`:"";
-    return `<tr class="bs-HELD"><td title="${esc(p.symbol)}">${esc(occLabel(p.symbol))}</td><td>${esc(p.quantity)}</td>`
-      +`<td>${money(p.bought_at)}</td>`
-      +`<td>${p.mark==null?'<span style="color:var(--warn)">no price</span>':money(p.mark)+homeMarkAge(p)}</td>`
-      +`<td class="${u>0?"pos":u<0?"neg":""}">${u==null?"—":signed(u)}${pc}</td>`
-      +`<td class="muted">${p.hours_held==null?"—":p.hours_held.toFixed(1)+" h"}</td></tr>`;
-  }).join("");
-  tag.textContent=`${pos.length} open · unrealised ${known?signed(sum):"unknown (a price is missing)"}`;
-  // UIS-4: where each mark came from, from the rows' own `mark_source`, never a constant. The note
-  // said "the last chain price" for every lot, including a lot marked at the venue's own quote.
-  const srcs=new Set(pos.filter(p=>p.mark!=null).map(p=>p.mark_source||"unknown"));
-  const from=[...srcs].map(x=>x==="cycle"?"the last chain price":x==="watch"?"a venue quote read by the watch":"a source not recorded");
-  note.textContent=`Marked at ${from.length?from.join(" and "):"no price"} (the age of each mark is beside it), `
-    +`not realised: it is not in any total above.`;
-}
-// UIS-4 (20 Nov 2026): Home drew a lot's mark with no age, so a four-minute-old chain price read as
-// current. The row's own `mark_age_s`/`mark_stale`/`mark_source` (the same fields the Open positions
-// table reads) are drawn beside it: an age with its words, amber when stale, "age unknown" for a
-// null age, and "age not served" when the field is absent from the row altogether (an older API).
-function homeMarkAge(p){
-  if(!("mark_age_s" in p))
-    return ' <span class="muted" style="font-size:9.5px;color:var(--warn)">age not served</span>';
-  if(p.mark_age_s==null)
-    return ' <span class="muted" style="font-size:9.5px;color:var(--warn)">age unknown</span>';
-  const stale=p.mark_stale===true;
-  return ` <span class="muted" style="font-size:9.5px${stale?";color:var(--warn)":""}">`
-    +`${markAgeWords(p.mark_age_s,p.mark_source,p.quote_stamp)}${stale?" · stale":""}</span>`;
+  return `<div class="hfig">${head}<div class="hbig">${pos.length} lot${pos.length===1?"":"s"}</div>`
+    +`<div class="hrow muted"><span>${money(atCost)} at cost</span><span>unrealised ${known?signed(sum):"unknown (a price is missing)"}</span></div>`
+    +`<div class="hrow muted"><span>not realised: in no total on this page</span></div></div>`;
 }
 function renderGraphs(D){
   const put=(id,html)=>{ const el=$(id); if(el) el.innerHTML=html; };
@@ -9224,7 +9195,7 @@ function paint(D){
   draw("pairasof",()=>{
     const pc=pairCaption(st,mk,pt,Date.now(),pageCycleS);
     // The same caption over both places the open positions are listed.
-    for(const id of ["pairasof","homeposasof"]){
+    for(const id of ["pairasof"]){
       const el=$(id); if(!el) continue;
       el.textContent=pc.text; el.className="cap"+(pc.cls?" "+pc.cls:"");
     }
@@ -9234,7 +9205,6 @@ function paint(D){
   // trio is gone; these are the ex-Graphs-tab charts at full size instead.
   dr("paper","home-today",()=>renderHomeFigures(D));
   dr("paper","home-trades",()=>renderHomeTrades(D),"row");
-  dr("paper","homepos",()=>renderHomePositions(pos,acct,st,mk,pt),"row");
   dr("paper","gr-equity",()=>renderGraphs(D));
   if(!st){
     // Slow is not unreachable. A read that timed out reached an API that may
@@ -9738,7 +9708,7 @@ function watchRefresh(now){
   // past it must still see a stopped page where they are looking.
   const say=(text,cls)=>{
     chip($("c-live"),text,cls);
-    for(const id of ["pairasof","homeposasof"]){
+    for(const id of ["pairasof"]){
       const el=$(id);
       if(el){ el.textContent="NOT current — "+text; el.className="cap "+(cls==="dead"?"dead":"warn"); }
     }
