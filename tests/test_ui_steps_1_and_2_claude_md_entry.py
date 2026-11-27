@@ -533,7 +533,9 @@ def test_the_entry_named_a_commit_that_does_not_exist():
         assert _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0, f"{sha} (named by the entry) is not a commit here"
 
 
-LAST_EDIT_BEFORE_LAYOUT_C = "bfd474b6"
+LAST_EDIT_BEFORE_LAYOUT_C = "ac523d5f"
+# Join of layout C with base_tsla (verifier, scratch): on base_tsla the steps 1 and 2 fix round 2 edited this test last at ac523d5f and its
+# stated order names 597cad39 and 194ab7b0, which are not ancestors of bfd474b6; the order applies at ac523d5f (tree = b1c52a8e).
 """The commit that last edited this test before dashboard layout C, group 1 (26 Nov 2026) edited it (the counts of the page, above, and this
 pin). The orders below are applied at THIS commit, as they were: group 1 rewrote the page and two of this entry's test files, so the
 orders of steps 1 and 2 no longer revert cleanly on a head that holds it (the S1 entry in section 2 pinned its orders the same way). The
