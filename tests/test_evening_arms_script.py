@@ -65,8 +65,8 @@ def _paths(trip):
 def test_the_day_file_printed_two_figures_for_one_arm(tmp_path):
     """The day file has the new arms section and not F14's: one 15% figure, not two. The JSON has the new keys; ``stop_pair`` is null."""
     from tests.eod_review_fixture import fixture_log, make_ledger, seed
-    from tests.test_daily_rule_review_script import CLOCK, DAY, _book as book_fixture
-    from tests.test_daily_rule_review_script import _fill
+    from tests.test_daily_rule_review_script import CLOCK, DAY, _fill
+    from tests.test_daily_rule_review_script import _book as book_fixture
 
     data = tmp_path / "data"
     data.mkdir()
@@ -87,8 +87,8 @@ def test_the_day_file_printed_two_figures_for_one_arm(tmp_path):
 def test_the_table_changed_an_order_a_setting_or_the_shadow_ledger(tmp_path):
     """The run writes the day files and the shadow ledger's own rows, and no paper row: no ``long_term_*`` key is in ``change_ledger.jsonl``."""
     from tests.eod_review_fixture import fixture_log, make_ledger, seed
-    from tests.test_daily_rule_review_script import CLOCK, _book as book_fixture
-    from tests.test_daily_rule_review_script import _fill
+    from tests.test_daily_rule_review_script import CLOCK, _fill
+    from tests.test_daily_rule_review_script import _book as book_fixture
 
     data = tmp_path / "data"
     data.mkdir()

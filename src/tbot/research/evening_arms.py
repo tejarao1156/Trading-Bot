@@ -396,8 +396,9 @@ def replay(lot: ArmLot, *, overrides: Mapping[str, Any] | None = None, soft: str
     last_at = lot.opened_at
     largest = 0.0
     decided: tuple[PathPoint, str] | None = None
-    index = -1
+    decided_index = -1
     for index, point in enumerate(path):
+        decided_index = index
         largest = max(largest, (point.at - last_at).total_seconds())
         last_at = point.at
         while restarts and restarts[0] <= point.at:
@@ -436,8 +437,8 @@ def replay(lot: ArmLot, *, overrides: Mapping[str, Any] | None = None, soft: str
     point, reason = decided
     decided_bid = float(point.bid or 0.0)
     fill_price, fill_at = decided_bid, point.at
-    if reason not in SESSION_END_REASONS and index + 1 < len(path):
-        following = path[index + 1]
+    if reason not in SESSION_END_REASONS and decided_index + 1 < len(path):
+        following = path[decided_index + 1]
         if (following.at - point.at).total_seconds() <= NEXT_FILL_MAX_GAP_S:
             fill_price, fill_at = float(following.bid or 0.0), following.at
     event = ExitEvent(reason, point.at, decided_bid, fill_price, fill_at)
@@ -859,7 +860,7 @@ def judge_family(lots_by_effect: Mapping[str, Sequence[PairedLot]], *, clean_day
             stats[name].update(mean=mean)
     rej_help, rej_hurt = holm_reject(p_help, alpha=ALPHA), holm_reject(p_hurt, alpha=ALPHA)
     out: dict[str, Judgement] = {}
-    for name, (lots, excluded) in prepared.items():
+    for name, (_, excluded) in prepared.items():
         s = stats[name]
         if s["read"] is None:
             out[name] = Judgement(name, "not read yet", s["windows"], s["sessions"], excluded, None, {},
@@ -1084,6 +1085,7 @@ def render_lines(day: ArmsDay) -> list[str]:
             for hand, who in (("all", "for all lots"), ("rule", "for lots the bot sold itself")):
                 out.append("")
                 out.append(f"Ranked {who}, {title} fill (net money, then the worst lot, the worst day, the share of winning days):")
+                out.append("")
                 out.extend(_rank_lines(day, model, hand=hand))
         out.append("")
         for arm in ("P2", "CUTOFF", "P4", "REF15", "REF20"):

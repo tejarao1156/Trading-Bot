@@ -20,6 +20,7 @@ code: it is a record, on every profile. ``BUILD_LINE_ENABLED`` False is the way 
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import os
@@ -72,7 +73,7 @@ class StartBuild:
 
 # ------------------------------------------------------------------------------------------------------ the fingerprint
 def _blob_sha(data: bytes) -> str:
-    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()  # noqa: S324 - git's own object id, not a security use
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
 
 def fingerprint_of_blobs(blobs: dict[str, str]) -> str:
@@ -237,8 +238,6 @@ def report_build(config: object, *, log: logging.Logger, repo_root: object = Non
             log.info("%s", line)
         return build_token(build, dry_run=dry)
     except Exception as exc:
-        try:
+        with contextlib.suppress(Exception):
             log.warning("the build could not be reported (%s: %s); the start row carries no build token", type(exc).__name__, exc)
-        except Exception:
-            pass
         return ""

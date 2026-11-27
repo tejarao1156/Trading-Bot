@@ -21,7 +21,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from tbot.market_calendar import ET
 from tbot.research.evening_arms import ArmLot, replay, windows_of
 from tbot.research.paper_changes import PaperChange
 

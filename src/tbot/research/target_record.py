@@ -24,8 +24,8 @@ from typing import Any
 from tbot.market_calendar import ET
 
 __all__ = [
-    "METHOD",
     "BASIS",
+    "METHOD",
     "DayRecord",
     "RealLot",
     "TargetRecord",
@@ -174,7 +174,7 @@ def render_target_lines(rec: TargetRecord) -> list[str]:
         return out
     flat = f"; {a.flat} flat" if a.flat else ""
     out.append(f"Paper days: {_share_text(a)}{flat}; net {_money(a.net)} on {a.lots} lot(s); worst lot {_money(a.worst_lot)}; worst day {_money(a.worst_day)}. "
-               f"{METHOD}; {BASIS}. Six days carry a wide interval: a description, not a finding.")
+               f"{METHOD}; {BASIS}. A handful of days carry a wide interval: a description, not a finding.")
     out.append("")
     out.append("| Record | Lots | Net after fees | Days | Lost | Worst lot | Worst day |")
     out.append("|---|---|---|---|---|---|---|")

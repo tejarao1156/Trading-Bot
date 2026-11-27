@@ -19,7 +19,19 @@ import pytest
 
 import tbot.research.stop_pair as sp
 from tbot.market_calendar import ET, session_for
-from tests._evening_arms_support import HALF, MON, at, ea, fixture, fixture_lots, flat, lot, minutes, points, rows_of
+from tests._evening_arms_support import (
+    HALF,
+    MON,
+    at,
+    ea,
+    fixture,
+    fixture_lots,
+    flat,
+    lot,
+    minutes,
+    points,
+    rows_of,
+)
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 MODULE = ROOT / "src" / "tbot" / "research" / "evening_arms.py"
@@ -282,7 +294,10 @@ def test_the_baseline_was_a_typed_flag_and_not_the_rules_in_force():
     """Each lot's LIVE arm uses the dials of its OWN entry instant: a lot entered on 25 Nov ran the 15% stop, one entered on 30 Nov the 10%."""
     m = ea()
     old_day = dt.date(2026, 11, 25)
-    fall = lambda i: 8.0 - 0.05 * i                                      # -1% every 3 seconds... -0.05 a minute: -10% at i=16, -15% at i=24
+
+    def fall(i):
+        return 8.0 - 0.05 * i                                        # -0.05 a minute: -10% at i=16, -15% at i=24
+
     old = lot(day=old_day, held=minutes("10:01", "10:40", fall, day=old_day), after=flat(5.0, "10:41", "15:45", day=old_day), opened="10:00", closed="10:30")
     new = lot(held=minutes("10:01", "10:40", fall), after=flat(5.0, "10:41", "15:45"), opened="10:00", closed="10:30")
     ro, rn = m.replay(old), m.replay(new)
@@ -520,7 +535,6 @@ def _paired(day: dt.date, n: int, live: float, arm: float, *, live_same=None, ar
 
 
 def _series(n_days: int, per_day: float, *, start=dt.date(2026, 11, 30), noise=lambda i: 0.0, live=0.0, same_sign=1.0, worst=None):
-    m = ea()
     days, out, d, i = [], [], start, 0
     while len(days) < n_days:
         if d.weekday() < 5:
@@ -566,7 +580,7 @@ def test_a_degraded_session_counted_in_the_family_read():
 
 def test_a_clean_series_passed_and_the_reverse_hurt():
     days, lots = _series(40, 30.0, noise=lambda i: (-1) ** i * 10.0)
-    flat_days, flat_lots = _series(40, 0.0, noise=lambda i: (-1) ** i * 10.0)
+    _, flat_lots = _series(40, 0.0, noise=lambda i: (-1) ** i * 10.0)
     j = _family({"P2": lots, "CUTOFF": flat_lots, "P4": flat_lots}, days)
     assert j["P2"].verdict == "helps" and j["P2"].read == 1 and all(ok for ok, _ in j["P2"].conditions.values()), j["P2"].conditions
     assert j["CUTOFF"].verdict == "no pass"

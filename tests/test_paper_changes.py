@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 import datetime as dt
+import itertools
 import pathlib
 
 from tests._evening_arms_support import starts
@@ -107,7 +108,7 @@ def test_the_seeds_periods_were_restart_groups():
     m = pc()
     periods = m.group_periods(m.PAPER_CHANGES, starts())
     assert len(periods) == 10
-    assert all(p.end == q.start for p, q in zip(periods, periods[1:], strict=False)) and periods[-1].end is None
+    assert all(p.end == q.start for p, q in itertools.pairwise(periods)) and periods[-1].end is None
     assert [p.start for p in periods] == sorted(p.start for p in periods)
 
 
