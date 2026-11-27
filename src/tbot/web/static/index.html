@@ -9318,7 +9318,7 @@ SEC_LINE.health=D=>{
     }
     const h=rs.host_clock;
     if(h&&typeof h==="object"&&h.enabled!==false){
-      if(h.state==="fast"||h.state==="slow"){ bits.push(`host clock ${h.state==="fast"?"FAST":"SLOW"}`); bump("bad"); }
+      if(h.state==="fast"||h.state==="slow"){ const word=h.state==="fast"?"FAST":"SLOW"; bits.push("host clock "+word); bump("bad"); }
       else if(h.state==="suspect"){ bits.push("host clock suspect"); bump("warn"); }
     }
     const m=rs.mirror;

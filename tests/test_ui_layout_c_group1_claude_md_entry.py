@@ -547,3 +547,53 @@ def test_the_order_test_was_tried_at_head_and_not_at_the_commit_that_last_edited
     last = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_last_edit")
     constants = [a.value for c in ast.walk(last) if isinstance(c, ast.Call) for a in c.args if isinstance(a, ast.Constant)]
     assert "log" in constants and "-1" in constants and "HEAD" not in constants
+
+
+# ---------------------------------------------------------------------------------------------- fix round 1 (the review of 26 Nov 2026)
+def _fix_round() -> str:
+    return _paragraph("**Fix round 1 (", "**Rollback.**")
+
+
+def test_the_entry_had_no_fix_round_paragraph_for_the_layout_c_review():
+    """The review's findings and what was done: B1, S1 to S6 and the notes, the tests first, the mutants, what was run, and what is not
+    claimed. It says that the independent verifier and the full suite are the coordinator's."""
+    fix = _fix_round()
+    assert fix.startswith("**Fix round 1 (26 Nov 2026, after the adversarial review).**")
+    for needle in ("B1", "S1", "S2", "S3", "S4", "S5", "S6", "N1", "N6", "N7", "never draws over the main column", "`d5799671`",
+                   "`document.elementFromPoint`", "committed first", "Not claimed for the fix round", "has not been reviewed again",
+                   "Mutants, put back one at a time", "What this builder ran", "@@" ):
+        if needle == "@@":
+            assert "@@" not in fix, "a placeholder was left in the fix round paragraph"
+        else:
+            assert needle in fix, f"the fix round paragraph does not say {needle!r}"
+
+
+def test_the_entry_kept_saying_a_side_section_covers_the_main_column():
+    """B1 of the review: the first build lifted an opened side section over the main column. The entry says it does not, in the frame
+    paragraph and in the first limit, and the old words are not in it."""
+    entry = _entry()
+    for old in ("widens to the left, over the main column", "An opened side section covers the main column beside it", "position:relative; z-index:6",
+                "is 15 px narrower than the viewport"):
+        assert old not in entry, f"the entry still says {old!r}"
+    assert "An opened side section stays in its column and grows down" in entry
+    assert "An opened side section never covers the main column" in _paragraph("**What the page does not do, said plainly.**", "**Not claimed.**")
+
+
+def test_the_paper_loss_entry_had_no_note_for_the_hidden_profile_chip():
+    """S6 (c): the PAPER-LOSS-HALTS-OFF entry names a limits chip that is hidden on a paper profile since step 7. It has a dated note."""
+    at = CLAUDE.index("- **No loss-triggered halt on paper, and R7 off for `long_term` buys (PAPER-LOSS-HALTS-OFF")
+    end = CLAUDE.index("\n- **", at + 10)
+    block = _flat(CLAUDE[at:end])
+    note = "*Amended 26 Nov 2026 (dashboard layout C, group 1, fix round 1; the entry \"One page in two columns\" in section 7).*"
+    assert note in block, "the PAPER-LOSS-HALTS-OFF entry has no dated note for the profile chip"
+    assert "profile chip (`c-profile`" in block and "loss halts off on paper" in block[block.index(note):]
+
+
+def test_the_fix_round_named_a_commit_that_does_not_exist():
+    """Every commit the fix round paragraph names is a commit of the tree."""
+    if not (ROOT / ".git").exists():
+        pytest.skip("not a git checkout (no .git)")
+    shas = re.findall(r"`([0-9a-f]{8})`", _fix_round())
+    assert shas, "the fix round paragraph names no commit"
+    for sha in shas:
+        assert _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0, f"{sha} is not a commit here"

@@ -99,17 +99,24 @@ def test_the_env_line_column_of_the_switches_sat_behind_a_scrollbar(browser, wid
     tables = page.evaluate("""() => [...document.querySelectorAll('#switches table')].map(table => {
       const box = table.parentElement;
       const th = [...table.querySelectorAll('thead th')].pop().getBoundingClientRect();
-      return {boxClient: box.clientWidth, boxScroll: box.scrollWidth,
-              lastRight: th.right, boxRight: box.getBoundingClientRect().right,
+      const ox = getComputedStyle(box).overflowX;
+      return {boxClient: box.clientWidth, boxScroll: box.scrollWidth, scrolls: ox === 'auto' || ox === 'scroll',
+              lastRightInBox: th.right - box.getBoundingClientRect().left + box.scrollLeft, boxRight: box.getBoundingClientRect().right,
               rows: table.querySelectorAll('tbody tr').length};
     })""")
+    sw = page.evaluate("() => [document.documentElement.scrollWidth, document.documentElement.clientWidth]")
     page.close()
     assert not errors, errors
     assert len(tables) == len(real["groups"]), f"{len(tables)} switches tables drawn"
     assert sum(m["rows"] for m in tables) >= 3
     for m in tables:
-        assert m["boxScroll"] <= m["boxClient"], "a switches table is wider than its panel"
-        assert m["lastRight"] <= m["boxRight"], "the .env column is clipped"
+        # Layout C, fix round 1 (26 Nov 2026): an opened side section stays in its 362 px column (it is no longer lifted over the main
+        # column: B1 of the review), so a Switches table of 866 px is wider than its box. The test's concern stands: the .env column must
+        # not be clipped with no way to reach it. The box is its own horizontal scroll box, and the last column ends inside what it
+        # scrolls to (`boxScroll`), so a reader reaches it by scrolling the box. The page itself does not scroll sideways.
+        assert m["scrolls"] or m["boxScroll"] <= m["boxClient"], "a switches table is wider than its panel and its box does not scroll"
+        assert m["lastRightInBox"] <= m["boxScroll"] + 1, "the .env column is clipped past the end of what the box scrolls to"
+    assert sw[0] == sw[1], "the opened Switches section made the page scroll sideways"
 
 
 # ------------------------------------------------------------ (b) not explained
