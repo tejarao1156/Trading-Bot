@@ -17,6 +17,8 @@ Each test is named after the mistake it prevents.
 """
 from __future__ import annotations
 
+import datetime as dt
+import json
 import mmap
 import os
 import pathlib
@@ -25,6 +27,7 @@ import subprocess
 
 import pytest
 
+from tbot.market_calendar import ET
 from tbot.research import take_profit_shadow as tps
 from tests.test_night_21_nov_claude_md_entries import _found_in_transcript, _transcript
 
@@ -35,11 +38,21 @@ WHATIF_LEAD = "- **The what-if re-grade: each graded what-if row replayed throug
 BASE = "1590431c"
 """The live head the build started from (`base_tsla` at 26 Nov 2026 after the P1 fix round): the tree is equal to it after the order."""
 THIS = "tests/test_take_profit_shadow_claude_md_entry.py"
+FIX_ROUND = "tests/test_take_profit_shadow_fix_round.py"
 TEST_FILES = ("tests/test_take_profit_shadow_rules.py", "tests/test_take_profit_shadow_trail.py", "tests/test_take_profit_shadow_walk.py",
               "tests/test_take_profit_shadow_decision.py", "tests/test_take_profit_shadow_review.py",
-              "tests/test_take_profit_shadow_cannot_reach_the_live_desk.py", THIS, "tests/_take_profit_shadow_support.py")
+              "tests/test_take_profit_shadow_cannot_reach_the_live_desk.py", FIX_ROUND, THIS, "tests/_take_profit_shadow_support.py")
 
 QUOTES = {
+    "request": ("instead of excat 15% profit cant we change the profit depending on contract? cant we juts put number so that if it reaches that % it will "
+                "sell. it should be dynamic", "2026-11-25 11:56:56"),
+    "ranges": ("It is something like we have to know what is the ranges, right? So not every contract might reach 15%, right? So depending upon the flow, "
+               "how the market is going, how Tesla is going, and depending upon a contract, we can have a fixed number. I mean, not fixed number, the "
+               "dynamic number for each contract, depending upon it. You can once it reaches, you can sell it, and then once if you think it goes further, "
+               "you can again buy, right? So we can at least reduce the losses.", "2026-11-25 12:24:06"),
+    "choppy": ("My question is, why will this not work? Because this should work because most of the contracts will not hit 15%, but if we have a limit "
+               "where depending upon all the values which we look, you can say something like if the market is a little bit choppy, you can make it 10% or "
+               "5%. Will not make it loss, right? Something like which happened today.", "2026-11-25 12:41:58"),
     "research": ("do you do a details research on this and once good add the build file and plan for it. once confirm we can start i will give go",
                  "2026-11-25 12:02:07"),
     "all_items": ("can you get done all items as the agents get freed? all waiting items by tmw mng open", "2026-11-26 20:28:32"),
@@ -83,6 +96,53 @@ def test_a_quotation_of_his_was_edited_into_a_paraphrase():
         assert f'"{words}"' in ENTRY, f"{name} is not quoted exactly in the entry"
         assert stamp.split(" ")[1] + " ET" in ENTRY, f"{stamp} is missing from the entry"
     assert "That is a reading, not his sentence about A" in ENTRY, "the go on A is the coordinator's reading, and the entry says so"
+
+
+def _whole_message(mm: mmap.mmap, words: str, stamp: str) -> bool:
+    """True when a message of his at ``stamp`` (Eastern) is EXACTLY ``words`` (no text before or after it)."""
+    from tests.test_night_21_nov_claude_md_entries import _message_text
+
+    needle = json.dumps(words, ensure_ascii=False)[1:-1].encode()
+    at = mm.find(needle)
+    seen: set[int] = set()
+    while at != -1:
+        start = mm.rfind(b"\n", 0, at) + 1
+        end = mm.find(b"\n", at)
+        end = len(mm) if end == -1 else end
+        if start not in seen:
+            seen.add(start)
+            try:
+                record = json.loads(mm[start:end])
+            except ValueError:
+                record = {}
+            text = _message_text(record)
+            when = record.get("timestamp")
+            if text is not None and text.strip() == words and when:
+                moment = dt.datetime.fromisoformat(when.replace("Z", "+00:00")).astimezone(ET)
+                if moment.strftime("%Y-%m-%d %H:%M:%S") == stamp:
+                    return True
+        at = mm.find(needle, end)
+    return False
+
+
+def test_a_quotation_of_part_of_a_message_was_given_as_the_whole_of_it():
+    """Every message the entry quotes is quoted WHOLE: the transcript holds no other text in that message."""
+    path = _transcript()
+    if path is None:
+        pytest.skip("the session transcript is not on this machine")
+    part = []
+    with open(path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        for name, (words, stamp) in QUOTES.items():
+            if not _whole_message(mm, words, stamp):
+                part.append(name)
+    assert not part, f"quoted in part, or not at that time: {part}"
+
+
+def test_the_entry_left_out_that_he_asked_for_a_live_dynamic_target():
+    for needle in ("**He asked for a live, dynamic target. This build is not that.**", "option C", "his word on row 46 (R6)",
+                   "That a shadow comes first is the plan's and the coordinator's reading, not his sentence"):
+        assert needle in ENTRY, needle
+    assert "found none that names option A, the shadow or the take-profit" not in ENTRY, "three of his messages name the take-profit"
 
 
 # ---------------------------------------------------------------------------------------------- the style of the file
@@ -189,6 +249,57 @@ def test_the_entry_missed_a_test_the_files_define_for_the_main_mistakes():
                  "test_the_extra_rung_changed_a_wl2_grade", "test_a_fault_in_the_shadow_took_the_report_down",
                  "test_the_day_type_was_an_input_of_a_rule", "test_the_shadow_monkeypatched_a_live_function"):
         assert must in block, must
+
+
+# ---------------------------------------------------------------------------------------------- the fix round of 27 Nov
+FIX_LEAD = "**Fix round (27 Nov 2026, after the adversarial review).**"
+
+
+def test_the_entry_left_the_replay_difference_unexplained():
+    """The control replays the 31 real lots to +451.83 where the real net was -176.06. The review reconciled it to the cent: the entry says how."""
+    for needle in ("-176.06 + 589.97 + 37.92 = +451.83", "5 hand sales", "later reached +15%", "1 to 3 ticks under the deciding bid on 6 lots",
+                   "19 lots identical", "$2.233", "-$472.47", "-$510.39"):
+        assert needle in ENTRY, needle
+    for stale in ("the two sums are not reconciled here", "the difference is not explained", "read it as the replay being generous"):
+        assert stale not in ENTRY, stale
+
+
+def test_the_entry_said_every_rule_ties_the_control_on_23_nov():
+    """On 23 Nov `time_left` is +1.36 a trade on the thinned rows and fixed 10% is +$494.99 against the control on the real lots: not every rule ties."""
+    assert "every rule ties the control on every thinned row and every lot" not in ENTRY
+    for needle in ("On 23 Nov five of the six rules tie the control on every thinned row", "`time left` is +1.36 a trade", "fixed 10% is +$494.99"):
+        assert needle in ENTRY, needle
+
+
+def test_the_entry_gave_the_day_type_flips_for_two_days_only():
+    assert "they call 20 Nov choppy, 23 Nov trend and 25 Nov trend, against the labels trend, choppy and choppy" in ENTRY
+    assert "they call 20 Nov choppy and 23 Nov trend, the opposite of the research's labels" not in ENTRY
+
+
+def test_the_entry_said_condition_e_cannot_be_judged_while_the_code_fails_it():
+    assert "no real lot in any counted session, so (e) is not met" in ENTRY
+    assert "(e) cannot be judged" not in ENTRY
+    assert "the code fails it" in ENTRY, "the entry says which reading is meant"
+
+
+def test_the_entry_counted_the_guard_files_two_ways_and_the_run_time_one_way():
+    assert "The same 107 files" not in ENTRY and "106 files in the first run and 107 on the final head" in ENTRY
+    assert "35 to 40 s a session under load" in ENTRY and "about 25 to 30 s a session at `nice 19`" not in ENTRY
+
+
+def test_the_entry_left_out_a_lot_carried_overnight():
+    assert "a lot carried overnight" in ENTRY and "put on its close day" in ENTRY and "none in the record" in ENTRY
+
+
+def test_the_entry_had_no_fix_round_paragraph_for_the_review():
+    assert FIX_LEAD in ENTRY
+    block = ENTRY[ENTRY.index(FIX_LEAD):]
+    for needle in ("MERGE AFTER FIXES", "A01", "A24", "A06", "whole numbers", "insufficient", "tbot.research.pnl_summary", "183",
+                   "1,414 of 1,414", "the review's figures, not run here", "not run by the builder", "the independent verifier"):
+        assert needle in block, needle
+    for name in ("test_a_record_that_was_not_counted_was_counted_by_the_decision", "test_the_bound_was_taken_over_the_trend_sessions_only",
+                 "test_a_per_session_g_was_printed_without_its_n_its_standard_error_or_insufficient"):
+        assert name in ENTRY, name
 
 
 # ---------------------------------------------------------------------------------------------- git
