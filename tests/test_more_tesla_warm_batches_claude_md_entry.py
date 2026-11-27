@@ -5,6 +5,10 @@ right after the P1 entry. Beside it stand a dated note at the end of the 18 Nov 
 an edit from putting a paraphrase in his mouth, tie each claim about a constant, a line, a key, a file, a test, a count and a rollback to the tree, and keep the
 dated notes where the older entries can be found. Each test is named after the mistake it prevents.
 
+**Fix round 1 (26 Nov 2026).** The entry has a last paragraph, "Fix round 1", that answers the adversarial review. The tests below read it as part of the entry: the
+quotations of the question and the two option texts are held to the transcript, every backticked test name in the whole entry is held to the tree, the commit order includes the
+commits of the fix round, and the claims about the 429 memory, the slow-read bound, the one-edit rollback and the stock-print and listing counts are held to the code.
+
 **Join-safe by construction** (the pattern of ``tests/test_remove_pyth_claude_md_entry.py``). Other items' entries land beside this one at the join. So (1) the entry's
 text ends at the first following top-level bullet (``"\\n- **"``) or the next section heading, never at a fixed next-entry heading; (2) the stated revert order is
 APPLIED in a throwaway shared clone checked out at the commit that LAST EDITED THIS TEST FILE (``git log -1 --format=%H -- <this file>``), never at HEAD; and (3) a
@@ -37,9 +41,9 @@ NINE_B = "- **Webull chain, 18 Nov 2026: the warm band reads `long_term`'s windo
 TWENTY = "- **Webull chain, 20 Nov 2026: the warm split 4/2 (N5)"
 BASE = "1590431c"
 """The live ``base_tsla`` this build was made on: the head of P1 (the Pyth removal, 26 Nov 2026)."""
-CODE_COMMITS = ("7ebde61a", "73f5ff75", "7c5839c3")
-"""The commits of this build before the commit that last edited this test, newest first. The commit that last edited this test is reverted first and is not named
-(it cannot name itself)."""
+CODE_COMMITS = ("245e2b85", "cb0fff3c", "3c89c23b", "445903fe", "540251bb", "7ebde61a", "73f5ff75", "7c5839c3")
+"""The commits of this build before the commit that last edited this test, newest first: fix round 1's test fix and docstring figure, its code and its tests first, the first text of the entry (it edited this test
+too), then the first build. The commit that last edited this test is reverted first and is not named (it cannot name itself)."""
 TESTS_FILE = "tests/test_webull_chain_more_warm_batches.py"
 POINTER = "*Amended 26 Nov 2026 (R1 step 1; the entry \"More of the affordable `long_term` window is read every read\" below in this section).*"
 
@@ -167,6 +171,62 @@ def test_a_quotation_of_his_is_not_in_the_transcript():
     assert not missing, f"an answer of his is not in the transcript at the time the entry gives: {missing}"
 
 
+# The text the bot gave: what the question about step 1 said, and the two options of the question about how far to go (`toolUseResult.questions` of the transcript).
+DIALOG_TEXTS = (
+    ("2026-11-26 14:13:12", "Yes, build step 1 (Recommended)",
+     "about 37 requests a minute instead of 34, only on reads where nothing failed, and it stops at once on any 'too many requests' answer from Webull."),
+    ("2026-11-26 14:15:37", "Step 1, then step 2 (Recommended)",
+     "Step 1 live Monday. Step 2 follows after one clean session of step 1 (no 'too many requests' answer). About 41 of 1,500 a minute. A fuller and fresher record; no trade change is expected."),
+    ("2026-11-26 14:15:37", "Step 1, then step 2 (Recommended)", "As you approved. Decide on step 2 after Monday's session."),
+)
+
+
+def _dialog_text_at(mm: mmap.mmap, answer: str, stamp: str, text: str) -> bool:
+    """True when the record that holds his answer ``answer`` at ``stamp`` (Eastern) also holds ``text`` inside one question or one option description of the same dialog."""
+    needle = json.dumps(answer, ensure_ascii=False)[1:-1].encode()
+    at = mm.find(needle)
+    seen: set[int] = set()
+    while at != -1:
+        start = mm.rfind(b"\n", 0, at) + 1
+        end = mm.find(b"\n", at)
+        end = len(mm) if end == -1 else end
+        if start not in seen:
+            seen.add(start)
+            if b'"type":"user"' in mm[start:start + 3000] and b'"answers"' in mm[start:end]:
+                try:
+                    record = json.loads(mm[start:end])
+                except ValueError:
+                    record = {}
+                result = record.get("toolUseResult")
+                when = record.get("timestamp")
+                if isinstance(result, dict) and when:
+                    moment = dt.datetime.fromisoformat(when.replace("Z", "+00:00")).astimezone(ET)
+                    if moment.strftime("%Y-%m-%d %H:%M:%S") == stamp:
+                        for question in result.get("questions", []):
+                            pool = [str(question.get("question", ""))] + [str(o.get("description", "")) for o in question.get("options", [])]
+                            if any(text in piece for piece in pool):
+                                return True
+        at = mm.find(needle, end)
+    return False
+
+
+def test_a_quoted_option_text_is_not_in_the_transcript():
+    """The question and the two option texts the entry quotes (SF6 and SF2 of the review) are the bot's own words of the dialog, and they stand in the transcript, in the record
+    of his answer, at the time the entry gives. The entry also holds each of them. Skipped where the session transcript is not on the machine."""
+    entry = _entry()
+    for _stamp, _answer, text in DIALOG_TEXTS:
+        assert text in entry, f"the entry does not quote {text!r}"
+    path = _transcript()
+    if path is None:
+        pytest.skip("the session transcript is not on this machine")
+    missing = []
+    with open(path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        for stamp, answer, text in DIALOG_TEXTS:
+            if not _dialog_text_at(mm, answer, stamp, text):
+                missing.append((stamp, text))
+    assert not missing, f"a text the entry quotes is not in the dialog of the transcript: {missing}"
+
+
 def test_the_entry_put_a_paraphrase_in_his_mouth():
     """The entry quotes his four answers as the text of the options he chose, at the time he chose them, and quotes nothing else as his: every timed quotation in it is one
     of the four, and it says that he typed none of them."""
@@ -197,7 +257,7 @@ def test_the_entry_named_a_test_that_does_not_exist():
     """Every test name in the entry's last sentence is a real test function of this build, none is listed twice, every test the new file defines is listed, and every file in
     the Files line is on the tree."""
     entry = _entry()
-    files = entry[entry.index("**Files and tests.**"):]
+    files = entry[entry.index("**Files and tests.**"):entry.rindex("**Fix round 1 (26 Nov 2026")]
     tail = files[files.index("Tests named after the mistake:"):]
     names = re.findall(r"`(test_[a-z0-9_]+)`", tail)
     assert len(names) == len(set(names)), "a test name is listed twice"
@@ -205,9 +265,13 @@ def test_the_entry_named_a_test_that_does_not_exist():
     for name in names:
         assert f"def {name}(" in corpus, f"{name} is not a test of this build"
     defined = set(re.findall(r"^def (test_[a-z0-9_]+)\(", (ROOT / TESTS_FILE).read_text(), re.M))
-    assert len(defined) == 23, sorted(defined)
+    assert len(defined) == 40, sorted(defined)
     assert defined <= set(names), f"the entry leaves out tests of the build: {sorted(defined - set(names))}"
     listed = re.findall(r"`((?:tests|src|scripts)/[A-Za-z0-9_/.]+\.(?:py|json))`", files)
+    # a name mentioned anywhere in the entry is a test of this build or of a test file the Files line names (a test it CHANGED)
+    named_files = " ".join((ROOT / rel).read_text() for rel in listed if rel.startswith("tests/") and rel.endswith(".py"))
+    for name in set(re.findall(r"`(test_[a-z0-9_]+)`", entry)):
+        assert f"def {name}(" in corpus or f"def {name}(" in named_files, f"{name} (named somewhere in the entry) is not a test the entry's Files line names"
     assert len(listed) >= 7, listed
     for rel in listed:
         assert (ROOT / rel).exists(), rel
@@ -218,20 +282,25 @@ def test_the_entry_claimed_a_constant_the_code_does_not_have():
     Hold each to the code."""
     entry = _entry()
     for needle in ("`WARM_REQUESTS_PER_CYCLE` is 9 (it was 6)", "`WARM_PRIORITY_BATCHES` is 7 (it was 4)", "`WARM_REQUESTS_FALLBACK` 6", "`WARM_PRIORITY_FALLBACK` 4",
+                   "`WARM_CLEAN_MAX_PRE_WARM_S` 4.0", "`_resolve_warm_counts`", "`_BUILTIN_WARM_FALLBACK`", "`_latch_rate_limit`", "`rate_limits_seen`", "`_cycle_other_failed`",
                    "`_warm_counts_for_this_read`", "`_note_request_outcome`", "`_cycle_outcomes_seen`", "`_cycle_failed_requests`", "`warm_cap_used`", "`warm_priority_used`",
-                   "`warm_regime`", "`pre_warm_failed_requests`", "`CHAIN_TIMING_RECORD`", "5/1", "240", "0.3 s"):
+                   "`warm_regime`", "`pre_warm_failed_requests`", "`pre_warm_s`", "`CHAIN_TIMING_RECORD`", "5/1", "240", "0.3 s"):
         assert needle in entry, f"the entry does not say {needle!r}"
     import tbot.data.webull_chain as wc
 
     assert (wc.WARM_REQUESTS_PER_CYCLE, wc.WARM_PRIORITY_BATCHES, wc.WARM_REQUESTS_FALLBACK, wc.WARM_PRIORITY_FALLBACK) == (9, 7, 6, 4)
+    assert wc.WARM_CLEAN_MAX_PRE_WARM_S == 4.0 and wc._BUILTIN_WARM_FALLBACK == (6, 4)
     assert wc.SNAPSHOT_REQUESTS_PER_60S == 240 and wc.HOT_MIN_COVERAGE == 0.90 and wc.CHAIN_RETRIES == 2
     source = (ROOT / "src" / "tbot" / "data" / "webull_chain.py").read_text()
-    for name in ("def _warm_counts_for_this_read", "def _note_request_outcome", "self._cycle_outcomes_seen = 0", "self._cycle_failed_requests = 0"):
+    for name in ("def _warm_counts_for_this_read", "def _note_request_outcome", "def _resolve_warm_counts", "def _latch_rate_limit", "self._cycle_outcomes_seen = 0",
+                 "self._cycle_failed_requests = 0", "self._cycle_other_failed = 0"):
         assert name in source, f"webull_chain.py has no {name}"
-    for key in ("warm_cap_used", "warm_priority_used", "warm_regime", "pre_warm_failed_requests"):
+    for key in ("warm_cap_used", "warm_priority_used", "warm_regime", "pre_warm_failed_requests", "pre_warm_s"):
         assert f'"{key}": None' in source, f"last_cycle_stats has no {key}"
-    for name in ("WARM_REQUESTS_FALLBACK", "WARM_PRIORITY_FALLBACK"):
+    for name in ("WARM_REQUESTS_FALLBACK", "WARM_PRIORITY_FALLBACK", "WARM_CLEAN_MAX_PRE_WARM_S"):
         assert name in wc.__all__
+    quotes = (ROOT / "src" / "tbot" / "data" / "webull_quotes.py").read_text()
+    assert "def rate_limits_seen" in quotes and "self._rate_limits_seen += 1" in quotes, "webull_quotes.py has no 429 counter"
     assert "src/tbot/app.py` is not edited" in entry
 
 
@@ -245,7 +314,7 @@ def test_the_entry_gave_a_counts_line_the_code_does_not_write():
     assert COUNTS_LINE.fullmatch(example.group(1)), example.group(1)
     source = (ROOT / "src" / "tbot" / "data" / "webull_chain.py").read_text()
     assert ('"webull_chain: warm counts this read: batches %d, priority %d, regime %s, option requests "\n'
-            '                     "before the warm pass %d, failed %s"') in source
+            '                     "before the warm pass %d, failed %s, elapsed before the warm pass %.1fs"') in source
 
 
 def test_the_entry_called_a_guard_gap_a_guarantee():
@@ -254,10 +323,11 @@ def test_the_entry_called_a_guard_gap_a_guarantee():
     may not hold."""
     entry = _entry()
     risks = _section(entry, "**Risks, said plainly.**", "**Not claimed.**")
-    for needle in ("A 429 still opens the reader's breaker for 900 s", "INSIDE the warm pass does not recall the extra batches", "up to 9 more requests", "`scripts/measure_webull_chain.py`",
+    for needle in ("A 429 still opens the reader's breaker for 900 s", "INSIDE the warm pass does not recall the extra batches", "at most 3 extra requests a read", "`scripts/measure_webull_chain.py`",
                    "prod profile", "may cause temporary IP-level blocking"):
         assert needle in entry, f"the entry does not say {needle!r}"
-    assert "(2)" in risks and "(4)" in risks
+    assert "(2)" in risks and "(4)" in risks and "(8)" in risks
+    assert "up to 9 more requests" not in entry, "the entry still claims 9 more requests a read: the warm pass's request cap counts retries and the extras are at most 3 requests"
     claimed = _section(entry, "**Not claimed.**", "**Not locked to paper in code, said plainly.**")
     for needle in ("the first session measures them", "will hold", "Any edge or profit", "step 2"):
         assert needle in claimed, f"the not-claimed paragraph does not say {needle!r}"
@@ -289,22 +359,65 @@ def test_the_go_live_checks_left_out_a_field_the_first_session_must_read():
     for number in range(1, 10):
         assert f"({number})" in checks, f"the go-live checks do not hold ({number})"
     for needle in ("warm counts this read", "regime clean", "`warm priority`", "`warm batches`", "option snapshots this read", "snapshot timing", "`window.used`", "HTTP 429",
-                   "hot coverage", "stop rule", "`unknown_outcomes`", "`failed_read`", "cycle_late:", "WARM_REQUESTS_PER_CYCLE", "restart while flat"):
+                   "hot coverage", "stop rule", "`unknown_outcomes`", "`failed_read`", "`slow_read`", "`rate_limited`", "`webull_chain: warm constants`", "cycle_late:",
+                   "WARM_REQUESTS_PER_CYCLE", "restart while flat", "elapsed before the warm pass"):
         assert needle in checks, f"the go-live checks do not say {needle!r}"
 
 
 def test_the_entry_counted_the_new_tests_wrongly():
-    """The entry says the new file holds 23 test functions (30 items with their parameters) and that 23 of the 30 failed on ``1590431c``; both counts are held to the tree."""
+    """The entry says the new file held 23 test functions (30 items with their parameters) at the first build, and that 23 of the 30 failed on ``1590431c``; it holds 40 test
+    functions (57 items) with fix round 1, and 25 of the 57 failed on ``540251bb``. All the counts are held to the tree."""
     entry = _entry()
     text = (ROOT / TESTS_FILE).read_text()
-    assert len(re.findall(r"^def test_", text, re.M)) == 23
+    assert len(re.findall(r"^def test_", text, re.M)) == 40
     done = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", str(ROOT / TESTS_FILE)],
                           cwd=ROOT, capture_output=True, text=True, timeout=300, check=False)
     found = re.search(rf"{re.escape(TESTS_FILE)}: (\d+)", done.stdout) or re.search(r"(\d+) tests? collected", done.stdout)
     assert found, done.stdout[-300:] + done.stderr[-300:]
-    assert int(found.group(1)) == 30
-    for needle in ("23 test functions", "30 items", "23 of the 30"):
+    assert int(found.group(1)) == 57
+    for needle in ("23 test functions", "30 items", "23 of the 30", "40 test functions", "57 items", "25 of the 57"):
         assert needle in entry, f"the entry does not say {needle!r}"
+
+
+# ---------------------------------------------------------------------------------------------- fix round 1
+def test_the_fix_round_paragraph_left_out_a_finding():
+    """The last paragraph of the entry answers the adversarial review: it says the verdict, names every should-fix item (SF1 to SF6) and every note (N1 to N12), says what was not
+    done, and says what the builder did NOT run (the independent verifier and the full suite)."""
+    last = _flat(_raw().split("\n\n")[-1])
+    assert last.startswith("**Fix round 1 (26 Nov 2026"), last[:80]
+    for tag in [f"(SF{n})" for n in range(1, 7)] + [f"(N{n})" for n in range(1, 13)]:
+        assert tag in last, f"the fix-round paragraph does not answer {tag}"
+    for needle in ("MERGE AFTER FIXES", "not run by the builder", "independent verifier", "full suite", "mutants", "killed", "survived", "Not done"):
+        assert needle.lower() in last.lower(), f"the fix-round paragraph does not say {needle!r}"
+
+
+def test_the_entry_kept_a_429_stop_the_code_does_not_have():
+    """He was told the extra reading "stops at once on any 'too many requests' answer". The entry says what that means in the code: ONE 429 from any request of the reader keeps
+    the extras off until the process restarts, a restart brings them back, and the lasting stop is the constant."""
+    entry = _entry()
+    readings = _section(entry, "**Readings, said plainly.**", "**What was measured")
+    for needle in ("ONE 429", "until the process restarts", "restart brings them back", "the lasting stop is the constant"):
+        assert needle in readings, f"the readings do not say {needle!r}"
+    changes = _section(entry, "**What changes (", "**What does not change.**")
+    for needle in ("(3) The memory of a 429", "`WebullQuotes.rate_limits_seen`", "bars lanes have their own breakers", "reads it at the start of every warm pass"):
+        assert needle in changes, f"the changes do not say {needle!r}"
+    risks = _section(entry, "**Risks, said plainly.**", "**Not claimed.**")
+    assert "(6) The memory of a 429 lasts until the process restarts" in risks
+    checks = _section(entry, "**Go-live checks", "**Files and tests.**")
+    assert "set the constant before the next restart" in checks
+
+
+def test_the_entry_called_the_slow_read_bound_a_number_nobody_measured():
+    """The bound is 4.0 s and the entry says where it comes from (the log of 24 and 25 Nov: the shares of reads over 4.0 s and over 3.0 s, an estimate), that it is ``>`` and not
+    ``>=``, and what a slow read costs without it (the review's model)."""
+    entry = _entry()
+    for needle in ("`WARM_CLEAN_MAX_PRE_WARM_S` 4.0", "1.5 to 3.9 percent", "7.5 to 10.8 percent", "3.6 to 13.7", "12.1 to 19.8", "up to 4.7 s", "`slow_read`"):
+        assert needle in entry, f"the entry does not say {needle!r}"
+    import tbot.data.webull_chain as wc
+
+    assert wc.WARM_CLEAN_MAX_PRE_WARM_S == 4.0
+    source = (ROOT / "src" / "tbot" / "data" / "webull_chain.py").read_text()
+    assert "if not pre_warm_s <= WARM_CLEAN_MAX_PRE_WARM_S:" in source, "the bound is not compared with > (a read at exactly the bound is clean)"
 
 
 # ---------------------------------------------------------------------------------------------- the rollback order
@@ -383,11 +496,11 @@ def test_the_stated_order_was_not_newest_first():
 
 
 def test_the_rollback_said_the_constants_are_the_way_back_and_p1_comes_out_second():
-    """The rollback says: no settings row; the two constants back to 6 and 4 (the pairs are then equal and nothing differs from the code of 25 Nov) and a restart while flat; by
-    commit, the order above; and that this item sits on P1, so it comes out first."""
+    """The rollback says: no settings row; ONE edit, ``WARM_REQUESTS_PER_CYCLE = 6`` (the share may stay at 7: step 1 is then off and nothing differs from the code of 25 Nov) and a
+    restart while flat; by commit, the order above; and that this item sits on P1, so it comes out first."""
     paragraph = _section(_entry(), "**Rollback.**", "**Deployment.**")
-    for needle in ("No settings row", "`WARM_REQUESTS_PER_CYCLE = 6`", "`WARM_PRIORITY_BATCHES = 4`", "The two pairs are then equal", "restart while flat", "take this item out first",
-                   "P1", "the commit that last edited the entry test", f"`{BASE}`"):
+    for needle in ("No settings row", "`WARM_REQUESTS_PER_CYCLE = 6`", "ONE edit", "may stay at 7", "step 1 off", "`ValueError` at boot", "restart while flat",
+                   "take this item out first", "P1", "the commit that last edited the entry test", f"`{BASE}`", "`445903fe`", "`540251bb`"):
         assert needle in paragraph, f"the rollback paragraph does not say {needle!r}"
 
 
