@@ -150,6 +150,9 @@ def test_a_naive_cycle_clock_was_read_as_a_zone():
     naive = dt.datetime(2026, 9, 3, 11, 0)
     verdict = _r23(_candidate(now=naive), naive)
     assert not verdict.passed and verdict.rule == "R23", verdict
+    # 27 Nov 2026 (RL mutant run): comparing a naive clock with the aware open raises a TypeError that the same guard would also turn into a refusal, so the
+    # pass/fail alone cannot tell the explicit check from its absence; the words can (the contract is "not timezone-aware", a ValueError).
+    assert "ValueError" in verdict.detail, verdict.detail
 
 
 # ------------------------------------------------------------------------------------------ who it judges
@@ -189,6 +192,17 @@ def test_a_frozen_rule_without_the_key_was_refused_by_r23():
     assert KEY not in frozen
     verdict = rules.r23_long_term_first_entry(_candidate(now=at(9, 40)), ctx(now=at(9, 40), asof=DAY, config=frozen))
     assert verdict.passed and "not enforced" in verdict.detail, verdict
+
+
+def test_a_hand_built_mapping_without_the_key_was_refused_by_r23(caplog):
+    """RL mutant run (27 Nov 2026): a plain mapping that lacks the key (a test, a replay's hand-made config) is R23 OFF, not the shipped 20.0 with an ERROR:
+    `in` is asked first, so a missing key is told apart from a key that holds `None`."""
+    rules._FIRST_ENTRY_REPORTED.clear()
+    plain = {k: v for k, v in load_config(env={}).items() if k != KEY}
+    with caplog.at_level(logging.ERROR, logger="tbot.risk.rules"):
+        verdict = rules.r23_long_term_first_entry(_candidate(now=at(9, 40)), ctx(now=at(9, 40), asof=DAY, config=plain))
+    assert verdict.passed and "not enforced" in verdict.detail, verdict
+    assert not caplog.records, "a missing key is not a bad value: no ERROR line"
 
 
 @pytest.mark.parametrize("bad", [True, False, "20", None, math.nan, math.inf, -5.0, 0.5, 61.0, 1000])

@@ -94,6 +94,16 @@ def test_a_reading_at_exactly_minus_15_percent_waited_for_a_second():
     assert call(7.00, entry=8.0).reason is ExitReason.HOLD, "-12.5% is a first reading, not the hard line"
 
 
+@pytest.mark.parametrize("entry,bid", [(7.0, 5.95), (9.0, 7.65), (13.0, 11.05), (14.0, 11.9)])
+def test_the_hard_line_missed_an_exact_minus_15_percent_in_floating_point(entry, bid):
+    """RL mutant run (27 Nov 2026): on these 0.05-grid pairs the bid is exactly 85% of the price paid and the division gives -0.14999999999999997
+    (or ...94), ABOVE -0.15: a plain compare would let the lot wait for a second reading. The hard line holds to `EDGE_TOLERANCE` like every other edge."""
+    assert (bid - entry) / entry > -0.15, "the premise: a plain compare misses this pair"
+    verdict = call(bid, entry=entry)
+    assert verdict.reason is lte.LongTermExitReason.STOP and verdict.should_close, verdict
+    assert "at or below the -15% line, sold at once" in verdict.detail, verdict.detail
+
+
 def test_a_reading_back_above_the_line_did_not_end_the_wait():
     """A previous fresh reading ABOVE the line is no first reading: the next one under the line is a first reading again."""
     assert call(8.90, prev=9.50).reason is ExitReason.HOLD
@@ -291,7 +301,10 @@ def test_the_switches_page_had_no_description_of_the_stop_switch():
     from tbot.web import api
 
     assert ON in api._SWITCH_WHAT and len(api._SWITCH_WHAT[ON]) > 40
-    assert "second" in api._SWITCH_WHAT[ON].lower()
+    text = api._SWITCH_WHAT[ON]
+    # 27 Nov 2026 (RL mutant run): "second" is also in the key's own name, so the first form of this check could not fail. The words themselves:
+    assert "sold by the stop at the second fresh printed bid in a row" in text and "or at once at the hard line" in text, text
+    assert "A prod profile always sets this switch to OFF" in text and "set the settings row long_term_stop_second_reading to false" in text, text
 
 
 def test_the_boot_never_said_which_stop_rule_runs(caplog):
@@ -538,6 +551,33 @@ def test_s10_replayed_a_stop_that_is_not_live():
     assert waited[1] == "stop" and waited[0] == 8.8 and waited[2] == opened + dt.timedelta(minutes=5), waited
     jump = ps.LotInput(day, lot.occ, opened, lot.closed_at, 10.0, 9.9, 1, -1.0, ((opened + dt.timedelta(minutes=1), 8.4, 3.0),))
     assert ps.replay_exit(jump, 0.10, 0.15, hard=0.15)[:2] == (8.4, "stop")
+
+
+def test_s10_modelled_the_live_rule_in_both_arms(monkeypatch):
+    """RL mutant run (27 Nov 2026): through `evaluate_long_term` the current-stop arm and the stepped arm each get the hard line the bot reads from the
+    settings (`stop_rule_hard`), so the paired difference compares two live rules; with the switch off both arms are the plain stop."""
+    from tbot.research import practice_splits as ps
+
+    day = dt.date(2026, 11, 30)
+    opened = dt.datetime(2026, 11, 30, 10, 0, tzinfo=ET)
+    lot = ps.LotInput(day, "TSLA261218C00400000", opened, opened + dt.timedelta(hours=1), 10.0, 9.9, 1, -1.0,
+                      tuple((opened + dt.timedelta(minutes=k), b, 3.0) for k, b in enumerate([9.5, 8.9, 9.6, 8.9, 8.8], start=1)))
+    calls: list[tuple[float, float | None]] = []
+    real = ps.replay_exit
+
+    def spy(lot_, stop, target, hard=None):
+        calls.append((round(stop, 4), hard))
+        return real(lot_, stop, target, hard=hard)
+
+    monkeypatch.setattr(ps, "replay_exit", spy)
+    settings = {"long_term_stop_fraction": 0.10, "long_term_take_profit_fraction": 0.15, "long_term_target_dte": 28, ON: True, HARD: 0.15}
+    ps.evaluate_long_term([lot], settings, [day])
+    arms = {stop: hard for stop, hard in calls}
+    assert arms and all(hard == 0.15 for _stop, hard in calls), calls
+    assert 0.1 in arms, "the current-stop arm is replayed with the hard line"
+    calls.clear()
+    ps.evaluate_long_term([lot], {**settings, ON: False}, [day])
+    assert calls and all(hard is None for _stop, hard in calls), calls
 
 
 def test_the_daily_review_read_the_hard_line_from_a_stale_place():
