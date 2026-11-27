@@ -835,18 +835,30 @@ def test_a_429_that_another_request_met_was_not_seen_by_the_extra_warm_batches(t
 
 def test_a_reader_counter_that_was_already_raised_at_boot_latched_a_fresh_builder(tmp_path):
     """The builder remembers the reader's count when it is made: a 429 that came before this builder existed (a test, or a reader that
-    is shared) is not this builder's, and its first read is clean."""
-    w = _world(tmp_path, "boot", reader_cls=CountingReader)
-    w.reader.rate_limits_seen = 3
-    fresh = _world(tmp_path, "boot2", reader_cls=CountingReader)
-    fresh.reader.rate_limits_seen = 5
-    assert fresh.read() is not None and fresh.builder.last_cycle_stats["warm_regime"] == "clean"
+    is shared) is not this builder's, so its reads are clean; a rise AFTER it was made latches."""
+
+    class AlreadyRaised(CountingReader):
+        rate_limits_seen = 3                      # the count when the builder is made
+
+    w = _world(tmp_path, "boot", reader_cls=AlreadyRaised)
+    for _ in range(2):
+        assert w.read() is not None and w.builder.last_cycle_stats["warm_regime"] == "clean" and w.warm_calls()[-1][1] == 9
+    w.reader.rate_limits_seen = 4
+    assert w.read() is not None and w.builder.last_cycle_stats["warm_regime"] == "rate_limited" and w.warm_calls()[-1][1] == 6
 
 
 def test_the_reader_did_not_count_a_429_from_every_request(tmp_path):
     """The REAL reader: ``rate_limits_seen`` goes up for a 429 of the scan, the entry read, the stock print and the listing (every request
     reaches ``_record_failure``), and does not move for a timeout or a server error."""
-    from tests.test_the_open_time_breaker import _Api, _Clock as BreakerClock, _rate_limited, _reader, _server_error, _symbols, _timeout
+    from tests.test_the_open_time_breaker import (
+        _Api,
+        _rate_limited,
+        _reader,
+        _server_error,
+        _symbols,
+        _timeout,
+    )
+    from tests.test_the_open_time_breaker import _Clock as BreakerClock
 
     clock = BreakerClock()
     state = {"fail": None}
@@ -883,7 +895,7 @@ def test_a_slow_read_that_answered_everything_asked_the_extra_warm_batches(tmp_p
     and says ``slow_read``. The same world on fast answers stays clean. The bound is compared with ``>``: a read exactly at the bound is
     clean, a read just over is not."""
     fast = _world(tmp_path, "fast", took_s=0.3)
-    slow = _world(tmp_path, "slow", took_s=1.0)
+    slow = _world(tmp_path, "slow", took_s=1.5)
     for w in (fast, slow):
         assert w.read() is not None and w.read() is not None
     assert fast.builder.last_cycle_stats["warm_regime"] == "clean" and fast.warm_calls()[-1][1] == 9
@@ -895,7 +907,7 @@ def test_a_slow_read_that_answered_everything_asked_the_extra_warm_batches(tmp_p
     measured = _pre_warm_s(slow)
     for bound, regime in ((measured, "clean"), (measured - 0.001, "slow_read")):
         monkeypatch.setattr(wc, "WARM_CLEAN_MAX_PRE_WARM_S", bound)
-        again = _world(tmp_path, f"edge-{regime}", took_s=1.0)
+        again = _world(tmp_path, f"edge-{regime}", took_s=1.5)
         assert again.read() is not None and again.read() is not None
         assert again.builder.last_cycle_stats["warm_regime"] == regime, (bound, _pre_warm_s(again))
 

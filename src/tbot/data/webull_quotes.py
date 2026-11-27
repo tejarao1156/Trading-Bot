@@ -2605,6 +2605,8 @@ class WebullQuotes:
         # waiting for `BREAKER_THRESHOLD` more failures would mean asking
         # again inside the very cycle the venue just refused.
         rate_limited = kind == FAILURE_RATE_LIMIT
+        if rate_limited:
+            self._rate_limits_seen += 1          # R1 step 1, fix round 1: read by the chain builder, decides nothing here
         # Row 19. ONE expression feeds the flag and the head (`_opening_cause`), so a pause the log calls
         # "N consecutive timeouts" is the only one the held read may enter. `only_timeouts` alone would
         # be wrong: it means "only the transient kinds" and includes connection errors (BRK-CONN).
@@ -3399,6 +3401,19 @@ class WebullQuotes:
             return None
         self._record_watch_success("stock_snapshot")
         return self._stock_print_from(resp, symbol)
+
+    # --- R1 step 1, fix round 1 (26 Nov 2026): a count of the HTTP 429 answers this process has recorded -------------
+    # One integer, changed under ``_breaker_lock`` by :meth:`_record_failure` only, which every option-data request
+    # of this host reaches (the scan, the listing, the stock print, a held request and an entry read). The chain
+    # builder reads it (:attr:`rate_limits_seen`) to keep its extra warm batches off after ANY 429, whoever asked.
+    # It decides nothing here, is never reset, and a restart forgets it. The bars lanes have their own breakers and
+    # are not counted: they are another endpoint with another window.
+    _rate_limits_seen: int = 0
+
+    @property
+    def rate_limits_seen(self) -> int:
+        """How many HTTP 429 answers this process recorded on the option-data endpoint (read only; never reset)."""
+        return self._rate_limits_seen
 
     # --- HELD-READ-EVERY-5S (22 Nov 2026; ``held_read_keep_trying``) -----------------------------------------------
     # The held read that keeps trying. Class defaults, so a reader nobody switched on (every test, every prod
