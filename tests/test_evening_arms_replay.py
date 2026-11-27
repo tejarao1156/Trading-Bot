@@ -550,14 +550,37 @@ def _family(lots_by_effect, days, **kw):
     return m.judge_family(lots_by_effect, clean_days=set(days), **kw)
 
 
+def _slot_lot(day: dt.date, slot: int, diff: float):
+    """A paired lot in the ``slot``-th ninety-minute slot of the day (10:00, 11:30, 13:00): three of them never overlap."""
+    m = ea()
+    t0 = dt.datetime.combine(day, dt.time(10, 0), tzinfo=ET) + dt.timedelta(minutes=90 * slot)
+    return m.PairedLot(day=day, opened_at=t0, closed_at=t0 + dt.timedelta(minutes=40), live_next=0.0, arm_next=diff, live_same=0.0, arm_same=diff, hand_sale=False)
+
+
 def test_a_proposal_was_made_before_30_windows_and_15_sessions():
-    days, lots = _series(14, 40.0, noise=lambda i: (-1) ** i * 3.0)
+    """Each of the two conditions is broken ALONE: 20 clean sessions with one window a day (20 windows, under 30) and 12 clean sessions with three
+    windows a day (36 windows, but under 15 sessions) are both 'not read yet'. A read needs 30 windows AND 15 sessions."""
+    days, lots = _series(20, 40.0, noise=lambda i: (-1) ** i * 3.0)
     j = _family({"P2": lots, "CUTOFF": lots, "P4": lots}, days)
-    assert j["P2"].verdict == "not read yet" and j["P2"].sessions == 14
-    days2, lots2 = _series(12, 40.0)
-    many = [x for lot_ in lots2 for x in (lot_, _paired(lot_.day, 99, 0.0, 40.0))]
+    assert j["P2"].verdict == "not read yet" and j["P2"].sessions == 20 and j["P2"].windows == 20
+    days2, _ = _series(12, 40.0)
+    many = [_slot_lot(d, k, 40.0 + (-1) ** (i + k) * 3.0) for i, d in enumerate(days2) for k in range(3)]
     j2 = _family({"P2": many, "CUTOFF": many, "P4": many}, days2)
-    assert j2["P2"].verdict == "not read yet" and j2["P2"].windows >= 12
+    assert j2["P2"].verdict == "not read yet" and j2["P2"].windows == 36 and j2["P2"].sessions == 12
+    # both met: the family is READ (the verdict is no longer 'not read yet')
+    days3, _ = _series(16, 40.0)
+    enough = [_slot_lot(d, k, 40.0 + (-1) ** (i + k) * 3.0) for i, d in enumerate(days3) for k in range(2)]
+    j3 = _family({"P2": enough, "CUTOFF": enough, "P4": enough}, days3)
+    assert j3["P2"].windows == 32 and j3["P2"].sessions == 16 and j3["P2"].verdict != "not read yet"
+
+
+def test_a_row_recorded_after_the_window_was_this_cycles_price():
+    """Only a row recorded within SPOT_WINDOW_S (30 s) after the cycle clock is that cycle's price: at 25 s it is, at 40 s it is the next cycle's."""
+    m = ea()
+    cycle = dt.datetime(2026, 11, 30, 15, 0, 0, tzinfo=UTC)
+    inside = m.cycle_spots_from_rows([_chain("2026-11-30T15:00:20+00:00", "2026-11-30T15:00:25+00:00", spot=391.0)])
+    outside = m.cycle_spots_from_rows([_chain("2026-11-30T15:00:35+00:00", "2026-11-30T15:00:40+00:00", spot=392.0)])
+    assert inside(cycle) == 391.0 and outside(cycle) is None
 
 
 def test_the_judging_read_pooled_in_sample_days():
@@ -593,6 +616,27 @@ def test_an_arm_that_beat_live_on_money_but_not_losses_was_proposed():
     worst = _paired(days[5], 77, 0.0, -400.0)
     j = _family({"P2": [*lots, worst], "CUTOFF": lots, "P4": lots}, days)
     assert j["P2"].verdict == "no pass" and j["P2"].conditions["b"][0] is False and "worst lot" in j["P2"].conditions["b"][1]
+
+
+def test_a_family_read_carried_by_his_hand_sells_was_proposed():
+    """Every day one lot the bot sold ($1 worse with the arm) and one lot HE sold by hand (+$10): the total, the losses, the worst lot and day, the
+    halves and the one-lot-out check all hold, so only the last condition (the effect on the lots the rules sold) can refuse it, and it does."""
+    m = ea()
+    days = _series(40, 0.0)[0]
+
+    def lot_in_slot(day, slot, live, arm, hand):
+        t0 = dt.datetime.combine(day, dt.time(10, 0), tzinfo=ET) + dt.timedelta(minutes=90 * slot)
+        return m.PairedLot(day=day, opened_at=t0, closed_at=t0 + dt.timedelta(minutes=40), live_next=live, arm_next=arm, live_same=live, arm_same=arm,
+                           hand_sale=hand)
+
+    lots = []
+    for i, d in enumerate(days):
+        lots.append(lot_in_slot(d, 0, 20.0, 19.0, False))
+        lots.append(lot_in_slot(d, 1, 0.0, 10.0 + (-1) ** i * 2.0, True))
+    j = _family({"P2": lots, "CUTOFF": lots, "P4": lots}, days)
+    cond = j["P2"].conditions
+    assert all(cond[k][0] for k in "abcde"), cond
+    assert cond["f"][0] is False and "not sold by hand" in cond["f"][1] and j["P2"].verdict == "no pass"
 
 
 def test_one_session_carried_the_pass():

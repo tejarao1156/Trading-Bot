@@ -172,10 +172,11 @@ def test_the_arms_were_ranked_by_one_measure():
     from tests._evening_arms_support import MON, ea
 
     m = ea()
+    # X and Y tie on net; X has the better worst lot and the worse worst day, so only the worst lot (before the worst day) puts X first
     rows = [("A", -50.0, -50.0, -50.0, 0.4), ("B", 10.0, -100.0, -100.0, 0.5), ("C", 10.0, -20.0, -90.0, 0.2), ("D", 10.0, -20.0, -30.0, 0.1),
-            ("E", 10.0, -20.0, -30.0, 0.3)]
+            ("E", 10.0, -20.0, -30.0, 0.3), ("X", 10.0, -10.0, -90.0, 0.1), ("Y", 10.0, -50.0, -20.0, 0.1)]
     ranked = m.rank_arms([m.RankKey(name, net, wl, wd, share) for name, net, wl, wd, share in rows])
-    assert [k.name for k in ranked] == ["E", "D", "C", "B", "A"]
+    assert [k.name for k in ranked] == ["X", "E", "D", "C", "Y", "B", "A"]
     assert MON is not None
 
 

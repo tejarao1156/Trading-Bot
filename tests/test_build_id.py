@@ -184,6 +184,14 @@ def test_the_build_line_was_not_switchable(tmp_path, monkeypatch):
     assert m.build_line(b) == "" and m.build_token(b) == ""
 
 
+def test_the_build_line_shipped_switched_off(tmp_path):
+    """The shipped value of the one switch is True: with it False no restart would say which code it loaded (the line and the token are the whole point)."""
+    m = bid()
+    assert m.BUILD_LINE_ENABLED is True
+    b = m.read_build(_repo(tmp_path, FILES, commit="a" * 40))
+    assert m.build_line(b).startswith("build: commit aaaaaaaa") and m.build_token(b).startswith("; build aaaaaaaa code ")
+
+
 def test_the_report_never_raised_into_the_boot(tmp_path, caplog):
     """``report_build`` is called from ``app.build``: it logs ONE INFO line and returns the token, and a fault in it is one WARNING and an empty
     token (a boot never stops for a line about itself)."""
