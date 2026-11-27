@@ -144,6 +144,10 @@ def test_the_extra_rung_changed_a_wl2_grade():
         plain = wl.grade_row(r, obs, schedule=[])
         explicit = wl.grade_row(r, obs, schedule=[], extra_rung=None)
         assert plain == explicit
+    # and the grades are what the grader gave before the keyword existed (pinned: a peak of +13% then a fall to the floor's level)
+    golden = wl.grade_row(row(when=T), observations(T, [10.2, 11.3, 11.2, 11.1, 10.4, 10.3]), schedule=[])
+    assert (golden.exit_reason, golden.exit_price) == ("long_term_profit_floor", 10.3)
+    assert wl.grade_row(row(when=T), observations(T, [10.2, 11.3, 11.2, 11.1, 11.0, 10.9]), schedule=[]).exit_reason is None, "no rung sells a lot above the floor"
 
 
 def test_a_rung_that_never_fires_changed_the_grade():

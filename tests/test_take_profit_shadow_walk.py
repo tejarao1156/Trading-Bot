@@ -85,6 +85,20 @@ def test_the_flatten_window_of_a_half_day_was_the_normal_twenty_minutes():
     assert res.reason == "long_term_session_end" and res.at == at(HALF, 12, 40)
 
 
+def test_the_flatten_window_of_a_release_eve_was_the_normal_twenty_minutes():
+    """On the day before a deliveries release the same-day sale starts 30 minutes before the close (15:30), not 20: one calendar feeds the window and
+    the next event date, as the engine reads it."""
+    from tbot.data.events import ScheduledEvent
+
+    release = ScheduledEvent(name="Q4 2026 deliveries", when=at(dt.date(2026, 12, 1), 9, 1), kind="deliveries", confirmed=True, source="t")
+    held = lot(opened=T, bids=[10.0] * 345)
+    dials = tps.rule_dials(wl.dials_at(wl.LONG_TERM_LADDER, T), 0.15, "control_15")
+    eve = tps.walk_lot(held, dials=dials, rule=RULE["control_15"], schedule=[release])
+    assert eve.reason == "long_term_session_end" and eve.at == at(FULL, 15, 30)
+    plain = tps.walk_lot(held, dials=dials, rule=RULE["control_15"], schedule=[])
+    assert plain.at == at(FULL, 15, 40)
+
+
 # ------------------------------------------------------------------------------------------------- paths that end or start late
 def test_a_path_that_ended_before_the_same_day_sale_was_read_as_the_real_sale():
     """The lot really sold at 12.00 at 11:00; its recorded path ends at 10:10 with no decision. The walk must not return the real sale
