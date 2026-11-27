@@ -1,8 +1,9 @@
 """The second TSLA price (the stockanalysis quote) was asked every minute of the night, on weekends and on market holidays (N1, 26 Nov 2026).
 
-The bot asked ``stockanalysis.com`` for TSLA's quote once a cycle, all day and all night. From 14 to 26 Nov 2026 the log holds 14,768 such requests;
-7,812 of them (52.9%) fell outside the exchange calendar's extended session, where nothing reads the answer (the spot rotation ignores a print the
-window has shut, the mark-correction veto is refused outside the regular session, and the pre-market recorder reads it only from 09:25 to 09:30 ET). His
+The bot asked ``stockanalysis.com`` for TSLA's quote once a cycle, all day and all night. From 14 Nov to 17:22 ET on 26 Nov 2026 the log holds 14,929
+such requests; 7,973 of them (53.4%) fell outside the exchange calendar's extended session, where nothing reads the answer (the spot rotation ignores a
+print the window has shut, the mark-correction veto is refused outside the regular session, and the pre-market recorder reads it only from 09:25 to
+09:30 ET). The research brief counted 14,768 and 7,812 (52.9%) to 14:40 ET the same day. His
 answer of Thu 26 Nov 2026, 13:52:25 ET, was "Yes, 04:00-20:00 only (Recommended)". The rule built is the exchange calendar's: asked when
 ``pre <= at < post`` of the cycle's EASTERN date, never on a weekend or a market holiday, and on a 13:00 half day until the calendar's 17:00.
 
@@ -379,7 +380,9 @@ def test_a_restart_at_six_on_a_holiday_asked_the_second_price(tmp_path, offline_
 def test_a_second_caller_asked_the_quote_outside_the_gate():
     """``self.quote_reader(`` is called once in ``app.py``, inside ``Application.run_once``, with no argument (``fetch`` must not be handed ``now=``: its
     ``fetched_at`` is the request's own start, the pre-market clock rule). ``quote_client.fetch(`` is called once, inside the ``quote_reader`` closure of
-    ``build``. No other module of ``src`` or ``scripts`` makes a ``StockAnalysisQuoteClient``. A name built at run time is not seen by this scan.
+    ``build``. No other module of ``src``, ``scripts`` or ``research`` makes a ``StockAnalysisQuoteClient`` or calls a quote client's ``fetch`` or a
+    ``quote_reader`` (N6 of the review: the scan read ``src`` and ``scripts`` only, and the entry said ``research`` too). A name built at run time is
+    not seen by this scan.
     It pins what STAYS: it passes on the base too."""
     tree = ast.parse((ROOT / "src/tbot/app.py").read_text())
     parents: dict[ast.AST, ast.AST] = {}
@@ -408,14 +411,26 @@ def test_a_second_caller_asked_the_quote_outside_the_gate():
     assert not readers[0].args and not readers[0].keywords, "the reader was handed an argument"
     assert len(fetches) == 1 and owner(fetches[0])[-2:] == ["build", "quote_reader"], [owner(f) for f in fetches]
     assert [k.arg for k in fetches[0].keywords] == [], "fetch was handed now=: fetched_at must stay the request's own start"
-    makers = []
-    for path in [*(ROOT / "src").rglob("*.py"), *(ROOT / "scripts").rglob("*.py")]:
+    makers, callers = [], []
+    for path in [*(ROOT / "src").rglob("*.py"), *(ROOT / "scripts").rglob("*.py"), *(ROOT / "research").rglob("*.py")]:
         if path.name == "quote.py" and path.parent.name == "data":
             continue
         text = path.read_text()
         if "StockAnalysisQuoteClient(" in text:
             makers.append(str(path.relative_to(ROOT)))
+        if path.name == "app.py" and path.parent.name == "tbot":
+            continue
+        # a CALL of a quote client's ``fetch`` or of a ``quote_reader`` outside ``app.py``. ``research/controlled_replay/seams.py`` ASSIGNS
+        # ``quote_client.fetch`` (an attribute store, not a call) and makes no client: it is not a caller.
+        for node in ast.walk(ast.parse(text)):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            owner = node.func.value
+            name = owner.id if isinstance(owner, ast.Name) else owner.attr if isinstance(owner, ast.Attribute) else ""
+            if (node.func.attr == "fetch" and "quote" in name) or node.func.attr == "quote_reader":
+                callers.append(f"{path.relative_to(ROOT)}:{node.lineno}")
     assert makers == ["src/tbot/app.py"], makers
+    assert callers == [], f"a second caller asked the quote: {callers} (the scan covers src, scripts and research)"
 
 
 def test_the_mark_correction_decided_differently_with_the_night_gate(app, monkeypatch):
@@ -552,12 +567,13 @@ NOT_ASKED = {"available": False, "asked": False, "regular_session_now": False,
 
 def test_the_page_drew_the_overnight_close_as_a_live_price():
     """A not-asked payload draws a plain grey chip, no price and no dollar sign: the last price asked is not current. The title carries the reason and
-    points at the live TSLA chip."""
+    says what the TSLA chip shows at night: the book's last price and its age (N10 of the review: it said "the live price", and at night no live source
+    answers)."""
     out = _chip(NOT_ASKED)
     assert out["textContent"] == "extended hours: closed, not asked", out
     assert out["className"] == "chip" and out["hidden"] is False, out
     assert "$" not in out["textContent"]
-    assert out["title"].startswith(NOT_ASKED["why"]) and out["title"].endswith("The live price is the TSLA chip to the left."), out["title"]
+    assert out["title"].startswith(NOT_ASKED["why"]) and out["title"].endswith("The TSLA chip to the left shows the book's last price and its age."), out["title"]
 
 
 def test_the_page_called_a_quote_not_asked_by_design_a_failure():
@@ -641,3 +657,128 @@ def test_the_route_docstring_said_the_vendors_flag_goes_false_overnight():
     doc = text[start:start + 2200]
     assert "the vendor's own flag goes false" not in doc
     assert "only inside the exchange" in doc and "extended session" in doc
+
+
+# ------------------------------------------------------------------------------------------------ fix round 1 (26 Nov 2026, after the review)
+def test_a_gate_that_raised_refused_the_quote_in_session(app, monkeypatch, caplog):
+    """The gate's own ``except`` ("A fault in the gate asks (today's behaviour)") had no test: a build whose ``except`` returned "not asked" passed every
+    other test (mutant M13 of the review). In session the quote is the one check on Webull's TSLA price, so a fault in the gate must leave it ASKED.
+    ``quote_ask`` never raises, so this makes it raise: the cycle asks the reader, leaves no reason on the dashboard, writes one INFO line that says the
+    gate failed, and the same holds at night (fail open)."""
+    def broken(_at):
+        raise RuntimeError("the calendar fell over")
+
+    monkeypatch.setattr("tbot.app.quote_ask", broken)
+    caplog.set_level(logging.INFO, logger="tbot.app")
+    reader = _Reader(lambda at: _quote(at, extended=None, session="Market open"))
+    _cycle(app, reader, _et(2026, 11, 30, 10, 30))
+    assert reader.calls == [_et(2026, 11, 30, 10, 30)], "a gate that raised refused the quote in session"
+    assert app.dashboard.quote is not None and app.dashboard.quote_not_asked is None
+    _cycle(app, reader, _et(2026, 11, 30, 23, 0))
+    assert len(reader.calls) == 2, "a gate that raised refused the quote at night: it must fail open"
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("stockanalysis quote:")]
+    assert lines == ["stockanalysis quote: asked: the quote gate failed"], lines
+
+
+def test_a_first_cycle_at_night_wrote_no_state_line(app, caplog):
+    """The state line is written at the first cycle of a process and at each flip. A process that starts at night (a restart, a boot on a holiday) must
+    say "not asked" at its first cycle: go-live check (2) of the entry relies on it, and tonight's restart is such a cycle. A field that starts at
+    ``False`` writes nothing there (mutant M34 of the review), and the first line would come at 04:00. The second night cycle writes nothing."""
+    caplog.set_level(logging.INFO, logger="tbot.app")
+    reader = _Reader(lambda at: _quote(at, extended=383.0, session="After-hours"))
+    _cycle(app, reader, _et(2026, 11, 30, 23, 0))
+    _cycle(app, reader, _et(2026, 11, 30, 23, 1))
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("stockanalysis quote:")]
+    assert len(lines) == 1, lines
+    assert lines[0].startswith("stockanalysis quote: not asked: outside the extended session of Mon 30 Nov, 04:00-20:00 ET (exchange calendar); "
+                               "asked again from 04:00 ET Tue 1 Dec"), lines[0]
+    assert reader.calls == []
+
+
+def test_a_night_cycle_left_the_last_quote_read_time_standing(app):
+    """``_quote_read_s`` is the last cycle's measured read time, and it is ``None`` in a cycle that did not ask the quote (the field's docstring says so).
+    A step that does not reset it at its top leaves the previous cycle's number standing (mutant M15 of the review); the pre-market clock then adds a
+    read time to a quote that was not read."""
+    reader = _Reader(lambda at: _quote(at, extended=None, session="Market open"))
+    _cycle(app, reader, _et(2026, 11, 30, 10, 30))
+    assert app._quote_read_s is not None, "an asked cycle must record its read time"
+    _cycle(app, reader, _et(2026, 11, 30, 23, 0))
+    assert app._quote_read_s is None, "a cycle that did not ask the quote left the last read time standing"
+
+
+def test_the_route_dropped_the_session_flag_of_a_not_asked_payload():
+    """``regular_session_now`` of the not-asked payload is the exchange calendar's, per request, and the chip reads it (the in-session old view, F2 of
+    the review). A route that served a constant (mutant M40: false) hid that from the page and every other test passed: the key had no reader in the
+    branch. Frozen at 12:00 ET on a trading day it is true; at 17:00 ET the same day, and on the 13:00 half day at 13:30 ET, it is false."""
+    from freezegun import freeze_time
+
+    client = _client(not_asked="not asked: outside the extended session of Mon 28 Sep, 04:00-20:00 ET (exchange calendar); asked again from 04:00 ET Tue 29 Sep")
+    client.get("/api/quote")                      # warm every lazy import
+    for when, expected in (("2026-09-28 16:00:00", True), ("2026-09-28 21:00:00", False), ("2026-11-27 18:30:00", False), ("2026-11-27 16:30:00", True)):
+        with freeze_time(when):
+            body = client.get("/api/quote").json()
+        assert body["available"] is False and body["asked"] is False, body
+        assert body["regular_session_now"] is expected, (when, body)
+
+
+def test_the_page_drew_closed_in_the_regular_session_for_an_old_view():
+    """A loop that stopped at night keeps the night's view: ``/api/quote`` then says ``asked: false`` while the regular session is ON. The chip said
+    "extended hours: closed, not asked" in plain grey, and its title promised an ask at a 04:00 that had passed. In the regular session a not-asked
+    answer is an OLD view (the bot should be asking every cycle): the chip is amber and says so, never "closed" and never hidden (CLAUDE.md section 7:
+    stale data is always visibly stale). The reason stays in the title, with the words that the view is old."""
+    out = _chip({**NOT_ASKED, "regular_session_now": True})
+    assert out["hidden"] is False, out
+    assert out["className"] == "chip warn", out
+    assert "closed" not in out["textContent"] and "not asked" in out["textContent"] and "old" in out["textContent"], out["textContent"]
+    assert "$" not in out["textContent"]
+    assert out["title"].startswith(NOT_ASKED["why"]), out["title"]
+    assert "regular session is on" in out["title"] and "old" in out["title"], out["title"]
+    # the night is unchanged: a flag that is false, absent or not a boolean draws the grey "closed" chip
+    for flag in (False, None, "yes", 1):
+        night = _chip({**NOT_ASKED, "regular_session_now": flag})
+        assert night["className"] == "chip" and night["textContent"] == "extended hours: closed, not asked", (flag, night)
+    gone = _chip({k: v for k, v in NOT_ASKED.items() if k != "regular_session_now"})
+    assert gone["className"] == "chip" and gone["textContent"] == "extended hours: closed, not asked", gone
+
+
+def test_a_server_string_in_the_old_view_reason_reached_the_page_as_markup():
+    """The old-view branch (the regular session is on and the answer says not asked) sets the reason as a ``title`` property and fixed words as
+    ``textContent``, never through ``innerHTML``: against an element whose ``innerHTML`` throws, a hostile reason is drawn as text."""
+    hostile = '<img src=x onerror="alert(1)"><script>alert(2)</script> & "quoted"'
+    out = _chip_strict({**NOT_ASKED, "regular_session_now": True, "why": hostile})
+    assert out["className"] == "chip warn" and out["title"].startswith(hostile), out
+    for bad in (None, 7, ["a"], {"a": 1}):
+        assert _chip_strict({**NOT_ASKED, "regular_session_now": True, "why": bad})["title"].startswith("not asked by design"), bad
+
+
+def test_the_night_title_called_the_tsla_chip_the_live_price():
+    """At night no live source answers (``/api/market`` serves ``realtime_spot: null``), so the TSLA chip shows the BOOK's last price in amber with its
+    age. The not-asked title said "The live price is the TSLA chip to the left" (a sentence the old stale branch also carried, which was shown now and then
+    and is shown every night and weekend since N1). It says what the chip shows."""
+    body = re.search(r"function renderQuote\(.*?\n\}", script_source(), re.S).group(0)
+    branch = body[:body.index("// A quote that did not answer")]
+    flat = " ".join(branch.replace("//", " ").split())
+    assert "The live price is the TSLA chip to the left" not in flat, "the not-asked branch still calls the TSLA chip the live price"
+    assert flat.count("The TSLA chip to the left shows the book's last price and its age.") >= 2, flat
+
+
+def test_a_text_said_the_quote_is_read_every_cycle_after_n1():
+    """Two sentences of ``app.py`` still said the quote is read "every cycle": in ``build`` ("the quote reader is the very one the loop calls every
+    cycle, so the recorder adds no request") and in the ``premarket`` field ("writers that already run every cycle (the quote the cycle fetched ...)").
+    Both stay true inside the call window and are false at night; the builder had changed the same words in ``config.py`` and ``spot.py``."""
+    text = " ".join((ROOT / "src/tbot/app.py").read_text().replace("# ", " ").split())
+    assert "the very one the loop calls every cycle" not in text
+    assert "writers that already run every cycle (the quote the cycle fetched" not in text
+    assert "the very one the loop calls once a cycle inside the exchange's extended session" in text
+    assert "writers that already run every cycle (the quote the cycle fetched inside the extended session" in text
+
+
+def test_the_count_of_the_night_asks_had_no_cutoff_in_the_docstrings():
+    """Two docstrings gave "7,812 of the 14,768" with no cutoff, beside an entry that says 7,973 of 14,929 to 17:22 ET: one claim, two sets of numbers,
+    and no word on where the count stops (N5 of the review). Both docstrings carry the entry's figures and the cutoff, and name the brief's figures as the
+    brief's."""
+    quote_doc = ast.get_docstring(ast.parse((ROOT / "src/tbot/data/quote.py").read_text())) or ""
+    this_doc = ast.get_docstring(ast.parse(pathlib.Path(__file__).read_text())) or ""
+    for name, doc in (("quote.py", " ".join(quote_doc.split())), ("this test file", " ".join(this_doc.split()))):
+        assert "7,973" in doc and "14,929" in doc and "17:22 ET" in doc and "53.4%" in doc, f"the docstring of {name} does not carry the cutoff count"
+        assert "7,812 of the 14,768" not in doc, f"the docstring of {name} still gives the count with no cutoff"

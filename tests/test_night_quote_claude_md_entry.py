@@ -352,8 +352,8 @@ def test_the_entry_said_the_gates_it_did_not_run_as_run():
 
 def test_the_go_live_checks_left_out_a_check_of_the_brief():
     """The brief's section 13 lists the checks after the restart: the boot line, the first cycle, no request at night, the first ask at 04:00, in session,
-    the half-day 17:00 on Fri 27 Nov, the health page. The entry lists seven, numbered."""
-    checks = _section(_entry(), "**Go-live checks", "**Files and tests.**")
+    the half-day 17:00 on Fri 27 Nov, the health page. The entry lists seven, numbered. They end where the fix-round paragraph begins."""
+    checks = _section(_entry(), "**Go-live checks", "**Fix round 1")
     for number in range(1, 8):
         assert f"({number})" in checks, f"the go-live checks do not hold ({number})"
     for needle in ("ONE line that starts `stockanalysis quote: asked once a cycle only inside the exchange calendar's extended session`", "first cycle",
@@ -500,3 +500,109 @@ def test_the_order_test_was_tried_at_head_and_not_at_the_commit_that_last_edited
         assert any(isinstance(n, ast.Name) and n.id == "_last_edit" for n in ast.walk(func)) or any(
             isinstance(n, ast.Call) and getattr(n.func, "id", "") == "_last_edit" for n in ast.walk(func)), (
             f"{name} does not take the commit that last edited this test")
+
+
+# ---------------------------------------------------------------------------------------------- fix round 1 (the review of 26 Nov 2026)
+FIX_ROUND = "**Fix round 1 (26 Nov 2026, after the adversarial review)."
+
+
+def _fix_round() -> str:
+    entry = _entry()
+    assert FIX_ROUND in entry, "the entry has no fix-round paragraph"
+    return _section(entry, FIX_ROUND, "**Files and tests.**")
+
+
+def _check(number: int) -> str:
+    checks = _section(_entry(), "**Go-live checks", "**Fix round 1")
+    return _section(checks, f"({number}) ", f"({number + 1}) ") if number < 7 else checks[checks.index("(7) "):]
+
+
+def test_go_live_check_3_read_1566_on_a_clean_night(tmp_path):
+    """Go-live check (3) said "reads 0 until 04:00". The log holds 10,392 old quote lines in the undated September format (``22:16:04 ET INFO ...``);
+    their first 19 characters, when a line starts ``20:`` to ``23:``, sort AFTER ``2026-11-26 ...``, so the filter passed 1,566 of them and the check
+    read 1,566 on a clean night, and a correct build looked broken (F1 of the review). The command is RUN here against a planted log: three undated
+    lines that sort high, one dated line before the cutoff and two after it give 2, and the same log without the two later lines gives 0. The cutoff in
+    the entry is an example: the test swaps it for its own."""
+    text = _check(3)
+    found = [c for c in re.findall(r"`([^`]+)`", text) if "awk -v b=" in c]
+    assert len(found) == 1, f"check (3) holds {len(found)} awk commands"
+    command = found[0]
+    assert "/^20[0-9][0-9]-[0-9][0-9]-[0-9][0-9] / && substr($0,1,19) >= b" in command, "the filter is not anchored on a dated line"
+    assert "logs/tbot.err.log" in command and command.rstrip().endswith("grep -ac 'api/quotes/s/TSLA'")
+    command = re.sub(r'-v b="[^"]*"', '-v b="2026-11-26 19:30:00"', command)
+    url = 'HTTP Request: GET https://stockanalysis.com/api/quotes/s/TSLA "HTTP/1.1 200 OK"'
+    lines = [f"22:16:04 ET INFO    {url}", f"23:01:12 ET INFO    {url}", f"20:30:00 ET INFO    {url}",
+             f"2026-11-26 19:29:28 ET INFO    {url}", f"2026-11-26 19:31:28 ET INFO    {url}", f"2026-11-27 04:00:03 ET INFO    {url}"]
+    (tmp_path / "logs").mkdir()
+    for kept, expected in ((lines, "2"), (lines[:4], "0")):
+        (tmp_path / "logs" / "tbot.err.log").write_text("\n".join(kept) + "\n")
+        done = subprocess.run(["sh", "-c", command], cwd=tmp_path, capture_output=True, text=True, timeout=60)
+        assert done.stdout.strip() == expected, f"check (3) read {done.stdout.strip()!r} where {expected} is right: {done.stderr[-200:]}"
+    # the old form is the mistake: it passes the undated lines
+    old = command.replace("/^20[0-9][0-9]-[0-9][0-9]-[0-9][0-9] / && ", "")
+    (tmp_path / "logs" / "tbot.err.log").write_text("\n".join(lines[:4]) + "\n")
+    done = subprocess.run(["sh", "-c", old], cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    assert done.stdout.strip() == "3", "the unanchored form no longer shows the mistake this test exists for"
+
+
+def test_the_night_count_was_given_for_a_calendar_day_as_if_it_were_one_night():
+    """The entry said "A clean weeknight, 20:00 to 04:00, was 480 requests (Mon 16 Nov)". 480 is the out-of-window count of the CALENDAR day Mon 16 Nov
+    (00:00 to 04:00 and 20:00 to 24:00: halves of two nights). The one night, Mon 16 Nov 20:00 to Tue 17 Nov 04:00, holds 476 (N4 of the review)."""
+    measured = _section(_entry(), "**What was measured", "**What changes.**")
+    assert "was 480 requests (Mon 16 Nov)" not in measured
+    for needle in ("476", "Mon 16 Nov 20:00 to Tue 17 Nov 04:00", "480 is the count of the calendar day Mon 16 Nov"):
+        assert needle in measured, f"the measured paragraph does not say {needle!r}"
+
+
+def test_go_live_check_4_called_the_old_after_hours_print_a_failure():
+    """From 04:00 the vendor replays the last after-hours print until its first pre-market print (the brief measured 04:03:20 ET on 25 Nov). A correct
+    chip then reads "after-hours $X · Nh old" in amber, not "pre-market $X" (N7 of the review). The check says so, so a reader does not take a correct
+    chip for a failure."""
+    four = _check(4)
+    for needle in ("pre-market $X", "until the vendor's first pre-market print", "after-hours $X", "amber", "not a failure", "04:03:20"):
+        assert needle in four, f"go-live check (4) does not say {needle!r}"
+
+
+def test_the_gates_paragraph_gave_no_result_for_the_second_run_of_the_entry_tests():
+    """"the same files were run again with it, after it was written" gave no result (N11 of the review). It gives the builder's 520 passed and the
+    review's 519 passed, 1 skipped (an unrelated entry test that wants another session's transcript), each labelled as whose run it was."""
+    gates = _section(_entry(), "**Gates, said plainly.**", "**Rollback.**")
+    assert "the same files were run again with it, after it was written;" not in gates
+    for needle in ("520 passed", "519 passed, 1 skipped", "the builder's", "the reviewer's", "another session's transcript"):
+        assert needle in gates, f"the gates paragraph does not say {needle!r}"
+
+
+def test_the_entry_claimed_a_scan_the_test_does_not_make():
+    """The entry says nothing else in ``src``, ``scripts`` or ``research`` asks the quote and that a test pins it. The test scanned ``src`` and
+    ``scripts`` only (N6 of the review). It scans ``research`` too, for a maker of the client and for a call of ``fetch`` or ``quote_reader``."""
+    entry = _entry()
+    assert "nothing else in `src`, `scripts` or `research` asks it (a test pins the count" in entry
+    source = (ROOT / TESTS_FILE).read_text()
+    func = source[source.index("def test_a_second_caller_asked_the_quote_outside_the_gate"):source.index("def test_the_not_asked_field_was_written_and_never_declared")]
+    assert '(ROOT / "research").rglob("*.py")' in func and "callers == []" in func
+
+
+def test_reading_two_said_the_chip_was_hidden_in_session_for_every_view():
+    """Reading (2) said "In the regular session the header chip is hidden, as before". It is hidden when the loop answers; a not-asked answer that meets
+    a regular session is an OLD view (a loop that stopped at night), and the chip says so in amber (F2 of the review). The reading says both."""
+    readings = _section(_entry(), "**Readings, said plainly.**", "**What was measured")
+    two = readings[readings.index("(2) "):readings.index("(3) ")]
+    for needle in ("hidden", "when the loop answers", "an OLD view", "amber", "not asked", "regular session"):
+        assert needle in two, f"reading (2) does not say {needle!r}: {two}"
+    assert "In the regular session the header chip is hidden, as before." not in two
+
+
+def test_the_fix_round_paragraph_was_missing_or_left_out_a_finding():
+    """The fix-round paragraph names every finding of the review (F1, F2, N1 to N7, N9, N10, N11), says that the verdict was MERGE AFTER FIXES with no
+    money-path defect, that N8 and N12 are the coordinator's, and which of its new tests passed before the fix (they kill a mutant that survived) and
+    which failed. Every test it names is a test of this build."""
+    para = _fix_round()
+    for needle in ("MERGE AFTER FIXES", "no defect on the money path", "F1", "F2", "N1", "N2", "N3", "N4", "N5", "N6", "N7", "N9", "N10", "N11",
+                   "N8", "N12", "the coordinator's", "M13", "M15", "M34", "M40", "failed on `e55fbb21`", "passes on `e55fbb21`", "Not run by the builder",
+                   "independent verifier", "full suite"):
+        assert needle in para, f"the fix-round paragraph does not say {needle!r}"
+    corpus = " ".join((ROOT / "tests" / n).read_text() for n in (pathlib.Path(TESTS_FILE).name, pathlib.Path(ENTRY_TEST).name))
+    names = re.findall(r"`(test_[a-z0-9_]+)`", para)
+    assert names, "the fix-round paragraph names no test"
+    for name in names:
+        assert f"def {name}(" in corpus, f"{name} is not a test of this build"
