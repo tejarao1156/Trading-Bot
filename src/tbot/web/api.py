@@ -8699,9 +8699,9 @@ _SWITCH_WHAT: dict[str, str] = {
         "refused access (HTTP 401 or 403) holds it for 60 seconds. The chain scan keeps its own pause. It "
         "places no order. Off holds the read as before. A prod profile always sets this switch to OFF."),
     "market_reading_enabled": (
-        "Retired. The market lane was removed on 25 Nov 2026. Nothing reads this switch, and the bot sends no "
-        "request for any symbol but Tesla. It stays, at OFF, only so that the first start of the new code does not "
-        "delete the settings row from the shared table."),
+        "Retired. The market lane was removed: the decision was made on 25 Nov 2026 and the code went live on "
+        "Thu 26 Nov 2026 at 14:31 ET. Nothing reads this switch, and the bot sends no request for any symbol but "
+        "Tesla. It stays, at OFF, only so that a start does not delete the settings row from the shared table."),
     "premarket_recorder_enabled": (
         "Pre-market recorder. It records a gap reading before the open. It ships OFF because "
         "its price source is not a live Webull feed. It only records."),
@@ -8862,9 +8862,6 @@ _ENV_SWITCHES: tuple[tuple[str, str, str, str], ...] = (
     ("TBOT_ALLOW_DATABENTO",
      "Lets this host spend its Databento grant on historical data.",
      "TBOT_ALLOW_DATABENTO=1", "TBOT_ALLOW_DATABENTO=0"),
-    ("TBOT_STANDBY_PYTH",
-     "Pyth as a standby vote on the underlying's price (default on).",
-     "TBOT_STANDBY_PYTH=1", "TBOT_STANDBY_PYTH=0"),
     ("TBOT_STANDBY_STOCKANALYSIS",
      "stockanalysis as a standby quote on the underlying's price (default on).",
      "TBOT_STANDBY_STOCKANALYSIS=1", "TBOT_STANDBY_STOCKANALYSIS=0"),
@@ -8949,7 +8946,7 @@ def _env_switch_value(name: str, env: Mapping[str, str]) -> tuple[bool | None, s
             from tbot.data.sources import _yahoo_allowed
 
             return _yahoo_allowed(), None
-        if name in ("TBOT_STANDBY_PYTH", "TBOT_STANDBY_STOCKANALYSIS"):
+        if name == "TBOT_STANDBY_STOCKANALYSIS":
             from tbot.app import _standby_on
 
             return _standby_on(env, name), None
@@ -11982,12 +11979,13 @@ def create_app(state: DashboardState) -> FastAPI:
             # `spot` is the CHAIN's underlying, carried at an assumed 900s and
             # with `age_is_measured` False, so it only moves when the chain
             # refreshes -- which reads on the page as a frozen ticker, and was
-            # reported as exactly that. Meanwhile the bot polls two independent
-            # real-time sources every cycle and they agree to pennies: measured
-            # this session, pyth $363.22 +/-$0.084 against stockanalysis
-            # $363.20, while the chain still said $365.54. A $2.34 divergence
-            # the system already measures and already prices conservatively
-            # against, shown to the operator as a live quote.
+            # reported as exactly that. Meanwhile the bot holds an independent
+            # real-time reading every cycle: measured one session in September
+            # 2026, when a second source (Pyth, removed on 26 Nov 2026) was still
+            # answering, pyth $363.22 +/-$0.084 against stockanalysis $363.20,
+            # while the chain still said $365.54. A $2.34 divergence the system
+            # already measures and already prices conservatively against, shown
+            # to the operator as a live quote.
             #
             # "Stale data is always visibly stale" is rule 7, and a header that
             # renders a fifteen-minute-old number with no age beside it is the

@@ -13,6 +13,13 @@ kept passing against a source that no longer has a fetcher to gate --
 `test_a_leftover_cboe_standby_switch_still_built_a_chain_source` (C7, in
 `tests/test_webull_only_no_book_minute.py`) is their successor: a leftover
 `TBOT_STANDBY_CBOE=1` must now log one ignore WARNING and change nothing.
+
+`TBOT_STANDBY_PYTH` is gone the same way (P1, 26 Nov 2026): the Pyth spot
+source answered HTTP 403 from 28 Sep 2026 and was removed, so the two Pyth
+tests that lived here (`0` means Pyth is never constructed; unset keeps the
+call) were replaced by `tests/test_pyth_is_gone.py`, whose
+`test_a_host_that_still_sets_tbot_standby_pyth_was_not_told` is their
+successor.
 """
 from __future__ import annotations
 
@@ -46,49 +53,6 @@ def test_absent_or_unrecognised_kept_a_standby_on(env):
     typo was never meant to remove, or (the arming direction) arm a venue by
     accident -- and this one is the standby direction."""
     assert _standby_on(env, "K") is True
-
-
-# --------------------------------------------------------------- Pyth (spot)
-def test_pyth_standby_off_removed_the_independent_spot_vote(tmp_path, monkeypatch):
-    """`0` must mean Pyth is never even CONSTRUCTED, not merely never voted --
-    a host with no key and a host that switched it off both read the same way
-    downstream, and neither holds a connection open for nothing."""
-    calls = []
-    import tbot.app as app_module
-
-    def _boom():
-        calls.append(1)
-        raise AssertionError("pyth_source() was called with the standby off")
-
-    monkeypatch.setattr(app_module, "pyth_source", _boom)
-    app = build(_env(tmp_path, TBOT_STANDBY_PYTH="0"))
-    try:
-        assert calls == []
-        assert app.spot_rotation is not None
-        assert app.spot_rotation.sources == []
-    finally:
-        app.close()
-
-
-def test_pyth_standby_default_kept_todays_behaviour(tmp_path, monkeypatch):
-    """Requirement zero: unset, `pyth_source()` is still called exactly as it
-    always was (absent a key it still returns `None`, which is a supported
-    degraded mode and not this switch's concern)."""
-    calls = []
-    import tbot.app as app_module
-
-    real = app_module.pyth_source
-
-    def _spy():
-        calls.append(1)
-        return real()
-
-    monkeypatch.setattr(app_module, "pyth_source", _spy)
-    app = build(_env(tmp_path))
-    try:
-        assert calls == [1]
-    finally:
-        app.close()
 
 
 # ---------------------------------------------------- stockanalysis (spot)

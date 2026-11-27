@@ -2980,8 +2980,8 @@ class WebullQuotes:
         :meth:`list_contracts`.
 
         This is the reference spot the chain builder corrects marks toward
-        (design §3) -- **not** a duplicate of Pyth, which stays the
-        independent veto. `quote_time` is read exactly as
+        (design §3) -- **not** a duplicate of the independent veto (Pyth, until it was
+        removed on 26 Nov 2026; now the stockanalysis quote). `quote_time` is read exactly as
         :func:`quote_from_snapshot` reads an option row's: aware UTC or
         `None`, never naive and never a zero epoch standing in for "absent".
         `test_the_stock_print_was_stamped_naive_or_read_as_zero` guards both

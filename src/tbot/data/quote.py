@@ -87,8 +87,9 @@ MAX_CLOCK_AHEAD_S = 30.0
 
 A stamp from the future is a broken clock on one side or the other, not the
 freshest print there could be, and clamping it to age zero hid exactly that.
-Thirty seconds is Pyth's own bound (``MAX_PYTH_STAMP_AGE_S``); measured on this
-endpoint 2026-09-23 07:31 ET, ``ets`` sat 3s *behind* our clock.
+Thirty seconds was the bound of the Pyth source's stamp rule (removed 26 Nov 2026,
+P1) and is still the one in ``webull_chain.MAX_STOCK_PRINT_REALTIME_AGE_S``;
+measured on this endpoint 2026-09-23 07:31 ET, ``ets`` sat 3s *behind* our clock.
 """
 
 QUOTE_BREAKER_FAILURES = 3
@@ -99,7 +100,8 @@ Every network call has a timeout *and a per-host breaker*. This one had only
 the timeout: the live log shows 28 consecutive per-cycle failures from 23:08 to
 23:35 ET on 2026-09-22, every one dialled, and nine of that night's 104 failures
 a full 10-second ReadTimeout on the serial path before the tick. Same numbers
-as ``PYTH_BREAKER_*`` beside it. A skipped cycle is an absent quote, which is
+as the Pyth source's breaker beside it (three failures, 300 s; removed 26 Nov 2026,
+P1). A skipped cycle is an absent quote, which is
 what a failed one already was.
 """
 

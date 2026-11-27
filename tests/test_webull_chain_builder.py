@@ -1388,7 +1388,7 @@ def test_a_declared_delay_equal_to_the_measured_age_was_labelled_declared(
 
 def test_an_old_stock_print_was_flagged_realtime(tmp_path):
     """``underlying_realtime`` is the print's own measured age against
-    ``spot.MAX_PYTH_STAMP_AGE_S`` (30 s): True inside it, False past it, and
+    ``webull_chain.MAX_STOCK_PRINT_REALTIME_AGE_S`` (30 s; the number was ``spot.MAX_PYTH_STAMP_AGE_S`` until P1, 26 Nov 2026): True inside it, False past it, and
     None when the vendor sent no stamp -- never True by default."""
     def realtime_for(age_s, sub):
         clock = {"t": NOW}
