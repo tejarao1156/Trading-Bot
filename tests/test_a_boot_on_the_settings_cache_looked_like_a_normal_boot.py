@@ -1058,9 +1058,10 @@ def test_a_good_postgres_read_left_a_bad_copy_on_disk(tmp_path, clock):
 
 
 @respx.mock
-def test_a_bad_settings_copy_stopped_the_boot(tmp_path, caplog):
+def test_a_bad_settings_copy_stopped_the_boot(tmp_path, capsys):
     """Through the real ``build()``: the suite blanks ``SUPABASE_DB_URL``, so the copy is the only source. A copy of ``[]`` raised ``AttributeError`` out of
-    ``build`` (a crash loop under launchd); now the application is built on the built-in values and the stop reads 0.2."""
+    ``build`` (a crash loop under launchd); now the application is built on the built-in values and the stop reads 0.2. ``build`` sets its own logging up, so
+    the WARNING is read from what it wrote to stderr (``caplog`` loses its handler there)."""
     import httpx
 
     from tbot.app import build
@@ -1071,11 +1072,10 @@ def test_a_bad_settings_copy_stopped_the_boot(tmp_path, caplog):
         if spec.enabled:
             respx.get(spec.url).mock(return_value=httpx.Response(200, content=RSS))
     (tmp_path / "config_cache.json").write_text("[]")
-    with caplog.at_level(logging.WARNING):
-        app = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
+    app = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
     try:
         assert app.engine.config["long_term_stop_fraction"] == 0.2 and app.engine.config["long_term_profit_floor_level"] == 0.0
-        assert any(r.getMessage().startswith(NOT_A_TABLE) for r in caplog.records), [r.getMessage()[:80] for r in caplog.records]
+        assert NOT_A_TABLE in capsys.readouterr().err, "build wrote no line about a copy that is not a table of settings rows"
     finally:
         app.close()
 
