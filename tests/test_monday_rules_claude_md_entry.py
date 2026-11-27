@@ -4,6 +4,9 @@ Two entries in section 4 carry the build: LONG-TERM-FIRST-ENTRY (risk rule R23, 
 reading, after LONG-TERM-STOP-COUNT). Thirteen dated pointers at the ends of older entries and one paragraph at the top of the file (the rollback order)
 belong to them. These tests read text, so each says what it protects, and each is named after the mistake it prevents. His words are compared with the
 session transcript when it is on this machine (the repository's pattern, ``tests/test_night_21_nov_claude_md_entries.py``); otherwise those tests skip.
+
+The revert order is applied at the commit that LAST edited this file (never at HEAD): that commit is the one that holds both entries with their gates
+paragraphs and the order, so editing this file again moves the anchor and the order must be written again (the top paragraph lists every commit before it).
 """
 from __future__ import annotations
 
