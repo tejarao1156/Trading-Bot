@@ -59,6 +59,7 @@ from tbot.market_calendar import ET, is_trading_day, session_for
 from tbot.paper_trading.compute.long_term import profile_from_config
 from tbot.paper_trading.risk import long_term_exits
 from tbot.research import eod_review as er
+from tbot.research import pnl_summary as pnl
 from tbot.research import stop_pair as sp
 from tbot.research import what_if_ladder as wl
 from tbot.research.intraday_exit_replay import round_trip_fees
@@ -693,6 +694,8 @@ class RuleCandidates:
     nets: dict[int, float | None]
     all_paired: int
     all_sum: float | None
+    diffs: tuple[float, ...] = ()
+    """The paired differences of the thinned rows (net under the rule - net under the control), in row order: what ``g`` is the mean of. Empty for the control."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -702,6 +705,8 @@ class RealStats:
     n: int
     total: float | None
     mean: float | None
+    values: tuple[float, ...] = ()
+    """The per-lot paired differences (for the control: its own nets), in lot order: what ``total`` is the sum of."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -778,18 +783,18 @@ def build_day(day: dt.date, *, rows: Sequence[shadow_db.PredictionRow], observat
         if rule is CONTROL:
             pairs = [v for v in nets.values() if v is not None]
             all_pairs = [grades[(rule.id, r.id)].net for r in all_rows if grades[(rule.id, r.id)].net is not None]
-            g, total = None, None
+            g, total, thin_diffs = None, None, ()
             paired, all_paired = len(pairs), len(all_pairs)
         else:
             diffs = [nets[rid] - grades[(CONTROL.id, rid)].net for rid in thin_ids                       # type: ignore[operator]
                      if nets[rid] is not None and grades[(CONTROL.id, rid)].net is not None]
             all_diffs = [grades[(rule.id, r.id)].net - grades[(CONTROL.id, r.id)].net for r in all_rows          # type: ignore[operator]
                          if grades[(rule.id, r.id)].net is not None and grades[(CONTROL.id, r.id)].net is not None]
-            g, total = _mean(diffs), (sum(all_diffs) if all_diffs else None)
+            g, total, thin_diffs = _mean(diffs), (sum(all_diffs) if all_diffs else None), tuple(diffs)
             paired, all_paired = len(diffs), len(all_diffs)
         candidates[rule.id] = RuleCandidates(
             rule.id, tuple(grades[(rule.id, r.id)].target for r in all_rows), sum(1 for r in all_rows if grades[(rule.id, r.id)].fell_back),
-            sum(1 for v in nets.values() if v is not None), paired, len(thin_ids) - paired, g, nets, all_paired, total)
+            sum(1 for v in nets.values() if v is not None), paired, len(thin_ids) - paired, g, nets, all_paired, total, thin_diffs)
     lot_days = [] if lots is None else [_walk_case(case, bars=bars_t, finals=finals_o, schedule=schedule) for case in lots]
     real, left_out, manual, unmatched, fidelity = _real_stats(lot_days)
     dtype = day_type(bars_t, session) if session is not None else DayType("unknown", None, None, None, None, None, 0, 0, None, None, "no session")
@@ -849,7 +854,7 @@ def _real_stats(lot_days: Sequence[LotDay]) -> tuple[dict[str, RealStats], int, 
             vals = [d.results[rule.id].net for d in complete]
         else:
             vals = [d.results[rule.id].net - d.results[CONTROL.id].net for d in complete]       # type: ignore[operator]
-        real[rule.id] = RealStats(len(vals), sum(vals) if vals else None, _mean(vals))          # type: ignore[arg-type]
+        real[rule.id] = RealStats(len(vals), sum(vals) if vals else None, _mean(vals), tuple(vals))   # type: ignore[arg-type]
     own = [d for d in complete if not d.manual]
     errors = [abs(d.results[CONTROL.id].net - d.real_net) for d in own]                         # type: ignore[operator]
     fidelity = Fidelity(len(own), sum(1 for d in lot_days if d.manual), sum(1 for e in errors if e <= PASS_USD),
@@ -989,7 +994,7 @@ def decision(records: Mapping[dt.date, Mapping | None], rule: Rule) -> Decision:
     if real_mean is None or real_mean < 0.0:
         failed.append("e")
     detail = (f" (mean on trend days ${mean_trend:+.2f}, on choppy days ${mean_choppy:+.2f}; 90% lower bound ${bound:+.2f}; "
-              f"real lots {'no real lot yet, so (e) cannot be judged' if real_mean is None else f'mean ${real_mean:+.2f}'})")
+              f"real lots {'no real lot in any counted session, so (e) is not met' if real_mean is None else f'mean ${real_mean:+.2f}'})")
     if failed:
         words = f"does not meet it (fails {', '.join(failed)}){detail}.{broke}"
         return Decision(rule.id, "fails", tuple(failed), n, len(trend), len(choppy), mean_trend, mean_choppy, bound, real_mean, break_day, words)
@@ -1001,6 +1006,17 @@ def decision(records: Mapping[dt.date, Mapping | None], rule: Rule) -> Decision:
 # -------------------------------------------------------------------------------------------------------------------- the report
 def _usd(value: float | None, digits: int = 2) -> str:
     return "n/a" if value is None else f"${value:+,.{digits}f}"
+
+
+THIN_CAVEAT = "the thinned rows overlap in time, so n is an upper bound on the independent windows"
+
+
+def _reading(values: Sequence[float], day: dt.date, unit: str, caveat: str | None) -> str:
+    """One sentence with the sample size, the net, the mean, the standard error (or why there is none: one session has none, its rows are not independent) and
+    ``insufficient`` under the repository's floor of 30 (:mod:`tbot.research.pnl_summary`, the sentence the review's other money figures use)."""
+    s = pnl.summarize(values, session_keys=[day] * len(values), unit=unit)
+    text = pnl.summary_text(s, fees="after modelled fees")
+    return f"{text} ({caveat})" if caveat else text
 
 
 def render_lines(day: ShadowDay, decisions: Mapping[str, Decision], records: Mapping[dt.date, Mapping | None]) -> tuple[str, ...]:
@@ -1022,7 +1038,7 @@ def render_lines(day: ShadowDay, decisions: Mapping[str, Decision], records: Map
         ts = sorted(c.targets)
         span = f"target {ts[0]:.1%} to {ts[-1]:.1%} (median {statistics.median(ts):.1%})" if ts else "no row"
         out.append(f"  - {rule.name}: {span}; {c.fallbacks} row(s) fell back to 15%; paired {c.paired} of {len(day.thinned_ids)} thinned (unpaired {c.unpaired}, "
-                   f"never a zero); g {_usd(c.g)} a trade; all {day.rows} rows, overlapping, overstates: sum {_usd(c.all_sum, 0)} over {c.all_paired}.")
+                   f"never a zero); g {_usd(c.g)} a trade; {_reading(c.diffs, day.day, 'window', THIN_CAVEAT)}; all {day.rows} rows, overlapping, overstates: sum {_usd(c.all_sum, 0)} over {c.all_paired}.")
     control = day.candidates[CONTROL.id]
     out.append(f"  - The control (15%) graded {control.graded} of {len(day.thinned_ids)} thinned rows (the others are unknown, never zero).")
     if not day.lots_read:
@@ -1039,8 +1055,10 @@ def render_lines(day: ShadowDay, decisions: Mapping[str, Decision], records: Map
             err = "n/a" if f.mean_abs is None else f"${f.mean_abs:.2f}"
             out.append(f"  - Fidelity: the control's replay against the real exit of {f.lots} rule-exit lot(s): {f.within_15} within $15 of the real net, the same exit "
                        f"reason on {f.same_reason}, mean difference {err} ({f.manual} hand sale(s) left out).")
-        cells = ", ".join(f"{r.name} {_usd(day.real[r.id].total, 0)} (n {day.real[r.id].n})" for r in RIVALS)
-        out.append(f"  - Real lots, sum of the paired differences against the control, after modelled fees: {cells}.")
+        out.append("  - Real lots, one line for each rule, the paired differences against the control (net is the SUM over the lots that are complete under every "
+                   "rule; the mean, the standard error and the bound are per lot; the lots of one session are not independent):")
+        for r in RIVALS:
+            out.append(f"  - Real lots, {r.name}: {_reading(day.real[r.id].values, day.day, 'lot', None)}.")
     counted = sorted(d for d, rec in records.items() if d >= COUNTED_FROM and _valid_record(rec, d) and rec.get("counted") is True)     # type: ignore[union-attr]
     if day.counted:
         counted = sorted({*counted, day.day})
