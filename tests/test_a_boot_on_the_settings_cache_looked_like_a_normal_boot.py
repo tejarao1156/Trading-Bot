@@ -25,6 +25,7 @@ import threading
 import time
 
 import pytest
+import respx
 
 from tbot.config import DEFAULTS
 from tbot.storage import config_table as ct
@@ -958,3 +959,133 @@ def test_the_status_stamps_are_aware(tmp_path, clock):
     status = table.status()
     for key in ("as_of", "since", "copy_written_at"):
         assert dt.datetime.fromisoformat(status[key]).tzinfo is not None, key
+
+
+# ============================================ 26 Nov 2026: a copy that is not an object does not stop the boot
+# His answer of 20:33:21 ET ("Boot on built-in defaults (Recommended)") replaced the held "Found on the way, not changed" of the entry: ``_from_cache`` now
+# refuses a value that is not a JSON object (and a copy that nests too deep) and the load takes its existing no-source path.
+NOT_AN_OBJECT = [("[]", "list"), ("42", "number"), ("4.5", "number"), ('"x"', "string"), ("true", "boolean"), ("null", "null"),
+                 ('[{"long_term_stop_fraction": 0.15}]', "list")]
+NOT_A_TABLE = "last-known-good settings are not a table of settings rows"
+
+
+@pytest.mark.parametrize("text,kind", NOT_AN_OBJECT)
+def test_a_settings_copy_that_was_not_an_object_crashed_the_boot(text, kind, tmp_path, clock, caplog):
+    """The database down at the same boot, and the copy hand-edited into a JSON value that is not an object: ``validate_overlay`` called ``.items()`` on it and
+    ``load`` raised ``AttributeError`` out of the boot (a crash loop). Now: ``{}``, ONE WARNING that names the JSON kind (a ``null`` copy too), and the existing
+    ERROR that says what the process runs on."""
+    cache = tmp_path / "config_cache.json"
+    cache.write_text(text)
+    table = ConfigTable(mirror=FakeMirror(connects=False), cache_path=cache)
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        out = table.load(dict(DEFAULTS))
+    assert out == {}
+    warnings = [m for m in said(caplog, logging.WARNING) if m.startswith(NOT_A_TABLE)]
+    assert len(warnings) == 1 and f"the file holds a JSON {kind}, not an object" in warnings[0] and "the copy is not used" in warnings[0], warnings
+    errors = said(caplog, logging.ERROR)
+    assert len(errors) == 1, errors
+    for words in ("no readable local copy", "BUILT-IN defaults", "long_term_stop_fraction reads 0.2 here", "Restart while flat"):
+        assert words in errors[0], (words, errors[0])
+    status = table.status()
+    assert status["source"] == "none" and status["booted_on_defaults"] is True, status
+
+
+def test_a_settings_copy_that_nested_too_deep_crashed_the_boot(tmp_path, clock, caplog):
+    """A copy that nests too deep raised ``RecursionError`` out of ``json.loads`` (not a ``ValueError``): the same crash, so the same answer. Both a
+    deeply nested array and a deep value inside an object."""
+    for text in ("[" * 200000, '{"long_term_stop_fraction": ' + "[" * 200000):
+        cache = tmp_path / "config_cache.json"
+        cache.write_text(text)
+        table = ConfigTable(mirror=FakeMirror(connects=False), cache_path=cache)
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger=LOGGER):
+            out = table.load(dict(DEFAULTS))
+        assert out == {}
+        assert len([m for m in said(caplog, logging.WARNING) if m.startswith("last-known-good settings unreadable")]) == 1, said(caplog)
+        assert len(said(caplog, logging.ERROR)) == 1 and "BUILT-IN defaults" in said(caplog, logging.ERROR)[0]
+
+
+def test_the_no_source_error_named_a_stop_the_boot_does_not_run(tmp_path, clock, caplog):
+    """The ERROR says the stop reads 0.2 here: after the overlay the configuration really holds 0.2 (and the profit floor's level 0.0), not the
+    0.15 and 0.05 of the operator's rows."""
+    from tbot.config import load_config
+    from tbot.storage import config_sync
+
+    cache = tmp_path / "config_cache.json"
+    cache.write_text("[]")
+    table = ConfigTable(mirror=FakeMirror(connects=False), cache_path=cache)
+    config = load_config(env={})
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        merged = config_sync.apply_overlay(dict(config), table.load(dict(config)), env={})
+    assert merged["long_term_stop_fraction"] == 0.2 and merged["long_term_profit_floor_level"] == 0.0
+    assert f"long_term_stop_fraction reads {merged['long_term_stop_fraction']} here" in said(caplog, logging.ERROR)[0]
+
+
+@pytest.mark.parametrize("mirror", ["none", "disabled"])
+def test_a_bad_settings_copy_on_a_host_with_no_database_raised_out_of_the_load(mirror, tmp_path, clock, caplog):
+    """A host with no database reads the copy by design and the watch is silent by design, so the WARNING is the only line; the load still returns ``{}``."""
+    cache = tmp_path / "config_cache.json"
+    cache.write_text("[]")
+    table = ConfigTable(mirror=None if mirror == "none" else FakeMirror(enabled=False), cache_path=cache)
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        assert table.load(dict(DEFAULTS)) == {}
+    assert len([m for m in said(caplog, logging.WARNING) if m.startswith(NOT_A_TABLE)]) == 1
+    assert said(caplog, logging.ERROR) == [], "a host with no database must stay silent beyond the one WARNING"
+
+
+def test_the_bad_copy_warning_was_dropped_by_the_page_read_filter(tmp_path, clock, caplog):
+    """The tier re-read of the page runs inside ``_quiet_page_read``, which drops INFO and two routine WARNINGs: the new WARNING holds neither phrase."""
+    from tbot.app import _quiet_page_read
+
+    cache = tmp_path / "config_cache.json"
+    cache.write_text("[]")
+    table = ConfigTable(mirror=FakeMirror(connects=False), cache_path=cache)
+    with caplog.at_level(logging.DEBUG, logger=LOGGER), _quiet_page_read():
+        table.load(dict(DEFAULTS))
+    assert len([m for m in said(caplog, logging.WARNING) if m.startswith(NOT_A_TABLE)]) == 1
+
+
+def test_a_good_postgres_read_left_a_bad_copy_on_disk(tmp_path, clock):
+    """The bad file heals: the first good Postgres read rewrites the copy as one object, and a later load with Postgres down reads its rows."""
+    cache = tmp_path / "config_cache.json"
+    cache.write_text("[]")
+    mirror = FakeMirror(COPY)
+    table = ConfigTable(mirror=mirror, cache_path=cache)
+    assert table.load(dict(DEFAULTS)) == COPY
+    assert json.loads(cache.read_text()) == COPY
+    mirror.connects = False
+    assert ConfigTable(mirror=mirror, cache_path=cache).load(dict(DEFAULTS)) == COPY
+
+
+@respx.mock
+def test_a_bad_settings_copy_stopped_the_boot(tmp_path, caplog):
+    """Through the real ``build()``: the suite blanks ``SUPABASE_DB_URL``, so the copy is the only source. A copy of ``[]`` raised ``AttributeError`` out of
+    ``build`` (a crash loop under launchd); now the application is built on the built-in values and the stop reads 0.2."""
+    import httpx
+
+    from tbot.app import build
+    from tbot.data.sources import NEWS_SOURCES
+    from tests.test_app import RSS
+
+    for spec in NEWS_SOURCES:
+        if spec.enabled:
+            respx.get(spec.url).mock(return_value=httpx.Response(200, content=RSS))
+    (tmp_path / "config_cache.json").write_text("[]")
+    with caplog.at_level(logging.WARNING):
+        app = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
+    try:
+        assert app.engine.config["long_term_stop_fraction"] == 0.2 and app.engine.config["long_term_profit_floor_level"] == 0.0
+        assert any(r.getMessage().startswith(NOT_A_TABLE) for r in caplog.records), [r.getMessage()[:80] for r in caplog.records]
+    finally:
+        app.close()
+
+
+def test_the_rehearsal_said_the_loader_crashes_on_a_json_list():
+    """``scripts/rehearse_half_day.py`` still refuses a settings copy that is not an object (exit 3), but its docstring said the bot's loader "crashes on a JSON
+    list": it does not any more. It says the loader reads such a copy as no copy and the process runs on the built-in values."""
+    path = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "rehearse_half_day.py"
+    tree = ast.parse(path.read_text())
+    func = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "read_settings_copy")
+    doc = " ".join((ast.get_docstring(func) or "").split())
+    assert "crashes on a JSON list" not in doc, doc
+    assert "built-in" in doc and "JSON list" in doc, doc
