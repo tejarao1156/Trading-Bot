@@ -148,12 +148,15 @@ def collect_readings(*, state: object, view: object, macd_cycle: object, at: dt.
 def entry_record_for(*, enabled: bool, at: dt.datetime, series: BarSeries | None, snapshot: ChainSnapshot,
                      quote: OptionQuote, profile: Any, asof: dt.date, state: object, view: object,
                      macd_cycle: object, iv_history: object | None,
-                     atm_iv_of: Callable[[ChainSnapshot], float | None] | None = None) -> dict[str, Any] | None:
+                     atm_iv_of: Callable[[ChainSnapshot], float | None] | None = None,
+                     flatten_min_of: Callable[[dt.datetime], object] | None = None) -> dict[str, Any] | None:
     """The entry record for this cycle's pick, or ``None`` when the switch is off. **Never raises**: any fault, even
     outside the record's own groups, is ``{"v": 1, "fault": "..."}`` (one log line per cause) and the order is
     exactly the order it would have been. Only ``enabled`` ``True`` builds a record. ``atm_iv_of`` is the RECORDER's own
     ATM IV function (``tbot.storage.history.atm_iv``, handed in by the proposer so that this module imports no ledger
-    module), so the rank compares like with like; without it the ATM IV is unknown."""
+    module), so the rank compares like with like; without it the ATM IV is unknown. ``flatten_min_of`` is the engine's own
+    flatten window as a callable (REACHABLE-RANGE, option B, 26 Nov 2026), handed on to the record's ``reach`` group, which
+    asks it inside its own guard; ``None`` leaves that group with no time-based number."""
     if enabled is not True:
         return None
     try:
@@ -163,7 +166,7 @@ def entry_record_for(*, enabled: bool, at: dt.datetime, series: BarSeries | None
             rank = iv_history.rank(snapshot.source, at, atm)       # type: ignore[attr-defined]
         readings = collect_readings(state=state, view=view, macd_cycle=macd_cycle, at=at)
         return build_entry_record(at=at, series=series, snapshot=snapshot, quote=quote, profile=profile, asof=asof,
-                                  atm_iv=atm, iv_rank=rank, readings=readings)
+                                  atm_iv=atm, iv_rank=rank, readings=readings, flatten_min_of=flatten_min_of)
     except Exception as exc:
         cause = f"{type(exc).__name__}: {exc}"
         if f"record|{cause}" not in _FAULTS_LOGGED:
