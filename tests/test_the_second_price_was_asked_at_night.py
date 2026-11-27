@@ -412,7 +412,11 @@ def test_a_second_caller_asked_the_quote_outside_the_gate():
     assert len(fetches) == 1 and owner(fetches[0])[-2:] == ["build", "quote_reader"], [owner(f) for f in fetches]
     assert [k.arg for k in fetches[0].keywords] == [], "fetch was handed now=: fetched_at must stay the request's own start"
     makers, callers = [], []
-    for path in [*(ROOT / "src").rglob("*.py"), *(ROOT / "scripts").rglob("*.py"), *(ROOT / "research").rglob("*.py")]:
+    # ``src`` and ``scripts`` whole, and the repository's top-level ``research`` folder (N6 of the review). The moved-module folder-walk guard
+    # (``test_a_folder_walk_that_read_a_moved_module_still_reads_it``) reads a walk that ends in ``"research"`` by its name, so the walk also names
+    # ``src/tbot/shadow_learning/research``, which the walk of ``src`` already covers; the set holds each file once.
+    trees = (ROOT / "src", ROOT / "scripts", ROOT / "research", ROOT / "src" / "tbot" / "shadow_learning" / "research")
+    for path in sorted({found for tree in trees for found in tree.rglob("*.py")}):
         if path.name == "quote.py" and path.parent.name == "data":
             continue
         text = path.read_text()
@@ -768,7 +772,7 @@ def test_a_text_said_the_quote_is_read_every_cycle_after_n1():
     Both stay true inside the call window and are false at night; the builder had changed the same words in ``config.py`` and ``spot.py``."""
     text = " ".join((ROOT / "src/tbot/app.py").read_text().replace("# ", " ").split())
     assert "the very one the loop calls every cycle" not in text
-    assert "writers that already run every cycle (the quote the cycle fetched" not in text
+    assert "the quote the cycle fetched, the engine's clusters" not in text, "the docstring still lists the quote with no word on the window"
     assert "the very one the loop calls once a cycle inside the exchange's extended session" in text
     assert "writers that already run every cycle (the quote the cycle fetched inside the extended session" in text
 

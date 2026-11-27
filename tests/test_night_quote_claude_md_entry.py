@@ -38,9 +38,9 @@ BASE = "1590431c"
 """The head of P1 that this build was made on (P1 is in its final checks on 26 Nov 2026; the coordinator merges it before N1)."""
 P1_TREE = "b1c52a8e"
 """The live ``base_tsla`` before P1: P1's own order leaves its tree."""
-CODE_COMMITS = ("dc40805e", "3a87c840", "31f13954")
-"""The commits of this build before the commit that last edited this test, newest first. The commit that last edited this test is reverted first and is not
-named (it cannot name itself)."""
+CODE_COMMITS = ("3a1b45b1", "34a3cc98", "e55fbb21", "dc40805e", "3a87c840", "31f13954")
+"""The commits of this build before the commit that last edited this test, newest first: the two of fix round 1 (the code, then the tests first), the commit
+of the first entry, and the three of the first build. The commit that last edited this test is reverted first and is not named (it cannot name itself)."""
 TESTS_FILE = "tests/test_the_second_price_was_asked_at_night.py"
 
 QUESTION = ("Second TSLA price at night: the bot asks stockanalysis.com for TSLA's price every minute, all day: about 1,380 requests a day, only 389 of them "
@@ -579,7 +579,7 @@ def test_the_entry_claimed_a_scan_the_test_does_not_make():
     assert "nothing else in `src`, `scripts` or `research` asks it (a test pins the count" in entry
     source = (ROOT / TESTS_FILE).read_text()
     func = source[source.index("def test_a_second_caller_asked_the_quote_outside_the_gate"):source.index("def test_the_not_asked_field_was_written_and_never_declared")]
-    assert '(ROOT / "research").rglob("*.py")' in func and "callers == []" in func
+    assert 'ROOT / "research"' in func and 'rglob("*.py")' in func and "callers == []" in func
 
 
 def test_reading_two_said_the_chip_was_hidden_in_session_for_every_view():
