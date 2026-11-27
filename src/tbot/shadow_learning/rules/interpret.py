@@ -778,7 +778,10 @@ def long_term_profile_for(plan: Plan) -> LongTermProfile:
         # `floor_peak` is ever handed to `decide` there), so the profile says so: the frozen paper configuration has the
         # floor ON and a rule that is judged against the live strategy must not read as if it carried one. A rule cannot say
         # a floor (a new vocabulary version would be needed; not built).
-        profit_floor_enabled=False)
+        profit_floor_enabled=False,
+        # LONG-TERM-STOP-2READINGS (27 Nov 2026): the same for the stop's second reading. The replay keeps no reading memory (`decide` is called
+        # with `stop_memory` False), so the profile says the plain stop; a rule's own `stop_fraction` may also be at or above the hard line.
+        stop_second_reading=False)
 
 
 def _long_term_pick(plan: Plan, quotes: Sequence[OptionQuote], bet: str, asof: dt.date,
