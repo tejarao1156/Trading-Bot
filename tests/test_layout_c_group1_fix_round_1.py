@@ -15,7 +15,8 @@ import pytest
 
 from tests import ui3_support as S
 from tests.page_harness import js, run_page
-from tests.test_a_server_string_reached_the_page_as_markup import HOSTILE, hostile, routes as hostile_routes
+from tests.test_a_server_string_reached_the_page_as_markup import HOSTILE, hostile
+from tests.test_a_server_string_reached_the_page_as_markup import routes as hostile_routes
 from tests.test_dashboard_render import INDEX
 from tests.test_the_header_of_six import normal, shown
 from tests.test_the_section_lines import GOOD, _lines
