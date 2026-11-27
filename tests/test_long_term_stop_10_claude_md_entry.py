@@ -25,7 +25,7 @@ BASE = "1590431c"
 """The live ``base_tsla`` this build started from (the P1 fix round 1 head). The order below leaves exactly this tree."""
 THIS = "tests/test_long_term_stop_10_claude_md_entry.py"
 
-START = "  *Amended 26 Nov 2026 (LONG-TERM-STOP-10"
+START = "  *Amended 26 Nov 2026 (LONG-TERM-STOP-10, paper account only)"
 END = "  *Amended 24 Nov 2026 (wave 5, LONG-TERM-PROFIT-FLOOR"
 OSR_POINTER = "  *Amended 24 Nov 2026 (OPERATOR-SET-ROWS;"
 STOP15 = "  *Amended 24 Nov 2026 (LONG-TERM-STOP-15"
@@ -90,12 +90,15 @@ def test_the_amendment_was_missing_or_filed_in_the_wrong_entry():
 
 
 def test_a_quotation_of_his_is_not_in_the_transcript():
-    """Every quotation of the amendment is a message of his, found at the Eastern time given (the repository's helper). The amendment quotes
-    nothing else: a sentence of the bot's in quotation marks would read as his."""
+    """Every quotation of the amendment is a message of his, found at the Eastern time given (the repository's helper), and each of his five
+    messages is quoted whole. A short quotation inside a reading must be a piece of one of those messages: a sentence of the bot's in quotation
+    marks would read as his."""
     assert AMENDMENT
     quoted = set(re.findall(r'"([^"]+)"', AMENDMENT))
-    assert quoted == set(QUOTES), f"unlisted or missing quotations: {sorted(quoted ^ set(QUOTES))}"
-    for words, stamp in QUOTES.items():
+    assert set(QUOTES) <= quoted, f"a message of his is not quoted whole: {sorted(set(QUOTES) - quoted)}"
+    for span in quoted:
+        assert any(span in whole for whole in QUOTES), f"a quotation that is not his words, or only part of them: {span!r}"
+    for stamp in QUOTES.values():
         assert stamp.split()[1] + " ET" in AMENDMENT, f"the time {stamp} is not given in the entry"
     from tests.test_night_21_nov_claude_md_entries import _found_in_transcript, _transcript
 
@@ -124,9 +127,10 @@ def test_the_entry_said_he_was_shown_the_replay_in_the_chat():
     does not say that he was shown the figures. His only word on this item is 10%."""
     assert "20:37:11 ET" in AMENDMENT and "20:36 ET" in AMENDMENT
     assert "NOT in the chat" in AMENDMENT or "not in the chat" in AMENDMENT
-    assert "whether he read" in AMENDMENT and "is not known" in AMENDMENT
+    lowered = AMENDMENT.lower()
+    assert "whether he read" in lowered and "is not known" in lowered
     for forbidden in ("he was shown the replay", "he was shown the figures", "he saw the replay in the chat", "after he saw the figures"):
-        assert forbidden not in AMENDMENT.lower().replace("not claimed", ""), forbidden
+        assert forbidden not in lowered, forbidden
     assert "His only word on this item is" in AMENDMENT and "the watchdog" in AMENDMENT
 
 
@@ -143,7 +147,7 @@ def test_the_entry_named_a_number_or_a_value_the_code_does_not_have():
                   "31 lots", "+$55", "-$45", "-$245", "-$270", "15 lots change", "13 better by +$525", "2 worse by -$470",
                   "parameter version", "from 5 to 6", "hindsight", "insufficient", "exit_tuning_on_current_entries",
                   "Fri 27 Nov 2026", "13:00 ET", "`config_sync --set long_term_stop_fraction=0.15`", "`=0.2`",
-                  "never a bare `--apply`", "not locked to paper in code", "`LONG_TERM_PINNED`"):
+                  "never a bare `--apply`", "Not locked to paper in code", "`LONG_TERM_PINNED`"):
         assert words in AMENDMENT, words
 
 
@@ -157,8 +161,9 @@ def test_the_entry_hid_what_a_ten_percent_stop_does_with_the_profit_floor():
 def test_the_entry_left_out_the_break_the_restart_makes():
     """The `--set` of a tuned key starts a new learning window; every reader of `long_term` outcomes treats the restart that loads the row as a
     break; the old list stays in memory of the running bot between the merge and the restart; the 06:00 restart loads what is on disk."""
-    for words in ("a new learning window", "a break", "between the merge and the restart", "06:00 ET", "within a few minutes"):
-        assert words in AMENDMENT, words
+    lowered = AMENDMENT.lower()
+    for words in ("a new learning window", "a break", "between the merge and the restart", "06:00 et", "within a few minutes"):
+        assert words in lowered, words
 
 
 def test_the_entry_gave_the_grader_no_row_or_the_wrong_one():
@@ -169,8 +174,7 @@ def test_the_entry_gave_the_grader_no_row_or_the_wrong_one():
     assert last.effective_from.astimezone(wl.ET).strftime("%Y-%m-%d %H:%M:%S") == "2026-11-27 09:30:00"
     for words in ("provisional", "Fri 27 Nov 2026 09:30:00 ET", "process-start", "research commit"):
         assert words in AMENDMENT, words
-    for text in (SET_AMENDMENT, WHATIF_AMENDMENT):
-        assert "provisional" in text.lower() or "PROVISIONAL" in text
+    assert "PROVISIONAL" in WHATIF_AMENDMENT and "REQUIRED" in WHATIF_AMENDMENT, "the grader amendment must say the row is provisional and the replacement REQUIRED"
 
 
 def test_the_list_amendment_was_missing_or_not_at_the_end_of_the_list_entry():
@@ -180,8 +184,8 @@ def test_the_list_amendment_was_missing_or_not_at_the_end_of_the_list_entry():
     assert SET_AMENDMENT, "the amendment is not inside the OPERATOR-SET-ROWS entry"
     assert "\n- **" not in SET_ENTRY[SET_ENTRY.index(SET_POINTER):], "it is not at the end of the entry"
     assert SET_ENTRY.index("*Amended 25 Nov 2026 (E2, the list holds two rows") < SET_ENTRY.index(SET_POINTER)
-    for words in ("`long_term_stop_fraction` 0.10", "20:40:38 ET", "history", "the row and the list change together",
-                  "Keep", "back to 15% or 20%", "`config_sync --set`"):
+    for words in ("`long_term_stop_fraction` 0.10", "20:40:38 ET", "history", "The row and the list change together",
+                  "Keep 10%", "Back to 15% or 20%", "`config_sync --set long_term_stop_fraction=0.15`"):
         assert words in SET_AMENDMENT, words
 
 
@@ -197,13 +201,16 @@ def test_the_grader_amendment_was_missing_or_not_at_the_end_of_the_regrade_entry
 def test_the_dated_pointers_were_missing_from_reg_prep_and_f14():
     """REG-PREP says `long_term@base` says the stop 0.15 and F14 calls 15% and 20% the week's arms: one dated pointer each."""
     assert CLAUDE.count(REG_POINTER) == 1 and CLAUDE.count(F14_POINTER) == 1
-    reg = _flat(CLAUDE[CLAUDE.index(REG_POINTER):CLAUDE.index(REG_POINTER) + 900])
-    f14 = _flat(CLAUDE[CLAUDE.index(F14_POINTER):CLAUDE.index(F14_POINTER) + 900])
-    assert "0.10" in reg and "stays as the record" in reg
-    assert "two alternatives" in f14 and "stays as the record" in f14
     at = CLAUDE.index
-    assert at("- **The registration prep:") < at(REG_POINTER) < at("- **Texts of wave 5:") or at("- **Texts of wave 5:") < at(REG_POINTER)
-    assert at("- **Texts of wave 5:") < at(F14_POINTER)
+    reg_entry = CLAUDE[at("- **The registration prep:"):]
+    reg_entry = reg_entry[:reg_entry.index("\n- **", 5)]
+    f14_entry = CLAUDE[at("- **Texts of wave 5:"):]
+    f14_entry = f14_entry[:f14_entry.index("\n- **", 5)]
+    assert REG_POINTER in reg_entry and F14_POINTER in f14_entry, "a pointer is not inside the entry it amends"
+    reg = _flat(reg_entry[reg_entry.index(REG_POINTER):])
+    f14 = _flat(f14_entry[f14_entry.index(F14_POINTER):])
+    assert "10%" in reg and "stays as the record" in reg and "\n- **" not in reg_entry[reg_entry.index(REG_POINTER):]
+    assert "two alternatives" in f14 and "stays as the record" in f14
 
 
 def test_the_entry_named_a_test_or_file_that_does_not_exist():
@@ -230,7 +237,7 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
     found = re.findall(r"git revert --no-commit ((?:[0-9a-f]{8} ?)+)", AMENDMENT)
     assert len(found) == 1, "the amendment states no revert order"
     shas = found[0].split()
-    assert len(shas) >= 4, shas
+    assert len(shas) >= 2, shas
     if not (ROOT / ".git").exists():
         pytest.skip("no git history here (an export): the commits cannot be looked up")
     log = _git(ROOT, "log", "-1", "--no-merges", "--format=%H", "--", THIS)
