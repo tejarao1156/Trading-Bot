@@ -306,7 +306,7 @@ def _order() -> list[str]:
     return found.group(1).split()
 
 
-CODE_COMMITS = ("66659ec2", "b5b4609d", "c5cfbdf7", "6e673b3f", "c663ad71", "14b298f5", "aa43eb09", "6abb78f8")
+CODE_COMMITS = ("62a77bae", "e92b5023", "66659ec2", "b5b4609d", "c5cfbdf7", "6e673b3f", "c663ad71", "14b298f5", "aa43eb09", "6abb78f8")
 """The commits of this part, newest first, without the commit that last edited this test (the order names it by ``git log``)."""
 PART2_TEST = "tests/test_bad_settings_copy_claude_md_entry.py"
 P1_LEAD = "- **The Pyth standby price source was removed: the bot asks nobody for a TSLA price it cannot read (P1, 26 Nov 2026)"
@@ -354,7 +354,7 @@ def test_the_two_orders_and_then_p1s_order_did_not_apply(tmp_path):
     done = _git(clone, "revert", "--no-commit", at, *part1, ceiling=ceiling)
     assert done.returncode == 0, f"this part's order failed: {done.stdout[-300:]} {done.stderr[-300:]}"
     assert _git(clone, *ident, "commit", "-q", "-m", "decision 1 taken out", ceiling=ceiling).returncode == 0
-    rest = [x for x in ([at2] if at2 != at else []) + part2 if _git(clone, "merge-base", "--is-ancestor", x, "HEAD", ceiling=ceiling).returncode == 0]
+    rest = [x for x in ([at2] if at2 != at and at2[:8] not in part1 else []) + part2 if _git(clone, "merge-base", "--is-ancestor", x, "HEAD", ceiling=ceiling).returncode == 0]
     done = _git(clone, "revert", "--no-commit", *rest, ceiling=ceiling)
     assert done.returncode == 0, f"the order of decision 2 failed after decision 1 was taken out: {done.stdout[-300:]} {done.stderr[-300:]}"
     assert _git(clone, "diff", "--quiet", BASE, ceiling=ceiling).returncode == 0 and _git(clone, "diff", "--cached", "--quiet", BASE, ceiling=ceiling).returncode == 0, \
@@ -403,3 +403,4 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
         assert same.returncode == 0, f"{path} is not the text of {BASE} after the revert order"
     assert not (clone / "tests" / "fixtures" / "long_term_decide_body_1590431c.txt").exists()
     assert POINTER not in (clone / "CLAUDE.md").read_text() and R17_POINTER not in (clone / "CLAUDE.md").read_text()
+# (26 Nov 2026, join prep: the close-sale order reverts e92b5023, which also edited the settings-copy entry test, once; the sequence test skips it for part 2.)
