@@ -1106,6 +1106,10 @@ def validate_overlay(overlay: dict[str, Any], defaults: dict[str, Any],
     return accepted, complaints
 
 
+_JSON_KIND = {"list": "list", "int": "number", "float": "number", "str": "string", "bool": "boolean", "NoneType": "null"}
+"""How the WARNING of :meth:`ConfigTable._from_cache` names a JSON value that is not an object (the JSON word, not Python's)."""
+
+
 @dataclass
 class ConfigTable:
     """Settings read from Postgres, cached locally, checked before use."""
@@ -1528,13 +1532,26 @@ class ConfigTable:
         return out
 
     def _from_cache(self) -> dict[str, Any] | None:
+        """The local copy as a table of rows, or ``None`` (the caller then takes the no-source path).
+
+        A copy that does not parse, nests too deep (``RecursionError``, which is not a ``ValueError``) or parses to something that is not a JSON
+        object (a list, a number, a string, a boolean, ``null``) is not a table of settings rows: one WARNING says which, and the copy is not used.
+        Before 26 Nov 2026 only a copy that did not parse was refused here, so a list reached ``validate_overlay``, which calls ``.items()`` on it,
+        and ``load`` raised ``AttributeError`` out of the boot (his answer of 20:33:21 ET: boot on the built-in values instead). Nothing of this
+        repository writes such a file; only a hand edit can."""
         if self.cache_path is None or not self.cache_path.exists():
             return None
         try:
-            return json.loads(self.cache_path.read_text())
-        except (OSError, ValueError) as exc:
+            raw = json.loads(self.cache_path.read_text())
+        except (OSError, ValueError, RecursionError) as exc:
             log.warning("last-known-good settings unreadable: %s", exc)
             return None
+        if not isinstance(raw, dict):
+            kind = type(raw).__name__
+            log.warning("last-known-good settings are not a table of settings rows (the file holds a JSON %s, not an object); "
+                        "the copy is not used", _JSON_KIND.get(kind, kind))
+            return None
+        return raw
 
     def _to_cache(self, raw: dict[str, Any]) -> None:
         if self.cache_path is None:
