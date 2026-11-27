@@ -127,7 +127,8 @@ def test_two_fill_models_were_mixed_in_one_pair():
     """A decision at 7.2 with the next reading at 7.0 fills at 7.0 (next) or 7.2 (same). The effect of an arm against LIVE is computed with
     ONE model on both sides; the two figures differ and each equals its own model's difference."""
     m = ea()
-    held = minutes("10:01", "10:20", lambda i: 8.0 - 0.1 * i)         # falls 1% a minute: -10% at 10:09 (7.2), then on
+    # falls 1% a minute to -10% at 10:09 (7.2); the next reading is 7.0 (LIVE's two fills differ); then 6.9, and 6.5 crosses the 15% line (6.8): its next is 6.4
+    held = minutes("10:01", "10:20", lambda i: 8.0 - 0.1 * i if i <= 8 else {9: 7.0, 10: 6.9, 11: 6.5}.get(i, 6.4))
     after = minutes("10:21", "15:45", lambda i: 5.0)
     lt = lot(held=held, after=after)
     rows = [m.evaluate_lot(lt)]
@@ -635,15 +636,19 @@ def test_the_running_total_read_old_day_files():
     running total."""
     tree = ast.parse(MODULE.read_text())
     names = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)} | {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
-    assert not names & {"read_text", "read_bytes", "open", "loads", "glob", "rglob", "iterdir", "listdir", "sqlite3", "subprocess"}, names & {
-        "read_text", "open", "loads"}
+    assert not names & {"read_text", "read_bytes", "loads", "glob", "rglob", "iterdir", "listdir", "sqlite3", "subprocess"}, names & {
+        "read_text", "read_bytes", "loads"}
+    # ``open`` is also the name of a session's opening instant (``session.open``): only a CALL of it is a file read
+    calls = {(n.func.id if isinstance(n.func, ast.Name) else n.func.attr) for n in ast.walk(tree)
+             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name | ast.Attribute)}
+    assert "open" not in calls, "the module opens a file"
 
 
 def test_the_arm_table_reached_the_live_desk():
     """Offline research code: it imports no engine, app, broker, dashboard, settings writer or storage module."""
     tree = ast.parse(MODULE.read_text())
     imported = {(n.module or "") for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)} | {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
-    banned = ("tbot.engine", "tbot.app", "tbot.broker", "tbot.web", "tbot.storage", "tbot.config", "sqlite3", "subprocess", "socket", "tbot.ops")
+    banned = ("tbot.engine", "tbot.app", "tbot.broker", "tbot.web", "tbot.paper_trading.web", "tbot.storage", "tbot.paper_trading.storage", "tbot.config", "sqlite3", "subprocess", "socket", "tbot.ops")
     assert not [i for i in imported if i.startswith(banned)], imported
     src = MODULE.read_text()
     assert "broker.submit" not in src and "OrderIntent" not in src and "datetime.now(" not in src

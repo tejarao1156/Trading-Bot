@@ -133,7 +133,8 @@ def test_the_entry_named_a_constant_or_a_function_the_code_does_not_have():
         assert text in entry, text
     assert wl.SAME_DAY_REGIME_START.strftime("%H:%M:%S") == "06:18:23"
     assert [r.effective_from.strftime("%d %b %H:%M:%S") for r in wl.GRADER_DIALS_BY_DATE[wl.LONG_TERM_LADDER]] == [
-        "19 Nov 06:18:23", "24 Nov 06:03:58", "24 Nov 07:03:24", "25 Nov 19:00:02", "27 Nov 09:30:00"]
+        # 27 Nov 2026 (W3): the provisional 09:30:00 row of 26 Nov is replaced by the bot's own start of that day, the research commit its amendment called required
+        "19 Nov 06:18:23", "24 Nov 06:03:58", "24 Nov 07:03:24", "25 Nov 19:00:02", "27 Nov 06:32:42"]
 
 
 def test_the_entry_named_a_file_or_a_test_that_does_not_exist():

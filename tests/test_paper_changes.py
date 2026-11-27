@@ -169,7 +169,7 @@ def test_the_paper_change_module_reached_the_live_desk():
     tree = ast.parse(MODULE.read_text())
     imported = {(n.module or "") for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
     imported |= {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
-    banned = ("tbot.engine", "tbot.app", "tbot.broker", "tbot.risk", "tbot.storage.config", "tbot.web", "subprocess", "socket", "sqlite3")
+    banned = ("tbot.engine", "tbot.app", "tbot.broker", "tbot.risk", "tbot.paper_trading.risk", "tbot.storage.config", "tbot.web", "tbot.paper_trading.web", "subprocess", "socket", "sqlite3")
     assert not [i for i in imported if i.startswith(banned)], imported
     src = MODULE.read_text()
     for needle in ("datetime.now(", "datetime.utcnow(", "time.time(", "open(", ".write_text(", "os.environ"):

@@ -82,9 +82,10 @@ def test_a_build_change_got_a_money_verdict_it_cannot_have():
     pc = __import__("tbot.research.paper_changes", fromlist=["x"])
     build = next(c for c in pc.PAPER_CHANGES if c.id == "entry-read+r22+held-through-pause")
     assert build.replay is None
-    got = m.paired_effect([lot(held=flat(8.0), after=())], build, "next")
+    one = lot(held=flat(8.0), after=())
+    got = m.paired_effect([one], build, "next")
     assert got.replayable is False and got.total is None and "aim measure only" in got.why
-    text = "\n".join(m.render_change_lines(m.ChangeResponse(change=build, before=m.period_stats([]), after=m.period_stats([]), paired=got,
+    text = "\n".join(m.render_change_lines(m.ChangeResponse(change=build, before=m.period_stats([]), after=m.period_stats([one]), paired=got,
                                                            market_after=(), unlisted=False)))
     assert "aim measure only" in text and "helps" not in text and "hurts" not in text
 
@@ -132,7 +133,7 @@ def test_one_restart_credited_one_of_two_changes():
 def test_the_response_table_depended_on_a_file_or_the_live_desk():
     tree = ast.parse(MODULE.read_text())
     imported = {(n.module or "") for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)} | {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
-    banned = ("tbot.engine", "tbot.app", "tbot.broker", "tbot.web", "tbot.storage", "tbot.config", "sqlite3", "subprocess", "socket", "tbot.ops")
+    banned = ("tbot.engine", "tbot.app", "tbot.broker", "tbot.web", "tbot.paper_trading.web", "tbot.storage", "tbot.paper_trading.storage", "tbot.config", "sqlite3", "subprocess", "socket", "tbot.ops")
     assert not [i for i in imported if i.startswith(banned)], imported
     names = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)} | {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
     assert not names & {"read_text", "read_bytes", "open", "loads", "sqlite3"}

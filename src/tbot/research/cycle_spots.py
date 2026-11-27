@@ -11,7 +11,7 @@ Offline research code, not loaded by the bot. Not locked to paper in code: it re
 from __future__ import annotations
 
 import datetime as dt
-import sqlite3
+from typing import Any
 
 from tbot.market_calendar import ET
 from tbot.research.evening_arms import ChainRow
@@ -27,9 +27,10 @@ def _aware(raw: object) -> dt.datetime | None:
     return stamp if stamp.tzinfo is not None else None
 
 
-def load_chain_rows(conn: sqlite3.Connection, day: dt.date) -> list[ChainRow]:
+def load_chain_rows(conn: Any, day: dt.date) -> list[ChainRow]:
     """The in-session ``chain_summary`` rows of the Eastern ``day`` that the bot WROTE on that day, oldest write first. A row with no readable stamp is
-    left out (unknown, not zero). Raises ``sqlite3.Error`` when the table cannot be read; the caller says so."""
+    left out (unknown, not zero). ``conn`` is a read-only ``sqlite3`` connection with row access by name (the review opens it); this module imports no database library. Raises
+    the connection's own error when the table cannot be read; the caller says so."""
     lo = dt.datetime.combine(day, dt.time(0, 0), tzinfo=ET).astimezone(dt.UTC).isoformat()
     hi = dt.datetime.combine(day + dt.timedelta(days=1), dt.time(0, 0), tzinfo=ET).astimezone(dt.UTC).isoformat()
     out: list[ChainRow] = []

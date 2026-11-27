@@ -134,7 +134,7 @@ def test_a_fresh_interpreter_that_imports_the_evening_modules_loads_no_order_pat
         "import tbot, importlib",
         f"for name in {list(MODULES)!r}:", "    importlib.import_module(name)",
         "bad = sorted(m for m in sys.modules if m.startswith('tbot') and any(",
-        f"    m == p or m.startswith(p + '.') for p in {['tbot.engine', 'tbot.app', 'tbot.web', 'tbot.llm', 'tbot.capital', 'tbot.storage.config_sync', 'tbot.storage.config_table', 'tbot.ops.change_ledger', 'tbot.shadow_learning.compute']!r}))",
+        f"    m == p or m.startswith(p + '.') for p in {['tbot.engine', 'tbot.app', 'tbot.web', 'tbot.paper_trading.web', 'tbot.llm', 'tbot.capital', 'tbot.storage.config_sync', 'tbot.storage.config_table', 'tbot.ops.change_ledger', 'tbot.shadow_learning.compute']!r}))",
         "broker = sorted(m for m in sys.modules if m.startswith('tbot.broker') and m not in ('tbot.broker', 'tbot.broker.base', 'tbot.broker.fees'))",
         "print(json.dumps({'file': tbot.__file__, 'bad': bad, 'broker': broker}))"]))
     assert answer["bad"] == [], answer["bad"]
