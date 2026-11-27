@@ -9529,7 +9529,7 @@ function paint(D){
   draw("c-chain",()=>{
     const cc=chainChipWithRefusals(mk,cy);
     const c=$("c-chain");
-    chip(c,"option prices: "+String(cc.text).replace(/^chain\s*/,""),cc.cls==="live"?"":cc.cls); c.title=cc.title;
+    chip(c,"option prices: "+String(cc.text).replace(/^chain\s?/,""),cc.cls==="live"?"":cc.cls); c.title=cc.title;
     c.hidden=(cc.cls==="live")||(cc.shut===true&&cc.cls!=="dead");
   });
 
