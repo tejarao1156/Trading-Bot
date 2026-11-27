@@ -221,8 +221,10 @@ def test_an_element_had_the_name_of_a_place_in_the_address():
 
 # ----------------------------------------------------------------- B4: words that point to places that are not there
 STALE_WORDS = ("Market tab", "Trades tab", "gamma-by-strike chart", "this tab has no control")
-NOT_A_TAB = ("Graphs", "Home", "System", "News", "Features", "Strategies", "LLM", "Council", "Learning",
-             "Market", "Trades")
+NAMED_TAB = re.compile(r"(?<=[a-z] )([A-Z][A-Za-z]*) tab\b")
+"""A tab named in the middle of a sentence: a capitalised word after a lower-case word, then " tab" (the sentences that sent the reader
+to a tab that is gone were "see the Trades tab" and "the Market tab's ...")."""
+TAB_LABELS = """() => [...document.querySelectorAll('nav#tabs a.tab')].map(a => a.textContent.trim())"""
 
 
 def routes_with_a_capital_row_not_applied():
@@ -271,8 +273,11 @@ def test_the_page_sent_the_reader_to_a_tab_or_a_place_that_is_not_there(browser)
         seen[tab] = text
         for word in STALE_WORDS:
             assert word not in text, f"the {tab} pane still says {word!r}"
-        for name in NOT_A_TAB:
-            assert not re.search(rf"\b{name} tab\b", text), f"the {tab} pane sends the reader to a {name} tab"
+        real = {w for label in page.evaluate(TAB_LABELS) for w in re.findall(r"[A-Za-z]+", label)}
+        assert {"Paper", "Shadow", "Data"} <= real, f"the page's own tab labels were not read: {sorted(real)}"
+        for name in NAMED_TAB.findall(text):
+            assert name in real, (f"the {tab} pane sends the reader to a {name!r} tab: the page's tabs are "
+                                  f"{sorted(real)} (a fixed list of wrong names missed 'see the Positions tab')")
         problems = page.evaluate(PLACE_WORDS)
         assert not problems, f"on {tab}: {problems}"
     # The sentences are still drawn: the fix changed the words, it did not delete the panels.

@@ -234,6 +234,32 @@ def test_a_row_opened_for_why_closed_itself_at_the_next_refresh(browser, width, 
 
 
 @pytest.mark.parametrize("width,height", SIZES)
+def test_a_row_closed_when_a_field_outside_its_key_changed(browser, width, height):
+    """The key of a row is the TRADE (its two orders, the contract, both times and the lot), not the whole row. A post-mortem lands
+    after its trade has closed and a net can be restated, so the fields of an open row change between two refreshes while the trade
+    stays the same. A key built from every field (verifier mutant V26) closed the row the reader had open at that refresh, and every
+    other test changed only the list's order, never a field outside the key."""
+    page, errors, _, routes = open_the_page(browser, width, height, "paper")
+    click_row(page, 0)
+    click_row(page, 3)
+    assert open_trades(page) == [340, 337]
+    cell = "(i) => document.querySelector(`#trades tr.trade[data-i='${i}']`).textContent"
+    drawn = page.evaluate(cell, 0)
+    rows = trades_with_order_ids(340, 40)
+    for row in rows:                                         # the post-mortem lands, the net and the hold are restated
+        row["postmortem"] = S.trade(pm="unavailable")["postmortem"]
+        row["net"] = round(row["net"] + 2.5, 2)
+        row["gross"] = round(row["gross"] + 2.5, 2)
+        row["held_minutes"] = 99.0
+    routes["/api/trades"] = S.trades_payload(rows)
+    refresh_now(page)
+    assert page.evaluate(cell, 0) != drawn, "the restated fields did not reach the page: the test cannot see a key built from them"
+    assert open_trades(page) == [340, 337], "a row closed itself because a field outside its key changed between two refreshes"
+    page.close()
+    assert not errors, errors
+
+
+@pytest.mark.parametrize("width,height", SIZES)
 def test_a_row_opened_on_paper_closed_while_the_reader_was_on_shadow(browser, width, height):
     """Paper is drawn on every refresh, whatever tab is shown. A row opened on Paper, a trip to Shadow and back."""
     page, errors, _, _ = open_the_page(browser, width, height, "paper")
@@ -340,6 +366,38 @@ def test_a_fold_opened_in_one_book_opened_the_same_fold_of_its_inverted_twin(bro
     assert not errors, errors
 
 
+LAB_FOLDS = """() => { const out = {}, order = [];
+    for (const r of document.querySelectorAll('#lab > tr')) {
+        const first = r.cells[0] && r.cells[0].firstChild; const d = r.cells[0] && r.cells[0].querySelector('details');
+        if (!first || !d) continue; const name = first.textContent.trim(); order.push(name); out[name] = d.open; }
+    return {order, open: out}; }"""
+
+
+@pytest.mark.parametrize("width,height", SIZES)
+def test_a_lab_book_fold_followed_its_row_and_not_its_book(browser, width, height):
+    """The Strategy lab sorts its books by trades and then P&L (``lab.py``), so the order of the rows moves when a book trades.
+    A fold keyed by the row's place (verifier mutant V14) opens the fold of ANOTHER book after such a move: no earlier test changed
+    the order of the books between two refreshes. The books are served in reverse order, and then in a third order: the fold the
+    reader opened stays on the same book each time."""
+    routes = step2_routes()
+    page, errors, _, _ = open_the_page(browser, width, height, "shadow", routes=routes)
+    page.evaluate("""() => { const r = [...document.querySelectorAll('#lab > tr')]
+        .find(r => r.cells[0] && r.cells[0].firstChild && r.cells[0].firstChild.textContent.trim() === 'B1');
+        r.querySelector('details').open = true; }""")
+    first = page.evaluate(LAB_FOLDS)
+    assert first["order"] == list(BOOKS) and first["open"] == {"B0": False, "B0_inv": False, "B1": True, "B2": False}, first
+    lab = routes["/api/lab"]
+    for served in (list(reversed(lab["books"])), [lab["books"][i] for i in (2, 0, 3, 1)]):
+        routes["/api/lab"] = {**lab, "books": served}
+        refresh_now(page)
+        state = page.evaluate(LAB_FOLDS)
+        assert state["order"] == [b["book"] for b in served], f"the rows did not follow the served order: {state['order']}"
+        assert state["open"] == {"B0": False, "B0_inv": False, "B1": True, "B2": False}, \
+            f"the fold the reader opened moved to another book when the order of the books changed: {state}"
+    page.close()
+    assert not errors, errors
+
+
 # ----------------------------------------------------------------------------- B3b: a list scrolled inside a panel
 SCROLL_BOXES = {
     # tab -> [(label, a selector for the boxes, which scrollable one)]. The selectors work on the page before and
@@ -379,16 +437,20 @@ def test_a_scrolled_list_jumped_back_to_its_top_at_the_next_refresh(browser, wid
     at once, so one that is not covered is named."""
     page, errors, _, _ = open_the_page(browser, width, height, tab)
     boxes = SCROLL_BOXES[tab]
+    # Every list at its OWN depth (every box has more than 120 px to scroll): two lists that shared one key read back the depth of
+    # the last of them, which no test could see while all of them stood at 100 px (verifier mutant V38).
+    depth = {label: 30 + 11 * k for k, (label, _sel, _nth) in enumerate(boxes)}
+    assert len(set(depth.values())) == len(boxes) and max(depth.values()) <= 120
     for label, sel, nth in boxes:
-        assert page.evaluate(PROBE, [sel, nth, 100]) == 100, f"{label}: no scrollable box {nth} of {sel!r} here"
+        assert page.evaluate(PROBE, [sel, nth, depth[label]]) == depth[label], f"{label}: no scrollable box {nth} of {sel!r} here"
     lost = {}
     for _ in (1, 2):
         refresh_now(page)
         for label, sel, nth in boxes:
             top = page.evaluate(PROBE, [sel, nth, None])
-            if top != 100:
-                lost.setdefault(label, []).append(top)
-    assert not lost, f"these lists jumped back to the top at the next refresh: {lost}"
+            if top != depth[label]:
+                lost.setdefault(label, []).append((depth[label], top))
+    assert not lost, f"these lists lost their own depth at the next refresh (their depth, what they read): {lost}"
     for _label, sel, nth in boxes:
         page.evaluate(PROBE, [sel, nth, 0])
     refresh_now(page)
@@ -431,15 +493,16 @@ def test_the_helper_moved_the_page_or_sent_a_request(browser, width, height):
 
 @pytest.mark.parametrize("width,height", SIZES)
 def test_a_list_scrolled_a_few_pixels_was_put_back_at_its_top(browser, width, height):
-    """Any scroll above zero is kept: the helper has no threshold (a list scrolled 20 px came back at its top in a build that
-    kept only those scrolled more than 60 px, and every other scroll test used 100 px or more)."""
+    """Any scroll above zero is kept: the helper has no threshold. A list scrolled 20 px came back at its top in a build that kept
+    only those scrolled more than 60 px (review mutant X10), and a list scrolled 4 px in one that kept only those scrolled more than
+    10 px (verifier mutant V11); the page now keeps a list scrolled ONE pixel, so a threshold of any size is seen."""
     page, errors, _, _ = open_the_page(browser, width, height, "paper")
     boxes = SCROLL_BOXES["paper"]
     for label, sel, nth in boxes:
-        assert page.evaluate(PROBE, [sel, nth, 20]) == 20, f"{label}: no scrollable box {nth} of {sel!r} here"
+        assert page.evaluate(PROBE, [sel, nth, 1]) == 1, f"{label}: no scrollable box {nth} of {sel!r} here"
     refresh_now(page)
     after = {label: page.evaluate(PROBE, [sel, nth, None]) for label, sel, nth in boxes}
-    assert all(v == 20 for v in after.values()), f"a list scrolled 20 px jumped back to its top at the next refresh: {after}"
+    assert all(v == 1 for v in after.values()), f"a list scrolled 1 px jumped back to its top at the next refresh: {after}"
     page.close()
     assert not errors, errors
 
