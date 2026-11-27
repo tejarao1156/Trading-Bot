@@ -39,6 +39,9 @@
   details.sec>summary{cursor:pointer;padding:9px 13px}
   details.sec>summary h2{display:inline;margin:0}
   .secbody{padding:12px}
+  .ss{color:var(--dim);font-size:11px;margin-left:10px}
+  .ss.warn{color:var(--warn)}
+  .ss.bad{color:var(--bad)}
   /* The grid context of the nested <section>/.s6/.s12 elements inside a section body and inside the always-visible block:
      `grid-column` has no effect without a `display:grid` ancestor, and these sections rely on it. */
   .pane-grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:12px}
@@ -522,7 +525,7 @@
     <div class="homefigs" id="home-today"></div>
   </section>
 </div>
-  <details class="sec" id="sec-trades"><summary class="sech"><h2 class="big">Trades and results</h2></summary>
+  <details class="sec" id="sec-trades"><summary class="sech"><h2 class="big">Trades and results</h2> <span class="ss" id="sum-trades"></span></summary>
   <div class="pane-grid secbody">
 
 
@@ -617,7 +620,7 @@
     <div id="all-trades-shadow"></div>
   </section>
   </div></details>
-  <details class="sec" id="sec-strategies"><summary class="sech"><h2 class="big">Strategies</h2></summary>
+  <details class="sec" id="sec-strategies"><summary class="sech"><h2 class="big">Strategies</h2> <span class="ss" id="sum-strategies"></span></summary>
   <div class="pane-grid secbody">
 <div class="cap warn" id="sec-age-strategies" hidden></div>
 
@@ -715,7 +718,7 @@
     <div class="muted" style="font-size:10px;margin-top:6px" id="mw-note-tsla"></div>
   </section>
   </div></details>
-  <details class="sec" id="sec-why"><summary class="sech"><h2 class="big">Why no trade right now</h2></summary>
+  <details class="sec" id="sec-why"><summary class="sech"><h2 class="big">Why no trade right now</h2> <span class="ss" id="sum-why"></span></summary>
   <div class="pane-grid secbody">
 
 
@@ -724,7 +727,7 @@
     <div id="blockers"></div>
   </section>
   </div></details>
-  <details class="sec" id="sec-money"><summary class="sech"><h2 class="big">Money and risk</h2></summary>
+  <details class="sec" id="sec-money"><summary class="sech"><h2 class="big">Money and risk</h2> <span class="ss" id="sum-money"></span></summary>
   <div class="pane-grid secbody">
 
   <!-- Money confidence (MC-1): the first panel on this tab, above every other. A
@@ -760,7 +763,7 @@
     </div>
   </section>
   </div></details>
-  <details class="sec" id="sec-learning"><summary class="sech"><h2 class="big">Learning and research</h2></summary>
+  <details class="sec" id="sec-learning"><summary class="sech"><h2 class="big">Learning and research</h2> <span class="ss" id="sum-learning"></span></summary>
   <div class="pane-grid secbody">
 <div class="cap warn" id="sec-age-learning" hidden></div>
 
@@ -912,7 +915,7 @@
     <div class="muted" style="font-size:10px;margin-top:6px" id="premarket-note"></div>
   </section>
   </div></details>
-  <details class="sec" id="sec-health"><summary class="sech"><h2 class="big">Health and trust</h2></summary>
+  <details class="sec" id="sec-health"><summary class="sech"><h2 class="big">Health and trust</h2> <span class="ss" id="sum-health"></span></summary>
   <div class="pane-grid secbody">
 
 
@@ -985,7 +988,7 @@
     </div>
   </section>
   </div></details>
-  <details class="sec" id="sec-market"><summary class="sech"><h2 class="big">Market data</h2></summary>
+  <details class="sec" id="sec-market"><summary class="sech"><h2 class="big">Market data</h2> <span class="ss" id="sum-market"></span></summary>
   <div class="pane-grid secbody">
 
   <section class="s12">
@@ -1022,7 +1025,7 @@
       <tbody id="data-chain-rows"></tbody></table>
   </section>
   </div></details>
-  <details class="sec" id="sec-switches"><summary class="sech"><h2 class="big">Switches and settings</h2></summary>
+  <details class="sec" id="sec-switches"><summary class="sech"><h2 class="big">Switches and settings</h2> <span class="ss" id="sum-switches"></span></summary>
   <div class="pane-grid secbody">
 <div class="cap warn" id="sec-age-switches" hidden></div>
 
@@ -1070,7 +1073,7 @@
     <div class="muted" style="font-size:10px;margin-top:6px" id="stratfeatures-note"></div>
   </section>
   </div></details>
-  <details class="sec" id="sec-logs"><summary class="sech"><h2 class="big">Logs</h2></summary>
+  <details class="sec" id="sec-logs"><summary class="sech"><h2 class="big">Logs</h2> <span class="ss" id="sum-logs"></span></summary>
   <div class="pane-grid secbody">
 
 
@@ -9147,7 +9150,132 @@ async function refresh(){
 // Draws the page from one set of reads. Home, the header and the global strip are
 // drawn every time; every other pane only while its tab is the one shown (see
 // `want`), and once more from these same reads when it is opened.
+// Step 4b (26 Nov 2026): one line in each section's title, so a closed section still says what it holds. Each line is
+// built from the reads of this repaint, never copied from a panel's tag: a tag is written for its own panel and reads
+// wrong out of it ("14% of 40% needed" is the shadow path's news score, not why long_term did not buy). No dollar figure:
+// the money line above is the one place a P&L total is drawn on the first screen, with its n and SE (MONEY-FIGURES).
+// Unknown is said ("no reading", "unknown"), never drawn as a zero. Grey, amber for a reading that is missing,
+// unreadable or stale, red only where the panel itself would stop trading; never green. Every served string goes through
+// esc() and every number through chN or Number, as in every other panel (the escape scan and the hostile-leaf guard).
+const SEC_LINE={};
+function secLineN(w){
+  if(!w) return null; const t=chN(w.trades); if(t!=null) return t;
+  return Array.isArray(w.tiers)?w.tiers.reduce((a,x)=>a+(chN(x&&x.trades)||0),0):null;
+}
+SEC_LINE.trades=D=>{
+  const pl=D.pl, pos=D.pos;
+  if(!pl) return ["trades: no reading (/api/pnl did not answer)","warn"];
+  const t=secLineN(pl.today), w=secLineN(pl.week), held=Array.isArray(pos)?`${pos.length} held now`:"held: no reading";
+  return [`today ${t==null?"unknown":t} closed · this week ${w==null?"unknown":w} closed · ${held}`,
+    (t==null||w==null||!Array.isArray(pos))?"warn":""];
+};
+SEC_LINE.strategies=D=>{
+  const t=D.st&&D.st.strategy_tiers, names=(t&&t.tiers)?Object.keys(t.tiers).sort():[];
+  if(!names.length) return ["the strategy tiers were not served","warn"];
+  const tier=names.map(k=>[k,liveTier(D.st,k)]);
+  if(tier.some(([,v])=>v==null)) return ["the strategy tiers are unknown: no cycle read them in the last 15 min","warn"];
+  const paper=tier.filter(([,v])=>v==="paper").map(([k])=>k), rec=tier.filter(([,v])=>v!=="paper").map(([k])=>k);
+  return [`paper orders: ${paper.length?esc(paper.join(", ")):"none"} · record only: ${rec.length?esc(rec.join(", ")):"none"}`,""];
+};
+SEC_LINE.why=D=>{
+  const bl=D.bl;
+  if(!bl) return ["no reading (/api/blockers did not answer)","warn"];
+  if(bl.market_open===false) return ["market closed: nothing opens",""];
+  const g=bl.long_term_gate;
+  if(!g||g.available!==true) return ["why long_term did not buy: unknown (the refusal log was not read)","warn"];
+  const rules=Array.isArray(g.rules)?g.rules:[];
+  const seen=rules.filter(r=>r&&r.newest&&r.newest.as_of&&isFinite(Date.parse(r.newest.as_of)))
+    .sort((a,b)=>Date.parse(b.newest.as_of)-Date.parse(a.newest.as_of));
+  const today=rules.reduce((a,r)=>a+(chN(r&&r.today)||0),0);
+  if(!seen.length) return [`no refusal by ${esc(rules.map(r=>r&&r.rule_code).filter(Boolean).join(", ")||"the listed rules")} is recorded`,""];
+  // etStamp, not etTime: the newest refusal can be of an earlier day (on 26 Nov every newest one was of 25 Nov).
+  const r0=seen[0], who=r0.newest.names_long_term===true?"":" (names no strategy)";
+  return [`newest refusal: ${esc(r0.rule_code)} ${esc(r0.plain||"")}, ${etStamp(r0.newest.as_of)}${who} · ${today} today by the rules listed inside`,""];
+};
+SEC_LINE.money=D=>{
+  const dd=D.dd, mc=D.mc, parts=[]; let cls="";
+  if(!dd||dd.available===false){ parts.push("drawdown: no reading"); cls="warn"; }
+  else{
+    const f=chN(dd.drawdown_fraction), h=chN(dd.halt_fraction);
+    parts.push(f==null?"drawdown unknown":`drawn down ${(f*100).toFixed(1)}% of the float`);
+    if(f==null) cls="warn";
+    if(dd.paper_halts_off===true) parts.push("loss halts off on paper");
+    else if(dd.breached===true){ parts.push("DRAWDOWN HALT"); cls="bad"; }
+    else parts.push(h==null?"halt level unknown":`halt at ${Math.round(h*100)}%`);
+  }
+  if(!mc) { parts.push("money confidence: no reading"); if(!cls) cls="warn"; }
+  else if(mc.available===false){ parts.push("money confidence: unavailable"); if(!cls) cls="warn"; }
+  else { const l=mcLook(mc.all,mc.bar); parts.push(`money confidence ${l.pct} for all strategies, ${esc(l.note)}`); }
+  return [parts.join(" · "),cls];
+};
+SEC_LINE.learning=D=>{
+  const lr=D.lr;
+  if(!lr) return ["no reading (/api/learning did not answer)","warn"];
+  const v=lr.readiness, pp=lr.path_performance||{}, ks=Object.keys(pp);
+  // A path past its floor is served with `needs` null and a verdict that is not "insufficient" (opening_drive: 31
+  // windows, "unproven"); a path under it with "insufficient" and `needs` > 0. Counted by the verdict, never by `needs`.
+  const past=ks.filter(k=>{ const x=pp[k]||{}; return typeof x.verdict==="string"&&x.verdict!=="insufficient"; }).length;
+  const under=ks.filter(k=>(pp[k]||{}).verdict==="insufficient").length;
+  const ready=!v?"readiness: no verdict yet":v.ready===true?"a strategy meets the readiness bar":"nothing is ready for real money";
+  return [`${ready} · ${ks.length} graded path${ks.length===1?"":"s"}: ${past} past the sample floor, ${under} under it`,""];
+};
+SEC_LINE.health=D=>{
+  const st=D.st, hp=D.hp;
+  const lvl=st&&st.level?`capability ${esc(st.level)}`:"capability unknown";
+  let srcs, cls=(st&&st.level)?"":"warn";
+  if(hp==null){ srcs="source health: no reading"; cls="warn"; }
+  else if(!hp.length) srcs="no source registry attached";
+  else{
+    const by={}; for(const h of hp){ const s=String((h&&h.status)||"unknown"); by[s]=(by[s]||0)+1; }
+    const other=Object.entries(by).filter(([s])=>s!=="healthy").sort().map(([s,c])=>`${c} ${esc(s)}`);
+    srcs=`${hp.length} sources: `+(other.length?other.join(", "):"all healthy");
+    if(hp.some(h=>h&&h.critical&&h.status==="dead")) cls="bad";
+  }
+  return [`${lvl} · ${srcs}`,cls];
+};
+SEC_LINE.market=D=>{
+  const mk=D.mk;
+  if(!mk) return ["no reading (/api/market did not answer)","warn"];
+  if(!mk.available) return ["no chain snapshot this cycle","warn"];
+  const a=dataChainAge(mk); return [esc(a.text),a.stale?"warn":""];
+};
+SEC_LINE.switches=D=>{
+  const sw=D.sw;
+  if(sw==null) return ["no reading (/api/switches did not answer)","warn"];
+  if(sw.available===false||!Array.isArray(sw.rows)) return ["the switches could not be read","warn"];
+  const c=sw.counts;
+  if(!c) return [`${sw.rows.length} switches; the counts were not served`,"warn"];
+  const on=chN(c.ON), off=chN(c.OFF), unk=chN(c.UNKNOWN);
+  return [`${on==null?"?":on} on · ${off==null?"?":off} off · ${unk==null?"?":unk} unknown`,(unk||on==null||off==null)?"warn":""];
+};
+SEC_LINE.logs=D=>{
+  const rf=D.rf, cy=D.cy; let cls="";
+  const r=!rf?"refusals: no reading":rf.available===false?"the refusal log could not be read"
+    :rf.today?`${Number(chN(rf.today.total)||0).toLocaleString("en-US")} refusals today`:"refusals today: not served";
+  if(!rf||rf.available===false) cls="warn";
+  let c;
+  if(cy==null){ c="cycles: no reading"; cls="warn"; }
+  else{
+    const ms=(Array.isArray(cy)?cy:[]).map(x=>Date.parse(x&&x.at)).filter(isFinite);
+    c=ms.length?`newest cycle ${etTime(new Date(Math.max(...ms)).toISOString())}`:"no cycles yet";
+  }
+  return [`${r} · ${c}`,cls];
+};
+function drawSecLine(k,D){
+  const el=$("sum-"+k); if(!el) return;
+  const [text,cls]=SEC_LINE[k](D||{});
+  el.innerHTML=text; el.className="ss"+(cls?" "+cls:"");
+}
 function paint(D){
+  draw("sum-trades",()=>drawSecLine("trades",D));
+  draw("sum-strategies",()=>drawSecLine("strategies",D));
+  draw("sum-why",()=>drawSecLine("why",D));
+  draw("sum-money",()=>drawSecLine("money",D));
+  draw("sum-learning",()=>drawSecLine("learning",D));
+  draw("sum-health",()=>drawSecLine("health",D));
+  draw("sum-market",()=>drawSecLine("market",D));
+  draw("sum-switches",()=>drawSecLine("switches",D));
+  draw("sum-logs",()=>drawSecLine("logs",D));
   saveOpen();
   const {st,acct,pos,hp,mk,cy,nw,ct,cf,lr,rg,pt,fr,bl,rs,wl,ft,lb,pl,tr,qt,wb,
     sg,pr,rf,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs,pm,spnl}=D;
