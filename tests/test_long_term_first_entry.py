@@ -36,7 +36,7 @@ from tbot.risk.portfolio import Portfolio
 from tbot.risk.rules import LONG_TERM, RULES, evaluate
 from tbot.storage.config_table import BOUNDS, validate_overlay
 from tbot.storage.db import connect, migrate
-from tests.test_risk_rules import account, ctx, quote
+from tests.test_risk_rules import ctx, quote
 
 KEY = "long_term_first_entry_min"
 DAY = dt.date(2026, 9, 3)                                   # a Thursday, a full session
@@ -207,7 +207,7 @@ def test_a_bad_first_buy_value_switched_the_cut_off(bad, caplog):
 def test_the_shipped_default_and_the_reader_default_were_two_numbers():
     """The rule's own copy of the shipped minutes equals the key's default, and the bounds are one range in four places."""
     assert DEFAULTS[KEY] == 20.0 and isinstance(DEFAULTS[KEY], float)
-    assert rules.LONG_TERM_FIRST_ENTRY_DEFAULT_MIN == DEFAULTS[KEY]
+    assert DEFAULTS[KEY] == rules.LONG_TERM_FIRST_ENTRY_DEFAULT_MIN
     assert rules.LONG_TERM_FIRST_ENTRY_KEY == KEY
     assert LONG_TERM_RANGES[KEY] == (1.0, 60.0) == BOUNDS[KEY] == lt._RANGES[KEY]
     assert ENV_RANGES[KEY] == (1.0, 60.0)
@@ -322,7 +322,7 @@ def test_a_refused_early_buy_left_no_prediction_row_and_no_refusal_words(tmp_pat
     `long_term_prediction` row has `risk_allowed` 0 and `refusing_rule` holding R23 (the evening table's 09:31 arm reads the rows refused
     ONLY by R23), and the refusal ledger holds one row with `rule_code` R23, R23's own words and the contract."""
     now = at(9, 40)
-    engine, candidate = _engine_at(now)
+    engine, _candidate = _engine_at(now)
     result = engine.tick(now)
     assert result.priced_candidates, "the refused candidate was dropped before priced_candidates: no row can be written"
     conn = connect(tmp_path / "tbot.sqlite3")

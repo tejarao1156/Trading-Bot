@@ -35,6 +35,11 @@ from tests.test_risk_rules import quote
 GOLDEN = pathlib.Path(__file__).parent / "fixtures" / "model_layer_removal_golden.json"
 LEFT_OUT = {"R19"}
 """The one rule that left. Its verdict was always a pass with these inputs (off by default)."""
+ADDED_AFTER = {"R23"}
+"""Rules added AFTER the golden was written (27 Nov 2026, LONG-TERM-FIRST-ENTRY: R23 refuses a `long_term` buy before the open plus 20 minutes). The golden
+predates them, so their verdicts are left out of the comparison, and `test_a_rule_added_after_the_golden_passed_in_every_scenario` asserts they PASSED in every
+scenario (the clocks here are 10:00 and 11:00 ET, so R23 has nothing to refuse). Do not re-record the golden for them."""
+ADDED_AFTER_SEEN: list[tuple[str, bool]] = []
 
 PROFILES = {
     "paper": {},
@@ -56,6 +61,7 @@ def _intent(q, *, strategy: str | None, limit: float, age: float = 60.0) -> Orde
 
 
 def _signature(result, engine) -> dict:
+    ADDED_AFTER_SEEN.extend((v.rule, v.passed) for d in result.decisions for v in d.verdicts if v.rule in ADDED_AFTER)
     return {
         "level": str(result.level),
         "market_open": result.market_open,
@@ -63,7 +69,7 @@ def _signature(result, engine) -> dict:
         "decisions": [
             {"allowed": d.allowed,
              "verdicts": [[v.rule, v.passed, v.detail] for v in d.verdicts
-                          if v.rule not in LEFT_OUT]}
+                          if v.rule not in LEFT_OUT | ADDED_AFTER]}
             for d in result.decisions],
         "orders": [
             {"status": str(o.status), "reject": o.reject_reason,
@@ -179,6 +185,15 @@ def test_the_scenarios_actually_exercise_orders_refusals_and_exits():
     refusers = {r for v in gold.values() for d in v["decisions"]
                 for r, passed, _ in d["verdicts"] if not passed}
     assert len(refusers) >= 3, f"too few distinct refusing rules exercised: {sorted(refusers)}"
+
+
+def test_a_rule_added_after_the_golden_passed_in_every_scenario():
+    """The rules added after the golden are left out of the comparison above; here they must PASS wherever they ran (and they ran: a long_term entry at
+    10:00 ET meets R23), or the golden would hide a refusal the removal could not have caused."""
+    ADDED_AFTER_SEEN.clear()
+    signature()
+    assert ADDED_AFTER_SEEN, "no scenario met a rule added after the golden"
+    assert all(passed for _rule, passed in ADDED_AFTER_SEEN), [t for t in ADDED_AFTER_SEEN if not t[1]]
 
 
 @pytest.mark.parametrize("case", CASES)

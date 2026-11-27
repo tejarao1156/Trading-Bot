@@ -8,7 +8,6 @@ row False) and `long_term_stop_hard_fraction` (0.15, 0.10 to 0.50). With the har
 """
 from __future__ import annotations
 
-import dataclasses
 import datetime as dt
 import logging
 import math
@@ -17,14 +16,21 @@ import pathlib
 import pytest
 
 import tbot.config as config
-from tbot.config import DEFAULTS, ENV_RANGES, LONG_TERM_RANGES, enforce_profile, load_config, standing_rollback_rows
+from tbot.config import (
+    DEFAULTS,
+    ENV_RANGES,
+    LONG_TERM_RANGES,
+    enforce_profile,
+    load_config,
+    standing_rollback_rows,
+)
 from tbot.market_calendar import ET
 from tbot.paper_trading.compute import long_term as lt
 from tbot.paper_trading.compute.long_term import LongTermProfile, profile_from_config
 from tbot.paper_trading.risk import long_term_exits as lte
 from tbot.risk.exits import ExitReason
 from tbot.storage.config_table import BOUNDS, validate_overlay
-from tests.test_long_term_profit_floor_engine import OCC, PAID, Rig, at
+from tests.test_long_term_profit_floor_engine import OCC, Rig, at
 
 ON, HARD = "long_term_stop_second_reading", "long_term_stop_hard_fraction"
 SRC = pathlib.Path(__file__).resolve().parents[1] / "src" / "tbot"
@@ -342,7 +348,7 @@ def test_the_memory_was_written_before_decide():
     rig = _rig()
     rig.tick(11, 0, 7.10)
     assert rig.held, "a first reading sold the lot: the memory was written before decide"
-    assert list(rig.eng._stop_readings.values())[0][0] == pytest.approx(7.10)
+    assert next(iter(rig.eng._stop_readings.values()))[0] == pytest.approx(7.10)
 
 
 def test_a_stale_cycle_reset_the_count():
@@ -483,8 +489,8 @@ def test_the_candidate_step_judged_a_hypothetical_stop_on_one_reading(tmp_path):
 def test_the_grader_graded_a_monday_row_with_the_plain_stop():
     """The grader walks the previous fresh bid: a Monday row (dials row of 30 Nov 09:30: the rule on) that dips to -11% and recovers is not stopped; the
     same path under the 27 Nov row (the plain 10% stop) is. One path, two rows, two grades."""
-    from tests.test_what_if_ladder import path, row
     from tbot.research import what_if_ladder as wl
+    from tests.test_what_if_ladder import path, row
 
     monday = dt.datetime(2026, 11, 30, 10, 0, tzinfo=ET)
     friday = dt.datetime(2026, 11, 27, 10, 0, tzinfo=ET)
@@ -498,8 +504,8 @@ def test_the_grader_graded_a_monday_row_with_the_plain_stop():
 
 def test_the_grader_graded_an_old_row_with_the_second_reading():
     """An older row keeps the plain stop: the rows of 24 and 25 Nov (stop 0.15) are not graded by a rule that was not in force."""
-    from tests.test_what_if_ladder import T24, path, row
     from tbot.research import what_if_ladder as wl
+    from tests.test_what_if_ladder import T24, path, row
 
     grade = wl.grade_row(row(at=T24), path(T24, [9.5, 8.4, 9.6, 10.6, 11.6, 11.5]), schedule=[])
     assert grade.exit_reason == "long_term_stop", "the 15% stop of 24 Nov sold at the first reading under it"
@@ -507,8 +513,8 @@ def test_the_grader_graded_an_old_row_with_the_second_reading():
 
 def test_the_grader_second_reading_followed_the_decide_it_walks():
     """Two readings in a row under the line sell on the second, at the bid of the observation after it (decide on k, sell on k+1)."""
-    from tests.test_what_if_ladder import path, row
     from tbot.research import what_if_ladder as wl
+    from tests.test_what_if_ladder import path, row
 
     monday = dt.datetime(2026, 11, 30, 10, 0, tzinfo=ET)
     grade = wl.grade_row(row(at=monday), path(monday, [9.5, 8.9, 8.8, 8.7, 8.6]), schedule=[])

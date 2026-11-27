@@ -268,9 +268,11 @@ def report_long_term_first_entry(config: Mapping[str, Any], built_in: Mapping[st
         from tbot.risk.rules import _first_entry_minutes
 
         minutes = _first_entry_minutes(config)
+        if minutes is None:
+            minutes = 1.0                       # the key is not in this configuration: R23 is off there, which is the old rule
         source = _source(FIRST_ENTRY_KEY, config, built_in, rows, env)
-        start = 9 * 60 + 30 + int(round(minutes))
-        clock = f"{start // 60:02d}:{start % 60:02d}"
+        seconds = round((9 * 60 + 30 + minutes) * 60)
+        clock = f"{seconds // 3600:02d}:{seconds % 3600 // 60:02d}" + (f":{seconds % 60:02d}" if seconds % 60 else "")
         if minutes <= 1.0:
             line = (f"long_term first buy: from 09:31 ET (the old rule: R23 refuses nothing the old rules allowed). "
                     f"{FIRST_ENTRY_KEY}={config.get(FIRST_ENTRY_KEY)!r} [{source}]. Set it to 20 to hold the first buy to the exchange "

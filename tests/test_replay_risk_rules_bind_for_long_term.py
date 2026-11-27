@@ -215,6 +215,9 @@ def test_the_intraday_replay_skipped_r22_without_saying_so():
 
     assert "r22_long_term_one_side" in RULES_APPLIED
     assert "r22_long_term_one_side" in {f.__name__ for f in _RULES_RUN}
+    # R23 (LONG-TERM-FIRST-ENTRY, 27 Nov 2026): classified too, a no-op for the untagged candidates this replay builds.
+    assert "r23_long_term_first_entry" in RULES_APPLIED
+    assert "r23_long_term_first_entry" in {f.__name__ for f in _RULES_RUN}
 
 
 def test_a_replay_and_the_live_engine_disagreed_about_r22():

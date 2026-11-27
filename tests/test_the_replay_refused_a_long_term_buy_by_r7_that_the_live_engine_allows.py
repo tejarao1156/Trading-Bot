@@ -356,7 +356,8 @@ def test_the_replay_gate_table_said_r7_was_applied_when_the_engine_does_not():
     assert row.status == "replayed"
     for words in (R7, "long_term_mode", "profile", "not enforced", "PAPER-LOSS-HALTS-OFF", "enforced in every other case"):
         assert words in row.note, (words, row.note)
-    assert "R1-R22 risk engine" in table
+    # 27 Nov 2026 (LONG-TERM-FIRST-ENTRY): the common row names R23 as well, so it reads R1-R23.
+    assert "R1-R23 risk engine" in table
     for base in ("opening_drive", "macd_rsi"):
         assert "R7 friction budget" not in {g.gate for g in interpret.GATE_TABLES[base]}, base
 
