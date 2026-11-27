@@ -173,7 +173,10 @@ def test_the_boot_said_the_close_sale_without_saying_it_prices_off_an_old_print(
     assert "10 minutes before the close" in on and "exchange calendar" in on, on
     assert "OLD print" in on and "venue fills at its own bid" in on, on
     assert "never a print from before today's open" in on, on
-    assert "does not cover the event flatten or the max hold" in on, on
+    # 26 Nov 2026 (his answer of 20:33:21 ET): the event flatten and the max hold are covered for a lot that is due for the same-day sale.
+    assert "does not cover the event flatten or the max hold" not in on, on
+    assert ("also covers a lot that the event flatten or the max hold would hold for want of a fresh printed bid "
+            "(such a lot is due for the same-day sale too)") in on, on
     assert f"set {ON} to false and restart" in on, on
     assert "Paper only" in on, on
     caplog.clear()

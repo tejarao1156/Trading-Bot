@@ -261,16 +261,20 @@ def test_the_close_sale_skipped_the_stop_or_the_target():
 
 
 def test_the_close_sale_did_not_cover_the_event_flatten_or_the_max_hold_holds():
-    """KNOWN LIMIT, pinned so a later change is a decision: the event-flatten and max-hold rungs return their own HOLD on
-    "no fresh printed bid" BEFORE the same-day rung, so an earlier-day lot inside a Tesla event lead (or past 45 days) is still
-    held past the bell when it has no fresh bid. The brief's question 4: not built."""
+    """The mistake: the event-flatten and max-hold rungs returned their own HOLD on "no fresh printed bid" BEFORE the same-day rung, so an
+    earlier-day lot inside a Tesla event lead (or past 45 days) was held past the bell when it had no fresh bid. On 24 Nov 2026 this test pinned
+    that limit on purpose (the brief's question 4). His answer of 26 Nov 2026, 20:33:21 ET ("Yes, cover both (Recommended)"), replaced it: at
+    15:55, with the lead passed, both lots are offered off the old print under the same-day reason, and the detail says which hold it was."""
     yesterday = at(10, 0, day=dt.date(2026, 11, 17))
     event = dt.date(2026, 11, 20)
     flatten = stale_call(now=at(15, 55), opened_at=yesterday, next_event_date=event)
-    assert flatten.reason is ExitReason.HOLD and "event flatten due" in flatten.detail, flatten
+    assert flatten.reason is lte.LongTermExitReason.SESSION_END_STALE and flatten.should_close, flatten
+    assert flatten.urgency == "immediate"
+    assert "the event flatten is due (2 day(s) out)" in flatten.detail, flatten.detail
     old = at(10, 0, day=dt.date(2026, 9, 1))
     held = stale_call(now=at(15, 55), opened_at=old)
-    assert held.reason is ExitReason.HOLD and "max-hold reached" in held.detail, held
+    assert held.reason is lte.LongTermExitReason.SESSION_END_STALE and held.should_close, held
+    assert "the max hold is reached (" in held.detail and "calendar days held)" in held.detail, held.detail
 
 
 # ============================================================================== the switches, the replays, the callers
@@ -410,33 +414,49 @@ def test_the_close_sale_said_nothing_about_the_age_or_the_gain():
 
 def test_the_close_sale_changed_a_decision_outside_its_window():
     """A differential over times, lots, bids, ages and windows: with the keyword absent and with it present, every verdict
-    outside the lead and every verdict with a fresh bid is equal; the keyword only ever turns a due HOLD into the stale sale."""
+    outside the lead and every verdict with a fresh bid is equal; the keyword only ever turns a due HOLD into the stale sale.
+
+    26 Nov 2026: the HOLD the keyword may turn is now one of three (the same-day sale's, and, for a lot that is due, the event flatten's and the
+    max hold's, his answer of 20:33:21 ET). The grid has a max-hold lot (1 Sep) and a profile with the same-day rule OFF, where nothing may flip.
+    A completeness check restates the rule on each cell: a flip happens exactly when the base is one of the three HOLDs, the lot is due for the
+    same-day sale and ``_stale_close_sale`` gives a sale, and every other cell is equal."""
     times = [at(9, 31), at(12, 0), at(15, 39, 59), at(15, 40), at(15, 49, 59), at(15, 50), at(15, 55), at(15, 59, 59), at(16, 30),
              at(9, 31, day=dt.date(2026, 11, 19)), at(12, 50, day=HALF_DAY), at(15, 50, day=HALF_DAY)]
-    opened = [at(10, 0), at(10, 0, day=dt.date(2026, 11, 17)), None]
+    opened = [at(10, 0), at(10, 0, day=dt.date(2026, 11, 17)), at(10, 0, day=dt.date(2026, 9, 1)), None]
     bids = [None, 7.9, 8.0, 10.0, 11.5, 12.0, math.nan]
     ages = [None, 0.0, 29.0, 31.0, 600.0, 1800.0, 90000.0]
-    flips = 0
-    for now in times:
-        for opened_at in opened:
-            for bid in bids:
-                for age in ages:
-                    for window in (None, 20.0):
-                        for event in (None, dt.date(2026, 11, 20)):
-                            kw = dict(now=now, entry_price=PAID, mark=PAID if bid is None else bid, sellable=bid,
-                                      opened_at=opened_at, expiry=EXPIRY, next_event_date=event, config={},
-                                      printed_bid=bid, quote_age_s=age, profile=profile(), close_before_end_min=window)
-                            a = lte.decide(**kw)
-                            b = lte.decide(**kw, stale_sale_before_end_min=LEAD)
-                            if (a.reason, a.urgency, a.detail) == (b.reason, b.urgency, b.detail):
-                                continue
-                            flips += 1
-                            assert a.reason is ExitReason.HOLD and "same-day sale due" in a.detail, (kw, a, b)
-                            assert b.reason is lte.LongTermExitReason.SESSION_END_STALE and b.should_close, (kw, a, b)
-                            minutes = (session_for(now.astimezone(ET).date()).close - now).total_seconds() / 60.0
-                            assert 0.0 <= minutes <= LEAD, (kw, minutes)
-                            assert age is not None and math.isfinite(age) and age > 30.0, (kw, "a fresh bid was available")
-    assert flips > 0, "the differential never reached the rung it is about"
+    heads = {"same-day sale due": None, "event flatten due": "the event flatten is due", "max-hold reached": "the max hold is reached"}
+    flips = dict.fromkeys(heads, 0)
+    for same_day in (True, False):
+        prof = profile(same_day=same_day)
+        for now in times:
+            for opened_at in opened:
+                for bid in bids:
+                    for age in ages:
+                        for window in (None, 20.0):
+                            for event in (None, dt.date(2026, 11, 20)):
+                                kw = dict(now=now, entry_price=PAID, mark=PAID if bid is None else bid, sellable=bid,
+                                          opened_at=opened_at, expiry=EXPIRY, next_event_date=event, config={},
+                                          printed_bid=bid, quote_age_s=age, profile=prof, close_before_end_min=window)
+                                a = lte.decide(**kw)
+                                b = lte.decide(**kw, stale_sale_before_end_min=LEAD)
+                                head = next((h for h in heads if a.reason is ExitReason.HOLD and a.detail.startswith(h)), None)
+                                due = lte._same_day_due(prof, now, opened_at, window)
+                                sale = (lte._stale_close_sale(now, PAID, bid, bid, age, LEAD, "x")
+                                        if head is not None and due is not None else None)
+                                if sale is None:
+                                    assert (a.reason, a.urgency, a.detail) == (b.reason, b.urgency, b.detail), (kw, a, b)
+                                    continue
+                                assert b.reason is lte.LongTermExitReason.SESSION_END_STALE and b.should_close, (kw, a, b)
+                                assert b.urgency == "immediate", (kw, b)
+                                assert same_day, "the same-day rule was off and a lot was sold off an old print"
+                                flips[head] += 1
+                                minutes = (session_for(now.astimezone(ET).date()).close - now).total_seconds() / 60.0
+                                assert 0.0 <= minutes <= LEAD, (kw, minutes)
+                                assert age is not None and math.isfinite(age) and age > 30.0, (kw, "a fresh bid was available")
+                                if heads[head] is not None:
+                                    assert heads[head] in b.detail, (kw, b.detail)
+    assert all(n > 0 for n in flips.values()), f"the differential never reached a rung it is about: {flips}"
 
 
 def test_a_fault_in_the_close_sale_skipped_the_stop(monkeypatch, caplog):
@@ -479,6 +499,268 @@ def test_a_stale_sale_helper_that_raised_held_the_lot_with_todays_text(monkeypat
     got = stale_call(now=at(15, 55))
     assert len(calls) >= 2, "the stale rung did not read the calendar a second time"
     assert got.reason is ExitReason.HOLD and "same-day sale due" in got.detail, got
+
+
+# ============================================ 26 Nov 2026: the close sale also covers the event-flatten and max-hold holds
+EARLIER = at(10, 0, day=dt.date(2026, 11, 17))
+EVENT = dt.date(2026, 11, 20)                  # two days after the test day 18 Nov: inside the 3-day event lead
+OLD_LOT = at(10, 0, day=dt.date(2026, 9, 1))   # 78 days held on 18 Nov: past the 45-day ceiling
+HOLD_WORDS = ("no fresh printed bid", "same-day sale due", "event flatten due", "max-hold reached")
+
+
+def hold_probe(now, *, opened, event, extra=None, quoted_at=None, broker=None):
+    """One cycle through the real ``Engine.tick``; the lot is bought at ``opened`` and the engine reads ``event`` as the next Tesla date.
+    Returns ``(orders, exit look, lot still open)``."""
+    broker = Spy(clock=now) if broker is None else broker
+    eng, pf, _q = blind_engine(now, broker=broker, opened=opened, config_extra=extra, quoted_at=quoted_at)
+    if event is not None:
+        eng._next_tesla_event_date = lambda _now: event      # an instance attribute: the engine calls self._next_tesla_event_date(now)
+    eng.tick(now)
+    return list(broker.sells), eng.last_exit_look.get(OCC), bool(pf.open_positions)
+
+
+@pytest.mark.parametrize("hh,mm", [(15, 50), (15, 55), (15, 59)])
+def test_an_earlier_day_lot_inside_the_event_lead_was_held_past_the_bell_with_no_fresh_bid(hh, mm):
+    """Through the real engine: a lot bought on 17 Nov, a Tesla date two days out, no chain this cycle and the last print at 15:20. The event flatten
+    returned its own HOLD for want of a fresh bid, so the lot passed the bell. From 15:50 it is offered under the same-day reason, as a must-fill
+    offer: six ticks under the 10.00 print, limit 9.70, and the simulated venue fills it."""
+    sells, _look, still_open = hold_probe(at(hh, mm), opened=EARLIER, event=EVENT)
+    assert len(sells) == 1 and not still_open, sells
+    order = sells[0]
+    assert order.meta["reason"] == LONG_TERM_SESSION_END_STALE, order.meta
+    assert order.meta["concession_ticks"] == 6 and order.limit_price == pytest.approx(9.70), (order.meta, order.limit_price)
+    assert order.limit_price < 10.00
+
+
+def test_an_earlier_day_lot_was_held_before_the_lead_inside_the_event_lead():
+    """15:49 is before the lead: the event flatten's HOLD stays, byte for byte, with the words the page reads."""
+    sells, look, still_open = hold_probe(at(15, 49), opened=EARLIER, event=EVENT)
+    assert not sells and still_open
+    assert look[0] == str(ExitReason.HOLD) and look[1].startswith("event flatten due (2 day(s) out) but no fresh printed bid"), look
+
+
+def test_a_lot_past_the_max_hold_ceiling_was_held_past_the_bell_with_no_fresh_bid():
+    sells, _look, still_open = hold_probe(at(15, 55), opened=OLD_LOT, event=None)
+    assert [o.meta["reason"] for o in sells] == [LONG_TERM_SESSION_END_STALE] and not still_open, sells
+    assert sells[0].meta["concession_ticks"] == 6 and sells[0].limit_price == pytest.approx(9.70)
+    sells, look, still_open = hold_probe(at(15, 45), opened=OLD_LOT, event=None)
+    assert not sells and still_open and look[1].startswith("max-hold reached ("), look
+
+
+@pytest.mark.parametrize("extra", [{"long_term_same_day_only": False}, {KEY: False}, {"profile": "prod"}])
+@pytest.mark.parametrize("lot,event", [("event", EVENT), ("maxhold", None)])
+def test_the_close_sale_for_a_hold_ran_with_the_same_day_sale_off(extra, lot, event):
+    """The engine with the same-day rule OFF (its own rollback), the stale key OFF, or a prod profile: held, with today's text, no order.
+    With the same-day rule off nothing is ever due, so a hold must not borrow the close sale (the Option 2 the brief rejected)."""
+    opened = EARLIER if lot == "event" else OLD_LOT
+    sells, look, still_open = hold_probe(at(15, 55), opened=opened, event=event, extra=extra)
+    assert not sells and still_open, (extra, look)
+    assert look[0] == str(ExitReason.HOLD) and look[1].split(" but ")[0] in (
+        "event flatten due (2 day(s) out)", f"max-hold reached ({(at(15, 55) - opened).total_seconds() / 86400.0:.1f} days)"), look
+
+
+def test_the_close_sale_for_a_hold_ran_with_the_same_day_sale_off_at_decision_level():
+    off = profile(same_day=False)
+    for opened, event, head in ((EARLIER, EVENT, "event flatten due"), (OLD_LOT, None, "max-hold reached")):
+        d = stale_call(now=at(15, 55), opened_at=opened, next_event_date=event, profile=off)
+        assert d.reason is ExitReason.HOLD and d.detail.startswith(head) and not d.should_close, d
+
+
+def test_the_close_sale_for_a_hold_ran_without_the_lead():
+    """The replays, the nightly loop, the parameter-candidate test and the manual-Sell verdict line call ``decide`` with no lead: both holds keep today's
+    text at 15:55 whatever the print."""
+    for kw in ({}, {"stale_sale_before_end_min": None}):
+        for opened, event, head in ((EARLIER, EVENT, "event flatten due"), (OLD_LOT, None, "max-hold reached")):
+            base = dict(now=at(15, 55), entry_price=PAID, mark=PAID, sellable=PAID, opened_at=opened, expiry=EXPIRY, config={},
+                        next_event_date=event, printed_bid=PAID, quote_age_s=OLD, profile=profile(), close_before_end_min=20.0)
+            d = lte.decide(**base, **kw)
+            assert d.reason is ExitReason.HOLD and d.detail.startswith(head) and "no fresh printed bid" in d.detail, d
+    for bad in (0.0, -10.0, math.nan, math.inf, True, "10", 0):
+        d = stale_call(now=at(15, 55), opened_at=EARLIER, next_event_date=EVENT, stale_sale_before_end_min=bad)
+        assert d.reason is ExitReason.HOLD, f"a lead of {bad!r} is not a lead"
+
+
+def test_the_close_sale_for_a_hold_pre_empted_a_fresh_bid_flatten():
+    """A FRESH bid in the lead is still the event flatten (three ticks under, not a must-fill reason), or the max hold: never the stale reason."""
+    event = stale_call(now=at(15, 55), opened_at=EARLIER, next_event_date=EVENT, quote_age_s=10.0)
+    assert event.reason is lte.LongTermExitReason.EVENT_FLATTEN, event
+    maxhold = stale_call(now=at(15, 55), opened_at=OLD_LOT, quote_age_s=10.0)
+    assert maxhold.reason is lte.LongTermExitReason.MAX_HOLD, maxhold
+    sells, _look, _open = hold_probe(at(15, 55), opened=EARLIER, event=EVENT, quoted_at=at(15, 54, 50))
+    assert [o.meta["reason"] for o in sells] == ["long_term_event_flatten"] and sells[0].meta["concession_ticks"] == 3, sells
+
+
+def test_the_close_sale_for_a_hold_used_a_print_from_yesterday():
+    open_ = session_for(dt.date(2026, 11, 18)).open
+    now = at(15, 55)
+    since_open = (now - open_).total_seconds()
+    for opened, event in ((EARLIER, EVENT), (OLD_LOT, None)):
+        assert stale_call(now=now, opened_at=opened, next_event_date=event,
+                          quote_age_s=since_open).reason is lte.LongTermExitReason.SESSION_END_STALE
+        for age in (since_open + 1.0, 86400.0 * 2, None, math.nan, math.inf, -5.0):
+            d = stale_call(now=now, opened_at=opened, next_event_date=event, quote_age_s=age)
+            assert d.reason is ExitReason.HOLD and not d.should_close, (opened, age, d)
+        for field in ("sellable", "printed_bid"):
+            for bad in (None, 0.0, -1.0, math.nan, True):
+                d = stale_call(now=now, opened_at=opened, next_event_date=event, **{field: bad})
+                assert d.reason is ExitReason.HOLD, (field, bad, d)
+
+
+def test_a_fault_in_the_close_sale_for_a_hold_raised_out_of_decide(monkeypatch, caplog):
+    """``_stale_close_sale`` raising, and the calendar failing on its second read: each is a HOLD with today's text, logged at ERROR, and no exception
+    out of ``decide`` (a raise there would skip the lot's whole exit check for the cycle)."""
+    for opened, event, head in ((EARLIER, EVENT, "event flatten due"), (OLD_LOT, None, "max-hold reached")):
+        expected = _same_without_the_keyword(now=at(15, 55), opened_at=opened, next_event_date=event)
+        assert expected.detail.startswith(head)
+
+        def boom(*a, **k):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(lte, "_stale_close_sale", boom)
+        with caplog.at_level(logging.ERROR):
+            got = stale_call(now=at(15, 55), opened_at=opened, next_event_date=event)
+        assert got == expected, got
+        assert any("event flatten or the max hold holds" in r.getMessage() for r in caplog.records), [r.getMessage()[:80] for r in caplog.records]
+        monkeypatch.undo()
+        caplog.clear()
+        real = lte.session_for
+        calls = []
+
+        def second_call_fails(day, _real=real, _calls=calls):
+            _calls.append(day)
+            if len(_calls) >= 2:
+                raise RuntimeError("the calendar failed on its second read")
+            return _real(day)
+
+        monkeypatch.setattr(lte, "session_for", second_call_fails)
+        got = stale_call(now=at(15, 55), opened_at=opened, next_event_date=event)
+        assert len(calls) >= 2 and got.reason is ExitReason.HOLD and got.detail.startswith(head), (calls, got)
+        monkeypatch.undo()
+
+
+def test_the_close_sale_for_a_hold_did_not_say_which_hold():
+    """The detail names the hold, and carries none of the four openings the page reads as "cannot be sold"."""
+    flatten = stale_call(now=at(15, 55), opened_at=EARLIER, next_event_date=EVENT)
+    held = stale_call(now=at(15, 55), opened_at=OLD_LOT)
+    assert "the event flatten is due (2 day(s) out)" in flatten.detail and "the max hold is reached (" in held.detail
+    assert "event flatten" not in held.detail and "max hold" not in flatten.detail
+    for sold in (flatten, held):
+        assert sold.detail.startswith("same-day sale on an old print: the lot opened on "), sold.detail
+        assert "an earlier Eastern day than 2026-11-18" in sold.detail
+        for phrase in HOLD_WORDS:
+            assert phrase not in sold.detail, (phrase, sold.detail)
+        assert "$10.00 was seen 1800 s ago" in sold.detail and "+0.0% of the $10.00 paid" in sold.detail
+    # a lot opened today in the lead (the same-day rule's own window) says the window, and the hold it was in
+    today = stale_call(now=at(15, 55), next_event_date=EVENT, profile=profile())
+    assert today.reason is lte.LongTermExitReason.SESSION_END_STALE and "5 minute(s) to the close" in today.detail
+    assert "the event flatten is due (2 day(s) out)" in today.detail
+
+
+def test_the_close_sale_for_a_hold_was_not_logged_once_a_lot_and_day(caplog):
+    now = at(15, 50)
+    broker = Declining(clock=now)
+    eng, _pf, _ = blind_engine(now, broker=broker, opened=EARLIER)
+    eng._next_tesla_event_date = lambda _now: EVENT
+    with caplog.at_level(logging.ERROR, logger="tbot.engine"):
+        eng.tick(now)
+        eng.tick(at(15, 51))
+        eng.tick(at(15, 52))
+    lines = [r.getMessage() for r in caplog.records if "OLD print" in r.getMessage()]
+    assert len(lines) == 1 and OCC in lines[0] and "same day" in lines[0] and "the event flatten is due" in lines[0], lines
+    assert len(broker.sells) >= 3, "the venue declined every offer: each cycle offers again"
+
+
+def test_the_exit_decision_lost_a_statement_or_reordered_two():
+    """``decide`` is the money path. With the two new pairs (the call of ``_stale_sale_for_a_hold`` and the ``if stale is not None: return stale`` after it, in
+    rung 3 and rung 4) taken out, its statements are the statements of ``1590431c`` in the same order, so nothing else of it moved: not the
+    expiry check, not the unpriceable check, not the target, the stop, rung 7 or the profit floor, and not the HOLD texts of the two rungs."""
+    fixture = pathlib.Path(__file__).resolve().parent / "fixtures" / "long_term_decide_body_1590431c.txt"
+    old = ast.parse("def _f():\n" + fixture.read_text()).body[0].body
+    assert len(old) == 18, "the fixture is not the 18 statements of the body at 1590431c"
+
+    class _Strip(ast.NodeTransformer):
+        pairs = 0
+
+        def _strip(self, stmts):
+            out, i = [], 0
+            while i < len(stmts):
+                node = stmts[i]
+                nxt = stmts[i + 1] if i + 1 < len(stmts) else None
+                if (isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
+                        and isinstance(node.value.func, ast.Name) and node.value.func.id == "_stale_sale_for_a_hold"
+                        and isinstance(nxt, ast.If) and ast.dump(nxt.test) == ast.dump(ast.parse("stale is not None").body[0].value)
+                        and len(nxt.body) == 1 and isinstance(nxt.body[0], ast.Return) and ast.dump(nxt.body[0].value) == ast.dump(ast.Name("stale", ast.Load()))
+                        and not nxt.orelse):
+                    _Strip.pairs += 1
+                    i += 2
+                    continue
+                out.append(self.visit(node))
+                i += 1
+            return out
+
+        def generic_visit(self, node):
+            for field, value in ast.iter_fields(node):
+                if isinstance(value, list) and value and isinstance(value[0], ast.stmt):
+                    setattr(node, field, self._strip(value))
+                elif isinstance(value, list):
+                    setattr(node, field, [self.visit(v) if isinstance(v, ast.AST) else v for v in value])
+                elif isinstance(value, ast.AST):
+                    setattr(node, field, self.visit(value))
+            return node
+
+    tree = ast.parse(pathlib.Path(lte.__file__).read_text())
+    func = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "decide")
+    body = func.body[1:] if (isinstance(func.body[0], ast.Expr) and isinstance(func.body[0].value, ast.Constant)) else func.body
+    func.body = body
+    _Strip().visit(func)
+    assert _Strip.pairs == 2, f"expected the call and its return in rung 3 and in rung 4 (2 pairs), found {_Strip.pairs}"
+    assert [ast.dump(n) for n in func.body] == [ast.dump(n) for n in old], "decide lost a statement or reordered two"
+
+
+def test_the_close_sale_for_a_hold_moved_another_decision_through_the_engine(monkeypatch):
+    """The engine differential: a grid of scenes through the real ``Engine.tick``, each run twice, once as built and once with the helper patched to
+    ``None`` (by the AST pin above that is the code of ``1590431c``). Orders, the exit look, the open lots and the cycle's errors are equal everywhere
+    except the scenes the rule is about, which an independent restatement of the rule names: the paper default, the last ten minutes, an old print
+    of today, and a lot that the event flatten (inside the lead, not exempt) or the max hold would hold."""
+    clocks = [at(15, 39), at(15, 49, 59), at(15, 50), at(15, 55), at(15, 59, 59), at(16, 5)]
+    lots = [("today", at(10, 0)), ("earlier", EARLIER), ("maxhold", OLD_LOT)]
+    prints = ["fresh", "old", "yesterday"]
+    configs = [("default", {}), ("row false", {KEY: False}), ("prod", {"profile": "prod"}),
+               ("same day off", {"long_term_same_day_only": False}), ("blackout full", {"earnings_blackout_mode": "full"})]
+    flipped = {"event": 0, "maxhold": 0}
+    real = getattr(lte, "_stale_sale_for_a_hold", None)
+
+    def scene(now, opened, event, quoted, extra, patched):
+        monkeypatch.setattr(lte, "_stale_sale_for_a_hold", (lambda *a, **k: None) if patched else real, raising=False)
+        broker = Spy(clock=now)
+        eng, pf, _q = blind_engine(now, broker=broker, opened=opened, config_extra=extra, quoted_at=quoted)
+        if event is not None:
+            eng._next_tesla_event_date = lambda _now: event
+        result = eng.tick(now)
+        orders = [(o.meta.get("reason"), round(o.limit_price, 4), o.meta.get("concession_ticks"), o.meta.get("retry_in_cycle"))
+                  for o in broker.sells]
+        return orders, eng.last_exit_look.get(OCC), tuple(sorted(p.occ_symbol for p in pf.open_positions)), tuple(result.errors)
+
+    for now in clocks:
+        quoted = {"fresh": now - dt.timedelta(seconds=5), "old": at(15, 20), "yesterday": at(15, 55, day=dt.date(2026, 11, 17))}
+        for lot_name, opened in lots:
+            for event in (None, EVENT):
+                for kind in prints:
+                    for cfg_name, extra in configs:
+                        new = scene(now, opened, event, quoted[kind], extra, patched=False)
+                        base = scene(now, opened, event, quoted[kind], extra, patched=True)
+                        in_lead = 0.0 <= (session_for(now.astimezone(ET).date()).close - now).total_seconds() / 60.0 <= LEAD
+                        event_hold = (event is not None and (lot_name != "today" or cfg_name == "blackout full"))
+                        maxhold_hold = lot_name == "maxhold"
+                        expected_flip = (cfg_name in ("default", "blackout full") and in_lead and kind == "old"
+                                         and (event_hold or maxhold_hold))
+                        if not expected_flip:
+                            assert new == base, (now, lot_name, event, kind, cfg_name, new, base)
+                            continue
+                        assert [o[0] for o in new[0]] and {o[0] for o in new[0]} == {LONG_TERM_SESSION_END_STALE}, (now, lot_name, event, cfg_name, new)
+                        assert not base[0] and base[2], (now, lot_name, event, cfg_name, base)
+                        flipped["event" if event_hold else "maxhold"] += 1
+    assert flipped["event"] > 0 and flipped["maxhold"] > 0, f"the grid never reached a case it is about: {flipped}"
 
 
 # ======================================================================================== the order path, unchanged
