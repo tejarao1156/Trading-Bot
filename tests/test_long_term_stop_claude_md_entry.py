@@ -33,7 +33,11 @@ def _flat(text: str) -> str:
 
 START = "- **No new `long_term` entry after N stops in a day, and a pause after a stop (LONG-TERM-STOP-COUNT, 24 Nov 2026)"
 END = "- **One give-back record and one trend record for each `long_term` lot"
-RAW = CLAUDE[CLAUDE.index(START):CLAUDE.index(END)]
+# 27 Nov 2026 (RL, the build of the two Monday rules): the entry LONG-TERM-STOP-2READINGS now sits right after this one, before the entry that used to follow it, so the
+# range ends at whichever of the two headings comes first.
+NEXT_ENTRY = "- **A `long_term` stop sells at the second fresh reading in a row"
+_ends = [i for i in (CLAUDE.index(END), CLAUDE.find(NEXT_ENTRY)) if i > 0]
+RAW = CLAUDE[CLAUDE.index(START):min(_ends)]
 ENTRY = _flat(RAW)
 
 # his words, each with the Eastern time of the message that holds it: (words, "YYYY-MM-DD HH:MM:SS")
