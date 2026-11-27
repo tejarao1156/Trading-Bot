@@ -232,6 +232,60 @@ def test_the_entry_cited_a_file_or_a_test_that_does_not_exist():
     assert not (own & named), f"this file's own tests are named in the amendment: {sorted(own & named)}"
 
 
+# ---------------------------------------------------------------------------------------------- the review's text notes (fix round 1)
+def test_the_entry_named_a_lead_day_that_the_last_ten_minutes_cannot_reach():
+    """On Fri 2 Apr 2027 the 09:01 deliveries release has passed by 15:50, so the next event is 21 Apr and the day is not inside a lead in the last ten minutes. The lead
+    that the close sale reaches ends on 1 Apr. The code says so: the next event at 15:55 on 2 Apr is the report of 21 Apr (19 days out)."""
+    from tbot.data.events import TSLA_SCHEDULE, next_scheduled
+
+    assert "30 Mar to 1 Apr 2027" in NOTE and "30 Mar to 2 Apr" not in NOTE and "30 Mar to 2 Apr" not in CLAUDE
+    when = dt.datetime(2027, 4, 2, 15, 55, tzinfo=ET)
+    found = next_scheduled(when, schedule=list(TSLA_SCHEDULE))
+    assert found is not None and found.when.astimezone(ET).date() == dt.date(2027, 4, 21), found
+    before = next_scheduled(dt.datetime(2027, 4, 1, 15, 55, tzinfo=ET), schedule=list(TSLA_SCHEDULE))
+    assert before is not None and before.when.astimezone(ET).date() == dt.date(2027, 4, 2), before
+    for sentence in ("In the last ten minutes of Fri 2 Apr 2027 the next event is the one of 21 Apr", "the 09:01 deliveries release has passed"):
+        assert sentence in NOTE, sentence
+
+
+def test_the_entry_left_out_the_lot_with_an_unknown_fill_time():
+    """A lot with ``opened_at`` None is due inside the flatten window (``_same_day_due``) and flips too: 23 of the 686 flips of the review's differential. The text says so,
+    and the code agrees: with no fill time the same-day sale is due inside the window."""
+    assert "A lot with an unknown fill time (`opened_at` is `None`) inside a lead" in NOTE and "23 of the 686 flips" in NOTE
+    src = pathlib.Path(lte.__file__).read_text()
+    due = src[src.index("def _same_day_due"):src.index("def _stale_close_sale")]
+    assert "opened_at" in due and "None" in due
+
+
+def test_the_entry_gave_the_first_offer_as_if_no_offer_had_been_declined():
+    """"Six ticks under the print" is the first offer with no declined offer just before it: the ladder is one count for the lot, so declined fresh offers carry into the
+    stale ones. The text says it, with the review's figures, and says that a lot in a lead can be declined from 09:30."""
+    for needle in ("**That is the first offer with no declined offer just before it.**", "declined fresh event-flatten offers from 15:45", "7.00, then 5.00 by 15:55",
+                   "the same happens at the base for rung 7", "declined from 09:30", "already sit at the 50% cap"):
+        assert needle in NOTE, needle
+
+
+def test_the_entry_hid_that_a_fault_hold_does_not_say_it():
+    """A fault in the helper gives the rung's own HOLD text; only the ERROR line says the close sale could not be read. The text says it, and the code agrees: the
+    helper's ``except`` logs and returns None, and the caller's detail carries nothing about it."""
+    assert "does not say that the close sale could not be read" in NOTE and "only the ERROR line in the log says it" in NOTE
+    src = pathlib.Path(lte.__file__).read_text()
+    helper = src[src.index("def _stale_sale_for_a_hold"):src.index("def decide")]
+    assert "log.exception(" in helper and "return None" in helper and "unreadable" not in helper
+
+
+def test_the_top_of_the_file_said_p1s_order_leaves_a_tree_it_does_not_leave():
+    """The P1 paragraph says P1's order "leaves the tree of `b1c52a8e`". With decisions 1 and 2 joined it leaves their files too. A dated paragraph after it says to take them
+    out first, in either sequence, then P1's order."""
+    top = CLAUDE[:CLAUDE.index("\n---\n")]
+    lead = "**Amendment of 26 Nov 2026 to the rollback sequence (decisions 1 and 2).**"
+    assert top.count(lead) == 1 and top.index("**Amendment of 26 Nov 2026 to the rollback sequence (P1).**") < top.index(lead)
+    paragraph = _flat(top[top.index(lead):top.index("\n", top.index(lead))])
+    for needle in ("With decisions 1 and 2 joined that is not true", "**With decisions 1 and 2 joined, take them out first**", "in either sequence",
+                   "then P1's order applies as written and leaves the tree of `b1c52a8e`", "`tests/test_close_sale_holds_claude_md_entry.py` applies both orders and then P1's"):
+        assert needle in paragraph, needle
+
+
 # ---------------------------------------------------------------------------------------------- the rollback order
 def _clean_env(ceiling=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
