@@ -195,8 +195,7 @@ class _Quality:
     degraded = False
 
 
-def test_a_day_with_rows_and_a_book_gave_a_record_and_lines(tmp_path):
-    day = dt.date(2026, 11, 20)
+def _end_to_end(tmp_path, day: dt.date, *, settings: dict, bell_minutes: int = 352):
     data = tmp_path / "data"
     (data / "bars").mkdir(parents=True)
     conn = connect(data / "tbot.sqlite3")
@@ -206,19 +205,26 @@ def test_a_day_with_rows_and_a_book_gave_a_record_and_lines(tmp_path):
     conn.close()
     t = start.astimezone(dt.UTC)
     book = [(t + dt.timedelta(minutes=k), OCC, bid, bid + 0.3, 3.0)
-            for k, bid in enumerate([10.1, 10.4, 11.0, 11.6, 11.8, 12.2, 12.4] + [12.4] * 345, start=1)]
+            for k, bid in enumerate([10.1, 10.4, 11.0, 11.6, 11.8, 12.2, 12.4] + [12.4] * (bell_minutes - 7), start=1)]
     _write_book(data / "parquet", book)
-    bars = bars_with(day, o=400.0, c=380.0, hi=401.0, lo=378.0)
+    from tbot.market_calendar import session_for
+
+    minutes = int((session_for(day).close - session_for(day).open).total_seconds() / 60)
+    bars = bars_with(day, o=400.0, c=380.0, hi=401.0, lo=378.0, n=minutes)
     finals = finals_for(bars)
-    bars_path = data / "bars" / "webull-2026-11-20.jsonl"
+    bars_path = data / "bars" / f"webull-{day.isoformat()}.jsonl"
     _bar_file(bars_path, bars, finals)
     ro = er.open_readonly(data / "tbot.sqlite3")
     try:
-        lines, side = tps.day_section(ro, day, round_trips=[], bar_set=er.BarSet(bars, "webull", 0, str(bars_path)), bars_path=bars_path,
-                                      quality=_Quality(), settings={}, book_root=data / "parquet", out_dir=tmp_path / "out",
-                                      now=dt.datetime(2026, 11, 20, 17, 0, tzinfo=ET))
+        return tps.day_section(ro, day, round_trips=[], bar_set=er.BarSet(bars, "webull", 0, str(bars_path)), bars_path=bars_path,
+                               quality=_Quality(), settings=settings, book_root=data / "parquet", out_dir=tmp_path / "out",
+                               now=dt.datetime(day.year, day.month, day.day, 17, 0, tzinfo=ET))
     finally:
         ro.close()
+
+
+def test_a_day_with_rows_and_a_book_gave_a_record_and_lines(tmp_path):
+    lines, side = _end_to_end(tmp_path, dt.date(2026, 11, 20), settings={})
     assert side is not None and side["family"] == tps.FAMILY and side["day"] == "2026-11-20"
     assert side["counted"] is False and any("in sample" in why for why in side["not_counted"])
     assert side["day_type"]["label"] == "trend"
@@ -228,6 +234,19 @@ def test_a_day_with_rows_and_a_book_gave_a_record_and_lines(tmp_path):
     json.dumps(side, allow_nan=False)                                   # strict: no NaN, no infinity
     text = "\n".join(lines)
     assert "in sample" in text and "trend" in text
+
+
+def test_a_counted_session_through_the_review_was_not_counted_or_was_counted_stale(tmp_path):
+    """Fri 27 Nov (a 13:00 close, the first session that counts): rows, a book and bars give a counted session; the same session with a live
+    setting that differs from the grader's dials table is STALE and is not counted."""
+    day = dt.date(2026, 11, 27)
+    lines, side = _end_to_end(tmp_path / "a", day, settings={}, bell_minutes=170)
+    assert side["counted"] is True and side["not_counted"] == [] and side["close"] == "13:00 close", side["not_counted"]
+    assert side["control_hash"] is not None
+    assert "not yet: 1 of 15 counted sessions" in "\n".join(lines)
+    lines2, side2 = _end_to_end(tmp_path / "b", day, settings={"long_term_stop_fraction": 0.10}, bell_minutes=170)
+    assert side2["counted"] is False and any("STALE" in why and "long_term_stop_fraction" in why for why in side2["not_counted"])
+    assert side2["stale"] and "STALE" in "\n".join(lines2)
 
 
 def test_a_day_with_no_book_gave_a_number(tmp_path):

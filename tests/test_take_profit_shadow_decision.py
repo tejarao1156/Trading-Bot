@@ -126,6 +126,23 @@ def _build(day, *, degraded=False, drift=(), bars="ok", rows=None, obs_bids=None
     return tps.build_day(day, rows=rs, observations=obs, bars=bars_v, finals=finals, lots=[], degraded=degraded, drift=list(drift), schedule=[])
 
 
+def test_the_day_type_was_an_input_of_a_rule():
+    """The day type is a hindsight label of the whole session: a stratum for the decision rule, never an input of a rule. Two sessions that are
+    IDENTICAL up to the entry (same bars final at 10:00) and differ afterwards (one trends, one chops) give every rule the same target and the same net."""
+    from tbot.research.eod_review import Bar
+
+    trend = bars_with(FULL, o=400.0, c=380.0, hi=401.0, lo=378.0)
+    chop = list(trend[:60])
+    for i in range(60, 390):
+        close = 415.0 if i % 2 else 385.0
+        chop.append(Bar(trend[i].ts, 400.0, 415.0, 385.0, 400.0 if i == 389 else close))
+    a, b = _build(FULL, bars=trend), _build(FULL, bars=tuple(chop))
+    assert a.day_type.label == "trend" and b.day_type.label == "choppy"
+    for rule in tps.RULES:
+        assert a.candidates[rule.id] == b.candidates[rule.id], rule.id
+    assert a.real == b.real
+
+
 def test_an_in_sample_session_was_counted_toward_the_decision():
     for d in (dt.date(2026, 11, 19), dt.date(2026, 11, 20), dt.date(2026, 11, 23), dt.date(2026, 11, 24), dt.date(2026, 11, 25)):
         day = _build(d)
