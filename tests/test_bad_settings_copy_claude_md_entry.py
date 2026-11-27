@@ -151,7 +151,7 @@ def test_the_entry_put_a_paraphrase_in_his_mouth():
     assert f'"{QUESTION}"' in words and f'"{OPTION}"' in words and f'"{ANSWER}"' in words
     assert "20:31:37 ET" in words and "20:33:21 ET" in words
     assert "The question text and the option texts are the bot's words; the answer is the option he chose." in words
-    assert re.findall(r"(\d\d:\d\d:\d\d) ET[^\"]{0,60}: \"", NOTE) == ["20:33:21"], "a timed quotation other than his answer"
+    assert re.findall(r'(\d\d:\d\d:\d\d) ET[^"]{0,60}: "', NOTE) == ["20:33:21", "23:07:16", "23:07:16", "23:10:10"], "a timed quotation other than his answers"
 
 
 def test_the_entry_said_the_option_text_was_what_the_code_does():
@@ -198,18 +198,106 @@ def test_the_lines_in_the_entry_were_not_the_ones_the_code_writes(tmp_path, capl
 
 
 def test_the_entry_left_out_the_news_path_trace():
-    """The brief left one question open: can the untagged news path reach a paper order on the built-in values? The pointer answers it from the code, says it is for him to weigh, and
-    gives the evidence."""
+    """The brief left one question open: can the untagged news path reach a paper order on the built-in values? The pointer answers it from the code, gives the evidence, and says that neither untagged order was a proposer buy."""
     section = NOTE[NOTE.index("**Can the untagged news path reach a paper order"):NOTE.index("**Readers of the copy")]
-    for needle in ("Yes", "is for him to weigh", "`Engine._tier_blocks_submission` returns False", "structural thesis", "0.80", "at least 0.40", "`learning_act_threshold` (0.33)",
-                   "chart-only reading cannot act", "does not open a path that is shut today", "2 untagged entry orders ever", "7 Oct 2026"):
+    for needle in ("Yes", "`Engine._tier_blocks_submission` returns False", "structural thesis", "0.80", "at least 0.40", "`learning_act_threshold` (0.33)",
+                   "chart-only reading cannot act", "does not open a path that is shut today", "2 untagged entry orders ever, and neither is a proposer buy",
+                   "`meta.reconciled` is true", "29 Sep 2026 order was cancelled", "7 Oct 2026 order was accepted and never filled",
+                   "No untagged proposer buy was ever recorded"):
         assert needle in section, needle
+    assert "is for him to weigh" not in NOTE, "he has answered: the paragraph must not say it is still for him to weigh"
     engine = (ROOT / "src" / "tbot" / "engine.py").read_text()
     assert "An intent this gate does not recognise" in engine and "return False" in engine[engine.index("def _tier_blocks_submission"):engine.index("def _rule_context")]
     assert DEFAULTS["learning_act_threshold"] == 0.33
     from tbot.compute import marketview
 
     assert marketview.NEWS_FLOOR == 0.40
+
+
+UNTAGGED_QUESTION = ("Decision 2 (a broken settings copy while the database is down): the build boots the bot on its built-in settings, as you chose. The check found that on such a "
+                     "boot, news reading turns back on, and a news-driven trade with no strategy name is NOT blocked by the shadow switch, so it could place a paper order. This "
+                     "can only happen if the database is down AND the settings copy is broken at the same time. How do you want it?")
+UNTAGGED_ANSWER = "Boot, but no untagged buys (Recommended)"
+RESEARCH_QUESTION = ("Separately, not caused by tonight's work: today the bot can already place a paper buy that has no strategy name (a news or structure reading over the "
+                     "confidence bar). It has done so twice ever, last on 7 Oct. Only long_term is meant to trade on paper. What should happen?")
+RESEARCH_ANSWER = "Research blocking them (Recommended)"
+IGNORE = "maybe ignore it for now next time when happends we can see"
+
+
+def test_his_later_answers_about_untagged_buys_are_not_in_the_transcript():
+    """The two answers of 23:07:16 ET (a dialog of two questions: the first is the bot's second decision, the second is "Separately ...") and the message of 23:10:10 ET,
+    each found in the transcript at that Eastern time, exactly. Skipped where the transcript is not on the machine (set TBOT_TRANSCRIPT to use another copy)."""
+    path = _transcript()
+    if path is None:
+        pytest.skip("the session transcript is not on this machine")
+    answered = typed = False
+    with open(path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        for needle, kind in ((b"Boot, but no untagged buys", "answers"), (b"maybe ignore it for now next time when happends", "typed")):
+            at, seen = mm.find(needle), set()
+            while at != -1:
+                start = mm.rfind(b"\n", 0, at) + 1
+                end = mm.find(b"\n", at)
+                end = len(mm) if end == -1 else end
+                if start not in seen:
+                    seen.add(start)
+                    with contextlib.suppress(ValueError):
+                        record = json.loads(mm[start:end])
+                        if kind == "answers" and record.get("type") == "user":
+                            result = record.get("toolUseResult")
+                            answers = result.get("answers") if isinstance(result, dict) else None
+                            if answers and answers.get(UNTAGGED_QUESTION) == UNTAGGED_ANSWER and answers.get(RESEARCH_QUESTION) == RESEARCH_ANSWER \
+                                    and _moment(record) == "2026-11-26 23:07:16":
+                                answered = True
+                        if kind == "typed" and record.get("type") == "user" and _moment(record) == "2026-11-26 23:10:10":
+                            content = (record.get("message") or {}).get("content")
+                            texts = [content] if isinstance(content, str) else [c.get("text") for c in content or [] if isinstance(c, dict)]
+                            if IGNORE in texts:
+                                typed = True
+                at = mm.find(needle, end)
+    assert answered, "his two answers are not in the transcript at 23:07:16 ET"
+    assert typed, "his message is not in the transcript at 23:10:10 ET, as a whole message"
+
+
+def test_the_entry_left_out_his_later_answers_or_called_a_reading_his_word():
+    """The paragraph quotes both answers and the message exactly with their times, says the reading is the coordinator's and not certain (the bot's message of 23:09 ET listed
+    two items), and says that nothing builds or removes a refusal of untagged buys."""
+    section = NOTE[NOTE.index("**His later answers, and the reading"):NOTE.index("**Readers of the copy")]
+    for quoted in (UNTAGGED_ANSWER, RESEARCH_ANSWER, IGNORE):
+        assert f'"{quoted}"' in section, quoted
+    for needle in ("At 23:07:16 ET", "His first answer, at 23:07:16 ET", "His second answer, at 23:07:16 ET", "at 23:10:10 ET, a message of his", "The question and option texts are the bot's words",
+                   'the coordinator reads "it" as the untagged-buy refusal and the research on it', "decision 2 goes as built", "**That reading is not certain:**",
+                   "the bot's message of 23:09 ET listed two items", "Nothing here builds a refusal of untagged buys, and nothing here removes one"):
+        assert needle in section, needle
+    assert '"It has done so twice ever, last on 7 Oct."' in NOTE and "It has done so twice ever, last on 7 Oct." in RESEARCH_QUESTION, "the bot's wording is quoted inexactly"
+
+
+def test_the_entry_called_the_bots_question_words_his_answer():
+    """His answer to the dialog of 20:31:37 ET is the option "Boot on built-in defaults (Recommended)"; "not a set of rows" is the bot's question wording."""
+    readings = NOTE[NOTE.index("**Readings, said plainly"):NOTE.index("**What changes")]
+    assert 'his answer ("not a set of rows")' not in NOTE
+    for needle in ('**His answer is the option "Boot on built-in defaults (Recommended)"; "not a set of rows" is the bot\'s own question wording, not his.**',
+                   "That the option covers a copy that nests too deep is a reading."):
+        assert needle in readings, needle
+    assert "not a set of rows" in QUESTION and ANSWER == "Boot on built-in defaults (Recommended)"
+
+
+def test_the_entry_said_the_other_readers_already_refuse_a_deeply_nested_copy():
+    """`_read_settings_rows` (api.py) and `read_settings_copy` (the rehearsal) catch only ``(OSError, ValueError)``: a deeply nested copy raises ``RecursionError`` there. The text
+    says it, and the code agrees. It also says what a dry run of config_sync, a mid-run bad copy and the repeated WARNING do."""
+    section = NOTE[NOTE.index("**Readers of the copy"):NOTE.index("**What does not change")]
+    assert "because they already refuse such a copy" not in section and "already refuse such a copy" not in section
+    for needle in ("`_read_settings_rows` (`src/tbot/web/api.py`) and `read_settings_copy` (`scripts/rehearse_half_day.py`) catch only `(OSError, ValueError)`",
+                   "a deeply nested copy raises `RecursionError` there", "the Switches route has a guard", 'reads "not readable"', "nothing here edits either file",
+                   "**A dry run of `python -m tbot.storage.config_sync` with the database down and a bad copy prints that the settings table agrees with the built-in configuration and exits 0**",
+                   "**Mid-run, with the database down and a bad copy, the tiers come from the built-in values and not from the boot snapshot**",
+                   "**The new WARNING repeats at every load that the database does not serve**"):
+        assert needle in section, needle
+    for rel, name in (("src/tbot/web/api.py", "def _read_settings_rows"), ("scripts/rehearse_half_day.py", "def read_settings_copy")):
+        text = (ROOT / rel).read_text()
+        body = text[text.index(name):]
+        nxt = body.find("\ndef ", 10)
+        body = body[:nxt] if nxt != -1 else body
+        assert "(OSError, ValueError)" in body and "RecursionError" not in body, rel
 
 
 def test_the_entry_named_a_test_that_no_file_defines():
