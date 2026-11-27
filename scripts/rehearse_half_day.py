@@ -515,8 +515,8 @@ def run_thursday(world_thu: W.World, clocks: list[dt.datetime]) -> list[dict]:
 
 def read_settings_copy(copy: Path) -> tuple[dict, str | None]:
     """``(rows, None)`` when the cache copy is a JSON object of settings rows, else ``({}, why)``. The loader the bot uses reads a cut file
-    as no file (one WARNING, the shipped defaults) and crashes on a JSON list; a rehearsal on either is not a rehearsal of the live
-    configuration, so this is read first and the run stops (exit 3) with a sentence."""
+    and, since 26 Nov 2026, a JSON list or any other value that is not an object as no file (one WARNING, the built-in values); a
+    rehearsal on either is not a rehearsal of the live configuration, so this is read first and the run stops (exit 3) with a sentence."""
     try:
         raw = json.loads(copy.read_text())
     except (OSError, ValueError) as exc:
