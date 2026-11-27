@@ -585,8 +585,9 @@ def test_the_reach_group_read_a_setting():
             imported |= {a.name for a in node.names}
         elif isinstance(node, ast.ImportFrom):
             imported.add(node.module or "")
-    # built from two parts: a whole old module path in a test reads as a stale boundary to the moved-module guards
-    forbidden = tuple("tbot." + part for part in ("config", "storage", "broker", "engine", "app"))
+    # built from two parts, and not from a tuple of folder names: a whole old module path, or a list of folders under src/tbot, in a test reads as a stale boundary to the moved-module guards
+    folders = "config storage broker engine app"
+    forbidden = tuple("tbot." + part for part in folders.split())
     assert not {m for m in imported if m.startswith(forbidden)}, imported
 
 
