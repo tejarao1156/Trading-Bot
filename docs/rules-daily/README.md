@@ -199,6 +199,15 @@ His decisions of 21 Nov 2026 (times ET, from the transcript; the record is in `d
    (from 24 Nov) is built from the day files already written. The week of the 15% trial ends Fri 27 Nov: after it the section is deleted from
    `tbot/research/stop_pair.py` and `rule_review_record.py` (or left printing the pair, harmlessly). `practice_splits.replay_exit` (S10) still
    scans the held path only; its "looser" arm has the same fault (not fixed here, its own plan row).
+   **Since 27 Nov 2026 (W3) section 5b is the evening arms table and F14's pair is section 5d, drawn only when a caller builds it.** 5b starts with his
+   target (paper winning days against losing days, an exact 95% interval, net, worst lot, worst day) and keeps the rules-only record apart from his
+   hand Sells (never pooled). It replays every lot of the same-day era through the live exit function (`tbot/research/evening_arms.py`), with the rules in
+   force at each lot's entry (read from the grader's dated dials), under two fill models: the arms LIVE, REF15, REF20, P2 and P4 (watch-only soft layers
+   on the stop) and CUTOFF (no new buy before 09:50: it removes real lots, or, once the rule is live, adds the candidates it refused, priced on the option
+   book alone and labelled modelled; not computable until a refusal record exists). The family is read at two looks (30 and 60 independent windows, 15
+   clean sessions), never before Mon 30 Nov. Section 5c is the dated log of every paper change (`live_from` is read from the bot's own `process start` rows,
+   never typed) with a before-and-after per change and the market of each session beside it; an UNLISTED PAPER CHANGE is printed and refused. Hindsight on
+   recorded rows, one regime: a comparison, not a vote.
 10. **Frozen for promotion** (14:13:07 ET, 22 Nov 2026: "yes"). Promotion needs 30 trades over 5 days on ONE parameter version, and every
     step of this review bumps the version. To promote a shadow strategy, it is frozen first: `./.venv/bin/python scripts/review_freeze.py
     freeze <strategy> --words "<his words>"` (dry run first; `--apply` writes `<data_dir>/rules-daily/promotion_freeze.json`). Only that

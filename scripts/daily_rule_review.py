@@ -751,6 +751,17 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
             silence = None
         bars_raw = er.load_macd_bars(conn, day)
         learn = _read_learning_inputs(conn, day, sessions, clock)
+        # W3 (27 Nov 2026): the arms table's own reads (entry orders, chain rows, the bot's start rows, the bars) are made HERE, while the connection is open:
+        # the first build read them after the ``finally`` below closed it, every one raised ProgrammingError, and the table printed "could not be read" for
+        # ever (found on the real ledger of 27 Nov, the same mistake the Kill-3 version read had).
+        arms_inputs: object | None = None
+        arms_inputs_error: str | None = None
+        try:
+            era_days = sorted({t.closed_on for t in (learn.trips or ()) if getattr(t, "venue", None) == "webull"
+                               and str((t.why_bought or {}).get("strategy") or "") == "long_term" and ps.LONG_TERM_BREAK <= t.closed_on <= day} | {day})
+            arms_inputs = _arms_inputs(conn, data_dir, era_days, ())
+        except Exception as exc:
+            arms_inputs_error = f"{type(exc).__name__}: {str(exc)[:160]}"
         # MONEY-FIGURES: long_term's parameter version, for the Kill-3 report. Read HERE: the connection is closed below, and a read on a
         # closed connection is "could not be read" for ever (the review of 25 Nov 2026 found exactly that).
         try:
@@ -920,9 +931,9 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
     pair = None
     arms: ArmsReport | None = None
     try:
-        era_days = sorted({t.closed_on for t in (learn.trips or ()) if getattr(t, "venue", None) == "webull"
-                           and str((t.why_bought or {}).get("strategy") or "") == "long_term" and ps.LONG_TERM_BREAK <= t.closed_on <= day} | {day})
-        arms_inputs = _arms_inputs(conn, data_dir, era_days, degraded_days)
+        if arms_inputs is None:
+            raise RuntimeError(f"the arms table's inputs could not be read ({arms_inputs_error})")
+        arms_inputs.degraded = frozenset(degraded_days)
         arms = _arms_report(day, trips=learn.trips, lot_paths=learn.lot_paths, settings=settings, data_dir=data_dir, out_dir=out_dir,
                             book_for=lambda d, occs: _read_lot_book(book_root, d, occs) if occs else ({}, None), inputs=arms_inputs,
                             changed_files=_paper_files_changed(arms_inputs.starts))

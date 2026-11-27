@@ -173,3 +173,32 @@ def test_the_script_read_a_second_ledger_or_wrote_the_tree(tmp_path):
     after = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in tmp_path.rglob("*") if p.is_file()}
     assert before == after
     assert ea() is not None and flat and minutes and session_for(d) is not None
+
+
+def test_the_arms_inputs_were_read_after_the_ledger_connection_was_closed(tmp_path, monkeypatch):
+    """The first build read the entry orders, the chain rows and the bot's start rows after ``run_day`` had closed its ledger connection: every read raised
+    ``ProgrammingError`` and the table printed "could not be read" for ever. It showed on the real ledger of 27 Nov and nowhere in a test with no lot. The
+    inputs are read while the connection is open: the wrapper below runs a query on the connection it is handed, and the day file must not say any read
+    could not be made."""
+    from tests.eod_review_fixture import fixture_log, make_ledger, seed
+    from tests.test_daily_rule_review_script import CLOCK, DAY, _fill
+    from tests.test_daily_rule_review_script import _book as book_fixture
+
+    data = tmp_path / "data"
+    data.mkdir()
+    seed(make_ledger(data / "tbot.sqlite3"), _fill)
+    book_fixture(data)
+    script = _script()
+    real = script._arms_inputs
+    seen: list[str] = []
+
+    def probing(conn, *args, **kwargs):
+        seen.append(str(conn.execute("SELECT 1").fetchone()[0]))        # raises ProgrammingError on a closed connection
+        return real(conn, *args, **kwargs)
+
+    monkeypatch.setattr(script, "_arms_inputs", probing)
+    assert script.main(["--data-dir", str(data), "--log", str(fixture_log(tmp_path))], now=CLOCK) == 0
+    md = (data / "rules-daily" / f"{DAY.isoformat()}.md").read_text()
+    assert seen == ["1"], seen
+    assert "ProgrammingError" not in md and "could not be read" not in md.split("## 5b.")[1].split("## 5c.")[0]
+    assert "the arms table could not be built" not in md
