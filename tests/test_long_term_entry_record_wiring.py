@@ -103,7 +103,8 @@ def test_the_record_rides_on_the_intent_with_every_group():
     intents, _, _ = _run(drive=_drive(), view=_view(), macd=_macd(), history=_History())
     assert len(intents) == 1
     record = intents[0].meta["long_term"]["entry_record"]
-    assert set(record) == {"v", "at", "basis", "tape", "needed", "iv", "readings"} and record["v"] == 1
+    # "reach" is the fifth group (REACHABLE-RANGE, option B, 26 Nov 2026): additive, the version stays 1
+    assert set(record) == {"v", "at", "basis", "tape", "needed", "iv", "readings", "reach"} and record["v"] == 1
     assert record["tape"]["open_px"] == 400.0 and record["tape"]["last_close"] == 401.0
     assert record["tape"]["from_open"] == pytest.approx(0.0025) and record["tape"]["minutes_since_open"] == 30.0
     assert record["needed"]["spot"] == 400.0 and record["needed"]["bid"] == CALL.bid

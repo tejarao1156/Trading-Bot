@@ -30,6 +30,7 @@ from typing import Any
 
 from tbot.market_calendar import ET
 from tbot.research import eod_review as er
+from tbot.research import reach_lines
 from tbot.storage.shadow import ARM_SIGNALS, RICH_LIFTED_SIGNAL, PredictionRow
 
 __all__ = [
@@ -361,6 +362,14 @@ def _paper_card(trip: Any, *, posts: Sequence[Mapping[str, Any]], paths: Mapping
         record = (entry_records or {}).get(getattr(trip, "entry_order_id", None))
         if record is None:
             record = meta.get("entry_record")
+    # The entry context: the record's own sentence, then the reachable range of the day at the buy (REACHABLE-RANGE, option B, 26 Nov
+    # 2026: ``reach_text`` is ``None`` for a record that is not a table or that faulted as a whole, which the sentence already says).
+    context = ""
+    if is_lt:
+        context = er.entry_record_text(record)
+        reach = reach_lines.reach_text(record)
+        if reach is not None:
+            context = f"{context}; {reach}"
     clauses, missing = _paper_clauses(entry=entry, exit_price=exit_price, reason=reason, path=path, split=split, stop=stop, target=target,
                                       split_why=split_why, is_long_term=is_lt, sold_detail=str(why_sold.get("detail") or ""))
     went = _cap(clauses)
@@ -374,7 +383,7 @@ def _paper_card(trip: Any, *, posts: Sequence[Mapping[str, Any]], paths: Mapping
         gross=_num(trip.gross), fees=_num(trip.fees), net=_num(trip.net), fee_basis="after fees",
         pnl_pct=(exit_price - entry) / entry if entry else None, signal=strategy, readings=readings, path=path, cost_split=split,
         went=went, went_text="; ".join(c.text for c in went), missing=tuple(missing),
-        entry_context=er.entry_record_text(record) if is_lt else "",
+        entry_context=context,
         entry_record=record if isinstance(record, Mapping) else None)
 
 

@@ -251,7 +251,7 @@ from tbot.risk.drawdown import (
 from tbot.risk.drawdown import (
     float_state as drawdown_state,
 )
-from tbot.risk.exits import ExitRules, MacdRsiExitVerdict
+from tbot.risk.exits import ExitRules, MacdRsiExitVerdict, event_aware_rules
 from tbot.risk.losing_streak import (
     CLEAR_COMMAND as STREAK_CLEAR_COMMAND,
 )
@@ -9026,7 +9026,7 @@ def _long_term_gate_first_carrier(intent: OrderIntent, snapshot: ChainSnapshot, 
 def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: dict,
                        state: DashboardState, log: LongTermLog, asof: dt.date,
                        bar_stage=None, view=None, macd_cycle=None,
-                       iv_history=None) -> list[OrderIntent]:
+                       iv_history=None, exit_rules=None) -> list[OrderIntent]:
     """The long-term strategy's proposal for this cycle (LONG-TERM, 27 Oct 2026): one intent
     at most, or none.
 
@@ -9092,10 +9092,18 @@ def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: 
     # the cycle already holds, plus ONE read of earlier sessions' ATM IV from the ledger per Eastern date (the shared
     # connection, the write lock with a 0.2 s wait: `EntryIvHistory`); `None` (no key) with the switch off, and then
     # nothing is read; never raises (`entry_record_for`).
+    #
+    # REACHABLE-RANGE (option B, 26 Nov 2026), record only: the record's `reach` group needs the minutes to the same-day sale, so the
+    # ENGINE's own flatten window is handed in as a callable built from the SAME `exit_rules` object `build` gives the engine (20 minutes,
+    # 30 on the eve of a release, from the exchange's close, so 12:40 on a 13:00 half day). The record keeps no window of its own; with
+    # no rules handed in (a direct call) the group says so and gives no time-based number.
+    flatten_min_of = (None if exit_rules is None
+                      else (lambda now: event_aware_rules(now, exit_rules).close_before_end_min))
     entry_record = entry_record_for(
         enabled=config.get("long_term_entry_record_enabled") is True, at=result.at,
         series=getattr(direction_reading, "tape", None), snapshot=snapshot, quote=quote, profile=profile, asof=asof,
-        state=state, view=view, macd_cycle=macd_cycle, iv_history=iv_history, atm_iv_of=recorder_atm_iv)
+        state=state, view=view, macd_cycle=macd_cycle, iv_history=iv_history, atm_iv_of=recorder_atm_iv,
+        flatten_min_of=flatten_min_of)
     intent = OrderIntent(
         legs=[Leg(quote=quote, side=Side.BUY)],
         quantity=1,
@@ -10270,7 +10278,8 @@ def _make_proposer(config: dict, state: DashboardState,
                    bar_stage: _BarStage | None = None,
                    macd_rsi: MacdRsiRuntime | None = None,
                    long_term_log: LongTermLog | None = None,
-                   entry_iv: EntryIvHistory | None = None):
+                   entry_iv: EntryIvHistory | None = None,
+                   exit_rules: ExitRules | None = None):
     """Turn the whole signal set into order intents.
 
     The score is::
@@ -10306,6 +10315,10 @@ def _make_proposer(config: dict, state: DashboardState,
     # `propose_signal_desk`'s record-only branch; `decision_levels` above and every other
     # proposer keep the shared bar and the chart cap unchanged.
     desk_bar = shadow_loop.desk_shadow_bar(config, act_threshold)
+    # REACHABLE-RANGE (option B, 26 Nov 2026): the ENGINE's own exit rules, handed in by `build`, for the entry record's flatten window.
+    # Bound to a name of its own because `propose` below assigns a local `exit_rules` (its decay arithmetic): reading the parameter by
+    # its own name inside `propose` is an UnboundLocalError, which would cost every long_term order of the cycle.
+    engine_exit_rules = exit_rules
 
     def propose(snapshot: ChainSnapshot, clusters: list[NewsCluster],
                 result: CycleResult) -> list[OrderIntent]:
@@ -10382,7 +10395,7 @@ def _make_proposer(config: dict, state: DashboardState,
                 drive_intents = drive_intents + _long_term_intents(
                     snapshot, result, config=config, state=state, log=long_term_log, asof=asof,
                     bar_stage=bar_stage, view=view, iv_history=entry_iv,
-                    macd_cycle=getattr(macd_rsi, "cycle", None))
+                    macd_cycle=getattr(macd_rsi, "cycle", None), exit_rules=engine_exit_rules)
             except Exception as exc:
                 log.exception("long_term: the proposer raised; no long-term order this cycle")
                 result.errors.append(f"long_term: {type(exc).__name__}: {exc}")
@@ -13642,7 +13655,8 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         propose=_make_proposer(config, dashboard, drive_log,
                                desk_fires=desk_fires, bar_stage=bar_stage,
                                macd_rsi=macd_runtime, long_term_log=long_term_log_obj,
-                               entry_iv=EntryIvHistory(conn, write_lock())),
+                               entry_iv=EntryIvHistory(conn, write_lock()),
+                               exit_rules=exit_rules),
         on_order=_on_order,
         known_order_key=_known_order_key,
         marks=get_marks,

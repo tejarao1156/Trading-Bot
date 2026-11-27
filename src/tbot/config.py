@@ -1913,7 +1913,7 @@ DEFAULTS: dict[str, Any] = {
     "long_term_gate_first_shadow_enabled": True,
     # --- LONG-TERM-ENTRY-RECORD (24 Nov 2026) --- one dict, `meta["long_term"]["entry_record"]`, on the order of a
     # `long_term` buy: the gap, the climb and the distance from the day's high and low, the move the target and the
-    # stop need, the ATM IV and its rank among earlier sessions, the call and put IV of a fixed window, and a COPY of
+    # stop need, how far TSLA usually moves before the same-day sale (the `reach` group, option B), the ATM IV and its rank among earlier sessions, the call and put IV of a fixed window, and a COPY of
     # what the drive's chart, MACD/RSI and the chart regime said. RECORD ONLY: no order, limit, size, rule or setting
     # reads it (`tests/test_the_entry_record_reached_a_decision.py`). Ships ON. Not locked to paper in code: it has no
     # pin of its own, and `long_term` is held off on a prod profile by `LONG_TERM_PINNED`. Rollback is one row to SET,

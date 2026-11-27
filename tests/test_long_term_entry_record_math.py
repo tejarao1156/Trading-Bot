@@ -316,7 +316,8 @@ def _record(**kw):
 def test_the_record_holds_every_group_it_promises():
     out = _record(atm_iv=0.5321, iv_rank={"atm_iv_rank": 0.88, "atm_iv_prior_n": 26}, readings={"drive": {"why": "x"}})
     assert out["v"] == 1 and out["basis"] == "chain_row" and out["at"] == "2026-11-23T10:00:00-05:00"
-    assert set(out) == {"v", "at", "basis", "tape", "needed", "iv", "readings"}
+    # "reach" is the fifth group (REACHABLE-RANGE, option B, 26 Nov 2026): additive, the version stays 1
+    assert set(out) == {"v", "at", "basis", "tape", "needed", "iv", "readings", "reach"}
     assert out["tape"]["gap"] == pytest.approx(374.84 / 345.82 - 1.0, abs=1e-6)
     assert out["needed"]["method"] == "delta_gamma" and out["needed"]["iv"] == pytest.approx(0.55)
     assert out["iv"]["atm_iv"] == pytest.approx(0.5321) and out["iv"]["atm_iv_rank"] == 0.88
