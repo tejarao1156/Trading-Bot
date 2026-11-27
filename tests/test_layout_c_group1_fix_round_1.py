@@ -198,12 +198,19 @@ def test_a_tier_name_or_a_gate_string_reached_a_section_line_as_markup(tmp_path)
     tiers["tiers"] = {HOSTILE + "long_term": "paper", HOSTILE + "macd_rsi": "shadow"}
     st["strategy_tiers"] = tiers
     routes_["/api/status"] = st
+    # The gate keeps a valid time (the prefix on `as_of` makes it unreadable and the line then names no refusal at all, so `plain` and
+    # `rule_code` were never drawn: mutants M4 and F24 survived the first form of this test).
+    bl = dict(routes_["/api/blockers"])
+    bl["long_term_gate"] = {"available": True, "rules": [
+        {"rule_code": HOSTILE + "R14", "plain": HOSTILE + "buying power", "today": 4,
+         "newest": {"as_of": "2026-11-26T15:28:00-05:00", "names_long_term": True}}]}
+    routes_["/api/blockers"] = bl
     out = _run_hostile(tmp_path, routes_, ("sum-strategies", "sum-why"))
     assert "paper orders: " in out["sum-strategies"] and "record only: " in out["sum-strategies"], out["sum-strategies"]
     for id_, html in out.items():
         assert "<img src=x" not in html.lower(), f"#{id_} holds a server string as markup: {html[:200]}"
     assert "&lt;img src=x" in out["sum-strategies"].lower(), "the canary: the tier name was not drawn at all"
-    assert "&lt;img src=x" in out["sum-why"].lower(), "the canary: the gate's strings were not drawn at all"
+    assert "&lt;img src=x" in out["sum-why"].lower() and "newest refusal" in out["sum-why"], "the canary: the gate's strings were not drawn at all"
 
 
 def test_the_hostile_fixture_had_no_long_term_gate_and_no_hostile_tier_key():
@@ -252,6 +259,7 @@ def test_the_health_line_read_nothing_of_the_resilience_rows(tmp_path):
         ({**base["rs"], "host_clock": {"state": "fast"}}, "clock", "bad"),
         ({**base["rs"], "host_clock": {"state": "suspect"}}, "clock", "warn"),
         ({**base["rs"], "stalled": True}, "loop", "bad"),
+        ({**base["rs"], "mirror": {"enabled": True, "connected": False}}, "mirror", "warn"),
     ):
         text, c = _lines(tmp_path, {**base, "hp": [{"status": "healthy"}], "rs": rs})["health"]
         assert words in text.lower() and c == cls, (rs, text, c)
