@@ -208,7 +208,7 @@ def test_the_regrade_printed_stale_for_the_floor_level_row_the_bot_runs(data_dir
     assert "Dials table (long_term): in step with the settings" in out
 
 
-FRIDAY_EVENING = dt.datetime(2026, 11, 27, 20, 30, 0, tzinfo=ET)       # after the provisional 10% row of Fri 27 Nov 09:30 ET and after the 13:00 close
+FRIDAY_EVENING = dt.datetime(2026, 11, 27, 20, 30, 0, tzinfo=ET)       # after the 10% row of Fri 27 Nov 06:32:42 ET (the boot's process start) and after the 13:00 close
 
 
 def test_the_regrade_printed_stale_for_the_15_percent_stop_after_the_10_percent_row(data_dir, capsys):

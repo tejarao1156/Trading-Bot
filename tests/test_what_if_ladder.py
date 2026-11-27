@@ -282,7 +282,7 @@ def test_the_grader_dials_table_disagreed_with_the_live_config():
 
 def test_the_dials_table_hid_a_drift_from_the_live_settings_cache():
     """The script lays the data folder's settings cache over the defaults and asks the table: any key that differs is named."""
-    when = T27                                                   # after the provisional 10% row of Fri 27 Nov 09:30 ET (LONG-TERM-STOP-10)
+    when = T27                                                   # after the 10% row of Fri 27 Nov 06:32:42 ET, the boot's own process start (LONG-TERM-STOP-10)
     live = {**DEFAULTS, **wl.SETTINGS_ROWS_OVER_DEFAULTS}
     assert wl.dials_drift(wl.LONG_TERM_LADDER, live, when) == []
     drifted = {**live, "long_term_stop_fraction": 0.25}
@@ -376,15 +376,17 @@ def test_the_last_rows_level_differed_from_what_the_settings_rows_over_defaults_
     assert set(wl.SETTINGS_ROWS_OVER_DEFAULTS) == {"long_term_stop_fraction", "long_term_profit_floor_level"}
 
 
-# ------------------------------------------- the 10% stop row of Fri 27 Nov 2026 09:30 ET (LONG-TERM-STOP-10, the dated dials row)
-STOP10_FROM = dt.datetime(2026, 11, 27, 9, 30, 0, tzinfo=ET)
+# ------------------------------------------- the 10% stop row of Fri 27 Nov 2026 06:32:42 ET (LONG-TERM-STOP-10, the dated dials row)
+STOP10_FROM = dt.datetime(2026, 11, 27, 6, 32, 42, 221491, tzinfo=ET)
+"""The boot's own process start (`capability_event` row 1854, 2026-11-27T11:32:42.221491+00:00). It replaced the provisional 09:30:00 ET
+row of 26 Nov 2026 on 27 Nov 2026 (the build of RL, LONG-TERM-STOP-10 amendment): the boot that loads the row, not the open that follows it."""
 STOP10_PATH = [9.9, 9.5, 9.2, 8.9, 8.8, 8.8, 8.8, 8.8]            # down 12%: a hold at a 15% stop, a stop at 10% (8.9 is -11%)
 
 
 def test_the_grader_graded_a_friday_row_at_the_15_percent_stop():
     """The operator answered "10%" on Thu 26 Nov 2026 at 20:40:38 ET and the bot runs the 10% stop from its restart. The table
     held 0.15 in its last row, so a row of Fri 27 Nov was graded as a hold on a path the bot stopped (and the two list tests
-    went red on the list change alone). The row after 09:30 ET on 27 Nov grades at 0.10; a row of 24 or 25 Nov still at 0.15."""
+    went red on the list change alone). The row after the boot of 06:32:42 ET on 27 Nov grades at 0.10; a row of 24 or 25 Nov still at 0.15."""
     friday = wl.grade_row(row(at=T27), path(T27, STOP10_PATH), schedule=[])
     assert friday.exit_reason == "long_term_stop", friday
     assert friday.decided_at == (T27 + dt.timedelta(minutes=4)).astimezone(dt.UTC), "the -11% bid (the fourth bid of the path) decides, at minute 4"
@@ -395,9 +397,9 @@ def test_the_grader_graded_a_friday_row_at_the_15_percent_stop():
 
 
 def test_the_stop_10_row_changed_one_key_and_moved_no_earlier_row():
-    """The provisional row (CLAUDE.md LONG-TERM-STOP-10, brief default Q4: dated from the first session after the restart; Thu 26 Nov
-    is closed) copies every key of the 25 Nov row and changes only the stop. One microsecond before it the stop is 0.15. The rows
-    before keep their values and their hash, so no grade written before it changes; the label stays `wl2`."""
+    """The 27 Nov row (CLAUDE.md LONG-TERM-STOP-10: the boot's own process start, which replaced the provisional 09:30:00 ET row) copies
+    every key of the 25 Nov row and changes only the stop. One microsecond before it the stop is 0.15. The rows before keep their
+    values and their hash, so no grade written before it changes; the label stays `wl2`."""
     rows = wl.GRADER_DIALS_BY_DATE[wl.LONG_TERM_LADDER]
     previous, last = rows[-2], rows[-1]
     assert last.effective_from == STOP10_FROM and last.effective_from.utcoffset() is not None
@@ -409,9 +411,23 @@ def test_the_stop_10_row_changed_one_key_and_moved_no_earlier_row():
     at = wl.dials_at(wl.LONG_TERM_LADDER, STOP10_FROM)
     assert before.values["long_term_stop_fraction"] == 0.15 and at.values["long_term_stop_fraction"] == 0.10
     assert before.hash == wl._hash_of(wl.LONG_TERM_LADDER, previous.values), "the 25 Nov row grades as before"
-    assert "PROVISIONAL" in last.source and "LONG-TERM-STOP-10" in last.source and "process start" in last.source, (
-        "the row says it is provisional and what replaces it: the boot's own process-start stamp, in a research commit")
+    assert "PROVISIONAL" not in last.source and "LONG-TERM-STOP-10" in last.source and "process start" in last.source, (
+        "the row is the boot's own process-start stamp now, not the provisional guess")
+    assert "capability_event row 1854" in last.source and "2026-11-27T11:32:42.221491+00:00" in last.source
     assert wl.GRADER_VERSION == "wl2", "a dated row changes grades of rows after its date only: the label stays"
+
+
+def test_the_stop_10_row_was_dated_by_the_open_and_not_by_the_boot_that_loaded_it():
+    """The row said 09:30:00 ET (the open) until 27 Nov 2026, a guess made before the restart. The bot's own `process start` row of the
+    boot that loaded the 10% stop is 06:32:42.221491 ET (`capability_event` row 1854, 11:32:42.221491 UTC): a row dated between the
+    boot and the open ran at 10%, and the table said 15%."""
+    when = dt.datetime(2026, 11, 27, 8, 0, 0, tzinfo=ET)
+    assert wl.dials_at(wl.LONG_TERM_LADDER, when).values["long_term_stop_fraction"] == 0.10
+    last = wl.GRADER_DIALS_BY_DATE[wl.LONG_TERM_LADDER][-1]
+    assert last.effective_from.astimezone(dt.UTC).isoformat() == "2026-11-27T11:32:42.221491+00:00"
+    assert last.effective_from.astimezone(ET).strftime("%H:%M:%S.%f") == "06:32:42.221491"
+    assert not any(r.effective_from == dt.datetime(2026, 11, 27, 9, 30, 0, tzinfo=ET)
+                   for r in wl.GRADER_DIALS_BY_DATE[wl.LONG_TERM_LADDER]), "the provisional 09:30:00 row is still in the table"
 
 
 def test_the_stop_10_row_was_not_on_the_graders_own_list_of_settings_rows():

@@ -25,6 +25,10 @@ CLAUDE = (ROOT / "CLAUDE.md").read_text()
 BASE = "1590431c"
 """The live ``base_tsla`` this build started from (the P1 fix round 1 head). The order below leaves exactly this tree."""
 THIS = "tests/test_long_term_stop_10_claude_md_entry.py"
+ORDER_AT = "a234f9d9"
+"""The commit the stated order is applied at: the one that last edited this test BEFORE 27 Nov 2026. The build of the two Monday rules (RL) edited this
+test (the grader's row, `09:30:00` to the boot's own process start) and so moved "the commit that last edited this test" past the entry; the order
+leaves BASE only from the entry's own branch tip (the join head holds items beside it), so the anchor is pinned, the pattern of the S1 and C1 entries."""
 
 START = "  *Amended 26 Nov 2026 (LONG-TERM-STOP-10, paper account only)"
 END = "  *Amended 24 Nov 2026 (wave 5, LONG-TERM-PROFIT-FLOOR"
@@ -341,12 +345,14 @@ def test_the_entry_left_out_the_break_the_restart_makes():
 def test_the_entry_gave_the_grader_no_row_or_the_wrong_one():
     """The grader's dials table gets a provisional 10% row dated Fri 27 Nov 2026 09:30:00 ET in the same change as the list, and the entry says
     it is replaced after the restart by the boot's own process-start stamp (the E2 pattern)."""
-    last = wl.GRADER_DIALS_BY_DATE[wl.LONG_TERM_LADDER][-1]
-    assert last.values["long_term_stop_fraction"] == 0.10 and "PROVISIONAL" in last.source
-    assert last.effective_from.astimezone(wl.ET).strftime("%Y-%m-%d %H:%M:%S") == "2026-11-27 09:30:00"
-    for words in ("provisional", "Fri 27 Nov 2026 09:30:00 ET", "process-start", "research commit"):
+    # 27 Nov 2026 (RL): the row was replaced by the boot's own process start; the Monday row (RL) came after it, so the 27 Nov row is found by its instant.
+    last = next(r for r in wl.GRADER_DIALS_BY_DATE[wl.LONG_TERM_LADDER] if r.effective_from.astimezone(wl.ET).date().isoformat() == "2026-11-27")
+    assert last.values["long_term_stop_fraction"] == 0.10 and "PROVISIONAL" not in last.source
+    assert last.effective_from.astimezone(wl.ET).strftime("%Y-%m-%d %H:%M:%S") == "2026-11-27 06:32:42"
+    for words in ("provisional", "09:30:00 ET", "06:32:42.221491", "`capability_event` row 1854", "research commit", "replaced"):
         assert words in AMENDMENT, words
-    assert "PROVISIONAL" in WHATIF_AMENDMENT and "REQUIRED" in WHATIF_AMENDMENT, "the grader amendment must say the row is provisional and the replacement REQUIRED"
+    assert "provisional" in WHATIF_AMENDMENT and "REQUIRED" in WHATIF_AMENDMENT and "06:32:42.221491" in WHATIF_AMENDMENT, (
+        "the grader amendment must say the row was provisional, that the replacement was REQUIRED and that it is the boot's own process start")
 
 
 def test_the_list_amendment_was_missing_or_not_at_the_end_of_the_list_entry():
@@ -366,7 +372,7 @@ def test_the_grader_amendment_was_missing_or_not_at_the_end_of_the_regrade_entry
     assert WHATIF_AMENDMENT, "the amendment is not inside the WHATIF-REGRADE entry"
     assert "\n- **" not in WHATIF_ENTRY[WHATIF_ENTRY.index(WHATIF_POINTER):]
     assert WHATIF_ENTRY.index("*Amended 25 Nov 2026 (E2, the grader's dials gain a row") < WHATIF_ENTRY.index(WHATIF_POINTER)
-    for words in ("2026-11-27 09:30:00", "`wl2`", "a row is history", "SETTINGS_ROWS_OVER_DEFAULTS", "after the restart"):
+    for words in ("2026-11-27 09:30:00", "2026-11-27T06:32:42.221491-05:00", "`wl2`", "a row is history", "SETTINGS_ROWS_OVER_DEFAULTS", "after the restart"):
         assert words in WHATIF_AMENDMENT, words
 
 
@@ -412,9 +418,9 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
     assert len(shas) >= 2, shas
     if not (ROOT / ".git").exists():
         pytest.skip("no git history here (an export): the commits cannot be looked up")
-    log = _git(ROOT, "log", "-1", "--no-merges", "--format=%H", "--", THIS)
+    log = _git(ROOT, "rev-parse", "--verify", f"{ORDER_AT}^{{commit}}")
     item_head = log.stdout.strip()
-    assert log.returncode == 0 and item_head, f"this test file has no history in this repository: {log.stderr.strip()[:200]}"
+    assert log.returncode == 0 and item_head, f"{ORDER_AT} is not a commit of this repository (history was squashed or rebased): {log.stderr.strip()[:200]}"
     missing = [s for s in (BASE, *shas) if _git(ROOT, "cat-file", "-e", f"{s}^{{commit}}").returncode != 0]
     assert not missing, f"the entry names {missing}, which are not commits of this repository"
     clone = tmp_path / "clone"
