@@ -686,11 +686,13 @@ def test_every_field_the_study_writes_has_a_reader(tmp_path, written):
     study had a writer and no reader; the guard goes both ways: a field the writer adds and
     nobody draws fails the build, an endpoint that is served and never fetched fails it,
     and a field the endpoint serves that no renderer reads fails it."""
-    # (1) the endpoint is fetched by the page, once, in the refresh.
-    assert any(u.startswith("/api/data/event_study") for u in fetched_paths()), \
-        "/api/event_study is served and the page never fetches it"
+    # (1) LAYOUT C, group 1, step 8 (26 Nov 2026, his answer 9: "Stop the 8 unused data reads: yes"): the page no longer fetches this
+    # endpoint, because no panel draws it (the panel was cut on 5 Nov 2026 and the read stayed). It stays SERVED, for its own API tests
+    # and for the feature-status row; tests/test_the_page_stopped_reading_what_nothing_draws.py holds that the page does not read it.
+    assert not any(u.startswith("/api/data/event_study") for u in fetched_paths()), \
+        "the page reads /api/event_study again: nothing draws it"
     assert any(getattr(r, "path", "") == "/api/event_study"
-               for r in create_app(DashboardState()).routes)
+               for r in create_app(DashboardState()).routes), "/api/event_study is not served any more"
     src = renderer_source()
     # (2) every field the writer puts in the file is read by a renderer, or is listed with
     # the reason it is not drawn.
@@ -959,7 +961,8 @@ await refresh();
 const made={{}};
 for(const k of Object.keys(__fetches)) made[k]=__fetches[k]-(before[k]||0);
 __out=made;""", tmp_path=tmp_path)
-    assert fetches["/api/event_study"] == 1
+    # Layout C, step 8 (26 Nov 2026): the refresh made ONE read of it (the old assertion); it makes none, because nothing draws it.
+    assert not fetches.get("/api/event_study") and not fetches.get("/api/data/event_study"), fetches
 
 
 def test_the_page_painted_the_event_study_from_a_tab_that_is_not_open(tmp_path):
@@ -969,4 +972,5 @@ def test_the_page_painted_the_event_study_from_a_tab_that_is_not_open(tmp_path):
     unconditional, proved above) in case a future panel wants it."""
     code = script_code()
     assert 'dr("learning","evstudy",()=>renderEventStudy(evs))' not in code
-    assert "evs" in re.search(r"const D=\{[^}]*\}", code).group(0)
+    # Layout C, step 8 (26 Nov 2026): `evs` is no longer read into `D` either: the read went with the draw it never had.
+    assert not re.search(r"\bevs\b", re.search(r"const D=\{[^}]*\}", code).group(0))

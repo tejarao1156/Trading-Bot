@@ -76,4 +76,5 @@ def test_the_watchlist_table_actually_has_an_element_the_header_reader_can_renam
     assert fn, "renderWatchlist is gone"
     assert "oddsHeader(w)" in fn.group(0) and "watchNote(w)" in fn.group(0), \
         "the pure readers exist but renderWatchlist itself never calls them"
-    assert "/api/data/watchlist" in fetched_paths()
+    # Layout C, group 1, step 8 (26 Nov 2026, his answer 9): the page stopped reading /api/watchlist (nothing draws it).
+    assert "/api/data/watchlist" not in fetched_paths()
