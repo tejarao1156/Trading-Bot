@@ -79,15 +79,19 @@ def test_the_entry_said_the_list_was_locked_to_paper_when_it_is_not():
 
 
 def test_the_entry_named_a_number_or_a_value_the_code_does_not_have():
-    """Each value the entry states is the one in the code: the listed value, the default, the log count of 24 Nov."""
-    assert cfg.OPERATOR_SET_ROWS["long_term_stop_fraction"][0] == 0.15
+    """Each value the entry states is the one in the code. The entry's own text is the record of 24 Nov 2026 (the 15% and its
+    03:05:51 ET write); since his answer of Thu 26 Nov 2026, 20:40:38 ET (LONG-TERM-STOP-10) the list holds 0.10, and a dated
+    amendment at the end of the entry says so. The first form of this test asserted the code held 0.15: that was the mistake of
+    keeping a number in a test that the operator can move (26 Nov 2026)."""
+    assert cfg.OPERATOR_SET_ROWS["long_term_stop_fraction"][0] == 0.10
     assert cfg.DEFAULTS["long_term_stop_fraction"] == 0.20
     assert "`long_term_stop_fraction` 0.15" in ENTRY and "stays 0.20" in ENTRY
     assert "267 lines on 24 Nov 2026, from 06:02:58 to 15:28:59 ET" in ENTRY
     assert "188 rows" in ENTRY and "11 rows that differ from `DEFAULTS`" in ENTRY
     reason = cfg.OPERATOR_SET_ROWS["long_term_stop_fraction"][1]
-    assert "03:05:51 ET" in reason and "Fri 27 Nov 2026" in reason
+    assert "20:40:38 ET" in reason and "Fri 27 Nov 2026" in reason
     assert "03:05:51 ET" in ENTRY and "Fri 27 Nov 2026" in ENTRY
+    assert "*Amended 26 Nov 2026 (LONG-TERM-STOP-10" in ENTRY, "the dated amendment of the 10% row is missing from the entry"
 
 
 def test_the_entry_hid_what_each_decision_of_friday_does():

@@ -590,7 +590,7 @@ def render_markdown(rec: DayRecord) -> str:
     held = "; ".join(f"`{k}` ({why})" for k, why in rr.PAPER_HELD_KEYS.items())
     w(f"- Not proposed, held by you: {held}.")
     w("")
-    w("## 5b. This week's 15% stop against the 20% stop, on the same lots (hindsight)")
+    w("## 5b. The 15% and the 20% stop on the same lots (hindsight); the live stop is in the first line")
     w("")
     if rec.stop_pair is None:
         w("The stop comparison was not built for this record (unknown, not zero).")

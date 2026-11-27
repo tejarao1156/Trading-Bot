@@ -2,7 +2,9 @@
 ``config_sync --apply``, and the log must not tell a reader to delete it.
 
 The operator set one row by hand on 24 Nov 2026 at 03:05:51 ET, ``long_term_stop_fraction`` = 0.15 (CLAUDE.md,
-LONG-TERM-STOP-15). It differs from the built-in default 0.20 and was on no list of deliberate rows, so:
+LONG-TERM-STOP-15); on Thu 26 Nov 2026 at 20:40:38 ET he answered "10%" and the listed value became 0.10 (CLAUDE.md
+LONG-TERM-STOP-10, the amendment inside the LONG-TERM entry; the 15% is history and is now a row at another value). The row
+differs from the built-in default 0.20 and was on no list of deliberate rows, so:
 
 * a bare ``config_sync --apply`` (exit 0, ``deleted ['long_term_stop_fraction']``) deleted the trial; and
 * the settings read printed "Clear it with: python -m tbot.storage.config_sync --apply long_term_stop_fraction"
@@ -32,10 +34,15 @@ from tests.test_config_sync import _Table as _SyncTable
 from tests.test_config_sync_set import _blank_this_machines_settings, _Pg, _run
 
 KEY = "long_term_stop_fraction"
+STOP = 0.10
+"""The listed value of the stop row since his answer of Thu 26 Nov 2026, 20:40:38 ET: "10%" (LONG-TERM-STOP-10). Every test below reads
+THIS, never a typed 0.15: the list is the one truth source (the 15% of 24 Nov 2026 is history, ``OLD_TRIAL``)."""
+OLD_TRIAL = 0.15
+"""The stop trial of 24 Nov 2026: now a row at ANOTHER value than the listed one (warned about, deleted by a bare ``--apply``)."""
 FLOOR_KEY = "long_term_profit_floor_level"
 """The second row of the list (E2, 25 Nov 2026): the profit floor's sell level 0.05, set after his yes of 14:19:41 ET."""
-BOTH = {KEY: 0.15, FLOOR_KEY: 0.05}
-STAMPS = {KEY: "2026-11-24 03:04:26", FLOOR_KEY: "2026-11-25 14:19:41"}
+BOTH = {KEY: STOP, FLOOR_KEY: 0.05}
+STAMPS = {KEY: "2026-11-26 20:40:38", FLOOR_KEY: "2026-11-25 14:19:41"}
 """The Eastern time of the message each entry quotes: ONE time for each key. The first build of the list held one hard-coded
 time for every entry, so a second entry quoted at another time failed the transcript check (E2, 25 Nov 2026)."""
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -78,7 +85,7 @@ def _main(argv, rows, capsys):
 # ----------------------------------------------------------------- the bare --apply
 def test_a_bare_apply_deleted_the_operators_stop_row(capsys):
     """Probe 2 of the brief: exit 0 and ``deleted ['long_term_stop_fraction']``. The row is the operator's trial."""
-    code, out, mirror = _main(["--apply"], {KEY: 0.15}, capsys)
+    code, out, mirror = _main(["--apply"], {KEY: STOP}, capsys)
     assert mirror.deleted == [], f"a bare --apply deleted the operator's own row: {out}"
     assert code == 0, out
     assert KEY in out, "the tool did not say that the row stands"
@@ -86,7 +93,7 @@ def test_a_bare_apply_deleted_the_operators_stop_row(capsys):
 
 def test_a_bare_apply_cleared_the_stop_row_beside_a_stale_one(capsys):
     """The other row is cleared (the tool still works); the operator's row is named as left on purpose."""
-    code, out, mirror = _main(["--apply"], {KEY: 0.15, "capital": 5000.0}, capsys)
+    code, out, mirror = _main(["--apply"], {KEY: STOP, "capital": 5000.0}, capsys)
     assert mirror.deleted == ["capital"], out
     assert code == 0, out
     assert "not cleared, on purpose" in out and KEY in out.split("not cleared, on purpose", 1)[1], out
@@ -94,16 +101,16 @@ def test_a_bare_apply_cleared_the_stop_row_beside_a_stale_one(capsys):
 
 def test_naming_the_stop_row_still_cleared_it(capsys):
     """Naming a key is the operator going back on purpose. The protection must not take that away."""
-    code, out, mirror = _main(["--apply", KEY], {KEY: 0.15}, capsys)
+    code, out, mirror = _main(["--apply", KEY], {KEY: STOP}, capsys)
     assert mirror.deleted == [KEY], out
     assert code == 0, out
-    code, out, mirror = _main(["--apply", KEY], {KEY: 0.15, "capital": 5000.0}, capsys)
+    code, out, mirror = _main(["--apply", KEY], {KEY: STOP, "capital": 5000.0}, capsys)
     assert mirror.deleted == [KEY], "naming the key must clear only that key"
 
 
 def test_the_sync_tool_printed_a_remedy_that_deletes_the_stop_row(capsys):
     """The dry run printed "To clear these rows: ... --apply long_term_stop_fraction" and exited 1."""
-    code, out, mirror = _main([], {KEY: 0.15}, capsys)
+    code, out, mirror = _main([], {KEY: STOP}, capsys)
     assert code == 0, out
     assert mirror.deleted == []
     for phrase in BREAKING_PHRASES:
@@ -115,7 +122,7 @@ def test_the_sync_tool_printed_a_remedy_that_deletes_the_stop_row(capsys):
 def test_the_operators_row_was_called_a_rollback_row_beside_the_ten_shadow_rows(capsys):
     """With the ten shadow rows present the old clause "documented rollback rows, which stand" must not list the
     operator's row (it is not one), and must still list what it listed before."""
-    rows = {KEY: 0.15, "macd_rsi_rsi_low": 44.3}
+    rows = {KEY: STOP, "macd_rsi_rsi_low": 44.3}
     code, out, _mirror = _main([], rows, capsys)
     assert code == 0, out
     rollback_clause = out.split("documented rollback rows, which stand:", 1)[1].split(";", 1)[0]
@@ -126,19 +133,19 @@ def test_the_operators_row_was_called_a_rollback_row_beside_the_ten_shadow_rows(
 # ----------------------------------------------------------------- the words in the log
 def test_the_log_printed_a_remedy_that_deletes_a_deliberate_row():
     base = load_config({})
-    rows = {KEY: 0.15}
+    rows = {KEY: STOP}
     kept = standing_rollback_rows(base, rows)
     assert KEY in kept
     (line,) = describe(drift(base, rows), deliberate=kept)
     for phrase in BREAKING_PHRASES:
         assert phrase not in line, f"the line still says {phrase!r}: {line}"
-    assert line.startswith(f"{KEY}: the settings table says 0.15"), "the page's routine-line filter reads this phrase"
+    assert line.startswith(f"{KEY}: the settings table says {STOP}"), "the page's routine-line filter reads this phrase"
     assert "built-in configuration says 0.2" in line
     assert "Nothing to clear" in line
     assert f"--set {KEY}=0.2" in line, "the way back on purpose is --set"
     reason = cfg.OPERATOR_SET_ROWS[KEY][1]
     assert reason in line, "the dated reason never reached the line"
-    assert "Maybe let's have the stop loss of 15%, not 20%." in line, "his words must be in the line"
+    assert '"10%"' in line and "20:40:38 ET" in line, "his word and its time must be in the line"
     assert "Fri 27 Nov 2026" in line, "the review date must be in the line"
 
 
@@ -147,8 +154,8 @@ def test_the_operators_row_warned_on_every_gate_read(caplog, tmp_path):
     and no WARNING for the key."""
     with caplog.at_level(logging.DEBUG):
         for _ in range(5):
-            merged = _overlay({KEY: 0.15}, tmp_path)
-    assert merged[KEY] == 0.15, "the row still wins: the list changes what is said, not what runs"
+            merged = _overlay({KEY: STOP}, tmp_path)
+    assert merged[KEY] == STOP, "the row still wins: the list changes what is said, not what runs"
     info = [ln for ln in _lines(caplog, logging.INFO) if ln.startswith(f"{KEY}:")]
     assert len(info) == 1, info
     assert not [ln for ln in _lines(caplog, logging.WARNING) if KEY in ln], _lines(caplog, logging.WARNING)
@@ -157,8 +164,8 @@ def test_the_operators_row_warned_on_every_gate_read(caplog, tmp_path):
 def test_the_operator_row_was_named_every_cycle(caplog, tmp_path):
     """Once per boot, like the ten shadow rows: a row that changes value is named again, the same row is not."""
     with caplog.at_level(logging.DEBUG):
-        _overlay({KEY: 0.15}, tmp_path)
-        _overlay({KEY: 0.15}, tmp_path)
+        _overlay({KEY: STOP}, tmp_path)
+        _overlay({KEY: STOP}, tmp_path)
         after_first_value = [ln for ln in _lines(caplog, logging.INFO) if ln.startswith(f"{KEY}:")]
         _overlay({KEY: 0.12}, tmp_path)
         _overlay({KEY: 0.12}, tmp_path)
@@ -174,9 +181,9 @@ def test_the_page_read_logged_the_operators_row(caplog, tmp_path):
     from tbot.app import _quiet_page_read
 
     with caplog.at_level(logging.DEBUG):
-        _overlay({KEY: 0.15}, tmp_path)                               # the boot read
+        _overlay({KEY: STOP}, tmp_path)                               # the boot read
         with _quiet_page_read():
-            _overlay({KEY: 0.15}, tmp_path)
+            _overlay({KEY: STOP}, tmp_path)
             _overlay({KEY: 0.12}, tmp_path)                           # a warning of the page read is dropped
     seen = [ln for ln in _lines(caplog, logging.INFO) + _lines(caplog, logging.WARNING) if ln.startswith(f"{KEY}:")]
     assert len([ln for ln in seen if "Nothing to clear" in ln]) == 1, seen
@@ -184,7 +191,7 @@ def test_the_page_read_logged_the_operators_row(caplog, tmp_path):
 
 
 # ----------------------------------------------------------------- value-exact and type-exact
-@pytest.mark.parametrize("value", [0.12, 0.2000001, 0.1500001, 0.14999])
+@pytest.mark.parametrize("value", [OLD_TRIAL, 0.12, 0.1000001, 0.2000001])
 def test_the_stop_row_at_another_value_was_also_protected(value, caplog, tmp_path, capsys):
     """The list keeps a row at EXACTLY the listed value. The same key at another value is a new decision nobody has
     listed: warned about as before, deleted by a bare --apply as before, and named once at INFO as a stale list."""
@@ -204,7 +211,7 @@ def test_the_stop_row_at_another_value_was_also_protected(value, caplog, tmp_pat
 
 
 class _FloatLookalike(float):
-    """Equal to 0.15 and a float by ``isinstance``, but not the type the settings table gave back."""
+    """Equal to 0.1 and a float by ``isinstance``, but not the type the settings table gave back."""
 
 
 def test_the_stale_list_note_was_logged_on_every_gate_read(caplog, tmp_path):
@@ -234,20 +241,20 @@ def test_a_set_of_another_key_printed_the_operator_list_note(capsys):
 
 
 @pytest.mark.parametrize("value", [
-    pytest.param("0.15", id="text-0.15"), pytest.param(15, id="int-15"), pytest.param(True, id="bool-true"),
-    pytest.param([0.15], id="list"), pytest.param(None, id="none"), pytest.param("15%", id="text-15-percent"),
-    pytest.param(_FloatLookalike(0.15), id="float-subclass")])
+    pytest.param("0.1", id="text-0.1"), pytest.param(10, id="int-10"), pytest.param(True, id="bool-true"),
+    pytest.param([0.1], id="list"), pytest.param(None, id="none"), pytest.param("10%", id="text-10-percent"),
+    pytest.param(_FloatLookalike(0.1), id="float-subclass")])
 def test_a_value_of_another_type_was_kept_as_the_operators(value):
-    """Same type and equal: a text, an int, a bool, a list or a float subclass is not the operator's 0.15."""
+    """Same type and equal: a text, an int, a bool, a list or a float subclass is not the operator's 0.1."""
     assert cfg.operator_set_rows({KEY: value}) == {}
     assert KEY not in standing_rollback_rows(load_config({}), {KEY: value})
 
 
 def test_the_listed_value_is_kept_and_says_why():
-    found = cfg.operator_set_rows({KEY: 0.15, "capital": 5000.0})
+    found = cfg.operator_set_rows({KEY: STOP, "capital": 5000.0})
     assert list(found) == [KEY] and found[KEY] == cfg.OPERATOR_SET_ROWS[KEY][1]
     assert cfg.operator_set_rows({}) == {}
-    assert cfg.operator_set_notes({KEY: 0.15}) == {}, "a row at the listed value needs no note"
+    assert cfg.operator_set_notes({KEY: STOP}) == {}, "a row at the listed value needs no note"
     assert cfg.operator_set_notes({"capital": 5000.0}) == {}, "a key with no row needs no note"
 
 
@@ -256,17 +263,17 @@ def test_a_bare_apply_on_a_prod_profile_deleted_the_operators_row(monkeypatch, c
     """The list is profile-blind on purpose (CLAUDE.md OPERATOR-SET-ROWS): a prod-host ``--apply`` must not delete the paper
     host's row from the shared table. The pin still wins: a prod profile runs its own value for a pinned key whatever the row says."""
     prod = {"TBOT_PROFILE": "prod"}
-    assert KEY in standing_rollback_rows(load_config(prod), {KEY: 0.15})
+    assert KEY in standing_rollback_rows(load_config(prod), {KEY: STOP})
     monkeypatch.setenv("TBOT_PROFILE", "prod")
-    code, out, mirror = _main(["--apply"], {KEY: 0.15}, capsys)
+    code, out, mirror = _main(["--apply"], {KEY: STOP}, capsys)
     assert mirror.deleted == [] and code == 0, out
-    code, out, mirror = _main(["--apply"], {KEY: 0.15, "capital": 5000.0}, capsys)
+    code, out, mirror = _main(["--apply"], {KEY: STOP, "capital": 5000.0}, capsys)
     assert mirror.deleted == ["capital"] and code == 0, out
     assert "not cleared, on purpose" in out and KEY in out.split("not cleared, on purpose", 1)[1], out
     with caplog.at_level(logging.DEBUG):
-        merged = _overlay({KEY: 0.15, "long_term_enabled": True}, tmp_path, env=prod)
+        merged = _overlay({KEY: STOP, "long_term_enabled": True}, tmp_path, env=prod)
     assert merged["long_term_enabled"] is False, "the prod pin of long_term_enabled lost to a settings row"
-    assert merged[KEY] == 0.15, "the row still wins for the key that no pin names"
+    assert merged[KEY] == STOP, "the row still wins for the key that no pin names"
     assert [ln for ln in _lines(caplog, logging.INFO) if ln.startswith(f"{KEY}:") and "Nothing to clear" in ln]
     assert "long_term_enabled" in PROD_PINNED or cfg.LONG_TERM_PINNED["long_term_enabled"] is False
 
@@ -275,8 +282,8 @@ def test_the_operators_clause_was_printed_for_a_row_equal_to_the_default(monkeyp
     """If the environment sets the key to the row's own value there is no disagreement: the dry run must not say that the
     operator's row stands as an exception to a table that agrees (it also must not call it a rollback row)."""
     (name,) = [n for n, k in ENV_OVERRIDES.items() if k == KEY]
-    monkeypatch.setenv(name, "0.15")
-    code, out, mirror = _main([], {KEY: 0.15}, capsys)
+    monkeypatch.setenv(name, str(STOP))
+    code, out, mirror = _main([], {KEY: STOP}, capsys)
     assert code == 0 and mirror.deleted == [], out
     assert "operator's own settings" not in out and KEY not in out, out
     assert "documented rollback rows" not in out, out
@@ -289,10 +296,13 @@ def test_a_set_of_a_listed_key_to_another_value_said_nothing(capsys):
     code, out, _pg = _run(capsys, "--set", f"{KEY}=0.12", "--dry-run")
     assert code == 0, out
     assert "OPERATOR_SET_ROWS" in out and "update OPERATOR_SET_ROWS in tbot.config" in out, out
-    code, out, _pg = _run(capsys, "--set", f"{KEY}=0.15", "--dry-run")
+    code, out, _pg = _run(capsys, "--set", f"{KEY}={STOP}", "--dry-run")
     assert code == 0, out
     assert "OPERATOR_SET_ROWS" not in out, out
     assert "a bare --apply deletes the row for" not in out, "the listed value is kept by a bare --apply"
+    code, out, _pg = _run(capsys, "--set", f"{KEY}={OLD_TRIAL}", "--dry-run")
+    assert code == 0, out
+    assert "update OPERATOR_SET_ROWS in tbot.config" in out, "a --set back to the 15% trial must say that the list changes with it"
 
 
 # ----------------------------------------------------------------- what the list does NOT change
@@ -313,7 +323,7 @@ def test_the_protected_row_moved_a_rule_freeze_hash(monkeypatch, tmp_path):
     from tbot.shadow_learning.rules import frozen
 
     cache = tmp_path / "config_cache.json"
-    cache.write_text(json.dumps({KEY: 0.15, "long_term_same_day_only": True}))
+    cache.write_text(json.dumps({KEY: STOP, "long_term_same_day_only": True}))
     now = dt.datetime(2026, 11, 24, 23, 0, tzinfo=dt.UTC)
     with_list = frozen.build_frozen({}, cache, now=now)
     monkeypatch.setattr(cfg, "OPERATOR_SET_ROWS", {})
@@ -322,7 +332,7 @@ def test_the_protected_row_moved_a_rule_freeze_hash(monkeypatch, tmp_path):
     digest = [hashlib.sha256(json.dumps(f.hashed_part(), sort_keys=True).encode()).hexdigest()
               for f in (with_list, without_list)]
     assert digest[0] == digest[1]
-    assert with_list[KEY] == 0.15
+    assert with_list[KEY] == STOP
     import ast
 
     tree = ast.parse(pathlib.Path(frozen.__file__).read_text())
@@ -335,7 +345,7 @@ def test_the_protected_row_moved_a_rule_freeze_hash(monkeypatch, tmp_path):
 
 # ----------------------------------------------------------------- the list itself
 def test_a_listed_row_equal_to_its_default_stayed_listed():
-    """Every entry is a real key, a value that DIFFERS from the default (the day he moves 0.15 into ``DEFAULTS`` this
+    """Every entry is a real key, a value that DIFFERS from the default (the day he moves 0.10 into ``DEFAULTS`` this
     fails and the entry must go), of the default's type, inside its bound, accepted by the loader, with a dated
     reason that holds a year, a clock time with ET and a quotation."""
     base = load_config({})
@@ -389,7 +399,7 @@ def test_the_rule_loop_support_kept_a_second_copy_of_the_trial_row(monkeypatch):
 
     assert not hasattr(support, "PAPER_TRIAL_ROWS"), "the second copy of the trial row is back"
     assert support.trial_rows() == {key: value for key, (value, _why) in cfg.OPERATOR_SET_ROWS.items()}
-    assert support.live_seed_rows()[KEY] == 0.15
+    assert support.live_seed_rows()[KEY] == STOP
     monkeypatch.setattr(cfg, "OPERATOR_SET_ROWS", {"some_other_key": (7, "a reason")})
     assert support.trial_rows() == {"some_other_key": 7}, "the support module holds its own copy of the row"
 
@@ -402,16 +412,16 @@ def test_an_unreadable_list_stopped_the_bare_apply(monkeypatch, capsys, caplog, 
         raise RuntimeError("the list could not be read")
 
     monkeypatch.setattr(cfg, "operator_set_rows", boom)
-    mirror = _Rows({KEY: 0.15, "capital": 5000.0})
+    mirror = _Rows({KEY: STOP, "capital": 5000.0})
     with pytest.raises(RuntimeError):
         config_sync.main(["--apply"], table=_SyncTable(mirror=mirror),
-                         overlay={KEY: 0.15, "capital": 5000.0})
+                         overlay={KEY: STOP, "capital": 5000.0})
     capsys.readouterr()
     assert mirror.deleted == [], "a row was deleted although the list could not be read"
     env = {"TBOT_DATA_DIR": str(tmp_path)}
     with caplog.at_level(logging.DEBUG):
-        merged = apply_overlay(load_config(env), {KEY: 0.15}, env=env)
-    assert merged[KEY] == 0.15, "the overlay dropped the row because the list failed"
+        merged = apply_overlay(load_config(env), {KEY: STOP}, env=env)
+    assert merged[KEY] == STOP, "the overlay dropped the row because the list failed"
     assert [ln for ln in _lines(caplog, logging.WARNING) if ln.startswith("could not reconcile")]
 
 
@@ -595,7 +605,7 @@ def test_the_describe_line_promised_a_learning_window_for_a_key_that_bumps_none(
 
     base = load_config({})
     assert KEY in STRATEGY_OF_TUNABLE_KEY and FLOOR_KEY not in STRATEGY_OF_TUNABLE_KEY, "the premise"
-    (stop,) = describe(drift(base, {KEY: 0.15}), deliberate=standing_rollback_rows(base, {KEY: 0.15}))
+    (stop,) = describe(drift(base, {KEY: STOP}), deliberate=standing_rollback_rows(base, {KEY: STOP}))
     assert "also starts a new learning window" in stop, stop
     (floor,) = describe(drift(base, {FLOOR_KEY: 0.05}), deliberate=standing_rollback_rows(base, {FLOOR_KEY: 0.05}))
     assert "also starts a new learning window" not in floor, floor
@@ -607,5 +617,5 @@ def test_the_list_named_one_row_where_it_holds_two():
     assert set(cfg.OPERATOR_SET_ROWS) == {KEY, FLOOR_KEY}
     from tests import _rule_loop_support as support
 
-    assert support.trial_rows() == {KEY: 0.15, FLOOR_KEY: 0.05}
+    assert support.trial_rows() == {KEY: STOP, FLOOR_KEY: 0.05}
     assert support.live_seed_rows()[FLOOR_KEY] == 0.05

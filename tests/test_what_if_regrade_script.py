@@ -208,6 +208,28 @@ def test_the_regrade_printed_stale_for_the_floor_level_row_the_bot_runs(data_dir
     assert "Dials table (long_term): in step with the settings" in out
 
 
+FRIDAY_EVENING = dt.datetime(2026, 11, 27, 20, 30, 0, tzinfo=ET)       # after the provisional 10% row of Fri 27 Nov 09:30 ET and after the 13:00 close
+
+
+def test_the_regrade_printed_stale_for_the_15_percent_stop_after_the_10_percent_row(data_dir, capsys):
+    """LONG-TERM-STOP-10 (26 Nov 2026): from the first session after the restart the bot runs the 10% stop. With the settings cache
+    at 0.10 and the floor level 0.05 the command says the table is in step on the Friday; a cache still at 0.15 (the restart did
+    not load the row) is STALE, and the command names the stop."""
+    import json
+
+    (data_dir / "config_cache.json").write_text(json.dumps({"long_term_stop_fraction": 0.10,
+                                                            "long_term_profit_floor_level": 0.05}))
+    assert _run("--data-dir", str(data_dir), "--from", "2026-11-19", "--to", "2026-11-24", now=FRIDAY_EVENING) == 0
+    out = capsys.readouterr().out
+    assert "STALE" not in out, out
+    assert "Dials table (long_term): in step with the settings" in out
+    (data_dir / "config_cache.json").write_text(json.dumps({"long_term_stop_fraction": 0.15,
+                                                            "long_term_profit_floor_level": 0.05}))
+    assert _run("--data-dir", str(data_dir), "--from", "2026-11-19", "--to", "2026-11-24", now=FRIDAY_EVENING) == 0
+    out = capsys.readouterr().out
+    assert "STALE" in out and "long_term_stop_fraction" in out, out
+
+
 def test_the_regrade_never_names_a_write_to_the_ledger():
     """The script opens the ledger through the review's read-only door and holds no SQL write of its own."""
     text = SCRIPT.read_text()

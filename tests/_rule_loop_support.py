@@ -177,12 +177,12 @@ def acknowledged_rows() -> dict[str, Any]:
 def trial_rows() -> dict[str, Any]:
     """The paper settings rows that are deliberate, dated and NOT shadow rows (``ACKNOWLEDGED_SHADOW_ROWS`` holds the shadow
     ones): ``{key: value}`` from ``tbot.config.OPERATOR_SET_ROWS``, the one truth source, as :func:`acknowledged_rows` reads
-    ``ACKNOWLEDGED_SHADOW_ROWS``. Today that is the operator's stop trial of 24 Nov 2026 (``long_term_stop_fraction`` 0.15,
-    CLAUDE.md LONG-TERM-STOP-15). The module held a second copy of the row (``PAPER_TRIAL_ROWS``) until the list moved to
+    ``ACKNOWLEDGED_SHADOW_ROWS``. Today that is the operator's stop (``long_term_stop_fraction`` 0.10 since his answer of 26 Nov 2026, 20:40:38 ET, CLAUDE.md
+    LONG-TERM-STOP-10; it was the trial of 24 Nov 2026, 0.15, CLAUDE.md LONG-TERM-STOP-15). The module held a second copy of the row (``PAPER_TRIAL_ROWS``) until the list moved to
     ``tbot.config`` (OPERATOR-SET-ROWS, 24 Nov 2026): two copies of one fact drift. A live seed is held against these rows
     as well, so a control seed that follows a trial row is named in the list, with the dated reason and the way back, and
     does not read as a stale copy. Revert note: the operator decides after the Fri 27 Nov 13:00 ET close; if the row returns
-    to 0.20 the control seed must be re-based BEFORE the next registration (a registered control keeps the 0.15 it was
+    to 0.15 or 0.20 the control seed must be re-based BEFORE the next registration (a registered control keeps the 0.10 it was
     frozen with)."""
     from tbot.config import OPERATOR_SET_ROWS
 
@@ -191,7 +191,7 @@ def trial_rows() -> dict[str, Any]:
 
 def live_seed_rows() -> dict[str, Any]:
     """The rows a live seed is held against: the paper default ``long_term_same_day_only`` True, every acknowledged shadow
-    row and every deliberate paper trial row (the stop of 15%)."""
+    row and every deliberate paper trial row (the stop of 10%)."""
     return {"long_term_same_day_only": True, **acknowledged_rows(), **trial_rows()}
 
 

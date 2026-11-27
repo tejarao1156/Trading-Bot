@@ -318,7 +318,7 @@ def test_the_stop_pair_was_not_one_new_key():
     assert without["stop_pair"] is None and set(without) == set(withit)
     assert {k: v for k, v in withit.items() if k != "stop_pair"} == {k: v for k, v in without.items() if k != "stop_pair"}
     md = rec.render_markdown(dataclasses.replace(base, stop_pair=day))
-    assert "## 5b. This week's 15% stop against the 20% stop" in md and md.index("## 5b.") < md.index("## Not claimed")
+    assert "## 5b. The 15% and the 20% stop on the same lots" in md and md.index("## 5b.") < md.index("## Not claimed")
     assert "The stop comparison was not built for this record (unknown, not zero)." in rec.render_markdown(base)
 
 
@@ -375,7 +375,7 @@ def test_a_failure_in_the_stop_pair_took_the_day_file_down(monkeypatch, tmp_path
     day = json.loads((data / "rules-daily" / "2026-11-20.json").read_text())
     assert day["stop_pair"] is None and "stop_pair" in day
     md = (data / "rules-daily" / "2026-11-20.md").read_text()
-    assert "## 5b. This week's 15% stop against the 20% stop" in md and "could not be built (RuntimeError" in md
+    assert "## 5b. The 15% and the 20% stop on the same lots" in md and "could not be built (RuntimeError" in md
 
 
 # ------------------------------------------------------------------------------------------------ the script's reads

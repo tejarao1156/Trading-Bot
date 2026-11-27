@@ -24,7 +24,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from tbot.config import DEFAULTS
+from tbot.config import DEFAULTS, OPERATOR_SET_ROWS
 from tbot.research import od_arms
 from tbot.shadow_learning.rules import bases, intake, stats, store
 from tbot.shadow_learning.rules import schema as sc
@@ -61,9 +61,10 @@ ARM_FIELD = {
 OTHER_CONTROLS = ("macd_rsi@base", "signal_desk_momentum@base", "signal_desk_momentum_inverted@base",
                   "signal_desk_mean_reversion@base", "signal_desk_mean_reversion_inverted@base",
                   "signal_desk_macd_cross@base", "signal_desk_macd_cross_inverted@base")
-STOP_TRIAL = {"long_term_stop_fraction": 0.15}
-"""The settings row of 24 Nov 2026 03:05:51 ET. The tests put it on top of the fixture, so they read the same before and after the
-pin step (which writes it into the fixture)."""
+STOP_TRIAL = {"long_term_stop_fraction": OPERATOR_SET_ROWS["long_term_stop_fraction"][0]}
+"""The settings row the bot runs: 0.15 from 24 Nov 2026 03:05:51 ET, 0.10 from his answer of Thu 26 Nov 2026, 20:40:38 ET (read from
+the operator list, the one truth source). The tests put it on top of the fixture, so they read the same before and after the pin step
+(which writes it into the fixture)."""
 
 FLOOR_KEYS = {"long_term_profit_floor_enabled": True, "long_term_profit_floor_arm": 0.10, "long_term_profit_floor_level": 0.0}
 """The three ``DEFAULTS`` keys of the profit-floor build (``docs/audit/research/long-term-profit-floor-2026-11-24.md`` 4.6)."""
@@ -164,12 +165,14 @@ def test_an_arm_differed_from_the_control_in_the_wrong_number_of_fields(arm):
 def test_a_long_term_arm_differed_from_the_new_control_in_two_fields():
     """24 Nov 2026 03:05:51 ET: the control moved to a stop of 15% and ``@dte21`` and ``@floor_ride`` still said 20%, so each
     differed from it in two fields (``@floor_ride`` in the stop and the rungs, with the vocabulary version the format forces). Put the
-    old stop back and the check finds it."""
+    old stop back and the check finds it. The same mistake came back on 26 Nov 2026 (LONG-TERM-STOP-10): the control moved to 10% and
+    an arm still saying the 15% trial differs from it in two fields too."""
     for arm in ("long_term@dte21", "long_term@floor_ride"):
-        old = copy.deepcopy(_raw(arm))
-        old["exit"]["stop_fraction"] = 0.2
-        diffs = od_arms.field_differences(old, _raw(CONTROL))
-        assert "exit.stop_fraction" in diffs and len(diffs) == 2, (arm, diffs)
+        for old_stop in (0.2, 0.15):
+            old = copy.deepcopy(_raw(arm))
+            old["exit"]["stop_fraction"] = old_stop
+            diffs = od_arms.field_differences(old, _raw(CONTROL))
+            assert "exit.stop_fraction" in diffs and len(diffs) == 2, (arm, old_stop, diffs)
 
 
 def test_a_two_exit_arm_family_became_three():
@@ -261,11 +264,15 @@ def test_a_sealed_file_changed_after_the_seal():
 
 # =============================================================================== the control under the freeze
 def test_the_long_term_control_was_refused_under_the_new_stop_row():
-    """The control is accepted under the stop of 15% and refused under the old 20%, naming the field."""
+    """The control is accepted under the live stop of 10% (the row of 26 Nov 2026) and refused under the old 20% and under the 15% of
+    24 to 26 Nov, naming the field."""
     ok = sc.validate_rule(_raw(CONTROL), frozen=_freeze(), dead_families=real_dead_families())
     assert isinstance(ok, sc.Rule), getattr(ok, "reason", "")
-    refused = sc.validate_rule(_raw(CONTROL), frozen=_freeze(long_term_stop_fraction=0.20), dead_families=real_dead_families())
-    assert isinstance(refused, sc.Refusal) and "stop_fraction" in refused.reason
+    for old_stop in (0.20, 0.15):
+        refused = sc.validate_rule(_raw(CONTROL), frozen=_freeze(long_term_stop_fraction=old_stop),
+                                   dead_families=real_dead_families())
+        assert isinstance(refused, sc.Refusal) and "stop_fraction" in refused.reason, old_stop
+    assert STOP_TRIAL["long_term_stop_fraction"] == 0.10
 
 
 def test_the_control_was_refused_once_the_profit_floor_keys_joined_defaults(tmp_path, monkeypatch):

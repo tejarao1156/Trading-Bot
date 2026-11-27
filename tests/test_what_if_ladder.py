@@ -282,12 +282,13 @@ def test_the_grader_dials_table_disagreed_with_the_live_config():
 
 def test_the_dials_table_hid_a_drift_from_the_live_settings_cache():
     """The script lays the data folder's settings cache over the defaults and asks the table: any key that differs is named."""
-    when = dt.datetime(2026, 11, 25, 20, 0, tzinfo=ET)           # after the boot of 25 Nov 19:00:02 ET (E2: the floor level row)
+    when = T27                                                   # after the provisional 10% row of Fri 27 Nov 09:30 ET (LONG-TERM-STOP-10)
     live = {**DEFAULTS, **wl.SETTINGS_ROWS_OVER_DEFAULTS}
     assert wl.dials_drift(wl.LONG_TERM_LADDER, live, when) == []
     drifted = {**live, "long_term_stop_fraction": 0.25}
     lines = wl.dials_drift(wl.LONG_TERM_LADDER, drifted, when)
-    assert len(lines) == 1 and "long_term_stop_fraction" in lines[0] and "0.25" in lines[0] and "0.15" in lines[0]
+    assert len(lines) == 1 and "long_term_stop_fraction" in lines[0] and "0.25" in lines[0]
+    assert "the grader's table says 0.1," in lines[0], "the table at T27 says the 10% stop"
 
 
 # ------------------------------------------- the floor level row of 25 Nov 2026 19:00:02 ET (E2, the dated dials row)
@@ -323,9 +324,10 @@ def test_the_dials_changed_at_the_boot_that_loaded_the_floor_row():
 
 def test_the_floor_row_changed_one_key_and_moved_no_earlier_row():
     """The new row copies every key of the one before it and changes only the level: the stop stays 0.15, the floor stays on, the
-    arm stays 0.10. A row before the boot keeps its dials and its hash, so no grade written before it changes."""
+    arm stays 0.10. A row before the boot keeps its dials and its hash, so no grade written before it changes. (Since 26 Nov 2026
+    it is the fourth row of five: the provisional 10% row of LONG-TERM-STOP-10 came after it and moved no earlier row.)"""
     rows = wl.GRADER_DIALS_BY_DATE[wl.LONG_TERM_LADDER]
-    previous, last = rows[-2], rows[-1]
+    previous, last = rows[-3], rows[-2]
     assert last.effective_from == BOOT_25_NOV and previous.effective_from < last.effective_from
     assert dict(last.values) == {**previous.values, "long_term_profit_floor_level": 0.05}
     assert last.values["long_term_stop_fraction"] == 0.15 and last.values["long_term_profit_floor_enabled"] is True
@@ -334,20 +336,21 @@ def test_the_floor_row_changed_one_key_and_moved_no_earlier_row():
     assert morning.values["long_term_profit_floor_level"] == 0.0
     assert morning.hash == wl._hash_of(wl.LONG_TERM_LADDER, previous.values), "the 25 Nov session grades as before"
     assert "19:00:02" in last.source and "long_term_profit_floor_level" in last.source and "E2" in last.source
-    assert len(rows) == 4 and wl.GRADER_VERSION == "wl2", "a dated row changes grades of rows after its date only: the label stays"
+    assert len(rows) == 5 and wl.GRADER_VERSION == "wl2", "a dated row changes grades of rows after its date only: the label stays"
 
 
 def test_the_dials_table_disagreed_with_the_live_settings_once_the_floor_row_existed():
     """The live settings after tonight's boot: the defaults under the operator's two rows (`tbot.config.OPERATOR_SET_ROWS`: the
-    15% stop and the floor level 0.05). The table's last row must be the same as them; the command prints STALE otherwise."""
+    stop (0.10 since 26 Nov 2026, LONG-TERM-STOP-10; it was 0.15) and the floor level 0.05). The table's last row must be the same as
+    them; the command prints STALE otherwise."""
     from tbot.config import OPERATOR_SET_ROWS
 
     live = {**DEFAULTS, **{key: value for key, (value, _why) in OPERATOR_SET_ROWS.items()}}
-    assert live["long_term_stop_fraction"] == 0.15 and live["long_term_profit_floor_level"] == 0.05
-    after = dt.datetime(2026, 11, 25, 20, 0, tzinfo=ET)
-    assert wl.dials_drift(wl.LONG_TERM_LADDER, live, after) == [], "STALE: the table does not say what the bot runs"
+    assert live["long_term_stop_fraction"] == 0.10 and live["long_term_profit_floor_level"] == 0.05
+    assert wl.dials_drift(wl.LONG_TERM_LADDER, live, T27) == [], "STALE: the table does not say what the bot runs"
     lines = wl.dials_drift(wl.LONG_TERM_LADDER, live, dt.datetime(2026, 11, 25, 10, 0, tzinfo=ET))
-    assert len(lines) == 1 and "long_term_profit_floor_level" in lines[0] and "0.0" in lines[0] and "0.05" in lines[0], (
+    level = [ln for ln in lines if "long_term_profit_floor_level" in ln]
+    assert len(level) == 1 and "0.0," in level[0] and "0.05" in level[0], (
         "before the boot the table says level 0.0 and a drift check names it")
 
 
@@ -371,6 +374,50 @@ def test_the_last_rows_level_differed_from_what_the_settings_rows_over_defaults_
     assert last.values["long_term_profit_floor_level"] == wl.SETTINGS_ROWS_OVER_DEFAULTS["long_term_profit_floor_level"] == 0.05
     assert DEFAULTS["long_term_profit_floor_level"] == 0.0
     assert set(wl.SETTINGS_ROWS_OVER_DEFAULTS) == {"long_term_stop_fraction", "long_term_profit_floor_level"}
+
+
+# ------------------------------------------- the 10% stop row of Fri 27 Nov 2026 09:30 ET (LONG-TERM-STOP-10, the dated dials row)
+STOP10_FROM = dt.datetime(2026, 11, 27, 9, 30, 0, tzinfo=ET)
+STOP10_PATH = [9.9, 9.5, 9.2, 8.9, 8.8, 8.8, 8.8, 8.8]            # down 12%: a hold at a 15% stop, a stop at 10% (8.9 is -11%)
+
+
+def test_the_grader_graded_a_friday_row_at_the_15_percent_stop():
+    """The operator answered "10%" on Thu 26 Nov 2026 at 20:40:38 ET and the bot runs the 10% stop from its restart. The table
+    held 0.15 in its last row, so a row of Fri 27 Nov was graded as a hold on a path the bot stopped (and the two list tests
+    went red on the list change alone). The row after 09:30 ET on 27 Nov grades at 0.10; a row of 24 or 25 Nov still at 0.15."""
+    friday = wl.grade_row(row(at=T27), path(T27, STOP10_PATH), schedule=[])
+    assert friday.exit_reason == "long_term_stop", friday
+    assert friday.decided_at == (T27 + dt.timedelta(minutes=4)).astimezone(dt.UTC), "the -11% bid (the fourth bid of the path) decides, at minute 4"
+    for earlier in (T24, dt.datetime(2026, 11, 25, 10, 0, 0, tzinfo=ET)):
+        held = wl.grade_row(row(at=earlier), path(earlier, STOP10_PATH), schedule=[])
+        assert held.exit_reason is None, f"a row of {earlier:%d %b} was graded at the 10% stop that was not in force"
+        assert held.dials_hash != friday.dials_hash
+
+
+def test_the_stop_10_row_changed_one_key_and_moved_no_earlier_row():
+    """The provisional row (CLAUDE.md LONG-TERM-STOP-10, brief default Q4: dated from the first session after the restart; Thu 26 Nov
+    is closed) copies every key of the 25 Nov row and changes only the stop. One microsecond before it the stop is 0.15. The rows
+    before keep their values and their hash, so no grade written before it changes; the label stays `wl2`."""
+    rows = wl.GRADER_DIALS_BY_DATE[wl.LONG_TERM_LADDER]
+    previous, last = rows[-2], rows[-1]
+    assert last.effective_from == STOP10_FROM and last.effective_from.utcoffset() is not None
+    assert previous.effective_from == BOOT_25_NOV
+    assert dict(last.values) == {**previous.values, "long_term_stop_fraction": 0.10}
+    assert last.values["long_term_profit_floor_level"] == 0.05 and last.values["long_term_profit_floor_enabled"] is True
+    one_us = dt.timedelta(microseconds=1)
+    before = wl.dials_at(wl.LONG_TERM_LADDER, STOP10_FROM - one_us)
+    at = wl.dials_at(wl.LONG_TERM_LADDER, STOP10_FROM)
+    assert before.values["long_term_stop_fraction"] == 0.15 and at.values["long_term_stop_fraction"] == 0.10
+    assert before.hash == wl._hash_of(wl.LONG_TERM_LADDER, previous.values), "the 25 Nov row grades as before"
+    assert "PROVISIONAL" in last.source and "LONG-TERM-STOP-10" in last.source and "process start" in last.source, (
+        "the row says it is provisional and what replaces it: the boot's own process-start stamp, in a research commit")
+    assert wl.GRADER_VERSION == "wl2", "a dated row changes grades of rows after its date only: the label stays"
+
+
+def test_the_stop_10_row_was_not_on_the_graders_own_list_of_settings_rows():
+    """`SETTINGS_ROWS_OVER_DEFAULTS` holds the 10% stop beside the floor level, and each differs from `DEFAULTS` (0.20 and 0.0)."""
+    assert wl.SETTINGS_ROWS_OVER_DEFAULTS == {"long_term_stop_fraction": 0.10, "long_term_profit_floor_level": 0.05}
+    assert DEFAULTS["long_term_stop_fraction"] == 0.20
 
 
 # ----------------------------------------------------------------------------------- regime and unknowns (pitfall 8)

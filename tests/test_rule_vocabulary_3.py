@@ -61,30 +61,32 @@ BASELINE = {
                                           "d43cc7c485cfdf90dfa265fc392f1eb33f90df4a8c13af0a89cf3342a7223258", 1),
 }
 
+# 26 Nov 2026 (LONG-TERM-STOP-10): the ten values below were computed again after the stop moved to 10% (the eight seeds that copy the control
+# say 0.1, the texts of @base, @stop20 and @stop25 changed); nothing is registered. The paragraph that follows is the record of 24 Nov.
 # 24 Nov 2026 (brief B-REG): the eight long_term seeds above that copied the old control now say the stop of 15% (the settings
 # row of 03:05:51 ET), two of them also say it in their text, and two new seeds (@stop20, @one_lot) joined. Their values are
 # computed AFTER that edit, in the same way. The other 13 seeds are unchanged and keep the values of 973d15e3.
 EDITED_24_NOV = {
-    "long_term@base": ("813df702554478802b65cb1c8110e27d22aef87fd61d4058f849dee921df6e00",
-                      "7c8e660afbdcd3f7d1d7e071950c9249ce0bd52da27cf6ef63a109110e5cf7f6", 1),
-    "long_term@dte21": ("9b809ee5db586d181116f1362bc7f95eb90ffe85012b07d0138a0d23611ddf13",
-                       "245a8bb5a0c218634ce08e410cedda04979d8d6b40dc27a4b92e9df5dbf0cf76", 1),
-    "long_term@floor_ride": ("db8b5226cdb6e7e020aaba2525ebc5e4e6739cfddba0c1725a687b8fffc380a8",
-                            "ceafe1aeb3b69037b39384f3a861a528bf6ef46416d8fb8165f0883acb28b14a", 2),
-    "long_term@one_a_day": ("dda423ce0051ca5c8b528028ef77bcb70c7404cb99d05c06fcaab5db11a6b97d",
-                           "dabc7c671c53c98b03a1f97c25559e65dc94205c60802a9e5d74477118b16994", 1),
-    "long_term@one_lot": ("a30df9f0ef3bd88dadf85896770cd8cdc2871d5f5a12732f5acc0adce54ec7d5",
-                         "ce85e602f814df50dac4885264b689a3eafd4c73adb7f5e15a1149c9178c8283", 1),
-    "long_term@overnight": ("6bfcea9a5e18b81f822b3b7fa9df4afee3b6796493694d140f8abb0737462925",
-                           "428b9af4673a8edc467cf3e3aa9bb935442449a56553ccb1c5e17afaa4cb052e", 1),
-    "long_term@stop20": ("ff20c5229ac9a1ce73471109bdfb8d8606e2e617870feaf1c35d54cc790b663b",
+    "long_term@base": ("a9955b119a5ff08dd00cb1dfbe85f71f1a7d9b8fce35f33eb68b9d41c6c742ee",
+                      "42a2106fcd29a852ecfa074a4ed826a729070266c8bb6378253d02f0c3892474", 1),
+    "long_term@dte21": ("cada9d6a327cecf997b0dbe071007ee7e6449f4810c752421c79c062e54afc7c",
+                       "712b4e3c0b2be9f0ddc557ac86dfae311855f622c8977eecff49bc98911d4469", 1),
+    "long_term@floor_ride": ("f21358d6385b6790944200b54c59143f08e0807f658cb95f3267f4b7f47758ac",
+                            "89b5369fa35cffa4d9209258b39928ba027a7e83313bd3cb789a17fe3683955a", 2),
+    "long_term@one_a_day": ("efe1f4f0f6fd64e28e31dd54d05d99c03d2c63f3c3e32324b3a7d55f524feb8a",
+                           "107fe07c005d7eac8906422e7f1c1eae525144d59650a834e3af1eee29c4078b", 1),
+    "long_term@one_lot": ("ba37c3123cea07e24cecc5a9240f82e059b7040be063dade37f7711d92e7edba",
+                         "751aabda1d0182b2526c4f79785c1274865cce18c1fc78ffba100efed85c071b", 1),
+    "long_term@overnight": ("fe12fafb31788521fc280450c9fd7039040386bf8b046563be5ce488044016d8",
+                           "299d5e28ef462010884b2e00be8bd892971734c3f86609087773b2028c9f6ee4", 1),
+    "long_term@stop20": ("3505146659f8bf73baa91356dc612bba3c29480780fe5af88339a990cf0a4d89",
                         "45a749266d7ba1a8c1d99e4bc1ee8cdecf273a052a0ce7747770048f7cdfb9c7", 1),
-    "long_term@stop25": ("88558bf90288cf3520959b2d216e67f9a7edcfbca3408289fec24865cc9e2ca1",
+    "long_term@stop25": ("732c804147cd2f0b5a35c76786f84928e211b6c297935584ade48670785aac68",
                         "f18e67d63163f9964ebbbfdab172bbd8a93a021556f22f8adfe04a5192fb910c", 1),
-    "long_term@target20": ("b95d5dd0b750f8c60226832426daa369fa9e8203b5c378a136c9173097939628",
-                          "10e0e92001b0b45a0464c1ff0c619c22943e21444006678f29dcb78c4537e03e", 1),
-    "long_term@trendhold": ("dd13cdd30cc4a487aee7f5a9b9304378ec16b8913795581fd67d0a0d69f48552",
-                           "82b76e75075c60369584ae3e6ec1aff807a982002b03db874fc7a91c3f5cfdb3", 1),
+    "long_term@target20": ("fe9b5e23d29b7b7b2b066b16a1495498145bf10892655c686ffbef0df13d34a1",
+                          "e17e0c299aec4cbe5f6fa2ac7e9dbc9bc4ce91a8bfe28f959ccb8b325cb6ed00", 1),
+    "long_term@trendhold": ("30dddc035b2b2dce6de1781f6f87a79b2e5bd7d98eca55758c2ce56ef18b24df",
+                           "e03b282d2750499b01a05dbf8f5f6761989c607812e258924f38f23c64132ffe", 1),
 }
 
 ADX_ARM = "opening_drive@adx20"

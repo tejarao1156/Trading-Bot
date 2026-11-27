@@ -6,8 +6,9 @@ prove the nine controls, two candidates and thirteen observed rules fit together
 duplicate hash, no cap exceeded). ``long_term@stop25`` and ``long_term@dte21`` were added on 21 Nov 2026
 (L3-2) and ``long_term@floor_ride`` (L3-3, vocabulary 2): the shadow arms of plan rows 41, 64 and 65.
 ``long_term@stop20`` and ``long_term@one_lot`` were added on 24 Nov 2026 (brief B-REG), and every ``long_term`` seed that
-copied the old control now says the stop of 15% (the settings row of 24 Nov 03:05:51 ET): a control is the strategy as
-the freeze runs it, and an arm must differ from it in one field. ``long_term@flat1540`` was deleted on 18 Nov 2026 (it equals the
+copied the old control now says the stop of 10% (the settings row of Thu 26 Nov 2026, from his answer "10%" of 20:40:38 ET; it was 15%
+from 24 Nov 03:05:51 ET): a control is the strategy as the freeze runs it, and an arm must differ from it in one field. The
+value in the tests below is read from ``tbot.config.OPERATOR_SET_ROWS`` (``LIVE_STOP``), never typed. ``long_term@flat1540`` was deleted on 18 Nov 2026 (it equals the
 base once the same-day rule is the live rule) and ``long_term@overnight``, the rule paper ran
 before, was added as an observed rule. The nine controls are the three strategy copies and the
 ``signal_desk@base`` control's six streams (the desk's three bar-only signals, each as itself and
@@ -23,6 +24,7 @@ import pathlib
 
 import pytest
 
+from tbot.config import OPERATOR_SET_ROWS
 from tbot.shadow_learning.rules import intake, store
 from tbot.shadow_learning.rules import schema as sc
 from tests._rule_loop_support import (
@@ -40,6 +42,8 @@ seeds are held against this one."""
 SEED_DIR = pathlib.Path(__file__).resolve().parents[1] / "rules" / "seed"
 SEEDS = sorted(SEED_DIR.glob("*.json"))
 DEAD = real_dead_families()
+LIVE_STOP = OPERATOR_SET_ROWS["long_term_stop_fraction"][0]
+"""The stop the bot runs (the operator list, the one truth source): 0.10 since 26 Nov 2026 (LONG-TERM-STOP-10); 0.15 before."""
 
 
 def test_the_seed_folder_holds_the_twenty_four_files_the_schema_can_express():
@@ -165,7 +169,7 @@ def test_the_stop25_arm_differs_from_the_base_in_the_stop_only():
     base = json.loads((SEED_DIR / "long_term@base.json").read_text())
     raw = json.loads((SEED_DIR / "long_term@stop25.json").read_text())
     assert raw["status_wanted"] == "observed" and raw["paper_setting"] is None
-    assert raw["exit"]["stop_fraction"] == 0.25 and base["exit"]["stop_fraction"] == 0.15
+    assert raw["exit"]["stop_fraction"] == 0.25 and base["exit"]["stop_fraction"] == LIVE_STOP
     for block in ("entry", "instrument", "risk"):
         assert raw[block] == base[block], block
     assert {k: v for k, v in raw["exit"].items() if k != "stop_fraction"} == \
@@ -259,13 +263,13 @@ def test_no_arm_was_given_a_paper_setting():
 
 # ---------------------------------------------------------------------------- 24 Nov 2026 (brief B-REG)
 def test_the_stop20_arm_differs_from_the_base_in_the_stop_only():
-    """``long_term@stop20`` (24 Nov 2026) is the live same-day rule with the old -20% stop instead of the live -15% (the
-    operator's one-week trial): an OBSERVED rule, no ``paper_setting``, not a control. Every block but
+    """``long_term@stop20`` (24 Nov 2026) is the live same-day rule with the old -20% stop instead of the live stop (-15% on 24 to 26
+    Nov, the operator's trial; -10% from 27 Nov, his answer of 26 Nov 20:40:38 ET): an OBSERVED rule, no ``paper_setting``, not a control. Every block but
     ``exit.stop_fraction`` equals ``long_term@base``'s, and the dead family is named."""
     base = json.loads((SEED_DIR / "long_term@base.json").read_text())
     raw = json.loads((SEED_DIR / "long_term@stop20.json").read_text())
     assert raw["status_wanted"] == "observed" and raw["paper_setting"] is None and raw["vocabulary"] == 1
-    assert raw["exit"]["stop_fraction"] == 0.20 and base["exit"]["stop_fraction"] == 0.15
+    assert raw["exit"]["stop_fraction"] == 0.20 and base["exit"]["stop_fraction"] == LIVE_STOP
     for block in ("entry", "instrument", "risk"):
         assert raw[block] == base[block], block
     assert {k: v for k, v in raw["exit"].items() if k != "stop_fraction"} == \
@@ -289,18 +293,20 @@ def test_the_one_lot_arm_differs_from_the_base_in_max_open_lots_only():
 
 def test_a_long_term_seed_kept_the_stop_of_the_old_control():
     """The mistake of 24 Nov 2026 03:05:51 ET: the stop row moved to 15% and nine files still said 20%. The control
-    was refused by ``validate``, and ``@dte21`` and ``@floor_ride`` differed from the new control in two or three fields.
-    Every ``long_term`` seed says 15%, except the two that test another stop."""
+    was refused by ``validate``, and ``@dte21`` and ``@floor_ride`` differed from the new control in two or three fields. It
+    came back on 26 Nov 2026 (LONG-TERM-STOP-10): the row moved to 10% and eight files still said 15%. Every ``long_term`` seed
+    says the live stop (0.10), except the two that test another stop (20% and 25%)."""
     for path in SEEDS:
         if not path.stem.startswith("long_term@"):
             continue
         raw = json.loads(path.read_text())
-        want = {"long_term@stop20": 0.20, "long_term@stop25": 0.25}.get(path.stem, 0.15)
+        want = {"long_term@stop20": 0.20, "long_term@stop25": 0.25}.get(path.stem, LIVE_STOP)
         assert raw["exit"]["stop_fraction"] == want, path.stem
 
 
 def test_the_long_term_control_was_refused_under_the_live_stop_row(tmp_path):
-    """The control is accepted under the live rows (stop 15%) and refused under the built-in 20%, naming the field."""
+    """The control is accepted under the live rows (stop 10%) and refused under the built-in 20% and under the 15% of 24 to 26 Nov,
+    naming the field."""
     raw = intake.read_rule_file(SEED_DIR / "long_term@base.json")
     ok = sc.validate_rule(raw, frozen=frozen_for_tests(tmp_path, live_seed_rows()), dead_families=DEAD)
     assert isinstance(ok, sc.Rule), getattr(ok, "reason", "")
@@ -308,3 +314,8 @@ def test_the_long_term_control_was_refused_under_the_live_stop_row(tmp_path):
     old = frozen_for_tests(tmp_path / "old", {**live_seed_rows(), "long_term_stop_fraction": 0.20})
     refused = sc.validate_rule(raw, frozen=old, dead_families=DEAD)
     assert isinstance(refused, sc.Refusal) and "stop_fraction" in refused.reason
+    (tmp_path / "trial").mkdir()
+    trial = frozen_for_tests(tmp_path / "trial", {**live_seed_rows(), "long_term_stop_fraction": 0.15})
+    refused = sc.validate_rule(raw, frozen=trial, dead_families=DEAD)
+    assert isinstance(refused, sc.Refusal) and "stop_fraction" in refused.reason, "a control still at the 15% trial was accepted"
+    assert LIVE_STOP == 0.10 and raw["exit"]["stop_fraction"] == 0.1
