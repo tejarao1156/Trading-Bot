@@ -95,7 +95,8 @@ def test_a_neighbouring_entry_was_read_as_part_of_this_one():
     """The entry ends at the next top-level bullet or section heading: it holds no other entry's lead and no section heading."""
     raw = _raw()
     assert "\n- **" not in raw[3:] and "\n## " not in raw
-    assert raw.rstrip().endswith("Tests named after the mistake: " + raw.rstrip().rsplit("Tests named after the mistake: ", 1)[1]), "the entry does not end with its list of tests"
+    last = raw.rstrip().rsplit("\n", 1)[-1].lstrip()
+    assert last.startswith("Files:") and last.count("Tests named after the mistake:") == 1, "the entry does not end with its list of files and tests"
 
 
 def test_the_dated_note_was_missing_or_not_at_the_end_of_the_whatif_entry():
