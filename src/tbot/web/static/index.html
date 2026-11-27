@@ -21,6 +21,8 @@
   .chip.live{border-color:var(--good);color:var(--good)}
   .chip.dead{border-color:var(--bad);color:var(--bad)}
   .chip.warn{border-color:var(--warn);color:var(--warn)}
+  .chip.pos{border-color:var(--good);color:var(--good)}
+  .chip.neg{border-color:var(--bad);color:var(--bad)}
   /* What the bot is HOLDING, in the same colour that marks a HELD row below. */
   .chip.held{border-color:var(--accent);color:var(--accent)}
   /* A sticky header that takes half a phone screen is a header nobody can
@@ -423,31 +425,29 @@
 <body>
 <header>
   <h1>Trading-Bot</h1>
+  <!-- Step 7 (26 Nov 2026): six items, always shown, in plain words: status, market, TSLA, held now, today, updated.
+       His answers, Thu 26 Nov 2026, 13:40:02 ET: "4. Header of 6 plain items: yes", "7. Plain words on the main view: yes",
+       "8. Colour: grey, amber, red; red and green for money: yes". Grey is normal, amber is look, red is act; green and red
+       otherwise mark money only (today's net). The chips after the six are shown ONLY when something is not normal, and a
+       test proves each one shows when it is (CLAUDE.md section 7: stale data is always visibly stale). c-ext (N1) sits right
+       after the TSLA chip: its words say "The live price is the TSLA chip to the left". -->
   <span class="chip" id="c-live">connecting</span>
-  <span class="chip" id="c-level">—</span>
   <span class="chip" id="c-session">—</span>
-  <span class="chip" id="c-mode">—</span>
-  <span class="chip" id="c-profile">—</span>
   <span class="chip" id="c-spot">—</span>
   <span class="chip" id="c-ext">—</span>
-  <span class="chip" id="c-drive">drive —</span>
+  <span class="chip" id="c-open">open positions —</span>
+  <span class="chip" id="c-pnl-day">today —</span>
+  <span class="chip" id="c-updated">—</span>
+  <span class="chip" id="c-mode" hidden>—</span>
+  <span class="chip" id="c-profile" hidden>—</span>
+  <span class="chip" id="c-chain" hidden>—</span>
+  <span class="chip" id="c-acc" hidden>—</span>
   <span class="chip" id="c-shock" hidden></span>
-  <span class="chip" id="c-chain">—</span>
   <!-- The earnings / deliveries lead-time warning had no reader but a log line.
        Hidden only when every calendar answered as covered with no warning. -->
   <span class="chip" id="c-cal" hidden>—</span>
-  <!-- Silent while the page is one cycle, loud when it is not. `/api/status`
-       reports whether the parts of the cycle the handlers read agreed with
-       each other; a torn read is the same class of lie as a stale one and had
-       no way of being seen at all until this chip. Hidden rather than showing
-       "ok", because a chip that is always lit is a chip nobody reads. -->
+  <!-- Silent while the page is one cycle, loud when it is not. -->
   <span class="chip" id="c-view" hidden>—</span>
-  <span class="chip" id="c-acc">—</span>
-  <span class="chip" id="c-open">open positions —</span>
-  <span class="chip" id="c-pnl-day">today —</span>
-  <span class="chip" id="c-pnl-week">week —</span>
-  <span class="chip" id="c-pnl-all">all time —</span>
-  <span class="chip" id="c-updated">—</span>
 </header>
 
 <!-- The global strip. A halt, a dead feed or the drawdown banner is shown HERE, under
@@ -620,7 +620,7 @@
     <div id="all-trades-shadow"></div>
   </section>
   </div></details>
-  <details class="sec" id="sec-strategies"><summary class="sech"><h2 class="big">Strategies</h2> <span class="ss" id="sum-strategies"></span></summary>
+  <details class="sec" id="sec-strategies"><summary class="sech"><h2 class="big">Strategies</h2> <span class="ss" id="sum-strategies"></span> <span class="chip" id="c-drive">drive —</span></summary>
   <div class="pane-grid secbody">
 <div class="cap warn" id="sec-age-strategies" hidden></div>
 
@@ -1956,7 +1956,7 @@ function sessionChip(s,open,now){
   // (BLIND-RUN-BCD-W5, survivor 61).
   if(open==null) return {text:"market state unknown — no cycle yet", cls:"warn"};
   const base = open ? "market open" : "market closed";
-  if(!s) return {text:base, cls:open?"live":""};
+  if(!s) return {text:base, cls:""};
   const openT=String(s.open).slice(11,16);
   const close=String(s.close).slice(11,16);
   const halfDayTag = s.early_close ? " · HALF DAY" : "";
@@ -1968,7 +1968,7 @@ function sessionChip(s,open,now){
     return {text:`${base}${halfDayTag} · opens ${openT}`, cls:s.early_close?"warn":""};
   if(s.early_close)
     return {text:`${base} · HALF DAY, closes ${close}`, cls:"warn"};
-  return {text:`${base} · closes ${close}`, cls:open?"live":""};
+  return {text:`${base} · closes ${close}`, cls:""};
 }
 
 // Chain staleness was computed every cycle, shipped in /api/market, and shown
@@ -2055,7 +2055,7 @@ function chainChip(mk){
   const dead = !!mk.stale || (legacy && floored);
   return {
     text:"chain "+approx+ago(secs)+(measured?"":" (assumed)")+(mk.stale?" STALE":""),
-    cls: dead ? "dead" : (shut ? "warn" : (measured ? "live" : "warn")),
+    cls: dead ? "dead" : (shut ? "warn" : (measured ? "live" : "warn")), shut,
     title: basis+why+(mk.stale?" — past the bot's own max_chain_staleness_s bound":""),
   };
 }
@@ -2631,8 +2631,7 @@ function renderPnl(d){
   // face -- a deliberate relaxation of "the tier is named on it". Every other
   // tier keeps its name on the chip, and the TITLE always names the tier, the
   // venue and anything left out.
-  const chips=[["c-pnl-day","today",d&&d.today],["c-pnl-week","week",d&&d.week],
-               ["c-pnl-all","all time",d&&d.all_time]];
+  const chips=[["c-pnl-day","today",d&&d.today]];
   const set=(id,label,w)=>{
     const el=$(id); if(!el) return;
     el.title="";
@@ -2650,7 +2649,7 @@ function renderPnl(d){
     }
     const word = (!w.tier||w.tier==="recorded") ? "closed" : w.tier;
     el.textContent=`${label}: ${w.trades} ${word} ${signed(w.net)}`;
-    el.className="chip "+(w.net>0?"live":w.net<0?"dead":"");
+    el.className="chip "+(w.net>0?"pos":w.net<0?"neg":"");
     const own=(w.tiers||[]).find(t=>t.tier===w.tier)||{};
     const venues=(own.venues||[]).join(", ")||"an unrecorded venue";
     const apart=(w.held_apart||[]);
@@ -6582,7 +6581,7 @@ function renderOpenChip(acct){
   }
   const cnt=Number(acct.open_positions)||0, nop=(acct.unpriceable||[]).length;
   if(!cnt){ chip(el,"open positions: none",""); el.title="open now, not opened today"; return; }
-  chip(el,`open positions: ${cnt}`+(nop?` · ${nop} no price`:""), nop?"warn":"held");
+  chip(el,`open positions: ${cnt}`+(nop?` · ${nop} no price`:""), nop?"warn":"");
   el.title="open now, not opened today"+(nop?`; ${nop} with no price this check`:"");
 }
 // The earnings / deliveries lead-time warning, and the lapse. Server-decided
@@ -6890,6 +6889,17 @@ async function get(p){
     return null;
   }
 }
+// ---- Step 7: the status chip says, in plain words, whether the bot runs and what it may do (the meanings of
+// src/tbot/ops/health.py's five levels). L0 with the market shut is the normal evening: grey, not red.
+const LEVEL_WORDS={L4:"trading: normal",L3:"trading: smaller",L2:"trading: exits only",
+  L1:"trading: no new risk (a held price is missing)",L0:"trading: stopped"};
+function levelWords(st){
+  const lv=st&&st.level;
+  const who=st&&st.profile==="paper"?"paper money · ":st&&st.profile==="prod"?"REAL MONEY · ":"";
+  if(!(typeof lv==="string"&&LEVEL_WORDS[lv])) return {text:who+"trading: unknown",cls:"warn"};
+  if(lv==="L0"&&st.market_open===false) return {text:who+"trading: stopped (market closed)",cls:""};
+  return {text:who+LEVEL_WORDS[lv],cls:lv==="L4"?"":lv==="L0"?"dead":"warn"};
+}
 function chip(el,t,c){el.textContent=t;el.className="chip"+(c?" "+c:"")}
 
 // Which objective function is live, and whether the limits agree with it.
@@ -6902,6 +6912,7 @@ function chip(el,t,c){el.textContent=t;el.className="chip"+(c?" "+c:"")}
 function renderProfileChip(st){
   const el=$("c-profile"); if(!el) return;
   const p=st.profile||"paper";
+  el.hidden=(p!=="prod");
   const dd=st.drawdown_halt_fraction, kill=st.kill_switch_daily_loss_fraction;
   const pct=v=>v==null?"?":`${Math.round(v*100)}%`;
   if(p==="prod"){
@@ -9389,13 +9400,14 @@ function paint(D){
   // `live` over a loop that is running late is amber, not green; over one that was
   // asleep it is "asleep", not "live" (the same heartbeat reads fresh after a wake).
   const cadLate=!!(st.cadence&&st.cadence.state==="late");
+  const lvw=levelWords(st);
   chip($("c-live"),
-       runState==="live" ? (cadLate ? "live · late" : "live")
+       runState==="live" ? (cadLate ? "running late" : "running")+" · "+lvw.text
      : runState==="starting" ? "starting up"
-     : runState==="asleep" ? "asleep"
-     : (age!=null ? `stale ${Math.round(age)}s` : "bot not running"),
-       runState==="live" ? (cadLate ? "warn" : "live") : runState==="starting" ? "warn" : "dead");
-  chip($("c-level"),st.level||"—",st.level==="L4"?"live":st.level==="L0"?"dead":"warn");
+     : runState==="asleep" ? "asleep (the machine slept)"
+     : (age!=null ? `stopped: no heartbeat for ${Math.round(age)}s` : "bot not running"),
+       runState==="live" ? (cadLate ? "warn" : lvw.cls) : runState==="starting" ? "warn" : "dead");
+  $("c-live").title="level "+String(st.level||"unknown")+" (L4 normal, L3 smaller, L2 exits only, L1 no new risk, L0 stopped)";
   draw("c-view",()=>renderViewChip(st.view));
   const sess=sessionChip(st.session,st.market_open);
   chip($("c-session"),sess.text,sess.cls);
@@ -9408,6 +9420,7 @@ function paint(D){
   // alarm, never a quiet "simulated fills". `/api/webull` names the venue in
   // play; absent that, the page does not guess.
   draw("c-mode",()=>{
+    $("c-mode").hidden=false;
     // Concatenated, not interpolated: `chip` writes textContent, so the
     // venue's own name is never parsed as markup.
     if(st.dry_run) chip($("c-mode"),"dry run","");
@@ -9416,7 +9429,7 @@ function paint(D){
     else if(!wb.is_webull) chip($("c-mode"),"NOT WEBULL: orders → "+String(wb.venue),"dead");
     else if(wb.connection!=="connected")
       chip($("c-mode"),"orders → "+(String(wb.venue)==="webull"?"Webull paper":String(wb.venue))+" (venue not confirmed)","warn");
-    else chip($("c-mode"),"orders → "+(String(wb.venue)==="webull"?"Webull paper":String(wb.venue)),"warn");
+    else{ chip($("c-mode"),"orders go to: "+(String(wb.venue)==="webull"?"Webull paper":String(wb.venue)),""); $("c-mode").hidden=true; }
   });
   renderProfileChip(st);
   chip($("c-updated"),etTime(D.at));
@@ -9458,7 +9471,7 @@ function paint(D){
       // UIS-14 (20 Nov 2026): "live" beside one uncorroborated source read as a cross-checked price. The
       // word says how many sources answered, and that one is not cross-checked.
       chip($("c-spot"),"TSLA "+money(mk.realtime_spot)
-        +(n>1?" · "+n+" sources":n===1?" · live, 1 source, not cross-checked":" · live, source not named"));
+        +(n>1?" · "+n+" sources":n===1?" · 1 source, not cross-checked":" · source not named"));
       const el=$("c-spot");
       if(el) el.title=(mk.realtime_sources||[]).join(", ")
         +(mk.realtime_disagreement!=null
@@ -9497,7 +9510,9 @@ function paint(D){
   }
   draw("c-chain",()=>{
     const cc=chainChipWithRefusals(mk,cy);
-    chip($("c-chain"),cc.text,cc.cls); $("c-chain").title=cc.title;
+    const c=$("c-chain");
+    chip(c,"option prices: "+String(cc.text).replace(/^chain\s*/,""),cc.cls==="live"?"":cc.cls); c.title=cc.title;
+    c.hidden=(cc.cls==="live")||(cc.shut===true&&cc.cls!=="dead");
   });
 
   // The News tab is gone (UI-8 step 1: already disconnected from every live
@@ -9529,7 +9544,7 @@ function paint(D){
   if(cf){
     const a=cf.data_accuracy;
     if(a){
-      chip($("c-acc"),"data "+a.label,a.score>=.85?"live":a.score>=.6?"warn":"dead");
+      chip($("c-acc"),"price data: "+a.label,a.score>=.85?"":a.score>=.6?"warn":"dead"); $("c-acc").hidden=a.score>=.85;
       // The age, and whether anybody measured it. The book-level flag is 0 on
       // all 6,159 rows of the live chain_summary (queried read-only
       // 2026-09-21T02:32Z) and the page drew the assumed 900s as though it
@@ -9576,14 +9591,14 @@ function paint(D){
       }
     }else{
       // No chain, no grade -- not the last grade (survivor 17).
-      chip($("c-acc"),"data — no reading","dead");
+      chip($("c-acc"),"price data: no reading","dead"); $("c-acc").hidden=false;
       {
         $("accuracy").innerHTML='<dt class="empty" style="grid-column:1/-1">no chain snapshot to grade</dt>';
         $("accnotes").innerHTML="";
       }
     }
   }else{
-    chip($("c-acc"),"data — no reading","dead");
+    chip($("c-acc"),"price data: no reading","dead"); $("c-acc").hidden=false;
     {
       $("accuracy").innerHTML='<dt class="empty" style="grid-column:1/-1">'
         +'/api/confidence did not answer — nothing here is current</dt>';
