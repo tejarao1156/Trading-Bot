@@ -103,17 +103,6 @@ def with_hostile_map_keys(routes_: dict) -> dict:
     return out
 
 
-def with_hostile_tier_keys(routes_: dict) -> dict:
-    """The status route with the hostile prefix on the KEYS of `strategy_tiers.tiers`: the strategies section line draws them."""
-    out = dict(routes_)
-    st = dict(out["/api/status"])
-    tiers = dict(st["strategy_tiers"])
-    tiers["tiers"] = {HOSTILE + k: v for k, v in tiers["tiers"].items()}
-    st["strategy_tiers"] = tiers
-    out["/api/status"] = st
-    return out
-
-
 def _run(tmp_path, routes_: dict, *, want_html=()) -> dict:
     """One real `refresh()` over `routes_`; the hostile tag counted as a tag and as text in every element."""
     body = f"""__responses={js(routes_)};

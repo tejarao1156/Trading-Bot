@@ -15,7 +15,7 @@ import pytest
 
 from tests import ui3_support as S
 from tests.page_harness import js, run_page
-from tests.test_a_server_string_reached_the_page_as_markup import HOSTILE, hostile, routes as hostile_routes, with_hostile_tier_keys
+from tests.test_a_server_string_reached_the_page_as_markup import HOSTILE, hostile, routes as hostile_routes
 from tests.test_dashboard_render import INDEX
 from tests.test_the_header_of_six import normal, shown
 from tests.test_the_section_lines import GOOD, _lines
@@ -189,7 +189,17 @@ def test_a_tier_name_or_a_gate_string_reached_a_section_line_as_markup(tmp_path)
     """The section lines draw the strategy tier names (the KEYS of `strategy_tiers.tiers`) and the long-term gate's strings through
     `innerHTML`. The hostile-leaf guard puts its prefix on values, not on keys, and its fixture had no `long_term_gate`, so a removed
     `esc()` there passed every test (mutant M15 of the review)."""
-    out = _run_hostile(tmp_path, hostile(with_hostile_tier_keys(hostile_routes())), ("sum-strategies", "sum-why"))
+    # The prefix goes on every VALUE first, and then on the tier KEYS, whose values stay "paper" and "shadow": the line draws two lists, the
+    # strategies that place paper orders and the ones that only record, and each list draws the names through esc() (the first form of this
+    # test hostiled the tier values too, so no name was ever in the paper list and a removed esc() there survived: mutant M15).
+    routes_ = hostile(hostile_routes())
+    st = dict(routes_["/api/status"])
+    tiers = dict(st["strategy_tiers"])
+    tiers["tiers"] = {HOSTILE + "long_term": "paper", HOSTILE + "macd_rsi": "shadow"}
+    st["strategy_tiers"] = tiers
+    routes_["/api/status"] = st
+    out = _run_hostile(tmp_path, routes_, ("sum-strategies", "sum-why"))
+    assert "paper orders: " in out["sum-strategies"] and "record only: " in out["sum-strategies"], out["sum-strategies"]
     for id_, html in out.items():
         assert "<img src=x" not in html.lower(), f"#{id_} holds a server string as markup: {html[:200]}"
     assert "&lt;img src=x" in out["sum-strategies"].lower(), "the canary: the tier name was not drawn at all"
