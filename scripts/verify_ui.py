@@ -2,11 +2,13 @@
 
 Endpoint tests returning 200 did not catch a duplicate `const` that left every
 panel blank for four days. Only a real browser executing the real script does.
-This drives Chromium against the live dashboard, OPENS EACH TAB (UI-3), asserts
-every panel on it actually rendered content and is visible, that the Graphs and
+This drives Chromium against the live dashboard, OPENS EVERY <details> on the page (the
+nine sections and the folds inside them: a closed fold has no text and no size), asserts
+every panel in each section actually rendered content and is visible, that the Graphs and
 Home charts drew an SVG (or said why they did not), and reports any JavaScript
-error the page raised. It saves one screenshot per tab into a scratch folder
-(never committed) so a person can LOOK at what a reader would see.
+error the page raised. It prints "checked N of M rows" and fails when N is less than M:
+a check that saw nothing is a failure, not a pass. It saves one screenshot of the page
+into a scratch folder (never committed) so a person can LOOK at what a reader would see.
 
 Run: .venv/bin/python scripts/verify_ui.py [url] [screenshot_dir]
 """
@@ -28,12 +30,26 @@ SHOTS = Path(sys.argv[2]) if len(sys.argv) > 2 else None
 # System tab (as a collapsed trust strip) fold into "paper"; Learning, the
 # TSLA MACD/RSI watcher page, the Features tab and the Strategies tab (as a
 # collapsed drill-down) fold into "shadow".
-TABS = ("paper", "shadow", "data")
+# Dashboard layout C, group 1 (26 Nov 2026): the three tabs are gone; the page is nine fixed <details> sections
+# (the groups below, in the order of the notes), plus the header and the always-visible block `#attention`
+# (the held lots with Sell, the standing-sell head, the money line). The name TABS is kept: the coordinator's
+# browser check reads it from this file.
+TABS = ("sec-trades", "sec-strategies", "sec-why", "sec-money", "sec-learning", "sec-health", "sec-market",
+        "sec-switches", "sec-logs")
 
 # (heading shown to the operator, element id it fills, may be legitimately empty)
 PANELS = [
+    # One line under each section title (step 4b): it says what the section holds while the section is closed. Never empty.
+    ("Section line: Trades and results", "sum-trades", False),
+    ("Section line: Strategies", "sum-strategies", False),
+    ("Section line: Why no trade right now", "sum-why", False),
+    ("Section line: Money and risk", "sum-money", False),
+    ("Section line: Learning and research", "sum-learning", False),
+    ("Section line: Health and trust", "sum-health", False),
+    ("Section line: Market data", "sum-market", False),
+    ("Section line: Switches and settings", "sum-switches", False),
+    ("Section line: Logs", "sum-logs", False),
     ("header chips",        "c-live",       False),
-    ("market level",        "c-level",      False),
     ("session",             "c-session",    False),
     ("Account",             "account",      False),
     # The standing-sell chip/head/banner: the always-visible half of the trust strip, outside
@@ -95,8 +111,11 @@ PANELS = [
     ("Switches",            "switches",     False),
     # P-14 (RULES-13): the nine string modes under the boolean tables; it always writes a table or a sentence.
     ("Switch modes",        "switch-modes", False),
-    # P-16 F3 (21 Nov 2026): the age of a tab's figures, drawn only on the Shadow tab when they are old.
-    ("Shadow tab age",      "tab-age-shadow", True),     # empty while the tab's figures are fresh
+    # P-16 F3 (21 Nov 2026), by section since layout C: the age of a section's figures, drawn first in the three sections
+    # that hold a route read once a minute while the section is closed; empty while the figures are fresh.
+    ("Strategies section age", "sec-age-strategies", True),
+    ("Learning section age",   "sec-age-learning",   True),
+    ("Switches section age",   "sec-age-switches",   True),
     # DASH-PANELS. Each says "switched off", "not recorded", "could not be read" or
     # "did not answer" in words when it has nothing to draw, so none of them may be blank:
     # the pre-market call (PM-B) and the opening-drive chip, which says "stale Ns" when the
@@ -143,10 +162,9 @@ PANELS = [
     ("All trades (shadow)",     "all-trades-shadow",     False),
     ("All trades (paper)",      "all-trades-paper",      False),
     # Header chips drawn through `draw()`. Their text is set unconditionally (chip()), so a
-    # blank one is the chip failing. c-ext, c-cal, c-view and the global strip are hidden
-    # by design and are excused in the guard with their reasons instead.
-    ("Orders chip",         "c-mode",       False),
-    ("Chain chip",          "c-chain",      False),
+    # blank one is the chip failing. c-ext, c-cal, c-view, c-mode, c-chain and the global strip are hidden
+    # by design while normal (and shown, with a reason, when not) and are excused in the guard with their
+    # reasons instead.
     ("Open positions chip", "c-open",       False),
     # LONG-TERM (27 Oct 2026): the operator's "2 weeks to a month" rule on paper, on Paper
     # Trading. Each says "did not answer", "not available" or the switch-and-count state in
@@ -217,7 +235,6 @@ PANELS = [
 HOME_AND_GRAPHS = [
     ("Home figures",        "home-today",   False),
     ("Home today's trades", "home-trades",  False),
-    ("Home current trades", "homepos",      False),
     ("Graph: equity",       "gr-equity",    False),
     ("Graph: TSLA",         "gr-tsla",      False),
 ]
@@ -225,7 +242,7 @@ HOME_AND_GRAPHS = [
 
 def main() -> int:
     errors: list[str] = []
-    filled = empty_ok = missing = 0
+    filled = empty_ok = missing = checked = 0
     with sync_playwright() as p:
         browser = p.chromium.launch()
         page = browser.new_page(viewport={"width": 1440, "height": 900})
@@ -236,22 +253,31 @@ def main() -> int:
         # may never go idle (a probe timed out at 60s). Wait instead for the
         # header's own "updated" chip to show an Eastern time, which is drawn
         # only once a refresh has landed.
-        page.goto(URL.rstrip("#") + "#paper", wait_until="domcontentloaded", timeout=45_000)
+        page.goto(URL.rstrip("#"), wait_until="domcontentloaded", timeout=45_000)
         page.wait_for_function(
             "() => /ET$/.test((document.getElementById('c-updated')"
             " || {}).textContent || '')", timeout=90_000)
         page.wait_for_timeout(2_000)          # let the rest of that refresh land
 
         print(f"{URL}\n")
+        # A closed <details> has no text and no size, so every fold on the page (the nine sections and the folds the
+        # script builds inside them) is opened first, and the page is given one refresh to draw what the open sections
+        # read (a route read once a minute while its section is closed is read at the next poll once it is open).
+        page.evaluate("() => document.querySelectorAll('details').forEach(d => { d.open = true; })")
+        page.evaluate("() => { window.__verify_ui_round = refreshEnded; }")
+        page.wait_for_function("() => refreshEnded > window.__verify_ui_round && refreshing === false", timeout=90_000)
+        page.wait_for_timeout(1_000)
         where = page.evaluate("""() => {
           const o = {};
           for (const el of document.querySelectorAll('[id]')) {
-            const pane = el.closest('.pane');
-            o[el.id] = pane ? pane.dataset.pane : (el.closest('header') ? 'header' : 'outside');
+            const sec = el.closest('details.sec');
+            o[el.id] = sec ? sec.id : (el.closest('header') ? 'header'
+              : (el.closest('#attention') ? 'attention' : 'outside'));
           }
           return o; }""")
         by_tab: dict[str, list] = {t: [] for t in TABS}
         by_tab["header"] = []
+        by_tab["attention"] = []
         seen = set()
         for label, eid, may_be_empty in PANELS + HOME_AND_GRAPHS:
             if eid in seen:
@@ -261,19 +287,21 @@ def main() -> int:
         for label, eid, _e in by_tab.get("missing", []):
             print(f"{label:<24}{eid:<16}{'--':>7}  ** ELEMENT MISSING **")
             missing += 1
+        # A row in no group this script visits (outside the header, the always-visible block and every section) is a
+        # failure and not a silent skip: it used to be dropped without a word.
+        for label, eid, _e in by_tab.get("outside", []):
+            print(f"{label:<24}{eid:<16}{'--':>7}  ** NOT CHECKED: in no group this script visits **")
+            missing += 1
 
-        for tab in ("header", *TABS):
-            if tab != "header":
-                page.evaluate("(t) => { window.location.hash = t; }", tab)
-                page.wait_for_timeout(1_200)      # a tab draws when it is opened
+        for tab in ("header", "attention", *TABS):
             shown = page.evaluate(
-                "(t) => { const p = document.querySelector('.pane[data-pane=' + JSON.stringify(t) + ']');"
-                " return p ? getComputedStyle(p).display : 'header'; }", tab)
-            print(f"\n== {tab} ==  pane display: {shown}")
+                "(t) => { const p = document.getElementById(t);"
+                " return p && p.tagName === 'DETAILS' ? (p.open ? 'open' : 'closed') : t; }", tab)
+            print(f"\n== {tab} ==  section: {shown}")
             print(f"{'panel':<24}{'id':<16}{'chars':>7}  state")
             print("-" * 66)
-            if tab != "header" and shown == "none":
-                print("** THE TAB DID NOT OPEN **")
+            if tab in TABS and shown != "open":
+                print("** THE SECTION DID NOT OPEN **")
                 missing += 1
             for label, eid, may_be_empty in by_tab.get(tab, []):
                 el = page.query_selector(f"#{eid}")
@@ -287,17 +315,19 @@ def main() -> int:
                 if n > 0 and visible:
                     print(f"{label:<24}{eid:<16}{n:>7}  ok")
                     filled += 1
+                    checked += 1
                 elif may_be_empty and n == 0:
                     print(f"{label:<24}{eid:<16}{n:>7}  empty (allowed)")
                     empty_ok += 1
+                    checked += 1
                 else:
                     print(f"{label:<24}{eid:<16}{n:>7}  ** {'BLANK' if visible else 'NOT VISIBLE'} **")
                     missing += 1
-            if tab == "paper":
+            if tab == "sec-trades":
                 # CAPITAL-UI. The Running balance column exists, and every capital row is drawn
                 # in its own colours: a deposit in the P&L classes (.pos/.neg) would read as a
                 # winning trade, which is the one thing money added must never be.
-                cols = page.evaluate("""() => [...document.querySelectorAll('#pane-paper table.stick thead th')]
+                cols = page.evaluate("""() => [...document.querySelectorAll('#sec-trades table.stick thead th')]
                   .map(t => t.innerText.trim())""")
                 if not any(c.lower().startswith("running balance") for c in cols):
                     print("** NO 'Running balance' COLUMN IN THE TRADES LIST **")
@@ -313,7 +343,7 @@ def main() -> int:
                 print(f"  {len(caprows)} capital row(s) in the Trades list")
                 # UI-8 step 1: only two charts survive the Graphs-tab cut, folded in here
                 # (equity curve, TSLA intraday) -- both at full size, both always present.
-                figs = page.evaluate("""() => [...document.querySelectorAll('#pane-paper figure.chart')]
+                figs = page.evaluate("""() => [...document.querySelectorAll('#sec-trades figure.chart')]
                   .map(f => ({key: f.dataset.chart, svg: !!f.querySelector('svg'),
                               why: (f.querySelector('.chempty')||{}).textContent || '',
                               asof: !!f.querySelector('.chasof'),
@@ -325,25 +355,29 @@ def main() -> int:
                     if not f["asof"] or not (f["svg"] or f["why"]):
                         missing += 1
                 if len(figs) != 2:
-                    print(f"** {len(figs)} charts on Paper Trading, expected exactly 2 (equity, TSLA) **")
+                    print(f"** {len(figs)} charts in Trades and results, expected exactly 2 (equity, TSLA) **")
                     missing += 1
-            if SHOTS is not None and tab != "header":
+            if SHOTS is not None and tab == TABS[-1]:
                 SHOTS.mkdir(parents=True, exist_ok=True)
-                page.screenshot(path=str(SHOTS / f"{tab}.png"), full_page=True)
+                page.screenshot(path=str(SHOTS / "page.png"), full_page=True)
 
         title = page.title()
         browser.close()
 
     print("-" * 66)
     print(f"title: {title!r}")
+    rows = len({eid for _l, eid, _e in PANELS + HOME_AND_GRAPHS})
     print(f"{filled} rendered, {empty_ok} legitimately empty, {missing} broken")
+    print(f"checked {checked} of {rows} rows")
+    if checked < rows:
+        print("** FEWER ROWS WERE CHECKED THAN THE LIST HOLDS: a check that saw nothing is a failure **")
     if errors:
         print(f"\n{len(errors)} JavaScript error(s):")
         for e in errors[:10]:
             print(f"  {e[:160]}")
     else:
         print("\nno JavaScript errors")
-    return 1 if (missing or errors) else 0
+    return 1 if (missing or errors or checked < rows) else 0
 
 
 if __name__ == "__main__":
