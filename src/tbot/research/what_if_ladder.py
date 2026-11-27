@@ -255,11 +255,11 @@ GRADER_DIALS_BY_DATE: Mapping[str, tuple[DialsRow, ...]] = {
                  "later fresh printed bid at or below its price paid plus 5%; arm 10% and the 15% stop unchanged",
                  {**_LONG_TERM_BASE, "long_term_stop_fraction": 0.15, "long_term_profit_floor_enabled": True,
                   "long_term_profit_floor_level": 0.05}),
-        DialsRow(dt.datetime(2026, 11, 27, 9, 30, 0, tzinfo=ET),
-                 "PROVISIONAL (LONG-TERM-STOP-10): Fri 27 Nov 2026 09:30:00 ET, the open of the first session after the restart that loads the "
-                 "settings row long_term_stop_fraction 0.10 (his answer of Thu 26 Nov 2026, 20:40:38 ET; Thu 26 Nov is closed, so no "
-                 "long_term row is dated between the restart and the open). To be replaced after the restart, in a research commit, by the "
-                 "boot's own process start stamp; the stop is 0.10, the floor (arm 10%, level 5%) unchanged",
+        DialsRow(dt.datetime(2026, 11, 27, 6, 32, 42, 221491, tzinfo=ET),
+                 "the boot of Fri 27 Nov 2026 06:32:42 ET (the bot's own process start, 2026-11-27T11:32:42.221491+00:00, "
+                 "capability_event row 1854) that loaded the settings row long_term_stop_fraction 0.10 (LONG-TERM-STOP-10, his "
+                 "answer of Thu 26 Nov 2026, 20:40:38 ET): it replaces the provisional row of Fri 27 Nov 2026 09:30:00 ET, which "
+                 "was the first form of this row and said so; the stop is 0.10, the floor (arm 10%, level 5%) unchanged",
                  {**_LONG_TERM_BASE, "long_term_stop_fraction": 0.10, "long_term_profit_floor_enabled": True,
                   "long_term_profit_floor_level": 0.05}),
     ),
