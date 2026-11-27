@@ -54,6 +54,15 @@ def test_the_held_cell_said_zero_lots_when_no_book_was_published(tmp_path):
     assert "0 lots" in flat and "nothing is open" in flat, flat
 
 
+def test_the_held_cell_drew_a_positions_read_that_did_not_answer_as_zero_lots(tmp_path):
+    """M1 of the review: a failed `/api/positions` (null) is "no reading" in the cell, not "0 lots" and not "nothing is open". No test
+    covered that branch, and a mutant that drew it as zero lots survived the first build."""
+    for acct in (None, {"available": True}, {"available": False}):
+        text = _held(tmp_path, None, acct)
+        assert "no reading" in text and "0 lots" not in text and "nothing is open" not in text, (acct, text)
+        assert "did not answer" in text, text
+
+
 def test_the_held_cell_drew_a_missing_cost_as_zero_dollars(tmp_path):
     """A lot with no `cost_basis` made "$0.00 at cost"; an unknown cost is a dash, and the sum of the others is not drawn as the cost."""
     lots = [position(), position("TSLA261002C00360000")]
