@@ -65,8 +65,12 @@ exit stage passes the window: that one case is offered off the last known bid of
    event-flattened: the same-day sale (rung 7) sells it before the close, at 15:30 ET on the eve
    and the report day. Without this, R17 let a lot be bought on the eve and the next cycle sold
    it for a round trip of spread. A lot from an earlier day, or with no known fill time, is
-   flattened as before.
-3. max-hold ceiling: ``now`` is ``max_hold_days`` or more past ``opened_at`` -> flatten.
+   flattened as before. With no fresh printed bid it holds, except (since 26 Nov 2026, his answer of
+   20:33:21 ET) in the last :data:`STALE_SALE_LEAD_MIN` minutes before the close for a lot that is due for
+   the same-day sale, while the caller passed ``stale_sale_before_end_min``: the same close sale as item 6,
+   off the last known printed bid (:func:`_stale_sale_for_a_hold`).
+3. max-hold ceiling: ``now`` is ``max_hold_days`` or more past ``opened_at`` -> flatten. With no fresh printed bid it
+   holds, except in the same last-ten-minutes case as item 2 (the same close sale as item 6).
 4. take-profit: a fresh, PRINTED bid (:func:`tbot.risk.exits.fresh_printed_bid`) at or above
    ``take_profit_fraction`` of the price paid -> sell.
 5. stop: the same fresh, printed bid at or below ``stop_fraction`` below the price paid -> sell.
@@ -592,7 +596,8 @@ def _stale_close_sale(now: dt.datetime, entry_price: float, sellable: float | No
     """The close sale off the LAST KNOWN printed bid (LONG-TERM-SESSION-END-STALE, 24 Nov 2026), or ``None`` (no sale: the caller
     holds the lot with today's text).
 
-    Called by :func:`decide` only inside the branch of a lot that is DUE for the same-day sale and has no FRESH printed bid, and
+    Called by :func:`decide` only inside the branch of a lot that is DUE for the same-day sale and has no FRESH printed bid (from rung 7,
+    and, since 26 Nov 2026, through :func:`_stale_sale_for_a_hold` from the HOLD branches of rungs 3 and 4), and
     only when the engine passed the lead. A sale only when ALL hold: the lead is a finite positive number (a bool, a string, NaN,
     zero or a negative is not a lead); ``now`` is between the calendar's close less ``lead_min`` minutes and the close (the close is
     ``session_for(today).close``, never a typed time: 12:50 on a 13:00 close); the sellable and the printed bid are real prices
@@ -627,6 +632,31 @@ def _stale_close_sale(now: dt.datetime, entry_price: float, sellable: float | No
         f"same-day sale on an old print: {due}; no fresh price this cycle; the newest printed bid ${bid:.2f} was seen "
         f"{float(age):.0f} s ago (about {printed_at.astimezone(ET):%H:%M} ET); offered as a limit under it, and the venue "
         f"fills at its own bid; {gain_fraction:+.1%} of the ${entry_price:.2f} paid", urgency="immediate")
+
+
+def _stale_sale_for_a_hold(prof: object, now: dt.datetime, opened_at: dt.datetime | None, close_before_end_min: float | None,
+                           entry_price: float, sellable: float | None, printed_bid: float | None, quote_age_s: float | None,
+                           lead_min: float | None, hold: str) -> ExitDecision | None:
+    """The close sale off the LAST KNOWN printed bid for a lot that the event flatten or the max hold would hold for want of a fresh printed
+    bid (26 Nov 2026, his answer of 20:33:21 ET), or ``None`` (the caller holds the lot with its own text).
+
+    ``None`` unless the caller passed the lead (``lead_min``: only the live exit stage does) AND the lot is due for the same-day sale
+    (:func:`_same_day_due`, the reading rung 7 makes: the lot opened on an earlier Eastern day, or ``now`` is inside the flatten window,
+    and the same-day rule is on). Then it is :func:`_stale_close_sale`, with the same-day reason and ``hold`` named in the detail. Called
+    only inside the HOLD branch of rung 3 or 4, where ``fresh_printed_bid`` gave ``None``: the target, the stop and the profit floor read the
+    same call with the same four arguments, so none of them could have fired in that cycle. A fault is logged and read as no sale, never an
+    exception out of :func:`decide`."""
+    if lead_min is None:
+        return None
+    try:
+        due = _same_day_due(prof, now, opened_at, close_before_end_min)
+        if due is None:
+            return None
+        return _stale_close_sale(now, entry_price, sellable, printed_bid, quote_age_s, lead_min, f"{due}; {hold}")
+    except Exception:
+        log.exception("long_term close sale off an old print could not be read for a lot the event flatten or the max hold holds; "
+                      "the lot is held this cycle (the target and the stop need a fresh printed bid and could not have fired)")
+        return None
 
 
 def decide(*, now: dt.datetime, entry_price: float, mark: float | None, sellable: float | None,
@@ -689,6 +719,11 @@ def decide(*, now: dt.datetime, entry_price: float, mark: float | None, sellable
                     f"{lead_days} calendar day(s) from a known Tesla earnings/deliveries date, "
                     f"inside the {prof.event_flatten_lead_days}-day lead; flattened regardless "
                     f"of profit or loss", urgency="immediate")
+            stale = _stale_sale_for_a_hold(prof, now, opened_at, close_before_end_min, entry_price, sellable, printed_bid,
+                                           quote_age_s, stale_sale_before_end_min,
+                                           f"the event flatten is due ({lead_days} day(s) out)")
+            if stale is not None:
+                return stale
             return ExitDecision(
                 ExitReason.HOLD,
                 f"event flatten due ({lead_days} day(s) out) but no fresh printed bid to sell "
@@ -706,6 +741,11 @@ def decide(*, now: dt.datetime, entry_price: float, mark: float | None, sellable
                     LongTermExitReason.MAX_HOLD,
                     f"held {held_days:.1f} calendar days, at or past the "
                     f"{prof.max_hold_days}-day ceiling", urgency="immediate")
+            stale = _stale_sale_for_a_hold(prof, now, opened_at, close_before_end_min, entry_price, sellable, printed_bid,
+                                           quote_age_s, stale_sale_before_end_min,
+                                           f"the max hold is reached ({held_days:.1f} calendar days held)")
+            if stale is not None:
+                return stale
             return ExitDecision(
                 ExitReason.HOLD,
                 f"max-hold reached ({held_days:.1f} days) but no fresh printed bid to sell "
