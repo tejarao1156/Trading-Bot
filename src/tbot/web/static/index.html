@@ -35,7 +35,15 @@
      measured at 390px: scrollWidth 840 against a clientWidth of 390). */
   /* One page (dashboard step 4a, 26 Nov 2026): fixed <details> sections, all closed on a first visit; the three tabs (UI-3) and
      their panes are gone, and every element id stays. */
-  .shell{display:block}
+  .shell{display:grid;grid-template-columns:minmax(0,1fr) 380px;gap:0 6px;align-items:start}
+  .cside{min-width:0;padding:0 0 10px}
+  .cside details.sec[open]{position:relative;z-index:6;margin-left:calc(398px - 100vw + var(--sbw,0px));box-shadow:0 8px 28px rgba(0,0,0,.55)}
+  @media(max-width:1100px){.cside details.sec[open]{margin-left:18px;box-shadow:none;z-index:auto}}
+  .cside details.sec{margin:10px 18px 0 0}
+  .cside details.sec>summary h2.big{font-size:13px}
+  .cside .pane-grid{grid-template-columns:minmax(0,1fr)}
+  .cside .pane-grid>*{grid-column:1/-1}
+  @media(max-width:1100px){.shell{display:block}.cside details.sec{margin:10px 18px}}
   .content{min-width:0}
   details.sec{margin:10px 18px;border:1px solid var(--line);background:var(--panel)}
   details.sec>summary{cursor:pointer;padding:9px 13px}
@@ -525,6 +533,399 @@
     <div class="homefigs" id="home-today"></div>
   </section>
 </div>
+
+
+
+
+
+
+
+
+
+</main>
+<aside class="cside" id="cside" aria-label="Health and the rest, closed until you open them">
+  <details class="sec" id="sec-health"><summary class="sech"><h2 class="big">Health and trust</h2> <span class="ss" id="sum-health"></span></summary>
+  <div class="pane-grid secbody">
+
+
+  <section class="s12">
+    <h2>Webull Trading <span class="tag" id="t-webull">the mandate · every trade at the venue</span></h2>
+    <div style="margin:0 0 8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <span class="chip" id="c-webull">—</span>
+      <span class="muted" id="webulldetail" style="font-size:10px"></span>
+    </div>
+    <div class="halt" id="webullhalt"></div>
+    <dl class="kv" id="webullmandate"></dl>
+    <div id="webullunpriced" class="muted" style="font-size:10.5px;margin-top:4px"></div>
+    <div class="wbal" id="webullbroker"></div>
+    <table><thead><tr><th>Held here</th><th>Qty</th><th>Bought</th><th>Now</th>
+      <th>Committed</th><th>P&amp;L</th></tr></thead>
+    <tbody id="webullpos"></tbody></table>
+    <div class="scroll" style="max-height:360px;margin-top:9px">
+    <table><thead><tr><th>Trade</th><th>Side</th><th>Qty</th>
+      <th>Limit</th><th>Fill</th><th>Fees</th><th>Status</th><th>Venue ref</th><th>Net</th></tr></thead>
+    <tbody id="webulltrades"></tbody></table>
+    </div>
+    <div id="webullnote" class="muted" style="font-size:10px;margin-top:6px"></div>
+  </section>
+
+  <section class="s12">
+    <h2>Standing sell, full table</h2>
+    <table><thead><tr><th>Contract</th><th>Held</th><th>Protection</th>
+      <th>Stop</th><th>Limit</th><th>Covers</th><th>Read</th><th>What that means</th></tr></thead>
+    <tbody id="protection"></tbody></table>
+    <div id="protectionnote" class="muted" style="font-size:10px;margin-top:6px"></div>
+  </section>
+
+
+  <section>
+    <h2>Book freshness</h2>
+    <dl class="kv" id="freshness"></dl>
+    <table id="freshmarks"><thead><tr><th>contract</th><th>recorded</th>
+      <th>corrected</th><th>basis</th><th>per contract</th></tr></thead>
+      <tbody id="freshrows"></tbody></table>
+  </section>
+
+
+  <section>
+    <h2>Data accuracy</h2>
+    <dl class="kv" id="accuracy"></dl>
+    <div id="accnotes" style="margin-top:6px"></div>
+  </section>
+
+
+  <section>
+    <h2>Staying online <span class="tag" id="t-resil"></span></h2>
+    <dl class="kv" id="resilience"></dl>
+    <div id="restarts" class="scroll" style="max-height:110px;margin-top:6px"></div>
+  </section>
+
+
+  <section>
+    <h2>Source health</h2>
+    <table><tbody id="health"></tbody></table>
+  </section>
+
+
+  <section>
+    <h2>Feature status <span class="tag" id="t-features"></span></h2>
+    <div class="muted" style="font-size:10px;margin-bottom:6px">Subsystems read from, or
+      asserted about, the running process. What is switched on or off, and how many, is counted once: in the Switches panel above.</div>
+    <div class="scroll" style="max-height:200px">
+      <table><thead><tr><th>Feature</th><th>State</th><th>Since</th></tr></thead>
+        <tbody id="features"></tbody></table>
+    </div>
+  </section>
+  </div></details>
+  <details class="sec" id="sec-money"><summary class="sech"><h2 class="big">Money and risk</h2> <span class="ss" id="sum-money"></span></summary>
+  <div class="pane-grid secbody">
+
+  <!-- Money confidence (MC-1): the first panel on this tab, above every other. A
+       reading of the ledger, never a control -- eligibility is text for the
+       operator, and the real-money switch is not on this page. -->
+  <div class="s12 mcwrap"><div class="mcbanner mc-muted" id="mcbanner">Money confidence: no reading yet</div></div>
+
+
+
+  <!-- The float, the reserve and the halt. First on the page, above the news,
+       because a halted desk is the one thing that changes how everything below
+       it should be read -- and because this halt, unlike every other control in
+       the system, does not resolve itself. It waits for the operator, so the
+       operator has to see it without going to look. -->
+  <section class="s6" id="home-float">
+    <h2 class="big">The float <span class="tag" id="t-float">the only money that trades · reserve grows with profit and only a release moves it back · halt waits for you</span></h2>
+    <div class="halt" id="ddhalt"></div>
+    <dl class="kv" id="ddkv"></dl>
+    <div class="bar" style="margin-top:8px"><i id="ddbar"></i></div>
+    <div class="muted" id="ddnote" style="font-size:10px;margin-top:6px"></div>
+    <!-- What the mandate counts, from /api/account.mandate_basis. -->
+    <div class="muted" id="floatbasis" style="font-size:10.5px;margin-top:6px"></div>
+  </section>
+
+
+  <section class="s6" id="home-account">
+    <h2>Account</h2>
+    <dl class="kv" id="account"></dl>
+    <div style="margin-top:9px">
+      <div class="muted" style="font-size:9.5px;letter-spacing:.13em;text-transform:uppercase">Daily friction budget</div>
+      <div class="bar" style="margin-top:3px"><i id="frictionbar" style="width:0%"></i></div>
+      <div class="muted" id="frictiontext" style="font-size:10.5px;margin-top:2px"></div>
+    </div>
+  </section>
+  </div></details>
+  <details class="sec" id="sec-why"><summary class="sech"><h2 class="big">Why no trade right now</h2> <span class="ss" id="sum-why"></span></summary>
+  <div class="pane-grid secbody">
+
+
+  <section class="s12" id="home-blockers">
+    <h2>What is stopping a trade right now <span class="tag" id="t-block"></span></h2>
+    <div id="blockers"></div>
+  </section>
+  </div></details>
+  <details class="sec" id="sec-learning"><summary class="sech"><h2 class="big">Learning and research</h2> <span class="ss" id="sum-learning"></span></summary>
+  <div class="pane-grid secbody">
+<div class="cap warn" id="sec-age-learning" hidden></div>
+
+  
+
+
+  <!-- The learning loop (LEARNING-LOOP T3.5): custom rules REPLAYED on recorded data and graded
+       shadow-only, read from /api/rule_loop (the nightly report file). Every figure here is a
+       virtual replay, NOT a paper trade the bot placed -- the label says so in the heading, in
+       the first line and on every row. Unknown is a dash with its reason, never a zero. Nothing
+       here can place or change an order; there is no control on this panel. -->
+  <section class="s12" id="rule-loop-sec">
+    <h2 class="big">Learning loop: rule replays &mdash; virtual replay, not paper <span class="tag" id="t-rule-loop"></span></h2>
+    <div id="rule-loop"></div>
+  </section>
+
+
+  <!-- Parameter-tuning proposals + demotion verdicts (TRADE-LEARNING-LOOP, 7 Nov 2026):
+       read from /api/parameter_proposals. Proposals are empty until a scheduled caller
+       for propose_nudge/record_proposal exists (a later phase, not this one) -- that is
+       the honest, correct state, not a bug. Demotion verdicts are live and real today.
+       Read-only, like every other panel here. -->
+  <section class="s12" id="parameter-proposals-sec">
+    <h2 class="big">Learning loop: parameter proposals &amp; demotion verdicts <span class="tag" id="t-parameter-proposals"></span></h2>
+    <div id="parameter-proposals"></div>
+  </section>
+
+
+  <!-- Shadow auto-promotion audit trail (SHADOW-AUTO-PROMOTE, 9 Nov 2026): every automatic
+       settings switch-over tbot.shadow_learning.learning.shadow_auto_promotion has ever made, read from
+       /api/shadow_auto_promotions. The ONE mechanism in this codebase that may write a live
+       settings row with no human approval step -- shadow-only (opening_drive/macd_rsi,
+       never long_term), at a 5-trade floor, paper only. Empty is the correct,
+       honest state until a candidate first clears that floor with a genuinely positive
+       verdict -- never a bug to chase. Read-only, like every other panel here. -->
+  <section class="s12" id="shadow-auto-promotions-sec">
+    <h2 class="big">Shadow auto-promotion: automatic settings changes <span class="tag" id="t-shadow-auto-promotions"></span></h2>
+    <div id="shadow-auto-promotions"></div>
+  </section>
+
+
+  <!-- opening_drive earn-back readiness (DRIVE-EARN-BACK, 11 Nov 2026): a read-only view of
+       /api/drive_earn_back, computed fresh every read. This panel can never re-enable
+       opening_drive's real trading -- that is one explicit settings flip the operator runs
+       by hand (python -m tbot.storage.config_sync --set opening_drive_earn_back_override
+       true), never a control on this page. -->
+  <section class="s12" id="drive-earn-back-sec">
+    <h2 class="big">opening_drive: earn-back readiness <span class="tag" id="t-drive-earn-back"></span></h2>
+    <div id="drive-earn-back"></div>
+  </section>
+
+
+  <section>
+    <h2>What it has learned</h2>
+    <div id="learning"></div>
+  </section>
+
+
+  <section class="s6">
+    <h2>How each strategy is grading
+      <span class="tag">per path, live venue fills only</span></h2>
+    <table><thead><tr><th>Strategy</th><th>Right on direction</th><th>Net</th>
+      <th>Sample</th><th>State</th></tr></thead>
+      <tbody id="learnpaths"></tbody></table>
+    <!-- What the startup restatement changed in the primary store. It runs
+         once, in LearningLoop.load, and on the live record it rewrote
+         mean_reversion from $710.17 to $228.67. Its return value was
+         discarded at the only call site and no log line was emitted on the
+         branch that changed something, so a figure moved under the operator
+         in complete silence. -->
+    <div id="learnrestate" class="muted"></div>
+    <!-- P-11 (LEARN-2, 21 Nov 2026): where a window is placed. Static text; the count is not changed by it. -->
+    <div class="muted" style="font-size:10px;margin-top:6px" id="learnwindownote">A window is one independent
+      trial: lots held at the same time are one. Each window is placed at the lesson's resolution time, which is
+      the entry plus up to 60 minutes, not at the sale. A lot sold sooner has its window placed later than it was
+      held, so the number of windows can be wrong. This is not corrected here. A path judged at 30 windows or more
+      and refused stays refused if its count later falls under 30: the gate keeps the record it was judged on.</div>
+    <div id="learnjudged" class="muted" style="font-size:10px;margin-top:4px"></div>
+  </section>
+
+
+  <!-- The gate between virtual money, paper money and real money. It was
+       computed on every request, served inside /api/learning, and drawn
+       nowhere: `lr.readiness` had no reader in this page, so the one verdict
+       that decides whether this bot may trade a funded account was invisible.
+       A readiness verdict nobody can see is a readiness verdict nobody acts
+       on. -->
+  <section class="s6">
+    <h2>Has anything earned real money
+      <span class="tag" id="t-readytier"></span></h2>
+    <div id="readysummary" style="font-size:11.5px;margin-bottom:6px"></div>
+    <table><tbody id="readygate"></tbody></table>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="readynotes"></div>
+  </section>
+
+
+  <!-- The bot's own graded counterfactual: what its top picks would have done
+       if held for the hold. Modelled prices, never fills. -->
+  <section class="s6">
+    <h2>Top picks, graded after the hold <span class="tag" id="t-shadow"></span></h2>
+    <div class="muted" style="font-size:10.5px;margin-bottom:6px" id="shadownote"></div>
+    <div class="scroll" style="max-height:260px">
+      <table><thead><tr><th>Strategy</th><th>Rows</th><th>Non-overlapping holds</th>
+        <th>Sessions</th><th>Result</th><th>Unknown</th><th>Set aside</th>
+        <th>Last graded</th></tr></thead>
+        <tbody id="top-picks"></tbody></table>
+    </div>
+    <div id="shadowstatus" style="font-size:10.5px;margin-top:6px;line-height:1.6"></div>
+  </section>
+
+
+  <section>
+    <h2>Strategy lab <span class="tag" id="t-lab"></span></h2>
+    <div class="muted" style="font-size:10.5px;margin-bottom:6px" id="labnote"></div>
+    <div class="scroll" style="max-height:300px">
+      <table><thead><tr><th>Book</th><th>Signal</th><th>Trades</th><th>Net</th>
+        <th>Open</th><th>Equity</th><th>Verdict</th><th>Why</th></tr></thead>
+        <tbody id="lab"></tbody></table>
+    </div>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="labgate"></div>
+  </section>
+
+
+  <!-- UI-2b. The exit arms (EA-4) and the cost alternatives (CA-1): the readers for
+       two shadow records. Each only draws what its endpoint serves; neither has a
+       control, and neither recommends anything. -->
+  <section class="s12" id="exitarms-sec">
+    <h2>Exit arms, graded against the real exits <span class="tag" id="t-exitarms"></span></h2>
+    <div class="cap" id="exitarms-asof">No reading yet</div>
+    <div id="exitarms-state"></div>
+    <div class="scroll" style="max-height:340px">
+      <table><thead><tr><th>Arm</th><th>Lots graded</th><th>Fired before the real exit</th>
+        <th>Mean against the real exit, next bid (S1)</th>
+        <th>Mean against the real exit, firing bid (S0)</th>
+        <th>Independent windows</th><th>Trading days</th><th>Verdict</th>
+        <th>Set aside</th></tr></thead>
+        <tbody id="exitarms"></tbody></table>
+    </div>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="exitarms-note"></div>
+  </section>
+
+
+  <!-- The pre-market call (PM-B): a window onto the premarket_call rows. No control, no
+       recommendation, and nothing here can reach a trade: the call is watch only. -->
+  <section class="s12" id="premarket-sec">
+    <h2>Pre-market call (watch only) <span class="tag" id="t-premarket"></span></h2>
+    <div class="cap" id="premarket-asof">No reading yet</div>
+    <div id="premarket"></div>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="premarket-note"></div>
+  </section>
+  </div></details>
+  <details class="sec" id="sec-market"><summary class="sech"><h2 class="big">Market data</h2> <span class="ss" id="sum-market"></span></summary>
+  <div class="pane-grid secbody">
+
+  <section class="s12">
+    <h2>Gamma exposure, the book total <span class="tag" id="data-gex-tag">chain snapshot, age not read yet</span></h2>
+    <div class="cap" id="data-gex-note">No reading yet</div>
+    <dl class="kv" id="data-gex"></dl>
+  </section>
+
+  <section class="s12">
+    <h2>Option flow <span class="tag" id="data-flow-tag"></span></h2>
+    <div class="cap" id="data-flow-note"></div>
+    <dl class="kv" id="data-flow"></dl>
+    <h3 style="margin:14px 0 6px;font-size:11.5px;letter-spacing:.1em;text-transform:uppercase;
+      color:var(--dim)">Busiest contracts by premium</h3>
+    <table><thead><tr><th>Strike</th><th>Type</th><th>Volume</th><th>Open interest</th>
+      <th>Vol/OI</th><th>Premium</th><th>Unusual</th></tr></thead>
+      <tbody id="data-flow-rows"></tbody></table>
+  </section>
+
+  <!-- UI-8 (8 Nov 2026): the full strike-by-strike chain neither panel above carries -- `gex`
+       is dollars of gamma per strike and `flow` is the busiest 12 contracts by premium, not a
+       chain a reader can look up a strike in. Still the SAME /api/market read (`mk.chain`); no
+       second fetch. One expiry (the nearest tradeable one) and the same near-the-money band the
+       GEX panel's own by-strike map already uses. The bar under an open-interest figure is the
+       same CSS `.bar`/`<i style="width:...">` pattern used elsewhere on this page (the drawdown
+       and friction bars); it is a static visual scaled from the rows already in hand, nothing
+       the operator can touch, and a row whose bar it cannot compute leaves it empty. -->
+  <section class="s12">
+    <h2>Near-the-money option chain <span class="tag" id="data-chain-tag"></span></h2>
+    <div class="cap" id="data-chain-note">No reading yet</div>
+    <table><thead><tr><th colspan="4">Calls</th><th></th><th colspan="4">Puts</th></tr>
+      <tr><th>Open interest</th><th>Volume</th><th>IV</th><th>Delta</th><th>Strike</th>
+        <th>Delta</th><th>IV</th><th>Volume</th><th>Open interest</th></tr></thead>
+      <tbody id="data-chain-rows"></tbody></table>
+  </section>
+  </div></details>
+  <details class="sec" id="sec-switches"><summary class="sech"><h2 class="big">Switches and settings</h2> <span class="ss" id="sum-switches"></span></summary>
+  <div class="pane-grid secbody">
+<div class="cap warn" id="sec-age-switches" hidden></div>
+
+
+  <!-- UI-2b. Every on/off switch, generated from the configuration this process runs
+       with (GET /api/switches), so it cannot go stale the way a typed list did. It
+       shows the .env line that would change a switch; it changes nothing.
+       SEGREGATION step 4 (11 Nov 2026): one table for each strategy, and one shared table,
+       drawn by renderSwitches() into #switches from the groups the server names. Display
+       only: the same rows, the same values. -->
+  <section class="s12" id="switches-sec">
+    <h2>Switches <span class="tag" id="t-switches"></span></h2>
+    <div class="cap" id="switches-asof">No reading yet</div>
+    <div class="cap" id="costgate"></div>
+    <div id="switches"></div>
+    <div id="switch-modes"></div>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="switches-note"></div>
+  </section>
+
+
+  <!-- Features tab, folded in: the same information as "which strategies are
+       on and what they're doing" that the rest of this tab already shows.
+       Read-only, like every other tab on this page (CLAUDE.md section 7): no
+       button, no form, no input anywhere here. One table, naming every
+       trading strategy and exit/risk feature this bot ships and whether it
+       is actually live, built and wired but off or record-only, or never
+       built -- derived from /api/strategy_status at load time, never a
+       fixed list baked into this file.
+       Named "Feature catalogue", not "Strategies": this is a static
+       built/not-built list with no trade data, and shared the word
+       "Strategies" with the rest of this tab's own strategy panels
+       (DASH-DEDUP, 13 Nov 2026) -- renamed here, display only, to tell the
+       two apart; nothing that reads this panel keys off its heading text. -->
+  <section class="s12">
+    <h2>Feature catalogue <span class="tag" id="t-stratfeatures"></span></h2>
+    <div class="muted" style="font-size:10px;margin-bottom:6px">Status is read from the
+      running configuration each time this loads. Green is live, orange is built and
+      wired but currently off or record-only, grey is never built.</div>
+    <div class="scroll" style="max-height:560px">
+      <table><thead><tr><th>Name</th><th>Status</th>
+        <th style="text-align:left">What it does</th>
+        <th style="text-align:left">Evidence</th></tr></thead>
+        <tbody id="stratfeatures"></tbody></table>
+    </div>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="stratfeatures-note"></div>
+  </section>
+  </div></details>
+  <details class="sec" id="sec-logs"><summary class="sech"><h2 class="big">Logs</h2> <span class="ss" id="sum-logs"></span></summary>
+  <div class="pane-grid secbody">
+
+
+  <section class="s6">
+    <h2>Refusals it recorded, by reason <span class="tag" id="t-refusals"></span></h2>
+    <div class="muted" style="font-size:10.5px;margin-bottom:6px" id="refusalnote"></div>
+    <div id="refusalwriter" style="font-size:10.5px;margin-bottom:6px;line-height:1.6"></div>
+    <div class="scroll" style="max-height:220px">
+      <table><thead><tr><th>Why refused</th><th>Today</th><th>All time</th><th>Last</th>
+        <th>Most recent detail</th></tr></thead>
+        <tbody id="refusals"></tbody></table>
+    </div>
+    <div class="scroll" style="max-height:120px;margin-top:6px" id="refusalrecent"></div>
+  </section>
+
+
+  <section class="s12">
+    <h2>Cycle log <span class="tag" id="t-cycles"></span></h2>
+    <div class="scroll" style="max-height:180px">
+      <table><tbody id="cycles"></tbody></table>
+    </div>
+  </section>
+  </div></details>
+</aside>
+</div>
+<div class="cwide" id="cwide">
   <details class="sec" id="sec-trades"><summary class="sech"><h2 class="big">Trades and results</h2> <span class="ss" id="sum-trades"></span></summary>
   <div class="pane-grid secbody">
 
@@ -718,386 +1119,6 @@
     <div class="muted" style="font-size:10px;margin-top:6px" id="mw-note-tsla"></div>
   </section>
   </div></details>
-  <details class="sec" id="sec-why"><summary class="sech"><h2 class="big">Why no trade right now</h2> <span class="ss" id="sum-why"></span></summary>
-  <div class="pane-grid secbody">
-
-
-  <section class="s12" id="home-blockers">
-    <h2>What is stopping a trade right now <span class="tag" id="t-block"></span></h2>
-    <div id="blockers"></div>
-  </section>
-  </div></details>
-  <details class="sec" id="sec-money"><summary class="sech"><h2 class="big">Money and risk</h2> <span class="ss" id="sum-money"></span></summary>
-  <div class="pane-grid secbody">
-
-  <!-- Money confidence (MC-1): the first panel on this tab, above every other. A
-       reading of the ledger, never a control -- eligibility is text for the
-       operator, and the real-money switch is not on this page. -->
-  <div class="s12 mcwrap"><div class="mcbanner mc-muted" id="mcbanner">Money confidence: no reading yet</div></div>
-
-
-
-  <!-- The float, the reserve and the halt. First on the page, above the news,
-       because a halted desk is the one thing that changes how everything below
-       it should be read -- and because this halt, unlike every other control in
-       the system, does not resolve itself. It waits for the operator, so the
-       operator has to see it without going to look. -->
-  <section class="s6" id="home-float">
-    <h2 class="big">The float <span class="tag" id="t-float">the only money that trades · reserve grows with profit and only a release moves it back · halt waits for you</span></h2>
-    <div class="halt" id="ddhalt"></div>
-    <dl class="kv" id="ddkv"></dl>
-    <div class="bar" style="margin-top:8px"><i id="ddbar"></i></div>
-    <div class="muted" id="ddnote" style="font-size:10px;margin-top:6px"></div>
-    <!-- What the mandate counts, from /api/account.mandate_basis. -->
-    <div class="muted" id="floatbasis" style="font-size:10.5px;margin-top:6px"></div>
-  </section>
-
-
-  <section class="s6" id="home-account">
-    <h2>Account</h2>
-    <dl class="kv" id="account"></dl>
-    <div style="margin-top:9px">
-      <div class="muted" style="font-size:9.5px;letter-spacing:.13em;text-transform:uppercase">Daily friction budget</div>
-      <div class="bar" style="margin-top:3px"><i id="frictionbar" style="width:0%"></i></div>
-      <div class="muted" id="frictiontext" style="font-size:10.5px;margin-top:2px"></div>
-    </div>
-  </section>
-  </div></details>
-  <details class="sec" id="sec-learning"><summary class="sech"><h2 class="big">Learning and research</h2> <span class="ss" id="sum-learning"></span></summary>
-  <div class="pane-grid secbody">
-<div class="cap warn" id="sec-age-learning" hidden></div>
-
-  
-
-
-  <!-- The learning loop (LEARNING-LOOP T3.5): custom rules REPLAYED on recorded data and graded
-       shadow-only, read from /api/rule_loop (the nightly report file). Every figure here is a
-       virtual replay, NOT a paper trade the bot placed -- the label says so in the heading, in
-       the first line and on every row. Unknown is a dash with its reason, never a zero. Nothing
-       here can place or change an order; there is no control on this panel. -->
-  <section class="s12" id="rule-loop-sec">
-    <h2 class="big">Learning loop: rule replays &mdash; virtual replay, not paper <span class="tag" id="t-rule-loop"></span></h2>
-    <div id="rule-loop"></div>
-  </section>
-
-
-  <!-- Parameter-tuning proposals + demotion verdicts (TRADE-LEARNING-LOOP, 7 Nov 2026):
-       read from /api/parameter_proposals. Proposals are empty until a scheduled caller
-       for propose_nudge/record_proposal exists (a later phase, not this one) -- that is
-       the honest, correct state, not a bug. Demotion verdicts are live and real today.
-       Read-only, like every other panel here. -->
-  <section class="s12" id="parameter-proposals-sec">
-    <h2 class="big">Learning loop: parameter proposals &amp; demotion verdicts <span class="tag" id="t-parameter-proposals"></span></h2>
-    <div id="parameter-proposals"></div>
-  </section>
-
-
-  <!-- Shadow auto-promotion audit trail (SHADOW-AUTO-PROMOTE, 9 Nov 2026): every automatic
-       settings switch-over tbot.shadow_learning.learning.shadow_auto_promotion has ever made, read from
-       /api/shadow_auto_promotions. The ONE mechanism in this codebase that may write a live
-       settings row with no human approval step -- shadow-only (opening_drive/macd_rsi,
-       never long_term), at a 5-trade floor, paper only. Empty is the correct,
-       honest state until a candidate first clears that floor with a genuinely positive
-       verdict -- never a bug to chase. Read-only, like every other panel here. -->
-  <section class="s12" id="shadow-auto-promotions-sec">
-    <h2 class="big">Shadow auto-promotion: automatic settings changes <span class="tag" id="t-shadow-auto-promotions"></span></h2>
-    <div id="shadow-auto-promotions"></div>
-  </section>
-
-
-  <!-- opening_drive earn-back readiness (DRIVE-EARN-BACK, 11 Nov 2026): a read-only view of
-       /api/drive_earn_back, computed fresh every read. This panel can never re-enable
-       opening_drive's real trading -- that is one explicit settings flip the operator runs
-       by hand (python -m tbot.storage.config_sync --set opening_drive_earn_back_override
-       true), never a control on this page. -->
-  <section class="s12" id="drive-earn-back-sec">
-    <h2 class="big">opening_drive: earn-back readiness <span class="tag" id="t-drive-earn-back"></span></h2>
-    <div id="drive-earn-back"></div>
-  </section>
-
-
-  <section>
-    <h2>What it has learned</h2>
-    <div id="learning"></div>
-  </section>
-
-
-  <section class="s6">
-    <h2>How each strategy is grading
-      <span class="tag">per path, live venue fills only</span></h2>
-    <table><thead><tr><th>Strategy</th><th>Right on direction</th><th>Net</th>
-      <th>Sample</th><th>State</th></tr></thead>
-      <tbody id="learnpaths"></tbody></table>
-    <!-- What the startup restatement changed in the primary store. It runs
-         once, in LearningLoop.load, and on the live record it rewrote
-         mean_reversion from $710.17 to $228.67. Its return value was
-         discarded at the only call site and no log line was emitted on the
-         branch that changed something, so a figure moved under the operator
-         in complete silence. -->
-    <div id="learnrestate" class="muted"></div>
-    <!-- P-11 (LEARN-2, 21 Nov 2026): where a window is placed. Static text; the count is not changed by it. -->
-    <div class="muted" style="font-size:10px;margin-top:6px" id="learnwindownote">A window is one independent
-      trial: lots held at the same time are one. Each window is placed at the lesson's resolution time, which is
-      the entry plus up to 60 minutes, not at the sale. A lot sold sooner has its window placed later than it was
-      held, so the number of windows can be wrong. This is not corrected here. A path judged at 30 windows or more
-      and refused stays refused if its count later falls under 30: the gate keeps the record it was judged on.</div>
-    <div id="learnjudged" class="muted" style="font-size:10px;margin-top:4px"></div>
-  </section>
-
-
-  <!-- The gate between virtual money, paper money and real money. It was
-       computed on every request, served inside /api/learning, and drawn
-       nowhere: `lr.readiness` had no reader in this page, so the one verdict
-       that decides whether this bot may trade a funded account was invisible.
-       A readiness verdict nobody can see is a readiness verdict nobody acts
-       on. -->
-  <section class="s6">
-    <h2>Has anything earned real money
-      <span class="tag" id="t-readytier"></span></h2>
-    <div id="readysummary" style="font-size:11.5px;margin-bottom:6px"></div>
-    <table><tbody id="readygate"></tbody></table>
-    <div class="muted" style="font-size:10px;margin-top:6px" id="readynotes"></div>
-  </section>
-
-
-  <!-- The bot's own graded counterfactual: what its top picks would have done
-       if held for the hold. Modelled prices, never fills. -->
-  <section class="s6">
-    <h2>Top picks, graded after the hold <span class="tag" id="t-shadow"></span></h2>
-    <div class="muted" style="font-size:10.5px;margin-bottom:6px" id="shadownote"></div>
-    <div class="scroll" style="max-height:260px">
-      <table><thead><tr><th>Strategy</th><th>Rows</th><th>Non-overlapping holds</th>
-        <th>Sessions</th><th>Result</th><th>Unknown</th><th>Set aside</th>
-        <th>Last graded</th></tr></thead>
-        <tbody id="top-picks"></tbody></table>
-    </div>
-    <div id="shadowstatus" style="font-size:10.5px;margin-top:6px;line-height:1.6"></div>
-  </section>
-
-
-  <section>
-    <h2>Strategy lab <span class="tag" id="t-lab"></span></h2>
-    <div class="muted" style="font-size:10.5px;margin-bottom:6px" id="labnote"></div>
-    <div class="scroll" style="max-height:300px">
-      <table><thead><tr><th>Book</th><th>Signal</th><th>Trades</th><th>Net</th>
-        <th>Open</th><th>Equity</th><th>Verdict</th><th>Why</th></tr></thead>
-        <tbody id="lab"></tbody></table>
-    </div>
-    <div class="muted" style="font-size:10px;margin-top:6px" id="labgate"></div>
-  </section>
-
-
-  <!-- UI-2b. The exit arms (EA-4) and the cost alternatives (CA-1): the readers for
-       two shadow records. Each only draws what its endpoint serves; neither has a
-       control, and neither recommends anything. -->
-  <section class="s12" id="exitarms-sec">
-    <h2>Exit arms, graded against the real exits <span class="tag" id="t-exitarms"></span></h2>
-    <div class="cap" id="exitarms-asof">No reading yet</div>
-    <div id="exitarms-state"></div>
-    <div class="scroll" style="max-height:340px">
-      <table><thead><tr><th>Arm</th><th>Lots graded</th><th>Fired before the real exit</th>
-        <th>Mean against the real exit, next bid (S1)</th>
-        <th>Mean against the real exit, firing bid (S0)</th>
-        <th>Independent windows</th><th>Trading days</th><th>Verdict</th>
-        <th>Set aside</th></tr></thead>
-        <tbody id="exitarms"></tbody></table>
-    </div>
-    <div class="muted" style="font-size:10px;margin-top:6px" id="exitarms-note"></div>
-  </section>
-
-
-  <!-- The pre-market call (PM-B): a window onto the premarket_call rows. No control, no
-       recommendation, and nothing here can reach a trade: the call is watch only. -->
-  <section class="s12" id="premarket-sec">
-    <h2>Pre-market call (watch only) <span class="tag" id="t-premarket"></span></h2>
-    <div class="cap" id="premarket-asof">No reading yet</div>
-    <div id="premarket"></div>
-    <div class="muted" style="font-size:10px;margin-top:6px" id="premarket-note"></div>
-  </section>
-  </div></details>
-  <details class="sec" id="sec-health"><summary class="sech"><h2 class="big">Health and trust</h2> <span class="ss" id="sum-health"></span></summary>
-  <div class="pane-grid secbody">
-
-
-  <section class="s12">
-    <h2>Webull Trading <span class="tag" id="t-webull">the mandate · every trade at the venue</span></h2>
-    <div style="margin:0 0 8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-      <span class="chip" id="c-webull">—</span>
-      <span class="muted" id="webulldetail" style="font-size:10px"></span>
-    </div>
-    <div class="halt" id="webullhalt"></div>
-    <dl class="kv" id="webullmandate"></dl>
-    <div id="webullunpriced" class="muted" style="font-size:10.5px;margin-top:4px"></div>
-    <div class="wbal" id="webullbroker"></div>
-    <table><thead><tr><th>Held here</th><th>Qty</th><th>Bought</th><th>Now</th>
-      <th>Committed</th><th>P&amp;L</th></tr></thead>
-    <tbody id="webullpos"></tbody></table>
-    <div class="scroll" style="max-height:360px;margin-top:9px">
-    <table><thead><tr><th>Trade</th><th>Side</th><th>Qty</th>
-      <th>Limit</th><th>Fill</th><th>Fees</th><th>Status</th><th>Venue ref</th><th>Net</th></tr></thead>
-    <tbody id="webulltrades"></tbody></table>
-    </div>
-    <div id="webullnote" class="muted" style="font-size:10px;margin-top:6px"></div>
-  </section>
-
-  <section class="s12">
-    <h2>Standing sell, full table</h2>
-    <table><thead><tr><th>Contract</th><th>Held</th><th>Protection</th>
-      <th>Stop</th><th>Limit</th><th>Covers</th><th>Read</th><th>What that means</th></tr></thead>
-    <tbody id="protection"></tbody></table>
-    <div id="protectionnote" class="muted" style="font-size:10px;margin-top:6px"></div>
-  </section>
-
-
-  <section>
-    <h2>Book freshness</h2>
-    <dl class="kv" id="freshness"></dl>
-    <table id="freshmarks"><thead><tr><th>contract</th><th>recorded</th>
-      <th>corrected</th><th>basis</th><th>per contract</th></tr></thead>
-      <tbody id="freshrows"></tbody></table>
-  </section>
-
-
-  <section>
-    <h2>Data accuracy</h2>
-    <dl class="kv" id="accuracy"></dl>
-    <div id="accnotes" style="margin-top:6px"></div>
-  </section>
-
-
-  <section>
-    <h2>Staying online <span class="tag" id="t-resil"></span></h2>
-    <dl class="kv" id="resilience"></dl>
-    <div id="restarts" class="scroll" style="max-height:110px;margin-top:6px"></div>
-  </section>
-
-
-  <section>
-    <h2>Source health</h2>
-    <table><tbody id="health"></tbody></table>
-  </section>
-
-
-  <section>
-    <h2>Feature status <span class="tag" id="t-features"></span></h2>
-    <div class="muted" style="font-size:10px;margin-bottom:6px">Subsystems read from, or
-      asserted about, the running process. What is switched on or off, and how many, is counted once: in the Switches panel above.</div>
-    <div class="scroll" style="max-height:200px">
-      <table><thead><tr><th>Feature</th><th>State</th><th>Since</th></tr></thead>
-        <tbody id="features"></tbody></table>
-    </div>
-  </section>
-  </div></details>
-  <details class="sec" id="sec-market"><summary class="sech"><h2 class="big">Market data</h2> <span class="ss" id="sum-market"></span></summary>
-  <div class="pane-grid secbody">
-
-  <section class="s12">
-    <h2>Gamma exposure, the book total <span class="tag" id="data-gex-tag">chain snapshot, age not read yet</span></h2>
-    <div class="cap" id="data-gex-note">No reading yet</div>
-    <dl class="kv" id="data-gex"></dl>
-  </section>
-
-  <section class="s12">
-    <h2>Option flow <span class="tag" id="data-flow-tag"></span></h2>
-    <div class="cap" id="data-flow-note"></div>
-    <dl class="kv" id="data-flow"></dl>
-    <h3 style="margin:14px 0 6px;font-size:11.5px;letter-spacing:.1em;text-transform:uppercase;
-      color:var(--dim)">Busiest contracts by premium</h3>
-    <table><thead><tr><th>Strike</th><th>Type</th><th>Volume</th><th>Open interest</th>
-      <th>Vol/OI</th><th>Premium</th><th>Unusual</th></tr></thead>
-      <tbody id="data-flow-rows"></tbody></table>
-  </section>
-
-  <!-- UI-8 (8 Nov 2026): the full strike-by-strike chain neither panel above carries -- `gex`
-       is dollars of gamma per strike and `flow` is the busiest 12 contracts by premium, not a
-       chain a reader can look up a strike in. Still the SAME /api/market read (`mk.chain`); no
-       second fetch. One expiry (the nearest tradeable one) and the same near-the-money band the
-       GEX panel's own by-strike map already uses. The bar under an open-interest figure is the
-       same CSS `.bar`/`<i style="width:...">` pattern used elsewhere on this page (the drawdown
-       and friction bars); it is a static visual scaled from the rows already in hand, nothing
-       the operator can touch, and a row whose bar it cannot compute leaves it empty. -->
-  <section class="s12">
-    <h2>Near-the-money option chain <span class="tag" id="data-chain-tag"></span></h2>
-    <div class="cap" id="data-chain-note">No reading yet</div>
-    <table><thead><tr><th colspan="4">Calls</th><th></th><th colspan="4">Puts</th></tr>
-      <tr><th>Open interest</th><th>Volume</th><th>IV</th><th>Delta</th><th>Strike</th>
-        <th>Delta</th><th>IV</th><th>Volume</th><th>Open interest</th></tr></thead>
-      <tbody id="data-chain-rows"></tbody></table>
-  </section>
-  </div></details>
-  <details class="sec" id="sec-switches"><summary class="sech"><h2 class="big">Switches and settings</h2> <span class="ss" id="sum-switches"></span></summary>
-  <div class="pane-grid secbody">
-<div class="cap warn" id="sec-age-switches" hidden></div>
-
-
-  <!-- UI-2b. Every on/off switch, generated from the configuration this process runs
-       with (GET /api/switches), so it cannot go stale the way a typed list did. It
-       shows the .env line that would change a switch; it changes nothing.
-       SEGREGATION step 4 (11 Nov 2026): one table for each strategy, and one shared table,
-       drawn by renderSwitches() into #switches from the groups the server names. Display
-       only: the same rows, the same values. -->
-  <section class="s12" id="switches-sec">
-    <h2>Switches <span class="tag" id="t-switches"></span></h2>
-    <div class="cap" id="switches-asof">No reading yet</div>
-    <div class="cap" id="costgate"></div>
-    <div id="switches"></div>
-    <div id="switch-modes"></div>
-    <div class="muted" style="font-size:10px;margin-top:6px" id="switches-note"></div>
-  </section>
-
-
-  <!-- Features tab, folded in: the same information as "which strategies are
-       on and what they're doing" that the rest of this tab already shows.
-       Read-only, like every other tab on this page (CLAUDE.md section 7): no
-       button, no form, no input anywhere here. One table, naming every
-       trading strategy and exit/risk feature this bot ships and whether it
-       is actually live, built and wired but off or record-only, or never
-       built -- derived from /api/strategy_status at load time, never a
-       fixed list baked into this file.
-       Named "Feature catalogue", not "Strategies": this is a static
-       built/not-built list with no trade data, and shared the word
-       "Strategies" with the rest of this tab's own strategy panels
-       (DASH-DEDUP, 13 Nov 2026) -- renamed here, display only, to tell the
-       two apart; nothing that reads this panel keys off its heading text. -->
-  <section class="s12">
-    <h2>Feature catalogue <span class="tag" id="t-stratfeatures"></span></h2>
-    <div class="muted" style="font-size:10px;margin-bottom:6px">Status is read from the
-      running configuration each time this loads. Green is live, orange is built and
-      wired but currently off or record-only, grey is never built.</div>
-    <div class="scroll" style="max-height:560px">
-      <table><thead><tr><th>Name</th><th>Status</th>
-        <th style="text-align:left">What it does</th>
-        <th style="text-align:left">Evidence</th></tr></thead>
-        <tbody id="stratfeatures"></tbody></table>
-    </div>
-    <div class="muted" style="font-size:10px;margin-top:6px" id="stratfeatures-note"></div>
-  </section>
-  </div></details>
-  <details class="sec" id="sec-logs"><summary class="sech"><h2 class="big">Logs</h2> <span class="ss" id="sum-logs"></span></summary>
-  <div class="pane-grid secbody">
-
-
-  <section class="s6">
-    <h2>Refusals it recorded, by reason <span class="tag" id="t-refusals"></span></h2>
-    <div class="muted" style="font-size:10.5px;margin-bottom:6px" id="refusalnote"></div>
-    <div id="refusalwriter" style="font-size:10.5px;margin-bottom:6px;line-height:1.6"></div>
-    <div class="scroll" style="max-height:220px">
-      <table><thead><tr><th>Why refused</th><th>Today</th><th>All time</th><th>Last</th>
-        <th>Most recent detail</th></tr></thead>
-        <tbody id="refusals"></tbody></table>
-    </div>
-    <div class="scroll" style="max-height:120px;margin-top:6px" id="refusalrecent"></div>
-  </section>
-
-
-  <section class="s12">
-    <h2>Cycle log <span class="tag" id="t-cycles"></span></h2>
-    <div class="scroll" style="max-height:180px">
-      <table><tbody id="cycles"></tbody></table>
-    </div>
-  </section>
-  </div></details>
-</main>
 </div>
 
 <footer>Read-only: this interface cannot place, cancel or modify an order. Simulated trading only. Not financial advice.</footer>
