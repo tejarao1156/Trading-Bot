@@ -626,15 +626,15 @@ def test_a_fault_in_the_close_sale_for_a_hold_raised_out_of_decide(monkeypatch, 
         real = lte.session_for
         calls = []
 
-        def second_call_fails(day, _real=real, _calls=calls):
+        def calendar_fails(day, _real=real, _calls=calls):
             _calls.append(day)
-            if len(_calls) >= 2:
-                raise RuntimeError("the calendar failed on its second read")
-            return _real(day)
+            raise RuntimeError("the calendar could not answer")
 
-        monkeypatch.setattr(lte, "session_for", second_call_fails)
+        # An earlier-day lot is due without the calendar (``_same_day_due`` answers from the Eastern dates), so the only read is the close sale's own
+        # (the helper's fault path); a lot due by the window reads it twice (the rung's own reading, tested through ``test_a_stale_sale_helper_that_raised...``).
+        monkeypatch.setattr(lte, "session_for", calendar_fails)
         got = stale_call(now=at(15, 55), opened_at=opened, next_event_date=event)
-        assert len(calls) >= 2 and got.reason is ExitReason.HOLD and got.detail.startswith(head), (calls, got)
+        assert len(calls) >= 1 and got.reason is ExitReason.HOLD and got.detail.startswith(head), (calls, got)
         monkeypatch.undo()
 
 
