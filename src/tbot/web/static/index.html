@@ -8244,9 +8244,10 @@ function chFrame(o){
   // UI-8 step 1: the Graphs tab is gone (folded into Paper Trading); every remaining caller of
   // frameEquity/frameDaily/frameTrades/framePrice now passes `link=false` (the ex-Home
   // minicharts, the only callers that ever passed `true`, are gone with renderHomeCharts), so
-  // this branch is unreachable today -- fixed to the right tab anyway, not left pointing at a
-  // tab that no longer exists, in case a future mini-chart caller returns.
-  const link=o.link?` <a class="chlink" data-tab="paper" href="#paper">full chart on Paper Trading</a>`:"";
+  // this branch is unreachable today -- fixed to the right place anyway, not left pointing at a
+  // place that no longer exists, in case a future mini-chart caller returns. Layout C (26 Nov 2026):
+  // there are no tabs; the full charts are in the section "Trades and results", which this address opens.
+  const link=o.link?` <a class="chlink" data-tab="open=sec-trades" href="#open=sec-trades">full chart in Trades and results</a>`:"";
   return `<figure class="chart" id="${esc(o.id)}" data-chart="${esc(o.key)}" data-read-at="${o.readAt==null?"":Math.round(o.readAt)}">`
     +`<figcaption><span class="chtitle">${esc(o.title)}</span>${link}</figcaption>`
     +(o.svg||`<div class="chempty">${esc(o.why||"nothing to draw")}</div>`)

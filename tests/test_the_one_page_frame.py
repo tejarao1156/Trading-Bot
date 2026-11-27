@@ -221,6 +221,18 @@ def test_a_tab_survived_the_one_page_layout(browser):
     assert "const TABS" not in HTML and "function tabFromHash" not in HTML and "function chooseTab" not in HTML
 
 
+def test_a_chart_link_pointed_at_a_tab_that_is_gone():
+    """Every link the page writes into its markup or builds in its script that carries `data-tab` opens a SECTION (`open=sec-...`): the
+    unreachable chart link of `chFrame` still said `data-tab="paper"` after the tabs went (found by the first run of the page set on the
+    head), and an old tab name in the address is a no-op now."""
+    values = re.findall(r'data-tab=\\?"([^"\\]*)\\?"', HTML)
+    assert values, "the page has no data-tab link at all (the strip's link is built with one)"
+    bad = [v for v in values if not (v.startswith("open=sec-") or v.startswith("${"))]
+    assert not bad, f"a link on the page names a tab or a place that is not there: {bad}"
+    assert not re.search(r'href="#(?:paper|shadow|data)"', HTML), "a link points at an old tab address"
+    assert "full chart on Paper Trading" not in HTML
+
+
 def test_a_panel_was_lost_when_the_tabs_went():
     """Every element id the page had before layout C is still in the page, or is one of the few named here that went with a
     decision of his (the tabs, Current trades, the header's level, week and all-time chips, the Shadow tab's age line)."""

@@ -682,12 +682,11 @@ def _node_eval(names, expr):
 
 
 # ------------------------------------------------------- every endpoint read
-_STOPPED_READS = ("/api/contracts", "/api/regime", "/api/forecast", "/api/watchlist", "/api/precedent", "/api/cost_alternatives",
-                  "/api/event_study", "/api/research_daily")
-READS_STOPPED_ON_PURPOSE = frozenset(
-    {*_STOPPED_READS, *(p.replace("/api/", "/api/data/", 1) for p in _STOPPED_READS)})
-"""The eight routes the page stopped reading on 26 Nov 2026 (layout C, group 1, step 8), each in its old spelling (`/api/forecast`) and in its
-namespaced spelling (`/api/data/forecast`): the router lists both, and the guard below walks both. Served, read by nothing on the page."""
+READS_STOPPED_ON_PURPOSE = frozenset({
+    "/api/contracts", "/api/regime", "/api/forecast", "/api/watchlist", "/api/precedent", "/api/cost_alternatives",
+    "/api/event_study", "/api/research_daily"})
+"""The eight routes the page stopped reading on 26 Nov 2026 (layout C, group 1, step 8), by their old spelling (`/api/forecast`). Each is
+also served at its namespaced spelling (`/api/data/forecast`), and the guard below walks both. Served, read by nothing on the page."""
 
 
 def test_every_endpoint_the_api_serves_has_a_reader_in_the_page():
@@ -727,7 +726,7 @@ def test_every_endpoint_the_api_serves_has_a_reader_in_the_page():
             found = any(url.startswith(reads.split("{", 1)[0]) for url in asked)
         else:
             found = any(url.startswith(reads) for url in asked)
-        if not found and path in READS_STOPPED_ON_PURPOSE:
+        if not found and (path in READS_STOPPED_ON_PURPOSE or any(path == namespaced_path(p) for p in READS_STOPPED_ON_PURPOSE)):
             # Layout C, group 1, step 8 (26 Nov 2026, his answer 9: "Stop the 8 unused data reads: yes"): the page no longer reads these
             # eight routes, because no panel draws them. They stay served, for two scripts and for their own API tests, so they are the
             # one named exception to "every route has a reader in the page". tests/test_the_page_stopped_reading_what_nothing_draws.py
