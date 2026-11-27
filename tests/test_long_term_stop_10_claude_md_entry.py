@@ -3,7 +3,8 @@
 Three amendments carry it: the main one inside the LONG-TERM entry (after LONG-TERM-STOP-15 and its OPERATOR-SET-ROWS pointer), a dated amendment
 at the end of OPERATOR-SET-ROWS and a dated amendment at the end of WHATIF-REGRADE (the grader's provisional 10% row), and two short pointers
 (REG-PREP and the F14 bullet of "Texts of wave 5"). These tests read text, so each says what it protects. Each is named after the mistake it
-prevents. His words are compared with the session transcript when it is on this machine (the repository's pattern,
+prevents. The fix round of 26 and 27 Nov 2026 (the second review: B1 and S1 to S5) added his later words and dialog answers, the time-beside-its-quotation check and the
+rollback and deployment texts. His words are compared with the session transcript when it is on this machine (the repository's pattern,
 ``tests/test_night_21_nov_claude_md_entries.py``); otherwise that test is skipped.
 """
 from __future__ import annotations

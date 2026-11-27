@@ -4514,12 +4514,14 @@ def acknowledgement_notes(rows: Mapping[str, Any],
 
 _DECIDED_26_NOV_2040 = (
     "set by the operator's answer of Thu 26 Nov 2026, 20:40:38 ET: \"10%\" (to the bot's question of 20:37:11 ET whether to move the stop "
-    "to 10% now or keep 15% until the close of Fri 27 Nov 2026; at 20:35:27 ET he had asked why the stop was still 15%: his 10% of "
-    "24 Nov 2026 was replaced by 15% six minutes later, at 03:04:26 ET; a reading, not his sentence about the key: the answer names "
-    "one of the two choices; CLAUDE.md LONG-TERM-STOP-10, the amendment of 26 Nov 2026 inside the LONG-TERM entry); written with "
-    "config_sync --set right before the restart that loads this list; the bot asks him after the close of Fri 27 Nov 2026 (13:00 ET) "
-    "whether to keep it; the way back is config_sync --set long_term_stop_fraction=0.15 (the trial of 24 Nov) or "
-    "long_term_stop_fraction=0.2 (the shipped default), with this entry changed in the same change")
+    "to 10% now or keep 15% until the close of Fri 27 Nov 2026), and by his last explicit choice, the option Go to 10% at 23:56:17 ET, "
+    "made after a dialog had shown him the replay figures (the same money as 15%, a smaller worst lot and worst day, more losing lots) "
+    "and had said that it goes live before 09:30 ET on Fri 27 Nov only if every check passes, else 15% stays (a reading, not his "
+    "sentence about the key: his answers name no key); his rule of 23:57:17 ET (watch from -10%, sell at -15%) is research only and is "
+    "not built; the row has no end date, and the stop changes only by his yes, not before 30 new trades; CLAUDE.md LONG-TERM-STOP-10, "
+    "the amendment of 26 Nov 2026 inside the LONG-TERM entry; written with config_sync --set right before the restart that loads this "
+    "list; the way back is config_sync --set long_term_stop_fraction=0.15 (the trial of 24 Nov) or long_term_stop_fraction=0.2 (the "
+    "shipped default), with this entry changed in the same change")
 
 _DECIDED_25_NOV_1419 = (
     "set by the operator's yes of Wed 25 Nov 2026, 14:19:41 ET, on his words: \"Okay, can you add to the evening build? And can you "
@@ -4765,7 +4767,7 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # rollback; kept for the same two reasons: said as deliberate, never advised for clearing, and
     # left alone by a bare `--apply`.
     kept |= frozenset(acknowledged_shadow_rows(rows, config))
-    # OPERATOR-SET-ROWS (24 Nov 2026): a row the operator set by hand at exactly the listed value (the stop trial). Not a
+    # OPERATOR-SET-ROWS (24 Nov 2026): a row the operator set by hand at exactly the listed value (the stop and the floor level). Not a
     # rollback and not a shadow row; kept for the same two reasons, and left alone by a bare `--apply`.
     kept |= frozenset(operator_set_rows(rows))
     return kept | watch | exit_fill
