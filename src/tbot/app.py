@@ -126,7 +126,7 @@ from tbot.data.events import (
 from tbot.data.fetch import Fetcher
 from tbot.data.held_read import MAX_STAMP_AHEAD_S
 from tbot.data.news import SOCIAL_SOURCES, NewsCluster, NewsItem
-from tbot.data.quote import StockAnalysisQuoteClient
+from tbot.data.quote import StockAnalysisQuoteClient, quote_ask, quote_hours_boot_line
 from tbot.data.quote_overlay import apply_overlay as apply_quote_overlay
 from tbot.data.rates import refresh_rates
 from tbot.data.sources import (
@@ -1780,8 +1780,9 @@ class Application:
     :meth:`_record_premarket` from ``run_once`` every cycle, after the history
     write; it writes only in the call window ``[09:25, 09:30)`` ET, on the first
     cycle at or after the open (``missed``), and while grading. Its inputs come
-    from writers that already run every cycle (the quote the cycle fetched, the
-    engine's clusters, the feed registry, ``gex_levels``, the Webull bar book).
+    from writers that already run every cycle (the quote the cycle fetched inside
+    the extended session, the engine's clusters, the feed registry, ``gex_levels``,
+    the Webull bar book).
     **Reader, and where visible:** the boot line at every start (including the
     07:00 kickstart), the per-cycle ``premarket:`` log line,
     ``scripts/premarket_report.py`` by hand; the panel and ``/api/premarket`` are
@@ -1813,7 +1814,12 @@ class Application:
     ``fetched_at`` BEFORE the request, so the vendor's last print can be stamped after
     ``fetched_at`` and before the response; the pre-market call clock is the request
     start plus this (:func:`_premarket_clock`). Measured, never assumed, and monotonic:
-    a duration is the same in a replay's synthetic clock and the wall clock."""
+    a duration is the same in a replay's synthetic clock and the wall clock. ``None``
+    too in a cycle that did not ask the quote (N1)."""
+    _quote_asked_last: bool | None = None
+    """Whether the last cycle ASKED the stockanalysis quote (N1, 26 Nov 2026), or ``None`` before the first cycle of this process. Memory only: it
+    exists so that ``stockanalysis quote: ...`` is written when the state FLIPS (about twice a trading day) and once at the first cycle, never a line
+    a cycle. It is compared on the boolean and not on the sentence, which changes at midnight."""
     _stop: bool = False
     """Shut the process down. Set once and never cleared."""
     _restart_loop: bool = False
@@ -2220,6 +2226,23 @@ class Application:
         except Exception:
             log.debug("the cycle's step line could not be written", exc_info=True)
 
+    def _quote_gate(self, at: dt.datetime) -> bool:
+        """Whether this cycle asks the stockanalysis quote (N1). Writes the reason to ``dashboard.quote_not_asked`` (``None`` when asked) and one INFO
+        line when the answer differs from the last cycle's, and returns the answer. A fault in the gate asks (today's behaviour); it never raises."""
+        try:
+            asked, why = quote_ask(at)
+        except Exception:
+            log.debug("the quote gate failed; the quote is asked", exc_info=True)
+            asked, why = True, "asked: the quote gate failed"
+        try:
+            self.dashboard.quote_not_asked = None if asked else why
+        except Exception:
+            log.debug("the quote gate could not record its reason on the dashboard", exc_info=True)
+        if asked != self._quote_asked_last:
+            self._quote_asked_last = asked
+            log.info("stockanalysis quote: %s", why)
+        return asked
+
     def run_once(self, now: dt.datetime | None = None) -> CycleResult:
         at = now or dt.datetime.now(dt.UTC)
         # The cycle's own stopwatch, for the one stage that must not add to a
@@ -2312,13 +2335,22 @@ class Application:
         # forbids. It answers the question the chain cannot: options stop
         # trading at the close, so the parity spot is frozen from 16:00 until
         # the next open while the stock keeps moving.
+        #
+        # N1 (26 Nov 2026): asked only inside the exchange calendar's extended session of the cycle's Eastern date (`quote_ask`, on the CYCLE clock:
+        # `fetch` is not handed `now`, its `fetched_at` stays the request's own start). Outside it nothing reads the answer, and the last print of
+        # the evening would read "one minute old" all night, so the dashboard's quote is CLEARED and the reason is kept for the page. The reason is
+        # written BEFORE the reader is called: a reader that raises at 04:00 must leave "asked, no reading", not the night's "not asked".
         if self.dashboard is not None and self.quote_reader is not None:
             self._quote_read_s = None
             try:
-                read_started = time.monotonic()
-                with self._step("quote"):
-                    self.dashboard.quote = self.quote_reader()
-                self._quote_read_s = time.monotonic() - read_started
+                asked = self._quote_gate(at)
+                if asked:
+                    read_started = time.monotonic()
+                    with self._step("quote"):
+                        self.dashboard.quote = self.quote_reader()
+                    self._quote_read_s = time.monotonic() - read_started
+                else:
+                    self.dashboard.quote = None
             except Exception:
                 log.exception("quote read failed; the cycle continues without it")
 
@@ -12287,11 +12319,12 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                           read_only=read_only)
     intraday_client = StockAnalysisIntradayClient()
     quote_client = StockAnalysisQuoteClient()
+    log.info("%s", quote_hours_boot_line(dt.datetime.now(dt.UTC)))
 
     # The corroborating real-time spot. The rotation holds no polled source: the Pyth source it used to ask (one request a cycle, gated to one
     # in 120 s by `spot_poll_min_interval_s`) answered HTTP 403 from 28 Sep 2026 and was removed (P1, 26 Nov 2026). The one independent reading is
-    # the stockanalysis quote, which the cycle NOTES into the rotation while the exchange is in session (`_record_quote_spot`) and so costs no
-    # request. With no fresh reading `refusal_reason` reads the mark as uncorroborated and nothing is corrected: a stated degraded mode, as it
+    # the stockanalysis quote, which the cycle NOTES into the rotation while the exchange is in session (`_record_quote_spot`; the quote is asked only
+    # inside the extended session, N1) and so costs no request. With no fresh reading `refusal_reason` reads the mark as uncorroborated and nothing is corrected: a stated degraded mode, as it
     # has been since 28 Sep.
     #
     # `spot_poll_min_interval_s` is kept, and still handed to the rotation, because eight registered rules froze it (the rule loop's
@@ -13761,7 +13794,8 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     market_detail_log = MarketDetailLog(config["data_dir"])
 
     # The watch-only pre-market call (PM-C). Built from objects held above; the quote
-    # reader is the very one the loop calls every cycle, so the recorder adds no request.
+    # reader is the very one the loop calls once a cycle inside the exchange's extended
+    # session (N1), so the recorder adds no request.
     # Off by default and in a read-only build; the boot lines are logged either way.
     def quote_reader() -> object:
         return quote_client.fetch(config["symbol"])

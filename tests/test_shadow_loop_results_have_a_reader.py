@@ -94,7 +94,7 @@ def _client(conn, *, publish=False) -> tuple[DashboardState, TestClient]:
 
 
 def _result_cell(tmp_path, body) -> str:
-    out = run_page(f"renderShadow({js(body)}); __out=__els['shadow'].innerHTML;",
+    out = run_page(f"renderShadow({js(body)}); __out=__els['top-picks'].innerHTML;",
                    tmp_path=tmp_path)
     return out
 
@@ -105,7 +105,7 @@ def test_shadow_loop_results_have_a_reader(ledger):
     assert route.methods <= {"GET", "HEAD"}
     assert any(url.startswith("/api/shadow") for url in fetched_paths()), (
         "the page never fetches /api/shadow")
-    assert 'id="shadow"' in INDEX.read_text(encoding="utf-8")
+    assert 'id="top-picks"' in INDEX.read_text(encoding="utf-8")
     # `renderShadow(` is CALLED inside refresh(), through the panel guard: a
     # renderer that exists and is never called is not a feature.
     refresh = script_code().split("async function refresh(")[1]

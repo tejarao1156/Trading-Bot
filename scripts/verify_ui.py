@@ -52,7 +52,7 @@ PANELS = [
     ("Pair caption",        "pairasof",     False),
     ("Standing sell",       "protection",   False),
     ("Signal block",        "deskline",     False),
-    ("Top picks, graded",   "shadow",       False),
+    ("Top picks, graded",   "top-picks",    False),
     ("Refusals it recorded", "refusals",    False),
     ("Cycle log",           "cycles",       False),
     ("Feature status",      "features",     True),

@@ -193,7 +193,7 @@ def test_a_removed_strategy_was_still_listed_in_top_picks(tmp_path):
               "provenance": "modelled", "definition": "d"}
     out = run_page(f"""
 renderShadow({js(served)});
-__out=__els['shadow'].innerHTML;
+__out=__els['top-picks'].innerHTML;
 """, tmp_path=tmp_path)
     assert "removed 12 Nov 2026" in out, "a removed strategy was drawn like a live pick"
     assert "no new grade for 63 days" in out, "a signal with no grade for two months looked live"

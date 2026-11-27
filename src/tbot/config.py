@@ -2393,7 +2393,8 @@ DEFAULTS: dict[str, Any] = {
     # --- the watch-only pre-market call (tbot.learning.premarket, PM-A; wired by PM-C) ---
     # Records one morning call (UP / DOWN / NO CALL) in the five minutes before the open
     # and grades it against the first 15 minutes, from inputs the loop already holds:
-    # the stockanalysis quote it fetches every cycle, the in-memory news clusters, the
+    # the stockanalysis quote it fetches every cycle inside the extended session (the call
+    # window, 09:25-09:30 ET, is inside it; N1, 26 Nov 2026), the in-memory news clusters, the
     # feed registry, `gex_levels`, the event calendar and the Webull bar book. It adds no
     # request, no source, no credential and no schema change, and it never places, sizes
     # or blocks anything: the bot decides byte for byte as it did with this off
