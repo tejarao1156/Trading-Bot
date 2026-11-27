@@ -57,6 +57,12 @@ def routes() -> dict:
               "/api/webull": S.webull_ok(), "/api/intraday": S.intraday(),
               "/api/positions": [position(), position("TSLA261002C00360000", mark=1.1)]})
     r.update(proposal_routes())
+    # Layout C, fix round 1 (S4 of the review of 26 Nov 2026): the Why line draws the long-term gate's strings, and no fixture served the gate.
+    bl = dict(r.get("/api/blockers") or {})
+    bl.update({"market_open": True, "long_term_gate": {"available": True, "rules": [
+        {"rule_code": "R14", "plain": "buying power", "today": 4,
+         "newest": {"as_of": "2026-11-26T15:28:00-05:00", "names_long_term": True}}]}})
+    r["/api/blockers"] = bl
     return r
 
 
@@ -94,6 +100,17 @@ def with_hostile_map_keys(routes_: dict) -> dict:
     params["demotions"] = {HOSTILE + k: v for k, v in params["demotions"].items()}
     params["hidden_removed"] = {HOSTILE + k: v for k, v in params["hidden_removed"].items()}
     out["/api/parameter_proposals"] = params
+    return out
+
+
+def with_hostile_tier_keys(routes_: dict) -> dict:
+    """The status route with the hostile prefix on the KEYS of `strategy_tiers.tiers`: the strategies section line draws them."""
+    out = dict(routes_)
+    st = dict(out["/api/status"])
+    tiers = dict(st["strategy_tiers"])
+    tiers["tiers"] = {HOSTILE + k: v for k, v in tiers["tiers"].items()}
+    st["strategy_tiers"] = tiers
+    out["/api/status"] = st
     return out
 
 
