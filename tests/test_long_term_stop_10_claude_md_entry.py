@@ -25,6 +25,10 @@ CLAUDE = (ROOT / "CLAUDE.md").read_text()
 BASE = "1590431c"
 """The live ``base_tsla`` this build started from (the P1 fix round 1 head). The order below leaves exactly this tree."""
 THIS = "tests/test_long_term_stop_10_claude_md_entry.py"
+ORDER_AT = "a234f9d9"
+"""Join fix of 27 Nov 2026 (the same pattern as T-STAMP): the commit that last edited THIS test before the join fix that cut the what-if entry at the next bullet. The revert order is
+applied here and no longer at ``git log -1``, which now names the join fix: a clone checked out there holds the offline take-profit shadow's entry beside the what-if entry, and the
+commits below it edit the lines next to it, so the order would conflict."""
 
 START = "  *Amended 26 Nov 2026 (LONG-TERM-STOP-10, paper account only)"
 END = "  *Amended 24 Nov 2026 (wave 5, LONG-TERM-PROFIT-FLOOR"
@@ -76,7 +80,15 @@ def _cut(start: str, end: str, whole: str = CLAUDE) -> str:
 AMENDMENT = _flat(_cut(START, END))
 SET_ENTRY = CLAUDE[CLAUDE.index(SET_START):CLAUDE.index(SET_END)]
 SET_AMENDMENT = _flat(SET_ENTRY[SET_ENTRY.index(SET_POINTER):]) if SET_POINTER in SET_ENTRY else ""
-WHATIF_ENTRY = CLAUDE[CLAUDE.index(WHATIF_START):CLAUDE.index(WHATIF_END)]
+def _whatif_entry() -> str:
+    """The what-if entry, cut at the first top-level bullet that follows it or at the next section heading, whichever comes first (join fix of 27 Nov 2026: the offline
+    take-profit shadow, option A, is filed in section 5 right after this entry, so a cut at the heading alone took A's entry in as part of this one)."""
+    begin = CLAUDE.index(WHATIF_START)
+    stops = [i for i in (CLAUDE.find("\n- **", begin + 1), CLAUDE.index(WHATIF_END, begin)) if i != -1]
+    return CLAUDE[begin:min(stops)]
+
+
+WHATIF_ENTRY = _whatif_entry()
 WHATIF_AMENDMENT = _flat(WHATIF_ENTRY[WHATIF_ENTRY.index(WHATIF_POINTER):]) if WHATIF_POINTER in WHATIF_ENTRY else ""
 
 
@@ -412,9 +424,11 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
     assert len(shas) >= 2, shas
     if not (ROOT / ".git").exists():
         pytest.skip("no git history here (an export): the commits cannot be looked up")
-    log = _git(ROOT, "log", "-1", "--no-merges", "--format=%H", "--", THIS)
+    log = _git(ROOT, "rev-parse", f"{ORDER_AT}^{{commit}}")
     item_head = log.stdout.strip()
-    assert log.returncode == 0 and item_head, f"this test file has no history in this repository: {log.stderr.strip()[:200]}"
+    assert log.returncode == 0 and item_head, f"{ORDER_AT} is not a commit in this repository: {log.stderr.strip()[:200]}"
+    last = _git(ROOT, "log", "-1", "--no-merges", "--format=%H", item_head, "--", THIS).stdout.strip()
+    assert last == item_head, f"{ORDER_AT} is not a commit that edited {THIS}"
     missing = [s for s in (BASE, *shas) if _git(ROOT, "cat-file", "-e", f"{s}^{{commit}}").returncode != 0]
     assert not missing, f"the entry names {missing}, which are not commits of this repository"
     clone = tmp_path / "clone"
