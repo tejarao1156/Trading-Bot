@@ -30,6 +30,7 @@ __all__ = [
     "PairedEffect",
     "PeriodStats",
     "direction_right",
+    "direction_share",
     "market_day",
     "market_line",
     "paired_effect",
@@ -139,6 +140,19 @@ def direction_right(lot: ArmLot, *, close: float | None) -> bool | None:
     return None
 
 
+def direction_share(lots: Sequence[ArmLot], closes: Mapping[dt.date, float | None]) -> tuple[int, int] | None:
+    """``(right, judged)`` over the lots whose direction can be judged: the entry record's spot and the session's close are both known. ``None`` when no lot
+    can be judged (unknown, never zero): a lot with no record of its price at the decision is left out, never counted as wrong."""
+    right = judged = 0
+    for lot in lots:
+        verdict = direction_right(lot, close=closes.get(lot.day))
+        if verdict is None:
+            continue
+        judged += 1
+        right += 1 if verdict else 0
+    return (right, judged) if judged else None
+
+
 # ------------------------------------------------------------------------------------------------------ the paired replay
 @dataclass(frozen=True, slots=True)
 class PairedEffect:
@@ -176,6 +190,7 @@ class ChangeResponse:
     paired: PairedEffect | None
     market_after: Sequence[MarketDay]
     unlisted: bool
+    direction: tuple[int, int] | None = None
 
 
 def _money(value: float | None) -> str:
@@ -210,6 +225,10 @@ def render_change_lines(resp: ChangeResponse) -> list[str]:
     else:
         pe = resp.paired
         out.append(f"  - The same {pe.lots} lot(s) replayed under the previous value ({pe.model} fill): {_money(pe.total)}, (new) minus (old). {pe.why}.")
+    if resp.direction is not None:
+        right, judged = resp.direction
+        out.append(f"  - Direction by the close: {right} of {judged} lot(s) right (a call right when the close is above the price known at the decision, a put when "
+                   "below; a lot with no recorded price at the decision is left out).")
     for day in resp.market_after:
         out.append("  - " + market_line(day))
     out.append("  - Hindsight on recorded rows, one regime: a description, not a finding.")

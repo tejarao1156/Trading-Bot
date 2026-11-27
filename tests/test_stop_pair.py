@@ -302,7 +302,8 @@ def test_the_table_was_printed_without_hindsight_and_before_fees():
 
 
 def test_the_stop_pair_was_not_one_new_key():
-    """``stop_pair`` is the one new JSON key and ``## 5b`` the one new section; the record's other keys are what they were."""
+    """``stop_pair`` is the one new JSON key and its table a section of its own; the record's other keys are what they were. (27 Nov 2026: W3's arms
+    table took ``## 5b``; F14's is ``## 5d`` and is drawn only when a caller builds it.)"""
     from tbot.research import rule_review as rr
     from tests.test_daily_review_money_fix_round import DAY as RDAY
     from tests.test_daily_review_money_fix_round import WINDOW
@@ -318,8 +319,10 @@ def test_the_stop_pair_was_not_one_new_key():
     assert without["stop_pair"] is None and set(without) == set(withit)
     assert {k: v for k, v in withit.items() if k != "stop_pair"} == {k: v for k, v in without.items() if k != "stop_pair"}
     md = rec.render_markdown(dataclasses.replace(base, stop_pair=day))
-    assert "## 5b. The 15% and the 20% stop on the same lots" in md and md.index("## 5b.") < md.index("## Not claimed")
-    assert "The stop comparison was not built for this record (unknown, not zero)." in rec.render_markdown(base)
+    # W3 (27 Nov 2026): the arms table took section 5b; F14's table, when a caller builds it, is drawn as 5d and is the one thing that is not new
+    assert "## 5d. The 15% and the 20% stop on the same lots" in md and md.index("## 5d.") < md.index("## Not claimed")
+    bare = rec.render_markdown(base)
+    assert "## 5d." not in bare and "The arms table was not built for this record (unknown, not zero)." in bare
 
 
 def test_a_day_file_before_this_build_broke_the_weekly_table():
@@ -369,13 +372,13 @@ def test_a_failure_in_the_stop_pair_took_the_day_file_down(monkeypatch, tmp_path
     def boom(*a, **k):
         raise RuntimeError("the comparison blew up")
 
-    monkeypatch.setattr(script.sp, "build_day", boom)
+    monkeypatch.setattr(script.ea, "build_day", boom)             # W3 (27 Nov 2026): the arms table took the place of F14's comparison in the day file
     rc = script.main(["--data-dir", str(data), "--log", str(fixture_log(tmp_path))], now=CLOCK)
     assert rc == 0
     day = json.loads((data / "rules-daily" / "2026-11-20.json").read_text())
-    assert day["stop_pair"] is None and "stop_pair" in day
+    assert day["stop_pair"] is None and "stop_pair" in day and day["arms"] is None
     md = (data / "rules-daily" / "2026-11-20.md").read_text()
-    assert "## 5b. The 15% and the 20% stop on the same lots" in md and "could not be built (RuntimeError" in md
+    assert "## 5b. The arms against the live rules (arms version not built)" in md and "could not be built (RuntimeError" in md
 
 
 # ------------------------------------------------------------------------------------------------ the script's reads

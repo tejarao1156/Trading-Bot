@@ -610,6 +610,12 @@ def render_markdown(rec: DayRecord) -> str:
         for line in rec.arms.change_lines:
             w(line)
     w("")
+    if rec.stop_pair is not None:
+        w("## 5d. The 15% and the 20% stop on the same lots (F14, kept for a caller that builds it; the arms table above supersedes it)")
+        w("")
+        for line in sp.render_lines(rec.stop_pair):
+            w(line)
+        w("")
     if rec.week:
         w("## 6. The week (Friday, or the last session of the week by the exchange calendar)")
         w("")

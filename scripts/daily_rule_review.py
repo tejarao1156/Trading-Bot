@@ -414,7 +414,7 @@ def _arm_lot(trip, path, rows, spots_at, entry_order, starts, book_note: str | N
     end = closes.close if closes is not None else trip.closed_at
     restarts = tuple(sorted(s.at for s in (starts or ()) if not getattr(s, "dry_run", False) and trip.opened_at < s.at <= end))
     return ea.ArmLot(
-        day=trip.closed_on, occ_symbol=trip.occ_symbol, quantity=int(trip.quantity), opened_at=trip.opened_at, closed_at=trip.closed_at,
+        day=ea.eastern_day(trip.closed_at), occ_symbol=trip.occ_symbol, quantity=int(trip.quantity), opened_at=trip.opened_at, closed_at=trip.closed_at,
         paid=float(trip.entry_price), exit_price=_number(trip.exit_price), net=float(trip.net), fees=float(trip.fees),
         reason=str((trip.why_sold or {}).get("reason") or "") or None, detail=str((trip.why_sold or {}).get("detail") or "") or None,
         decided_at=(entry_order or {}).get("at") if isinstance(entry_order, dict) else None, held=held, continuation=tuple(after), spots=spots,
@@ -490,7 +490,7 @@ def _arms_report(day: dt.date, *, trips: Sequence | None, lot_paths: dict | None
     paired = {arm: [pl for d in days for pl in ea.paired_lots(arm_days[d].rows, arm)] for arm in ea.FAMILY}
     judgements = ea.judge_family(paired, clean_days=clean)
     # his target and the record apart from his hand sells
-    real = [tgt.RealLot(t.closed_on, float(t.net), str((t.why_sold or {}).get("reason") or "") == "operator_manual") for t in all_lots]
+    real = [tgt.real_lot_from(t.closed_at, net=float(t.net), hand_sale=str((t.why_sold or {}).get("reason") or "") == "operator_manual") for t in all_lots]
     target = tgt.target_record(real)
     # the paper changes, each loaded by the first start after it was on disk
     periods = pcs.group_periods(pcs.PAPER_CHANGES, starts)
@@ -509,6 +509,7 @@ def _arms_report(day: dt.date, *, trips: Sequence | None, lot_paths: dict | None
         end = period.end
         by_period.append((period, [lot for lot in flat_lots if lot.opened_at >= period.start and (end is None or lot.opened_at < end)]))
     responses: list[cr.ChangeResponse] = []
+    closes = {d: (float(b[-1][4]) if b else None) for d, b in (inputs.bars or {}).items()}
     for i, (period, lots_after) in enumerate(by_period):
         if not lots_after:
             continue
@@ -518,7 +519,7 @@ def _arms_report(day: dt.date, *, trips: Sequence | None, lot_paths: dict | None
         for change in period.changes:
             paired_effect = cr.paired_effect(lots_after, change, "next")
             responses.append(cr.ChangeResponse(change, cr.period_stats(before_lots), cr.period_stats(lots_after), paired_effect, market,
-                                               bool(unlisted) and i == len(by_period) - 1))
+                                               bool(unlisted) and i == len(by_period) - 1, cr.direction_share(lots_after, closes)))
     # text
     lines: list[str] = list(tgt.render_target_lines(target))
     lines += ["", "The arms for this session:", *ea.render_lines(today)]
@@ -528,6 +529,8 @@ def _arms_report(day: dt.date, *, trips: Sequence | None, lot_paths: dict | None
     if missing:
         lines.append("Sessions with no day file of its own (recomputed here, so the running table has no hole): " + ", ".join(f"{d:%a %d %b}" for d in missing) + ".")
     lines.append("")
+    counted = [d for d in days if d >= ea.FIRST_COUNTED_DAY and d in clean and ea.counted_days(arm_days[d].rows)]
+    lines.append(f"Sessions counted in the family read so far: {len(counted)} (from {ea.FIRST_COUNTED_DAY:%a %d %b %Y}, clean sessions with a lot that could be replayed).")
     lines.append("The read of the family (pre-registered: K = 3, two looks, one-sided alpha 0.025 with Holm; sessions before Mon 30 Nov 2026 are in-sample history and never counted):")
     lines += ea.render_judging_lines(judgements)
     for finding in unlisted:
@@ -544,7 +547,7 @@ def _arms_report(day: dt.date, *, trips: Sequence | None, lot_paths: dict | None
         change_lines.append("- No lot has been traded since any change went live in this record.")
     report_json = {
         "arms": {"version": version, "label_conflict": today.label_conflict, "day": ea.to_json(today)},
-        "history": {"sessions": len(days), "days": {d.isoformat(): ea.to_json(arm_days[d]) for d in days}},
+        "history": {"sessions": len(days), "counted_sessions": [d.isoformat() for d in counted], "days": {d.isoformat(): ea.to_json(arm_days[d]) for d in days}},
         "judging": _judging_json(judgements),
         "target": tgt.target_json(target),
         "paper_changes": {
