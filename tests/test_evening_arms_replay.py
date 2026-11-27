@@ -1,0 +1,644 @@
+"""W3 (27 Nov 2026): the evening comparison table. One engine (the live ``long_term_exits.decide``), two fill models, the baseline read from the
+rules in force at each lot's entry, the effect of each rule printed as (with it) minus (without it), and watch-only arms for what is not live.
+
+THE MISTAKE. The day's comparison of the 10% stop against other stops lived in a script outside the repository (a second copy of the exit rule,
+a hard-coded day, a summary that typed "its live 15% stop" on a 10% day), and the repository's own F14 table compared 15% against 20% with a
+deciding-bid fill and no floor. Each evening he asked "what changed, and how did it respond". These tests hold the new table to the 27 Nov
+figures of the old tester, to the live function, and to the gaps of the research brief (docs/audit/research/evening-table-and-arms-2026-11-27.md).
+
+Each test is named after a way this could have been built wrong. No network, no write outside ``tmp_path``.
+"""
+from __future__ import annotations
+
+import ast
+import datetime as dt
+import pathlib
+from types import SimpleNamespace
+
+import pytest
+
+import tbot.research.stop_pair as sp
+from tbot.market_calendar import ET, session_for
+from tests._evening_arms_support import HALF, MON, at, ea, fixture, fixture_lots, flat, lot, minutes, points, rows_of
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+MODULE = ROOT / "src" / "tbot" / "research" / "evening_arms.py"
+UTC = dt.UTC
+
+
+def pt(hhmm: str, bid: float, *, age: float = 3.0, carried=None, day: dt.date = MON) -> sp.PathPoint:
+    return sp.PathPoint(at(hhmm, day), bid, age, carried)
+
+
+
+# ------------------------------------------------------------------------------------------ the tester's own figures
+TESTER = {"plain10": ({"long_term_stop_fraction": 0.10}, None), "plain15": ({"long_term_stop_fraction": 0.15}, None),
+          "plain20": ({"long_term_stop_fraction": 0.20}, None), "his_2readings": ({"long_term_stop_fraction": 0.15}, "p2")}
+REASONS = {"target": "long_term_target", "stop": "long_term_stop", "stop_hard": "long_term_stop", "stop_confirm": "p2_confirm",
+           "session_end": "long_term_session_end", "floor": "long_term_profit_floor"}
+
+
+def _key(lt) -> str:
+    return f"{lt.occ_symbol}@{lt.opened_at.astimezone(ET):%H:%M:%S}"
+
+
+def test_the_table_disagreed_with_the_stop_testers_27_nov_figures():
+    """The reproduction fixture: the five real lots of 27 Nov through the new engine, the tester's arms, next fill, before fees. The
+    tester's per-lot reason, decision time, deciding bid and fill must come out of ``replay`` (the live ``decide`` plus the tester's fill
+    rule), and its four totals: plain 10% -$95, plain 15% -$10, plain 20% -$45, 2 readings +$35."""
+    m, data = ea(), fixture()
+    lots = fixture_lots()
+    assert len(lots) == 5
+    for name, (overrides, soft) in TESTER.items():
+        total = 0.0
+        for lt in lots:
+            r = m.replay(lt, overrides=overrides, soft=soft)
+            want = data["tester"][_key(lt)]["arms"][name]
+            assert r.complete and r.exit is not None, (name, _key(lt), r.why)
+            assert r.exit.reason == REASONS[want["reason"]], (name, _key(lt), r.exit.reason, want["reason"])
+            assert abs((r.exit.decided_at - dt.datetime.fromisoformat(want["decided_at"])).total_seconds()) < 0.01, (name, _key(lt))
+            assert r.exit.decided_bid == pytest.approx(want["decided_bid"]), (name, _key(lt))
+            assert r.exit.fill_next == pytest.approx(want["fill_next"]), (name, _key(lt))
+            assert r.gross(lt, "next") == pytest.approx(want["net_next"], abs=0.005), (name, _key(lt))
+            assert r.gross(lt, "same") == pytest.approx(want["net_same"], abs=0.005), (name, _key(lt))
+            total += r.gross(lt, "next")
+        assert total == pytest.approx(data["tester_totals"][name]["net"], abs=0.005), (name, total)
+    assert [data["tester_totals"][n]["net"] for n in TESTER] == [-95.0, -10.0, -45.0, 35.0]
+
+
+def test_the_real_record_of_27_nov_was_not_the_lives_replay():
+    """The model check on the real lots: LIVE (the dials of each lot's own entry, the 10% stop) replays the bot's own exit reason on every lot
+    the bot sold itself (the hand-sold 425 call is named, not judged)."""
+    m = ea()
+    rows = rows_of(fixture_lots())
+    checked = [r for r in rows if not r.lot.hand_sale]
+    assert len(rows) == 5 and len(checked) == 4
+    assert all(r.model_ok for r in checked), [(r.lot.occ_symbol, r.arms["LIVE"].replay.exit.reason, r.lot.reason) for r in checked]
+    assert [r for r in rows if r.lot.hand_sale] and all(r.model_ok is None for r in rows if r.lot.hand_sale)
+    day = m.build_day(HALF, [r.lot for r in rows], settings={"long_term_stop_fraction": 0.10, "long_term_take_profit_fraction": 0.15})
+    assert not any("does not match" in line for line in m.render_lines(day))
+
+
+# ------------------------------------------------------------------------------------------ one engine, the live function
+def test_an_arm_of_a_live_rule_used_its_own_copy_of_the_rule(monkeypatch):
+    """The exit decision is the live function. With ``decide`` replaced by one that never sells, no plain arm ever exits."""
+    from tbot.paper_trading.risk import long_term_exits as lte
+    from tbot.risk.exits import ExitDecision, ExitReason
+
+    m = ea()
+    calls = []
+
+    def never(**kw):
+        calls.append(kw)
+        return ExitDecision(ExitReason.HOLD, "stub")
+
+    monkeypatch.setattr(lte, "decide", never)
+    lt = lot(held=points(("10:01", 6.0), ("10:02", 5.0)), after=flat(5.0, "10:03", "15:45"))
+    r = m.replay(lt, overrides={"long_term_stop_fraction": 0.10})
+    assert calls and r.exit is None and not r.complete
+    assert {"now", "entry_price", "config", "floor_peak", "profile", "close_before_end_min"} <= set(calls[0])
+
+
+def test_a_real_net_after_fees_was_paired_with_a_replay_before_fees():
+    """An arm's dollars are after the lot's own recorded fee, and the text says so beside the real record's "after fees"."""
+    m = ea()
+    lt = lot(held=points(("10:01", 7.0)), after=flat(7.0, "10:02", "15:45"), fees=0.13, net=-100.13)
+    r = m.replay(lt)
+    assert r.gross(lt, "next") == pytest.approx(-100.0) and r.dollars(lt, "next") == pytest.approx(-100.13)
+    day = m.build_day(MON, [lt], settings={"long_term_stop_fraction": 0.10, "long_term_take_profit_fraction": 0.15})
+    text = "\n".join(m.render_lines(day))
+    assert "after the lot's real fee" in text and "after fees" in text
+    assert "recorded" in text.lower()
+
+
+def test_two_fill_models_were_mixed_in_one_pair():
+    """A decision at 7.2 with the next reading at 7.0 fills at 7.0 (next) or 7.2 (same). The effect of an arm against LIVE is computed with
+    ONE model on both sides; the two figures differ and each equals its own model's difference."""
+    m = ea()
+    held = minutes("10:01", "10:20", lambda i: 8.0 - 0.1 * i)         # falls 1% a minute: -10% at 10:09 (7.2), then on
+    after = minutes("10:21", "15:45", lambda i: 5.0)
+    lt = lot(held=held, after=after)
+    rows = [m.evaluate_lot(lt)]
+    nxt, same = m.effect(rows, "REF15", "next"), m.effect(rows, "REF15", "same")
+    live, ref = rows[0].arms["LIVE"], rows[0].arms["REF15"]
+    assert nxt.total == pytest.approx(ref.dollars(lt, "next") - live.dollars(lt, "next"))
+    assert same.total == pytest.approx(ref.dollars(lt, "same") - live.dollars(lt, "same"))
+    assert nxt.total != same.total
+
+
+# ------------------------------------------------------------------------------------------ the calendar
+def test_the_replay_sold_after_the_half_day_flatten():
+    """Fri 27 Nov closes at 13:00: the same-day sale is at 12:40, not 15:40."""
+    m = ea()
+    lt = lot(day=HALF, held=minutes("10:01", "12:45", lambda i: 8.0, day=HALF), after=(), opened="10:00", closed="12:46")
+    r = m.replay(lt)
+    assert r.complete and r.exit.reason == "long_term_session_end" and r.exit.decided_at == at("12:40", HALF), r.exit
+
+
+def _release_eve():
+    from tbot.risk.exits import ExitRules, event_aware_rules
+
+    d = dt.date(2026, 11, 30)
+    while d < dt.date(2027, 3, 1):
+        s = session_for(d)
+        if s is not None and event_aware_rules(s.open, ExitRules(), None).close_before_end_min != ExitRules().close_before_end_min:
+            return d, event_aware_rules(s.open, ExitRules(), None).close_before_end_min
+        d += dt.timedelta(days=1)
+    raise AssertionError("no release eve in the calendar window")
+
+
+def test_the_replay_sold_at_1540_on_a_release_eve():
+    """The day before a Tesla release flattens 30 minutes before the close (the engine's release-aware window), not 20."""
+    m = ea()
+    day, minutes_before = _release_eve()
+    close = session_for(day).close
+    flatten = close - dt.timedelta(minutes=minutes_before)
+    held = minutes("10:01", "15:50", lambda i: 8.0, day=day)
+    lt = lot(day=day, held=held, after=(), opened="10:00", closed="15:55")
+    r = m.replay(lt)
+    assert r.complete and r.exit.reason == "long_term_session_end" and r.exit.decided_at.astimezone(ET) == flatten.astimezone(ET), (r.exit, flatten)
+
+
+# ------------------------------------------------------------------------------------------ the path
+def test_an_incomplete_path_was_marked_at_its_last_bid():
+    """A path that ends at 11:53 with no decision is left out of EVERY arm (never read as the lot's sale), with the reason, and counted."""
+    m = ea()
+    lt = lot(held=points(("10:01", 7.9), ("10:30", 7.8)), after=points(("11:00", 7.7), ("11:53", 7.8)))
+    row = m.evaluate_lot(lt)
+    assert not row.included and "ends before the same-day sale" in row.left_out_why and "11:53" in row.left_out_why
+    day = m.build_day(MON, [lt], settings={"long_term_stop_fraction": 0.10, "long_term_take_profit_fraction": 0.15})
+    assert len(day.left_out) == 1 and m.totals(day.rows, "LIVE", "next").lots == 0
+    assert "left out" in "\n".join(m.render_lines(day))
+
+
+def test_a_lot_with_no_held_path_was_replayed_from_the_book_alone():
+    """A path that starts more than 180 s after the fill (or has no held reading at all) is not a replay of the hold."""
+    m = ea()
+    late = lot(held=(), after=points(("10:45", 6.9), ("15:40", 7.0)), opened="10:00", closed="10:12")
+    row = m.evaluate_lot(late)
+    assert not row.included and "starts 45 min after the fill" in row.left_out_why and "10:45:00 ET" in row.left_out_why
+    ok = lot(held=(sp.PathPoint(at("10:03:00"), 7.9, 3.0),), after=flat(7.9, "10:04", "15:45"), opened="10:00")
+    tight = lot(held=(sp.PathPoint(at("10:03:01"), 7.9, 3.0),), after=flat(7.9, "10:04", "15:45"), opened="10:00")
+    assert m.evaluate_lot(ok).included and not m.evaluate_lot(tight).included
+
+
+def test_a_stale_or_carried_bid_triggered_an_arm():
+    """A bid older than 30 s, a carried copy and a one-sided quote never trigger an arm; the walk reads the next fresh reading."""
+    m = ea()
+    held = (pt("10:01", 7.9), pt("10:02", 6.0, age=45.0), pt("10:03", 6.0, carried=True), pt("10:04", 0.0), sp.PathPoint(at("10:05"), 6.0, None))
+    lt = lot(held=held, after=flat(7.9, "10:06", "15:45"))
+    r = m.replay(lt)
+    assert r.complete and r.exit.reason == "long_term_session_end", r.exit
+
+
+def test_a_hole_in_the_path_was_not_said():
+    """A lot's row prints its largest hole, and the day prints a sensitivity total without the lots whose hole is over 300 s."""
+    m = ea()
+    held = (*minutes("10:01", "10:10", lambda i: 8.0), *minutes("10:31", "10:40", lambda i: 8.0))
+    lt = lot(held=held, after=flat(8.0, "10:41", "15:45"))
+    r = m.replay(lt)
+    assert r.largest_hole_s == pytest.approx(21 * 60 - 0.0, abs=61) and r.largest_hole_s > 1200
+    day = m.build_day(MON, [lt], settings={"long_term_stop_fraction": 0.10, "long_term_take_profit_fraction": 0.15})
+    text = "\n".join(m.render_lines(day))
+    assert "largest hole" in text and "without lots with a hole over 300 s" in text
+
+
+def test_the_floor_memory_survived_a_restart_in_the_live_arm():
+    """The engine forgets which lots were armed when it restarts. LIVE resets the floor's peak at each ``process start`` inside the hold, and
+    the lot is flagged; without the restart the same path sells at the floor."""
+    m = ea()
+    held = (*minutes("10:01", "10:58", lambda i: 8.9), *minutes("11:01", "11:30", lambda i: 8.3))       # +11% arms, then +3.75%
+    after = flat(8.3, "11:31", "15:45")
+    plain = lot(held=held, after=after)
+    restarted = lot(held=held, after=after, restarts=(at("11:00"),))
+    assert m.replay(plain).exit.reason == "long_term_profit_floor"
+    r = m.replay(restarted)
+    assert r.exit.reason == "long_term_session_end" and r.spans_restart and r.restart_resets == 1
+
+
+# ------------------------------------------------------------------------------------------ the lots
+def test_a_hand_sold_lot_was_judged_without_a_label():
+    """A lot he sold by hand is replaced by the rule's exit in every arm, labelled, and every total is printed for all lots AND for the lots
+    the bot sold itself."""
+    m = ea()
+    hand = lot(held=minutes("10:01", "10:30", lambda i: 8.0 - 0.1 * i), after=flat(5.0, "10:31", "15:45"), reason="operator_manual", net=14.0)
+    own = lot(held=flat(8.0, "10:01", "15:45"), after=(), reason="long_term_session_end", opened="10:05", closed="15:41", occ="TSLA261218P00355000")
+    day = m.build_day(MON, [hand, own], settings={"long_term_stop_fraction": 0.10, "long_term_take_profit_fraction": 0.15})
+    text = "\n".join(m.render_lines(day))
+    assert "by hand (the rule's exit replaces it)" in text and "for all lots" in text and "for lots the bot sold itself" in text
+    assert m.totals(day.rows, "LIVE", "next", hand="all").lots == 2 and m.totals(day.rows, "LIVE", "next", hand="rule").lots == 1
+
+
+def test_the_live_arm_replay_gave_another_exit_than_the_bot():
+    """A lot the bot sold at its target that the replay stops out names the lot and says the replay does not match the bot."""
+    m = ea()
+    lt = lot(held=minutes("10:01", "10:20", lambda i: 8.0 - 0.1 * i), after=flat(5.0, "10:21", "15:45"), reason="long_term_target", net=120.0)
+    row = m.evaluate_lot(lt)
+    assert row.model_ok is False
+    day = m.build_day(MON, [lt], settings={"long_term_stop_fraction": 0.10, "long_term_take_profit_fraction": 0.15})
+    text = "\n".join(m.render_lines(day))
+    assert "does not match the bot on 1 lot(s)" in text and lt.occ_symbol in text
+
+
+def test_a_two_contract_lot_was_counted_as_one():
+    m = ea()
+    lt = lot(held=points(("10:01", 7.0)), after=flat(7.0, "10:02", "15:45"), qty=2, fees=0.26)
+    r = m.replay(lt)
+    assert r.gross(lt, "next") == pytest.approx(-200.0) and r.dollars(lt, "next") == pytest.approx(-200.26)
+
+
+def test_a_day_with_no_lot_counted_as_a_judged_session():
+    m = ea()
+    day = m.build_day(MON, [], settings={"long_term_stop_fraction": 0.10, "long_term_take_profit_fraction": 0.15})
+    assert "No closed `long_term` lot today: nothing to replay." in m.render_lines(day)
+    assert m.totals(day.rows, "LIVE", "next").sessions == 0 and not m.counted_days(day.rows)
+
+
+def test_the_table_was_dated_by_the_utc_day():
+    """A lot closed at 21:30 ET on a Monday is Monday's, though its UTC date is Tuesday."""
+    m = ea()
+    stamp = dt.datetime(2026, 11, 30, 21, 30, tzinfo=ET)
+    assert stamp.astimezone(UTC).date() == dt.date(2026, 12, 1) and m.eastern_day(stamp) == dt.date(2026, 11, 30)
+    assert m.eastern_day(stamp.astimezone(UTC)) == dt.date(2026, 11, 30)
+    with pytest.raises(ValueError):
+        m.eastern_day(dt.datetime(2026, 11, 30, 21, 30))
+
+
+# ------------------------------------------------------------------------------------------ labels, the baseline, versions
+def test_the_table_named_a_live_stop_the_bot_did_not_run():
+    """The live stop is read from three places that must agree (the lot's entry record, the dials, the settings). A disagreement prints
+    LABEL CONFLICT and no arm is called live that day."""
+    m = ea()
+    lt = lot(held=flat(8.0), after=())
+    ok = m.build_day(MON, [lt], settings={"long_term_stop_fraction": 0.10, "long_term_take_profit_fraction": 0.15}, entry_stops={lt.occ_symbol: 0.10})
+    assert ok.label_conflict is None and "LABEL CONFLICT" not in "\n".join(m.render_lines(ok))
+    bad = m.build_day(MON, [lt], settings={"long_term_stop_fraction": 0.15, "long_term_take_profit_fraction": 0.15}, entry_stops={lt.occ_symbol: 0.10})
+    text = "\n".join(m.render_lines(bad))
+    assert bad.label_conflict and "LABEL CONFLICT" in text and "0.15" in text and "0.1" in text
+    assert "LIVE" not in " ".join(line for line in text.splitlines() if line.startswith("| `")), "no arm is called live on a conflicted day"
+
+
+def test_the_baseline_was_a_typed_flag_and_not_the_rules_in_force():
+    """Each lot's LIVE arm uses the dials of its OWN entry instant: a lot entered on 25 Nov ran the 15% stop, one entered on 30 Nov the 10%."""
+    m = ea()
+    old_day = dt.date(2026, 11, 25)
+    fall = lambda i: 8.0 - 0.05 * i                                      # -1% every 3 seconds... -0.05 a minute: -10% at i=16, -15% at i=24
+    old = lot(day=old_day, held=minutes("10:01", "10:40", fall, day=old_day), after=flat(5.0, "10:41", "15:45", day=old_day), opened="10:00", closed="10:30")
+    new = lot(held=minutes("10:01", "10:40", fall), after=flat(5.0, "10:41", "15:45"), opened="10:00", closed="10:30")
+    ro, rn = m.replay(old), m.replay(new)
+    assert ro.exit.decided_bid == pytest.approx(6.8) and rn.exit.decided_bid == pytest.approx(7.2), (ro.exit, rn.exit)
+
+
+def test_the_effect_of_a_rule_flipped_sign_at_its_go_live(monkeypatch):
+    """The effect of R is (with R) minus (without R), whichever side is live. P2 not live: the P2 arm minus LIVE. P2 live (its dial keys in the
+    entry's dials): LIVE minus the arm with P2 switched off. The sign of 'helps' does not change at the go-live."""
+    m = ea()
+    from dataclasses import replace
+
+    held = minutes("10:01", "10:20", lambda i: 8.0 - 0.1 * i)
+    after = minutes("10:21", "15:45", lambda i: 8.0)                    # recovers fully
+    lt = lot(held=held, after=after)
+    row = m.evaluate_lot(lt)
+    p2, live = row.arms["P2"], row.arms["LIVE"]
+    assert p2.label.startswith("with P2") and row.p2_live is False
+    before = m.effect([row], "P2", "next")
+    assert before.live_side == "without P2" and before.total == pytest.approx(p2.dollars(lt, "next") - live.dollars(lt, "next"))
+    monkeypatch.setattr(m, "P2_DIAL_KEYS", ("long_term_stop_confirm_readings",))
+    monkeypatch.setattr(m, "P2_OFF_OVERRIDES", {"long_term_stop_confirm_readings": 0, "long_term_stop_fraction": 0.10})
+    dials = replace(lt.dials, values={**lt.dials.values, "long_term_stop_confirm_readings": 2, "long_term_stop_fraction": 0.15})
+    live_lot = replace(lt, dials=dials)
+    row2 = m.evaluate_lot(live_lot)
+    after_go = m.effect([row2], "P2", "next")
+    assert row2.p2_live is True and after_go.live_side == "with P2" and row2.arms["P2"].label.startswith("without P2")
+    assert after_go.total == pytest.approx(row2.arms["LIVE"].dollars(live_lot, "next") - row2.arms["P2"].dollars(live_lot, "next"))
+
+
+def test_an_arm_definition_changed_and_its_count_did_not_restart(monkeypatch):
+    """The arm definitions have a version (a hash of the rules and constants). It heads the section and the JSON, and a changed version is
+    said, with the judged count restarting from that day."""
+    m = ea()
+    v = m.arms_version()
+    assert v.startswith("wa") and v in "\n".join(m.render_lines(m.build_day(MON, [], settings={"long_term_stop_fraction": 0.10})))
+    monkeypatch.setattr(m, "P2_SOFT_LINE", 0.12)
+    assert m.arms_version() != v
+    day = m.build_day(MON, [], settings={"long_term_stop_fraction": 0.10}, previous_version=v)
+    assert day.version_changed and "ARMS VERSION CHANGED" in "\n".join(m.render_lines(day))
+    assert m.to_json(day)["version"] == m.arms_version()
+
+
+# ------------------------------------------------------------------------------------------ P2 and P4 (soft layers on the live function)
+def _fall_to(bid_low: float, n: int = 12):
+    return minutes("10:01", "10:30", lambda i: 8.0 - (8.0 - bid_low) * min(i, n) / n)
+
+
+def test_p2_sold_at_the_first_reading_under_the_line():
+    """P2 (watch-only): the SECOND fresh reading in a row at or under -10% sells; a recovery above -10% resets the count; -15% sells at once."""
+    m = ea()
+    path = (pt("10:01", 7.9), pt("10:02", 7.2), pt("10:03", 7.9), pt("10:04", 7.2), pt("10:05", 7.1), *flat(7.0, "10:06", "15:45"))
+    r = m.replay(lot(held=path[:5], after=path[5:]), overrides={"long_term_stop_fraction": 0.15}, soft="p2")
+    assert r.exit.reason == "p2_confirm" and r.exit.decided_at == at("10:05") and r.exit.decided_bid == 7.1
+    hard = m.replay(lot(held=(pt("10:01", 7.9), pt("10:02", 6.8)), after=flat(6.5, "10:03", "15:45")), overrides={"long_term_stop_fraction": 0.15}, soft="p2")
+    assert hard.exit.reason == "long_term_stop" and hard.exit.decided_at == at("10:02")
+
+
+def _p4_lot(spot_now: float, *, side_occ="TSLA261218C00420000", entry_bid=7.70, delta=0.30, entry_spot=390.0, bid=7.15, spots=None, **kw):
+    held = (pt("10:01", 7.9), pt("10:05", bid))
+    after = flat(bid, "10:06", "15:45")
+    return lot(held=held, after=after, occ=side_occ, entry_bid=entry_bid, delta=delta, entry_spot=entry_spot,
+               spots=spots if spots is not None else {at("10:01"): 390.0, at("10:05"): spot_now}, **kw)
+
+
+def test_the_stock_confirmed_arm_sold_a_dip_the_stock_did_not_explain():
+    """P4 (watch-only), a call: at -10.6% the drop is $0.55 from the entry bid; the stock fell $0.50 (explains $0.15): hold. The stock fell
+    $1.20 (explains $0.36, at least half of the drop): sell."""
+    m = ea()
+    held = m.replay(_p4_lot(389.5), overrides={"long_term_stop_fraction": 0.15}, soft="p4")
+    sold = m.replay(_p4_lot(388.8), overrides={"long_term_stop_fraction": 0.15}, soft="p4")
+    assert held.exit.reason == "long_term_session_end" and sold.exit.reason == "p4_soft" and sold.exit.decided_at == at("10:05")
+
+
+def test_the_stock_confirmed_arm_used_the_calls_sign_for_a_put():
+    """For a put the stock moves AGAINST the lot when it rises: +$1.20 explains the drop, -$1.20 does not."""
+    m = ea()
+    put = "TSLA261218P00355000"
+    sold = m.replay(_p4_lot(391.2, side_occ=put, delta=-0.30), overrides={"long_term_stop_fraction": 0.15}, soft="p4")
+    held = m.replay(_p4_lot(388.8, side_occ=put, delta=-0.30), overrides={"long_term_stop_fraction": 0.15}, soft="p4")
+    assert sold.exit.reason == "p4_soft" and held.exit.reason == "long_term_session_end"
+
+
+def test_an_unknown_input_held_the_lot_past_the_live_stop():
+    """An unknown spot, delta or entry bid SELLS (as the live rule would), never holds."""
+    m = ea()
+    for kw in ({"spots": {at("10:01"): 390.0}}, {"delta": None}, {"entry_spot": None}):
+        lt = _p4_lot(389.9, **kw)
+        r = m.replay(lt, overrides={"long_term_stop_fraction": 0.15}, soft="p4")
+        assert r.exit.reason == "p4_soft_unknown" and r.exit.decided_at == at("10:05"), kw
+    lt = _p4_lot(389.9)
+    object.__setattr__(lt, "entry_bid", None)
+    assert m.replay(lt, overrides={"long_term_stop_fraction": 0.15}, soft="p4").exit.reason == "p4_soft_unknown"
+
+
+def test_a_lot_bought_under_its_own_stop_line_was_held_past_the_hard_line():
+    """Paid 8.00 at an entry bid of 7.10 (already -11% at the bid): the soft zone has no drop to explain (hold); -15% sells at once."""
+    m = ea()
+    soft = m.replay(_p4_lot(389.9, entry_bid=7.10), overrides={"long_term_stop_fraction": 0.15}, soft="p4")
+    assert soft.exit.reason == "long_term_session_end"
+    deep = lot(held=(pt("10:01", 7.9), pt("10:05", 6.7)), after=flat(6.7, "10:06", "15:45"), entry_bid=7.10, spots={at("10:05"): 390.0})
+    assert m.replay(deep, overrides={"long_term_stop_fraction": 0.15}, soft="p4").exit.reason == "long_term_stop"
+
+
+def _chain(snapshot, recorded, spot=390.0, age=2, measured=True):
+    m = ea()
+    return m.ChainRow(dt.datetime.fromisoformat(snapshot), dt.datetime.fromisoformat(recorded), spot, age, measured)
+
+
+def test_the_stock_confirmed_arm_used_a_spot_from_after_the_decision():
+    """The spot of a cycle is the chain row THE CYCLE wrote: recorded within a cycle after the cycle clock. A row recorded 90 s later is a later
+    cycle's; a row recorded before the cycle is an earlier one's."""
+    m = ea()
+    cycle = dt.datetime(2026, 11, 30, 15, 0, 0, tzinfo=UTC)
+    f = m.cycle_spots_from_rows([_chain("2026-11-30T14:59:58+00:00", "2026-11-30T15:00:03+00:00", spot=391.0),
+                                 _chain("2026-11-30T15:00:58+00:00", "2026-11-30T15:01:30+00:00", spot=392.0),
+                                 _chain("2026-11-30T14:58:58+00:00", "2026-11-30T14:59:03+00:00", spot=389.0)])
+    assert f(cycle) == 391.0
+    assert f(cycle + dt.timedelta(minutes=2)) is None
+
+
+def test_a_reused_snapshot_spot_was_read_as_this_cycles_price():
+    """A row whose own data age is over 30 s, or whose age was not measured, is not this cycle's price: unknown. A row written late for an
+    older snapshot (recorded 6 minutes after its stamp) is not either."""
+    m = ea()
+    cycle = dt.datetime(2026, 11, 30, 15, 0, 0, tzinfo=UTC)
+    old = m.cycle_spots_from_rows([_chain("2026-11-30T14:59:58+00:00", "2026-11-30T15:00:03+00:00", age=45)])
+    unmeasured = m.cycle_spots_from_rows([_chain("2026-11-30T14:59:58+00:00", "2026-11-30T15:00:03+00:00", measured=False)])
+    late = m.cycle_spots_from_rows([_chain("2026-11-30T14:53:00+00:00", "2026-11-30T15:00:03+00:00")])
+    assert old(cycle) is None and unmeasured(cycle) is None and late(cycle) is None
+
+
+def test_the_stock_move_was_measured_from_the_bar_after_the_entry():
+    """The module takes the entry's spot from the entry record only: it has no bar loader, so a bar stamped at the entry minute (its close comes
+    up to 59 s after the buy) cannot stand for the price at the decision."""
+    src = MODULE.read_text()
+    assert "load_final_bars" not in src and "final_bars" not in src and "Bar(" not in src
+
+
+# ------------------------------------------------------------------------------------------ the entry arm
+def test_the_entry_cutoff_was_a_typed_clock():
+    m = ea()
+    for day in (MON, HALF):
+        assert m.cutoff_at(day) == session_for(day).open + dt.timedelta(minutes=20)
+    assert "09:50" not in MODULE.read_text() and "9, 50" not in MODULE.read_text()
+
+
+def test_a_buy_decided_before_the_cutoff_and_filled_after_was_kept():
+    """The cutoff is judged on the DECISION (the entry order's first event), not on the fill: decided 09:49:50 and filled 09:50:10 is removed;
+    decided 09:50:10 is kept."""
+    m = ea()
+    held = flat(8.0, "09:51", "15:45")
+    before = lot(held=held, opened="09:50:10", decided="09:49:50")
+    after = lot(held=held, opened="09:50:30", decided="09:50:10")
+    assert m.evaluate_lot(before).arms["CUTOFF"].removed is True
+    assert m.evaluate_lot(after).arms["CUTOFF"].removed is False
+
+
+def test_a_removed_lot_kept_its_fee():
+    """A lot the cutoff removes is $0 in that arm: no gain, no loss, no fee."""
+    m = ea()
+    lt = lot(held=flat(8.0, "09:41", "15:45"), opened="09:40", decided="09:39:50", fees=0.13)
+    arm = m.evaluate_lot(lt).arms["CUTOFF"]
+    assert arm.removed and arm.dollars(lt, "next") == 0.0 and arm.dollars(lt, "same") == 0.0
+
+
+def test_the_entry_arm_added_a_lot_it_never_saw():
+    """With the cutoff not live (case B) the arm only REMOVES real lots: it holds no lot the bot did not hold, and the count of candidates
+    the freed room might have bought is printed as a count, never as dollars."""
+    m = ea()
+    early = lot(held=flat(8.0, "09:41", "15:45"), opened="09:40", decided="09:39:50")
+    later = lot(held=flat(8.0, "10:11", "15:45"), opened="10:10", decided="10:09:50", occ="TSLA261218P00355000")
+    day = m.build_day(MON, [early, later], settings={"long_term_stop_fraction": 0.10, "long_term_take_profit_fraction": 0.15}, slot_refusals=19)
+    assert [r.lot.occ_symbol for r in day.rows] == [early.occ_symbol, later.occ_symbol]
+    text = "\n".join(m.render_lines(day))
+    assert "19 candidate" in text and "never dollars" in text
+    unread = m.build_day(MON, [early], settings={"long_term_stop_fraction": 0.10, "long_term_take_profit_fraction": 0.15}, slot_refusals=None)
+    assert "not read" in "\n".join(m.render_lines(unread))
+
+
+def _cutoff_live(monkeypatch, lt):
+    from dataclasses import replace
+
+    m = ea()
+    monkeypatch.setattr(m, "CUTOFF_DIAL_KEYS", ("long_term_first_buy_minutes",))
+    return m, replace(lt, dials=replace(lt.dials, values={**lt.dials.values, "long_term_first_buy_minutes": 20}))
+
+
+def test_the_0931_arm_read_as_equal_to_live_when_no_candidate_row_was_recorded(monkeypatch):
+    """With the 09:50 cutoff live and no record of the candidates it refused, the 09:31 arm is not computable: it says so and gives no effect.
+    It never reads as 'equal to live'."""
+    lt = lot(held=flat(8.0, "10:11", "15:45"), opened="10:10", decided="10:09:50")
+    m, live_lot = _cutoff_live(monkeypatch, lt)
+    row = m.evaluate_lot(live_lot)
+    arm = row.arms["CUTOFF"]
+    assert row.cutoff_live is True and arm.not_computable and "no record of the candidates" in arm.not_computable
+    eff = m.effect([row], "CUTOFF", "next")
+    assert eff.computable is False and eff.total is None
+    day = m.build_day(MON, [live_lot], settings={"long_term_stop_fraction": 0.10, "long_term_take_profit_fraction": 0.15})
+    assert "not computable" in "\n".join(m.render_lines(day))
+
+
+def test_a_book_only_lot_was_shown_as_a_held_lot(monkeypatch):
+    """With a record, the added lot is priced on the option book alone and every line says so, with the known bias of a book-only replay."""
+    lt = lot(held=flat(8.0, "10:11", "15:45"), opened="10:10", decided="10:09:50")
+    m, live_lot = _cutoff_live(monkeypatch, lt)
+    candidate = lot(held=(), after=flat(7.0, "09:52", "15:45"), opened="09:51", decided="09:50:50", occ="TSLA261218P00355000", modelled=True)
+    day = m.build_day(MON, [live_lot], settings={"long_term_stop_fraction": 0.10, "long_term_take_profit_fraction": 0.15},
+                      cutoff_candidates=[candidate])
+    text = "\n".join(m.render_lines(day))
+    assert "modelled (book path only)" in text and "$395" in text
+    assert any(r.lot.modelled for r in day.rows) and all(r.arms["CUTOFF"].not_computable is None for r in day.rows if not r.lot.modelled)
+
+
+def test_an_arm_that_held_longer_kept_every_later_entry_without_a_word():
+    """An arm that holds a lot longer would have blocked later real entries (R22: the opposite side; R15: more than the open slots). The count
+    is printed per arm, with no dollars."""
+    m = ea()
+    call = lot(held=minutes("10:01", "10:10", lambda i: 8.0 - 0.1 * i), after=flat(5.0, "10:11", "15:45"), opened="10:00", closed="10:10")
+    put = lot(held=flat(8.0, "10:31", "15:45"), opened="10:30", decided="10:29:50", occ="TSLA261218P00355000")
+    rows = [m.evaluate_lot(call), m.evaluate_lot(put)]
+    limits = m.Limits(max_open=5, capital=2000.0)
+    assert m.blocked_later_entries(rows, "LIVE", "next", limits) == 0
+    assert m.blocked_later_entries(rows, "REF20", "next", limits) >= 1
+    text = "\n".join(m.render_lines(m.build_day(MON, [call, put], settings={"long_term_stop_fraction": 0.10, "long_term_take_profit_fraction": 0.15})))
+    assert "would have blocked" in text
+
+
+# ------------------------------------------------------------------------------------------ the numbers over days
+def _paired(day: dt.date, n: int, live: float, arm: float, *, live_same=None, arm_same=None, hand=False):
+    m = ea()
+    t0 = dt.datetime.combine(day, dt.time(10, 0), tzinfo=ET)
+    return m.PairedLot(day=day, opened_at=t0, closed_at=t0 + dt.timedelta(minutes=20 + n), live_next=live, arm_next=arm,
+                       live_same=live if live_same is None else live_same, arm_same=arm if arm_same is None else arm_same, hand_sale=hand)
+
+
+def _series(n_days: int, per_day: float, *, start=dt.date(2026, 11, 30), noise=lambda i: 0.0, live=0.0, same_sign=1.0, worst=None):
+    m = ea()
+    days, out, d, i = [], [], start, 0
+    while len(days) < n_days:
+        if d.weekday() < 5:
+            days.append(d)
+            diff = per_day + noise(i)
+            out.append(_paired(d, i, live, live + diff, arm_same=live + same_sign * diff))
+            i += 1
+        d += dt.timedelta(days=1)
+    return days, out
+
+
+def _family(lots_by_effect, days, **kw):
+    m = ea()
+    return m.judge_family(lots_by_effect, clean_days=set(days), **kw)
+
+
+def test_a_proposal_was_made_before_30_windows_and_15_sessions():
+    days, lots = _series(14, 40.0, noise=lambda i: (-1) ** i * 3.0)
+    j = _family({"P2": lots, "CUTOFF": lots, "P4": lots}, days)
+    assert j["P2"].verdict == "not read yet" and j["P2"].sessions == 14
+    days2, lots2 = _series(12, 40.0)
+    many = [x for lot_ in lots2 for x in (lot_, _paired(lot_.day, 99, 0.0, 40.0))]
+    j2 = _family({"P2": many, "CUTOFF": many, "P4": many}, days2)
+    assert j2["P2"].verdict == "not read yet" and j2["P2"].windows >= 12
+
+
+def test_the_judging_read_pooled_in_sample_days():
+    """Days before Mon 30 Nov are in-sample history and never counted."""
+    days, lots = _series(40, 40.0, start=dt.date(2026, 11, 2))
+    j = _family({"P2": lots, "CUTOFF": lots, "P4": lots}, days)
+    counted = [x for x in lots if x.day >= dt.date(2026, 11, 30)]
+    assert j["P2"].windows == len(counted)
+    assert j["P2"].windows < 40
+
+
+def test_a_degraded_session_counted_in_the_family_read():
+    days, lots = _series(40, 40.0, noise=lambda i: (-1) ** i * 5.0)
+    everything = _family({"P2": lots, "CUTOFF": lots, "P4": lots}, days)
+    fewer = _family({"P2": lots, "CUTOFF": lots, "P4": lots}, days[2:])
+    assert everything["P2"].sessions == 40 and fewer["P2"].sessions == 38
+    assert fewer["P2"].excluded_sessions == 2
+
+
+def test_a_clean_series_passed_and_the_reverse_hurt():
+    days, lots = _series(40, 30.0, noise=lambda i: (-1) ** i * 10.0)
+    flat_days, flat_lots = _series(40, 0.0, noise=lambda i: (-1) ** i * 10.0)
+    j = _family({"P2": lots, "CUTOFF": flat_lots, "P4": flat_lots}, days)
+    assert j["P2"].verdict == "helps" and j["P2"].read == 1 and all(ok for ok, _ in j["P2"].conditions.values()), j["P2"].conditions
+    assert j["CUTOFF"].verdict == "no pass"
+    days_b, bad = _series(40, -30.0, noise=lambda i: (-1) ** i * 10.0)
+    assert _family({"P2": bad, "CUTOFF": flat_lots, "P4": flat_lots}, days_b)["P2"].verdict == "hurts"
+
+
+def test_an_arm_that_beat_live_on_money_but_not_losses_was_proposed():
+    """+$30 a window on average, but one lot of the arm lost $400 where LIVE lost nothing: the money passes, the losses do not."""
+    days, lots = _series(40, 30.0, noise=lambda i: (-1) ** i * 10.0)
+    worst = _paired(days[5], 77, 0.0, -400.0)
+    j = _family({"P2": [*lots, worst], "CUTOFF": lots, "P4": lots}, days)
+    assert j["P2"].verdict == "no pass" and j["P2"].conditions["b"][0] is False and "worst lot" in j["P2"].conditions["b"][1]
+
+
+def test_one_session_carried_the_pass():
+    """Nearly all of the effect is one session: left out, the sign does not hold."""
+    days, lots = _series(40, 1.0, noise=lambda i: (-1) ** i * 2.0)
+    lots[10] = _paired(lots[10].day, 10, 0.0, 600.0)
+    j = _family({"P2": lots, "CUTOFF": lots, "P4": lots}, days)
+    assert j["P2"].verdict == "no pass" and j["P2"].conditions["c"][0] is False
+
+
+def test_a_pass_needed_both_fills():
+    days, lots = _series(40, 30.0, noise=lambda i: (-1) ** i * 10.0, same_sign=-1.0)
+    j = _family({"P2": lots, "CUTOFF": lots, "P4": lots}, days)
+    assert j["P2"].verdict == "no pass" and j["P2"].conditions["a"][0] is False and "deciding bid" in j["P2"].conditions["a"][1]
+
+
+def test_the_holm_step_was_skipped():
+    m = ea()
+    assert m.holm_reject({"a": 0.005, "b": 0.02, "c": 0.5}, alpha=0.025) == {"a"}
+    assert m.holm_reject({"a": 0.005, "b": 0.01, "c": 0.5}, alpha=0.025) == {"a", "b"}
+    assert m.holm_reject({"a": 0.02, "b": 0.03, "c": 0.5}, alpha=0.025) == set()
+
+
+def test_independent_windows_were_counted_per_lot():
+    m = ea()
+    t = at("10:00")
+    spans = [(t, t + dt.timedelta(minutes=30)), (t + dt.timedelta(minutes=10), t + dt.timedelta(minutes=40)),
+             (t + dt.timedelta(minutes=50), t + dt.timedelta(minutes=60))]
+    assert m.windows_of(spans) == [[0, 1], [2]]
+
+
+# ------------------------------------------------------------------------------------------ the boundaries
+def test_the_table_depended_on_the_stop_tester():
+    src = MODULE.read_text().lower()
+    for needle in ("stop-watch", "stopwatch", "summary.json", "tbot-wt", "start_friday"):
+        assert needle not in src, needle
+
+
+def test_the_running_total_read_old_day_files():
+    """The module reads no file: every session is recomputed from the lots it is handed, so a day with no day file of its own is still in the
+    running total."""
+    tree = ast.parse(MODULE.read_text())
+    names = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)} | {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+    assert not names & {"read_text", "read_bytes", "open", "loads", "glob", "rglob", "iterdir", "listdir", "sqlite3", "subprocess"}, names & {
+        "read_text", "open", "loads"}
+
+
+def test_the_arm_table_reached_the_live_desk():
+    """Offline research code: it imports no engine, app, broker, dashboard, settings writer or storage module."""
+    tree = ast.parse(MODULE.read_text())
+    imported = {(n.module or "") for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)} | {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+    banned = ("tbot.engine", "tbot.app", "tbot.broker", "tbot.web", "tbot.storage", "tbot.config", "sqlite3", "subprocess", "socket", "tbot.ops")
+    assert not [i for i in imported if i.startswith(banned)], imported
+    src = MODULE.read_text()
+    assert "broker.submit" not in src and "OrderIntent" not in src and "datetime.now(" not in src
+
+
+def test_the_stop_pair_helpers_stayed_shared():
+    """F14's module keeps the path helpers the new table reuses (one definition of fresh, the merge and the start gap)."""
+    m = ea()
+    assert m.FRESH_AGE_S == sp.FRESH_AGE_S and m.START_GAP_S == sp.START_GAP_S and m.NEXT_FILL_MAX_GAP_S == 130.0
+    assert SimpleNamespace(**{"x": 1}).x == 1
