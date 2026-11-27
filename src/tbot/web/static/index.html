@@ -9094,39 +9094,36 @@ async function refresh(){
   // then PM-B's /api/premarket, then the daily research run's /api/research_daily, then the MACD/RSI
   // block's /api/macd_rsi and /api/watch_macd_rsi, then LONG-TERM's /api/long_term,
   // then the Features tab's /api/strategy_status, then the Strategies tab's /api/strategies).
-  const [st,acct,pos,hp,mk,cy,nw,ct,cf,lr,rg,pt,fr]=await Promise.all([
+  const [st,acct,pos,hp,mk,cy,nw,cf,lr,pt,fr]=await Promise.all([
     get("/api/data/status"),get("/api/data/account"),get("/api/data/positions"),get("/api/data/health"),
     get("/api/data/market"),get("/api/data/cycles?limit=30"),
-    get("/api/data/news"),get("/api/data/contracts"),get("/api/data/confidence"),get("/api/data/learning"),
-    get("/api/data/regime"),get("/api/data/potential?limit=400"),get("/api/data/freshness")]);
-  const [bl,rs,wl,ft,lb,pl,tr,qt,wb]=await Promise.all([get("/api/data/blockers"),
-    get("/api/data/resilience"),get("/api/data/watchlist"),get("/api/data/features"),
+    get("/api/data/news"),get("/api/data/confidence"),get("/api/data/learning"),
+    get("/api/data/potential?limit=400"),get("/api/data/freshness")]);
+  const [bl,rs,ft,lb,pl,tr,qt,wb]=await Promise.all([get("/api/data/blockers"),
+    get("/api/data/resilience"),get("/api/data/features"),
     getOn(["sec-learning"],"lab",()=>get("/api/shadow_learning/lab")),get("/api/data/pnl"),get("/api/data/trades?limit=200"),
     get("/api/data/quote"),get("/api/data/webull")]);
   // The daily research run (scripts/research_daily.py's report): one more read, started
   // with the third batch and awaited after it, drawn from D.rd by its own panel.
-  const rdRead=get("/api/data/research_daily");
   // MACD/RSI (paper): the operator's reversal rule, one more read started with the third batch and
   // awaited after it, drawn from D.mr by its own block on Home.
   const mrRead=get("/api/shadow_learning/macd_rsi");
   // Every endpoint the API serves is fetched by exactly one panel.
   // tests/test_dashboard_render.py enumerates the routes so a new one cannot
   // quietly join the ones that were served and read by nothing.
-  const [sg,pr,rf,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs,pm,spnl]=await Promise.all([getOn(["sec-strategies"],"signals",()=>get("/api/shadow_learning/signals")),
-    get("/api/data/precedent"),get("/api/data/refusals"),
+  const [sg,rf,od,dd,pv,n2t,sh,mc,ib,ea,sw,pm,spnl]=await Promise.all([getOn(["sec-strategies"],"signals",()=>get("/api/shadow_learning/signals")),
+    get("/api/data/refusals"),
     get("/api/shadow_learning/opening_drive"),get("/api/data/drawdown"),
-    get("/api/data/protection"),get("/api/data/forecast"),get("/api/data/news_to_trade"),
+    get("/api/data/protection"),get("/api/data/news_to_trade"),
     getOn(["sec-learning"],"shadow",()=>get("/api/shadow_learning/shadow")),get("/api/data/money_confidence"),get("/api/data/intraday"),
-    getOn(["sec-learning"],"exit_arms",()=>get("/api/shadow_learning/exit_arms")),get("/api/data/cost_alternatives"),get("/api/data/switches"),
-    get("/api/data/event_study"),getOn(["sec-learning"],"premarket",()=>get("/api/data/premarket")),getOn(["sec-strategies"],"shadow_pnl",()=>get("/api/shadow_learning/shadow_pnl"))]);
-  const rd=await rdRead;
+    getOn(["sec-learning"],"exit_arms",()=>get("/api/shadow_learning/exit_arms")),get("/api/data/switches"),
+    getOn(["sec-learning"],"premarket",()=>get("/api/data/premarket")),getOn(["sec-strategies"],"shadow_pnl",()=>get("/api/shadow_learning/shadow_pnl"))]);
   const mr=await mrRead;
   // Everything this refresh read, held together with the instant it finished:
   // opening a tab redraws from THIS, and the header's clock and the charts'
   // "read at" are this instant, never the instant of the redraw.
-  const D={st,acct,pos,hp,mk,cy,nw,ct,cf,lr,rg,pt,fr,bl,rs,wl,ft,lb,pl,tr,qt,wb,
-    sg,pr,rf,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs,pm,spnl,at:Date.now()};
-  D.rd=rd;
+  const D={st,acct,pos,hp,mk,cy,nw,cf,lr,pt,fr,bl,rs,ft,lb,pl,tr,qt,wb,
+    sg,rf,od,dd,pv,n2t,sh,mc,ib,ea,sw,pm,spnl,at:Date.now()};
   D.mr=mr;
   // The learning loop's nightly report and the automatic-pause state (LEARNING-LOOP T3.5): one
   // more read, drawn by the Shadow/Learning panel AND by the global strip's failure banner.
@@ -9288,8 +9285,8 @@ function paint(D){
   draw("sum-switches",()=>drawSecLine("switches",D));
   draw("sum-logs",()=>drawSecLine("logs",D));
   saveOpen();
-  const {st,acct,pos,hp,mk,cy,nw,ct,cf,lr,rg,pt,fr,bl,rs,wl,ft,lb,pl,tr,qt,wb,
-    sg,pr,rf,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs,pm,spnl}=D;
+  const {st,acct,pos,hp,mk,cy,nw,cf,lr,pt,fr,bl,rs,ft,lb,pl,tr,qt,wb,
+    sg,rf,od,dd,pv,n2t,sh,mc,ib,ea,sw,pm,spnl}=D;
   draw("gstrip",()=>renderGlobalStrip(D));
   draw("sec-age-strategies",()=>secAgeLine("sec-strategies",D));
   draw("sec-age-learning",()=>secAgeLine("sec-learning",D));
