@@ -149,4 +149,9 @@ def test_the_operator_list_kept_the_15_percent_trial_as_the_listed_value():
     assert "Maybe let's have the stop loss of 15%" not in reason, "the 15% words of 24 Nov are history, not the reason of the 10% row"
     assert reason.count('"') == 2, "one quotation only: the transcript check reads every quoted passage at one time"
     assert "--set" in reason and "long_term_stop_fraction=0.15" in reason and "long_term_stop_fraction=0.2" in reason
+    # Review 2 of 26 Nov 2026 (B1, N4): the reason names his later choice and the conditions, without quotation marks (the transcript check reads
+    # every quoted passage of a reason at the one time of its entry), and it no longer says the bot asks him after Friday's close.
+    for words in ("23:56:17 ET", "Go to 10%", "before 09:30 ET", "15% stays", "30 new trades", "his yes", "research only"):
+        assert words in reason, words
+    assert "the bot asks him" not in reason and "whether to keep it" not in reason, "the plan of 23:58:51 ET replaced that sentence"
     assert not hasattr(cfg, "_DECIDED_24_NOV_0305"), "the old reason constant is back: nothing reads it"

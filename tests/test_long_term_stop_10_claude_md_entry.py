@@ -50,6 +50,15 @@ QUOTES = {
     "So later we made it 10%, right? Why this 15% still? I think I stopped at intentionally. Those two stops were intentionally. I "
     "stopped it. I think I was going out, so I think for now we don't need this.": "2026-11-26 20:35:27",
     "10%": "2026-11-26 20:40:38",
+    "we are having losses at 10% right is it a good one? or should be go with 15% or once it reach 10% if you think it goes up based on "
+    "metrics it can stop selling and see where it goes it still goes down we can selli mean ambigious on this can you do a detaisl "
+    "reserach on how can w ehave intelligent stop? give me report and summary on tyhis": "2026-11-26 23:33:15",
+    "whta do you suggest? how do we go about this?": "2026-11-26 23:48:27",
+    "main is to make money less losses": "2026-11-26 23:48:42",
+    "once it reaches 10% loss check intelligently ifi goes furter if you think it goes further then sell it if you think it goes up then "
+    "wait if it tocuhes 15% sell it what about this research on this": "2026-11-26 23:57:17",
+    "whT DO SUGGEST": "2026-11-26 23:58:40",
+    "go with what yoy think is best": "2026-11-27 00:02:59",
 }
 """Each quotation of his and its Eastern time. A quotation that is in the entry and not in this table fails the test; so does one here that
 the entry does not hold."""
@@ -90,8 +99,8 @@ def test_the_amendment_was_missing_or_filed_in_the_wrong_entry():
 
 
 def test_a_quotation_of_his_is_not_in_the_transcript():
-    """Every quotation of the amendment is a message of his, found at the Eastern time given (the repository's helper), and each of his five
-    messages is quoted whole. A short quotation inside a reading must be a piece of one of those messages: a sentence of the bot's in quotation
+    """Every quotation of the amendment is a message of his, found at the Eastern time given (the repository's helper), and each of his
+    messages the entry quotes is quoted whole. A short quotation inside a reading must be a piece of one of those messages: a sentence of the bot's in quotation
     marks would read as his."""
     assert AMENDMENT
     quoted = set(re.findall(r'"([^"]+)"', AMENDMENT))
@@ -122,16 +131,178 @@ def test_the_entry_gave_the_queued_message_a_time_the_transcript_check_cannot_fi
 
 
 def test_the_entry_said_he_was_shown_the_replay_in_the_chat():
-    """The replay figures and the advice (keep 15% to Friday's close) were written in the build file and the board row at 20:36 ET, not in the chat.
-    The only chat text before his answer was the bot's line of 20:37:11 ET. The entry says so, says it is not known whether he read the file, and
-    does not say that he was shown the figures. His only word on this item is 10%."""
+    """Two true things, and the entry says both. At 20:40:38 ET the replay figures and the advice (keep 15% to Friday's close) were NOT in the chat:
+    they were written in the build file and the board row at 20:36 ET, and the only chat text before his answer was the bot's line of 20:37:11 ET.
+    At 23:54:10 ET a dialog DID show him the figures (and he chose Go to 10% at 23:56:17 ET). The first text said "His only word on this item is
+    10%": that became false at 23:50:19 ET, when he gave more words, and the entry must not say it (review 2 of 26 Nov 2026, B1)."""
     assert "20:37:11 ET" in AMENDMENT and "20:36 ET" in AMENDMENT
     assert "NOT in the chat" in AMENDMENT or "not in the chat" in AMENDMENT
     lowered = AMENDMENT.lower()
-    assert "whether he read" in lowered and "is not known" in lowered
-    for forbidden in ("he was shown the replay", "he was shown the figures", "he saw the replay in the chat", "after he saw the figures"):
+    for forbidden in ("his only word on this item is", "whether he read them before he answered is not known",
+                      "he saw the replay in the chat", "after he saw the figures at 20:40"):
         assert forbidden not in lowered, forbidden
-    assert "His only word on this item is" in AMENDMENT and "the watchdog" in AMENDMENT
+    assert "23:54:10 ET" in AMENDMENT and "SHOWED him the figures" in AMENDMENT, "the dialog that showed him the figures is not in the entry"
+    assert "the watchdog" in AMENDMENT
+
+
+def test_the_entry_left_out_his_later_words_and_choices():
+    """After 20:40:38 ET he wrote five more messages and answered two dialogs; the entry names each at its time. His last explicit choice about
+    Friday's stop is Go to 10% (23:56:17 ET); it replaces Keep 15% (23:50:19 ET). His rule of 23:57:17 ET is research only and is not built. His
+    00:02:59 ET words are read as accepting the plan of 23:58:51 ET. The go-live is conditional, as the option he chose said."""
+    for words in ("His later words and answers", "23:49:11 ET", "23:50:19 ET", "23:54:10 ET", "23:56:17 ET", "23:58:51 ET", "00:02:59 ET",
+                  "`Keep 15% (Recommended)`", "`Go to 10%`", "`Yes, build it (Recommended)`",
+                  "his last explicit choice", "replaces the `Keep 15% (Recommended)`", "a reading",
+                  "research only", "is NOT built", "30 new trades", "his yes",
+                  "only if every check passes", "outside the option he chose", "15% stays", "needs his word again", "one line before the open"):
+        assert words in AMENDMENT, words
+    assert "the bot asks him after the close of Fri 27 Nov 2026" not in AMENDMENT, "the plan of 23:58:51 ET replaced that sentence"
+
+
+def _own_window(words: str):
+    """The text between the previous double-quoted span of the amendment and the first span that is exactly ``words``."""
+    previous = 0
+    for found in re.finditer(r'"([^"]+)"', AMENDMENT):
+        if found.group(1) == words:
+            return AMENDMENT[previous:found.start()]
+        previous = found.end()
+    return None
+
+
+def test_a_time_stood_beside_the_wrong_quotation():
+    """Each message of his is quoted right after its OWN time, and no other message's time stands between the previous quotation and this one.
+    The first test checked only that each time stood somewhere in the amendment: a wrong time beside "10%" (20:40:39 ET) passed, because 20:40:38 ET
+    stands elsewhere (mutant M11 of the review of 26 Nov 2026)."""
+    clocks = {stamp.split()[1] for stamp in QUOTES.values()}
+    for words, stamp in QUOTES.items():
+        window = _own_window(words)
+        assert window is not None, f"the message {words[:40]!r} is not quoted whole"
+        own = stamp.split()[1]
+        assert f"{own} ET" in window, f"the time {own} ET does not stand before the quotation {words[:40]!r}"
+        for other in clocks - {own}:
+            assert f"{other} ET" not in window, f"another message's time {other} ET stands before the quotation {words[:40]!r}"
+
+
+def _dialog_in_transcript(mm, snippet: str, stamp: str, kind: str) -> bool:
+    """True when a record of ``kind`` (``answer``: the tool result with his answers; ``asked``: the bot's AskUserQuestion call) holds ``snippet``
+    at ``stamp`` (Eastern). Dialog answers sit inside tool results, which the repository's helper for typed messages does not read."""
+    import datetime as dt
+    import json
+    from zoneinfo import ZoneInfo
+
+    needle = snippet.encode()
+    at = mm.find(needle)
+    seen: set[int] = set()
+    while at != -1:
+        start = mm.rfind(b"\n", 0, at) + 1
+        end = mm.find(b"\n", at)
+        end = len(mm) if end == -1 else end
+        if start not in seen and end - start < 3_000_000:
+            seen.add(start)
+            try:
+                record = json.loads(mm[start:end])
+            except ValueError:
+                record = {}
+            when = record.get("timestamp")
+            if when:
+                moment = dt.datetime.fromisoformat(when.replace("Z", "+00:00")).astimezone(ZoneInfo("America/New_York"))
+                if moment.strftime("%Y-%m-%d %H:%M:%S") == stamp:
+                    if kind == "answer":
+                        answers = (record.get("toolUseResult") or {}).get("answers") if isinstance(record.get("toolUseResult"), dict) else None
+                        if answers and snippet in json.dumps(list(answers.values())):
+                            return True
+                    else:
+                        for block in (record.get("message") or {}).get("content") or []:
+                            if isinstance(block, dict) and block.get("name") == "AskUserQuestion" and snippet in json.dumps(block.get("input")):
+                                return True
+        at = mm.find(needle, end)
+    return False
+
+
+DIALOGS = (
+    ("Keep 15% (Recommended)", "2026-11-26 23:50:19", "answer"),
+    ("Go to 10%", "2026-11-26 23:56:17", "answer"),
+    ("Yes, build it (Recommended)", "2026-11-26 23:56:17", "answer"),
+    ("My advice is 15%", "2026-11-26 23:49:11", "asked"),
+    ("10% and 15% made the same money", "2026-11-26 23:54:10", "asked"),
+    ("it goes live before 09:30 only if every check passes. If a check fails, 15% stays.", "2026-11-26 23:54:10", "asked"),
+)
+
+
+def test_a_dialog_answer_of_his_is_not_in_the_transcript():
+    """The two dialog answers and the two dialogs are named in the entry WITHOUT quotation marks (the helper for typed messages cannot read tool
+    results), each beside its own time, and each is found in the transcript at that time by the check above."""
+    for label, stamp, _kind in DIALOGS[:3]:
+        clock = stamp.split()[1]
+        at = AMENDMENT.index(f"`{label}`")
+        assert f"{clock} ET" in AMENDMENT[max(0, at - 400):at + 400], f"{label}: its time {clock} ET does not stand beside it"
+    for clock in ("23:49:11", "23:54:10"):
+        assert f"{clock} ET" in AMENDMENT
+    path = _transcript_path()
+    if path is None:
+        pytest.skip("the session transcript is not on this machine")
+    with open(path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        for snippet, stamp, kind in DIALOGS:
+            assert _dialog_in_transcript(mm, snippet, stamp, kind), f"{snippet!r} is not in a {kind} record at {stamp} ET"
+
+
+def _transcript_path():
+    from tests.test_night_21_nov_claude_md_entries import _transcript
+
+    return _transcript()
+
+
+def test_the_entry_gave_the_evidence_one_fill_model_and_no_source():
+    """Review S3: the figures of the first text (+$55, -$45, -$245, -$270) are one fill model (the deciding bid) of a report the entry did not name.
+    The entry names the report (a file of the repository) and gives the figures he was shown (M, H, before fees, 31 lots, 5 sessions), each with its
+    fill model."""
+    for words in ("docs/research/intelligent-stop-long-term-2026-11-26.md", "+$381 against +$356", "14 against 12 losing lots", "-$135 against -$195",
+                  "-$265 against -$430", "next fill", "deciding bid", "(M, H)", "31 lots", "5 sessions"):
+        assert words in AMENDMENT, words
+    assert (ROOT / "docs/research/intelligent-stop-long-term-2026-11-26.md").is_file(), "the report the entry names is not in the repository"
+
+
+def test_the_entry_counted_five_hashes_where_four_changed():
+    """Review S4: base, dte21, one_lot and floor_ride changed their `blocks_sha256`; `@stop20` did not."""
+    assert "five `blocks_sha256`" not in AMENDMENT
+    assert "four `blocks_sha256`" in AMENDMENT and "`@stop20` is unchanged" in AMENDMENT
+
+
+def test_the_deployment_window_trap_was_not_said():
+    """Review S1: between the merge and the `--set` three places tell a reader to clear the row: the blue-green check, a bare dry run of
+    `config_sync` (it exits 1 and prints Clear it with: ... --apply long_term_stop_fraction) and the boot INFO (or clear the row). A cleared row
+    boots 0.20 and breaks the fallback. The entry says so for all three and says what to do when the `--set` fails after the merge."""
+    for words in ("blue-green check", "bare dry run of `config_sync`", "Clear it with", "or clear the row", "Nobody follows", "a cleared row boots 0.20",
+                  "If the `--set` fails after the merge, do not restart", "rollback branch"):
+        assert words in AMENDMENT, words
+
+
+def test_the_code_rollback_left_the_row_at_ten_percent():
+    """Review S2: a fast-forward to the rollback branch with the row still at 0.1 runs a 10% stop under the old list (a WARNING at every settings
+    read), and a bare `--apply` then deletes the row and the next boot runs 20%. The order is: the row first, then the code, then the restart. A
+    rollback by row alone moves four things together."""
+    for words in ("first `config_sync --set long_term_stop_fraction=0.15`", "then the fast-forward", "then the restart", "the control seed `long_term@base`",
+                  "seven copies", "the grader's row", "`SETTINGS_ROWS_OVER_DEFAULTS`", "the hashes in the pre-registration note", "move together"):
+        assert words in AMENDMENT, words
+
+
+def test_the_notes_of_the_second_review_were_left_out():
+    """N1 (lots the stop does not protect), N2 (who said for this week), N5 (STALE before 09:30), N6 (the research commit that replaces the instant
+    goes first in a revert), N7 and N8 (older behaviour of two readers)."""
+    for words in ("loses its arm memory", "flatten window", "said of 10% at 02:58:25 ET", "prints STALE", "goes FIRST in a revert",
+                  "excursion table", "documented rollback rows"):
+        assert words in AMENDMENT, words
+
+
+def test_the_operator_list_amendment_said_the_reason_quotes_only_his_word():
+    """The OPERATOR-SET-ROWS amendment said the entry's reason quotes only his word: the reason now also names his later choice (no quotation marks)."""
+    assert "quotes only his word" not in SET_AMENDMENT
+    assert "23:56:17 ET" in SET_AMENDMENT
+
+
+def test_the_operator_list_comment_still_called_the_list_the_stop_trial():
+    """N3: the comment in `standing_rollback_rows` said "(the stop trial)" for a list that holds the stop and the floor level."""
+    source = (ROOT / "src/tbot/config.py").read_text()
+    assert "(the stop trial)" not in source
 
 
 def test_the_entry_named_a_number_or_a_value_the_code_does_not_have():
