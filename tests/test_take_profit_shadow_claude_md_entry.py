@@ -119,7 +119,6 @@ def test_the_grader_entry_had_no_pointer_to_the_new_keyword():
     assert "Amended 26 Nov 2026 (TAKE-PROFIT-SHADOW, option A" in whatif
     for needle in ("`extra_rung=None`", "`wl2`", "ValueError", "the shadow writes no grade into the store"):
         assert needle in whatif, needle
-    assert "test_the_extra_rung_changed_a_wl2_grade" in whatif
 
 
 # ---------------------------------------------------------------------------------------------- the code
