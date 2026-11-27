@@ -387,7 +387,7 @@ def test_the_grader_graded_a_friday_row_at_the_15_percent_stop():
     went red on the list change alone). The row after 09:30 ET on 27 Nov grades at 0.10; a row of 24 or 25 Nov still at 0.15."""
     friday = wl.grade_row(row(at=T27), path(T27, STOP10_PATH), schedule=[])
     assert friday.exit_reason == "long_term_stop", friday
-    assert friday.decided_at == (T27 + dt.timedelta(minutes=3)).astimezone(dt.UTC), "the -11% bid decides, at minute 3"
+    assert friday.decided_at == (T27 + dt.timedelta(minutes=4)).astimezone(dt.UTC), "the -11% bid (the fourth bid of the path) decides, at minute 4"
     for earlier in (T24, dt.datetime(2026, 11, 25, 10, 0, 0, tzinfo=ET)):
         held = wl.grade_row(row(at=earlier), path(earlier, STOP10_PATH), schedule=[])
         assert held.exit_reason is None, f"a row of {earlier:%d %b} was graded at the 10% stop that was not in force"
