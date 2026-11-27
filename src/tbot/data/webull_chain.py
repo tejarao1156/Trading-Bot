@@ -144,8 +144,11 @@ __all__ = [
     "SYMBOLS_PER_REQUEST",
     "UNSTAMPED",
     "WAKE_TICK_S",
+    "WARM_CLEAN_MAX_PRE_WARM_S",
     "WARM_MAX_AGE_S",
     "WARM_PRIORITY_BATCHES",
+    "WARM_PRIORITY_FALLBACK",
+    "WARM_REQUESTS_FALLBACK",
     "WARM_REQUESTS_PER_CYCLE",
     "WATCH_NOISE_RESERVE",
     "WATCH_SCANS_REMEMBERED",
@@ -363,22 +366,74 @@ rather than shipped as a partial book. A half-answered hot band is not "the
 chain minus some rows" -- the missing rows are exactly the ones a slow or
 struggling venue is least able to answer, which is not a random sample."""
 
-WARM_REQUESTS_PER_CYCLE = 6
-"""The most warm batches (of :data:`SYMBOLS_PER_REQUEST`) asked per cycle,
-stalest first. A ceiling, not a rate: warm gets only what the hot band leaves
-of :data:`SNAPSHOT_REQUESTS_PER_60S`. At 582 measured warm contracts (F4) that
-is 30 batches -- about five cycles at the full six. Under the sandbox figure
-of 24 a 60 s window, a 21-batch hot band left 3, so the same sweep took
-about ten cycles (WB-2 verifier round 4 measured 21 hot + 3 warm in steady
-state on the fixture); at 60 it leaves 39 and the six-batch ceiling still
-binds (39 well above 6, same as the 27 it left at the previous cap of 48)."""
+WARM_REQUESTS_PER_CYCLE = 9
+"""The most warm batches (of :data:`SYMBOLS_PER_REQUEST`) asked on a CLEAN read, stalest first
+(**R1 step 1, 26 Nov 2026: 9, it was 6**). A ceiling, not a rate: warm gets only what the hot band leaves
+of :data:`SNAPSHOT_REQUESTS_PER_60S` and of the read's budget. A read is CLEAN when every option-snapshot
+request it sent before the warm pass (the cold probe and the hot band, retries included) was answered
+and the builder read each outcome (no timeout, connection error, server error, unclassified failure, 429 or worker
+that raised; at least one outcome read), the stock print and the listing page, if asked, came back, no 429 has been
+seen by this process (fix round 1), and the read has not used more than :data:`WARM_CLEAN_MAX_PRE_WARM_S` before the warm pass.
+On any other read the warm pass is :data:`WARM_REQUESTS_FALLBACK` batches, split
+:data:`WARM_PRIORITY_FALLBACK` to the window, exactly as before step 1 (a slow day's limit is the
+vendor, not the cap, and more requests there go into a host that is failing). **Rollback, ONE edit (fix round 1,
+26 Nov 2026):** this one number back to 6, then a restart. :data:`WARM_PRIORITY_BATCHES` may stay at 7: a cap that is
+not above :data:`WARM_REQUESTS_FALLBACK` means step 1 is off, the builder says so once at INFO when it is made, and every read
+asks today's 6 and 4 (the code of 25 Nov). The first build bounded the share by the cap and raised ``ValueError`` at
+boot for that one edit. A pair that does not fit in any other way (a share above the cap, a value that is not a whole number)
+is said once at WARNING and the fallback counts are used. Module-level, not a config dial: no settings row, no ``TBOT_*``
+variable, and not locked to paper in code. History: at 582 measured warm contracts (F4) the warm tier is 30 batches --
+about five cycles at six. Under the sandbox figure of 24 a 60 s window, a 21-batch hot band left 3, so the same
+sweep took about ten cycles (WB-2 verifier round 4 measured 21 hot + 3 warm in steady state on the
+fixture); at 60 it left 39 and the six-batch ceiling still bound."""
 
-WARM_PRIORITY_BATCHES = 4
-"""Of the :data:`WARM_REQUESTS_PER_CYCLE` (6) warm batches a cycle may ask, how many are RESERVED for the
+WARM_REQUESTS_FALLBACK = 6
+"""The warm batches a read asks when it is NOT known to be clean (**R1 step 1, 26 Nov 2026**): an option request
+failed before the warm pass, or an outcome could not be read (the one-at-a-time path, a reader without the
+ordered calls, a replaced ``_ask``). Today's 6 exactly: the count of every read before step 1. Never above
+:data:`WARM_REQUESTS_PER_CYCLE` (the smaller of the two applies, so a rollback of that constant to 6 leaves
+both equal). Unknown is not clean."""
+
+WARM_PRIORITY_FALLBACK = 4
+"""Of the :data:`WARM_REQUESTS_FALLBACK` batches, how many go to the priority window on a read that is not
+known to be clean: today's 4/2 of the 20 Nov 2026 build (N5), **never 5/1**. The priority share is an absolute
+number of batches, not a fraction of the cap: scaled from 7 of 9, six batches would split 5/1 and quietly move
+the old split (the review brief of step 1, section 6.2)."""
+
+WARM_CLEAN_MAX_PRE_WARM_S = 4.0
+"""The most seconds a read may have used BEFORE its warm pass and still get the clean counts (**R1 step 1, fix round 1, 26 Nov 2026**).
+The guard counted failed requests only, and a read whose answers were all slow but all arrived paid a whole extra round for the 3
+extra batches (25 Nov 2026, 09:58 to 10:32 ET: 35 reads, none with a failed request, read time median 5.3 s and at most 16.6 s; the review's
+model: the extras add up to 4.7 s on such a read, 0.2 s on a fast one). A read that has used more than this (the clock of the builder, from the start of the read to the
+moment the warm pass is decided, the listing, the stock print and the probe included) keeps :data:`WARM_REQUESTS_FALLBACK` and
+:data:`WARM_PRIORITY_FALLBACK`, and the record says ``slow_read``. **Where 4.0 comes from:** the bot's log of 24 and 25 Nov 2026 (the two normal days,
+388 and 389 reads): read time p50 1.65 and 1.70 s, p90 3.5 and 4.7 s; the time before the warm pass, estimated as the read less the
+warm round (the log has no time for the hot pass alone), was over 4.0 s on 1.5 to 3.9 percent (24 Nov) and 7.5 to 10.8 percent (25 Nov) of the reads, and over
+3.0 s on 3.6 to 13.7 and 12.1 to 19.8 percent: 3.0 would hold back the step on too many normal reads, 4.0 is 40 percent of the 10 s budget. A read at
+exactly this number is clean (the test is ``>``). **Rollback of this gate alone:** a very large number (the gate never fires). Module-level: no
+settings row, no ``TBOT_*`` variable, not locked to paper in code."""
+
+_BUILTIN_WARM_FALLBACK = (6, 4)
+"""Today's warm counts (the batches, and how many are for the priority window), kept as a literal that no module constant can change: the builder
+uses it when :data:`WARM_REQUESTS_FALLBACK` or :data:`WARM_PRIORITY_FALLBACK` is not a usable pair (fix round 1, SF1)."""
+
+WARM_PRIORITY_BATCHES = 7
+"""Of the :data:`WARM_REQUESTS_PER_CYCLE` (9) warm batches a CLEAN read may ask, how many are RESERVED for the
 priority class of the warm tier (item 9b, 18 Nov 2026): the contracts a caller's own window names, today
 ``long_term``'s pick window (:class:`SelectionBand` ``priority_*``). The other two go to the rest of the
 warm tier. Both classes are still asked stalest first, an empty class gives its slots to the other, and the
-total never exceeds the warm cap, so the request count of a read does not change.
+total never exceeds the warm cap.
+
+**7 since R1 step 1 (26 Nov 2026), on a clean read only.** The priority share goes from 4 to 7 and the cap from 6 to 9;
+the rest keeps its two batches. A read that is not clean asks :data:`WARM_PRIORITY_FALLBACK` (4) of
+:data:`WARM_REQUESTS_FALLBACK` (6) as before. Why: on a normal day (24 and 25 Nov) the window (``long_term``'s 14 to 90 days, which in the warm tier
+is 22 days out and more, ``abs(delta)`` 0.08 to 0.65, a last cached ask up to $12.50) is more than four batches of 20 once the
+dear contracts are moved out of it, so it was read every second read and 40 to 47 percent of its rows in the recorded
+book were a copy from the read before
+(``docs/audit/research/more-tesla-data-2026-11-26.md``, sections 4 and 7). Seven batches (140 symbols) cover it each read.
+**Rollback:** :data:`WARM_REQUESTS_PER_CYCLE` back to 6 is the one edit (then a restart); this number may stay.
+**Not claimed: that it lowers the age of the rows a trade reads** (the picker's quote was already 3 to 5 s old at the median);
+it is aimed at the learning record, and the live figure is the first session's ``warm counts`` and ``warm priority`` lines.
 
 **4 since the 20 Nov 2026 build (N5), 3 before.** Item 9b shipped 3/3 on 18 Nov and named 4/2 as the
 fallback (R3's advice: change this one number). Measured on 19 Nov (09:31 to 10:49, 70 ``warm priority``
@@ -1923,6 +1978,48 @@ def _checked_warm_priority_batches(value: object) -> int:
     return value
 
 
+def _whole_count(value: object) -> bool:
+    """A whole number of batches: an int that is not a bool, and not negative."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _resolve_warm_counts() -> tuple[int, int, int, int, list[tuple[int, str]]]:
+    """The four warm-count constants, read once, as ``(clean cap, clean priority, fallback cap, fallback priority, notes)``.
+
+    **Fix round 1 (26 Nov 2026, SF1): no setting of these constants may stop the boot.** The first build bounded the priority share by the
+    clean cap and raised ``ValueError`` from :class:`WebullChainBuilder` (which ``build()`` makes with no ``try``), so the one edit the
+    rollback names (``WARM_REQUESTS_PER_CYCLE`` back to 6, with the share left at 7) left a bot that could not start. Now: a fallback
+    pair that is not whole numbers with the share inside the cap is replaced by :data:`_BUILTIN_WARM_FALLBACK` (6 and 4), with a
+    WARNING; a clean pair that is not whole numbers, or whose share is above its cap while the cap is above the fallback cap, is replaced
+    by the fallback pair, with a WARNING; a clean cap that is not above the fallback cap is step 1 OFF (the documented rollback): the
+    fallback pair, clipped to that cap, applies to every read, with an INFO. A pair that fits is used as written, and the fallback is
+    then never above it (``min`` of each), as before. ``notes`` is ``(logging level, text)`` for the builder to write once."""
+    notes: list[tuple[int, str]] = []
+    fb_cap, fb_prio = WARM_REQUESTS_FALLBACK, WARM_PRIORITY_FALLBACK
+    if not (_whole_count(fb_cap) and _whole_count(fb_prio) and fb_prio <= fb_cap):
+        notes.append((logging.WARNING,
+                      f"WARM_REQUESTS_FALLBACK {fb_cap!r} and WARM_PRIORITY_FALLBACK {fb_prio!r} are not whole numbers with the share "
+                      f"inside the cap; today's {_BUILTIN_WARM_FALLBACK[0]} and {_BUILTIN_WARM_FALLBACK[1]} are used for them"))
+        fb_cap, fb_prio = _BUILTIN_WARM_FALLBACK
+    cap, prio = WARM_REQUESTS_PER_CYCLE, WARM_PRIORITY_BATCHES
+    if not (_whole_count(cap) and _whole_count(prio)):
+        notes.append((logging.WARNING,
+                      f"WARM_REQUESTS_PER_CYCLE {cap!r} and WARM_PRIORITY_BATCHES {prio!r} are not whole numbers; step 1 is off: every "
+                      f"read asks {fb_cap} batches, {fb_prio} for the window"))
+        return fb_cap, fb_prio, fb_cap, fb_prio, notes
+    if cap <= fb_cap and prio > cap:
+        notes.append((logging.INFO,
+                      f"WARM_REQUESTS_PER_CYCLE ({cap}) is not above WARM_REQUESTS_FALLBACK ({fb_cap}): step 1 is off. Every read asks "
+                      f"{cap} batches, {min(fb_prio, cap)} for the window (the code of 25 Nov)"))
+        return cap, min(fb_prio, cap), cap, min(fb_prio, cap), notes
+    if prio > cap:
+        notes.append((logging.WARNING,
+                      f"WARM_PRIORITY_BATCHES ({prio}) is above WARM_REQUESTS_PER_CYCLE ({cap}); step 1 is off until the file is fixed: every "
+                      f"read asks {fb_cap} batches, {fb_prio} for the window"))
+        return fb_cap, fb_prio, fb_cap, fb_prio, notes
+    return cap, prio, min(fb_cap, cap), min(fb_prio, prio), notes
+
+
 def _percentile(sorted_values: Sequence[float], q: float) -> float | None:
     """The nearest-rank ``q`` quantile (0 < q <= 1) of an already sorted list, or ``None`` when it
     is empty. Nearest rank, so the figure is always a value that was observed."""
@@ -1968,7 +2065,7 @@ class WebullChainBuilder:
         warm_suspend_held_provider: Callable[[], Iterable[str]] | None = None,
         budget_s: float = BUDGET_S,
         hot_min_coverage: float = HOT_MIN_COVERAGE,
-        warm_requests_per_cycle: int = WARM_REQUESTS_PER_CYCLE,
+        warm_requests_per_cycle: int | None = None,
         warm_max_age_s: float = WARM_MAX_AGE_S,
         listing_max_age_s: float = LISTING_MAX_AGE_S,
         snapshot_requests_per_60s: int = SNAPSHOT_REQUESTS_PER_60S,
@@ -1987,8 +2084,24 @@ class WebullChainBuilder:
         self._reader = reader
         # 9b: of the warm batches a cycle may ask, how many are reserved for the band's priority
         # class (`band.has_priority`). `None` reads the module constant NOW, like the two above.
-        self._warm_priority_batches = _checked_warm_priority_batches(
-            WARM_PRIORITY_BATCHES if warm_priority_batches is None else warm_priority_batches)
+        #
+        # R1 step 1 (26 Nov 2026): TWO pairs of warm counts. The CLEAN pair (cap, priority share) is for a read
+        # whose option requests before the warm pass all succeeded and were all read; the FALLBACK pair is
+        # today's 6 and 4, for every other read (see `_warm_counts_for_this_read`). A number handed to the
+        # constructor is the caller's own: it applies to BOTH pairs and the guard never widens it (the tests and
+        # the research tools pass them). With the module constants rolled back to 6 and 4, the two pairs are
+        # equal. All four are read NOW, so the rollback (edit the constants, restart) needs nothing else.
+        #
+        # Fix round 1 (SF1): the four constants are resolved by `_resolve_warm_counts`, which never raises: a pair that does not
+        # fit is said ONCE here (INFO for the documented one-edit rollback, WARNING for anything else) and the fallback counts
+        # apply. A number handed to the constructor is still checked and still raises: that is a caller's mistake, not a file edit.
+        clean_cap, clean_priority, fallback_cap, fallback_priority, constant_notes = _resolve_warm_counts()
+        for level, text in constant_notes:
+            log.log(level, "webull_chain: warm constants: %s", text)
+        self._warm_priority_batches = (
+            clean_priority if warm_priority_batches is None else _checked_warm_priority_batches(warm_priority_batches))
+        self._warm_priority_fallback = (
+            self._warm_priority_batches if warm_priority_batches is not None else fallback_priority)
         # R4: how many option-snapshot requests `_ask` keeps in flight. `None` reads the module
         # constant NOW, so the rollback (the constant at 1, then a restart) needs nothing else.
         self._chain_concurrency = _checked_chain_concurrency(
@@ -2009,7 +2122,9 @@ class WebullChainBuilder:
         self._warm_suspend_held_provider = warm_suspend_held_provider
         self._budget_s = float(budget_s)
         self._hot_min_coverage = float(hot_min_coverage)
-        self._warm_requests_per_cycle = int(warm_requests_per_cycle)
+        self._warm_requests_per_cycle = int(clean_cap if warm_requests_per_cycle is None else warm_requests_per_cycle)
+        self._warm_requests_fallback = (
+            self._warm_requests_per_cycle if warm_requests_per_cycle is not None else fallback_cap)
         self._warm_max_age_s = float(warm_max_age_s)
         self._listing_max_age_s = float(listing_max_age_s)
         self._clock = clock
@@ -2048,6 +2163,24 @@ class WebullChainBuilder:
         # `_cycle_requests` but counting only that endpoint (the stock print and the listing are
         # other endpoints, other windows); `_scan_seq` says which scan the count belongs to.
         self._cycle_option_requests = 0
+        # R1 step 1: this read's own account of how its option-snapshot requests ENDED, for the warm pass's guard:
+        # how many outcomes the dispatcher read and how many of them were failures (anything but an answer, an empty
+        # answer included as an answer: the timing line's own "failed" count). A read whose requests were not all read
+        # (the one-at-a-time path, a replaced `_ask`) is not known to be clean. Zeroed with `_cycle_option_requests`;
+        # independent of CHAIN_TIMING_RECORD (the record's proxy is never read here).
+        self._cycle_outcomes_seen = 0
+        self._cycle_failed_requests = 0
+        # R1 step 1, fix round 1 (N9): requests of the SAME host that are not option snapshots and failed in this read: the stock print that
+        # did not come back (the read then goes on with the previous book's spot) and a page of the listing refresh that could not be read.
+        # They count as failed requests of the read, for the guard only. Zeroed per read.
+        self._cycle_other_failed = 0
+        # R1 step 1, fix round 1 (SF2): once ANY request of this host was answered "too many requests" (HTTP 429), the extra warm batches stay off
+        # for the life of the process: the warm pass asks the fallback counts on every later read. Memory only; a restart forgets it. Set by the
+        # dispatcher when one of this builder's own option requests ends in a 429 (`_note_request_outcome`), and by `_check_reader_rate_limits`
+        # when the shared reader's own count of 429s (any request: a held read, an entry read, the stock print, the listing) has risen since
+        # the builder was made. `_rate_limits_seen_at_boot` is that count then (None: the reader keeps none).
+        self._rate_limit_latched = False
+        self._rate_limits_seen_at_boot = self._reader_rate_limits()
         # R4: this scan's own account of how its option-snapshot requests went, for the one log line a
         # read writes (`_log_snapshot_read`): the most requests in flight at once, and the retries sent.
         self._cycle_peak_in_flight = 0
@@ -2157,6 +2290,9 @@ class WebullChainBuilder:
         self.last_cycle_stats = None
         self._cycle_requests = 0
         self._cycle_option_requests = 0
+        self._cycle_outcomes_seen = 0
+        self._cycle_failed_requests = 0
+        self._cycle_other_failed = 0
         self._cycle_peak_in_flight = 0
         self._cycle_retries_used = 0
         self._scan_seq += 1
@@ -2349,6 +2485,20 @@ class WebullChainBuilder:
             # has run and a book is being shipped; set whether or not the band names a priority window.
             "warm_tier_size": None,
             "warm_rows_held": None,
+            # R1 step 1 (26 Nov 2026), record only: which counts this read's warm pass used, and why. `warm_cap_used` is the
+            # most warm batches it could ask and `warm_priority_used` how many of them were reserved for the priority window;
+            # `warm_regime` is `clean` (9 and 7), `failed_read` (a request failed before the warm pass: an option request, the stock
+            # print or a listing page: 6 and 4), `unknown_outcomes` (a request's outcome was not read, or none was: 6 and 4),
+            # `slow_read` (every request answered, but the read had already used more than WARM_CLEAN_MAX_PRE_WARM_S: 6 and 4),
+            # `rate_limited` (a 429 was seen, in this read or an earlier one, by this builder or by the shared reader: 6 and 4 until
+            # the process restarts) or `suspended` (0: the sweep yields to a held lot); `pre_warm_failed_requests` is how many requests
+            # failed before the pass, `None` when the outcomes were not all read; `pre_warm_s` is the seconds the read had used before
+            # the pass. All `None` until the warm pass is reached (a read the hot floor refuses never reaches it).
+            "warm_cap_used": None,
+            "warm_priority_used": None,
+            "warm_regime": None,
+            "pre_warm_failed_requests": None,
+            "pre_warm_s": None,
             "listing_size": len(listing),
             # `None`, never `0` (FU-2 round-2 verifier N1, "unknown is not
             # zero"): populated below, once this cycle's own answers have
@@ -2423,17 +2573,20 @@ class WebullChainBuilder:
         # a long-term lot is held, and still suspends -- exactly as before -- the moment any
         # short-dated lot (opening_drive/macd_rsi/strategy_space) is open, preserving the
         # held-watch record for the holds it was actually measured against.
-        warm_cap = self._warm_requests_per_cycle
+        pre_warm_s = self._clock() - started
+        warm_cap, warm_priority_batches, warm_regime, warm_failed = self._warm_counts_for_this_read(pre_warm_s)
         if self._suspend_warm_while_held:
             suspended = bool(warm_suspend_held)
             if suspended:
                 warm_cap = 0
+                warm_regime = "suspended"
             if suspended != self._warm_suspended:
                 self._warm_suspended = suspended
                 log.info("webull_chain: warm sweep %s (held_watch_suspend_warm): the held "
                          "position is read between cycles from the same request window",
                          "suspended while a lot is held" if suspended else "resumed, the book is flat")
-        warm_to_ask = self._warm_slice(prio_targets, rest_targets, warm_cap)
+        self._log_warm_counts(warm_cap, warm_priority_batches, warm_regime, warm_failed, pre_warm_s)
+        warm_to_ask = self._warm_slice(prio_targets, rest_targets, warm_cap, warm_priority_batches)
         warm_answers, warm_asked = self._ask(
             warm_to_ask, budget_left, now,
             request_cap=warm_cap)
@@ -3072,6 +3225,76 @@ class WebullChainBuilder:
                 out[sym] = ans
         return out, asked
 
+    def _note_request_outcome(self, attempt: Any) -> None:
+        """Count one finished option request for the warm pass's guard (R1 step 1): read, and a failure when it did not
+        end in an answer. The rule is the timing line's own (:func:`_outcome_kind`): an ``ok`` answer and an ``empty`` answer
+        (a valid reply with nothing in it) are not failures; a timeout, a connection error, a server error, a 429, an
+        unclassified failure and a worker that raised (``None``) are. A 429 also latches the extra warm batches off for the life of the
+        process (fix round 1, SF2). Called on the dispatcher thread, once per request, for every request ``_ask_parallel`` sends,
+        retries included. Never raises: a fault here leaves the outcome UNREAD, which the guard reads as "not known to be clean"."""
+        try:
+            kind = _outcome_kind(attempt)
+            self._cycle_outcomes_seen += 1
+            if kind not in ("ok", "empty"):
+                self._cycle_failed_requests += 1
+            if kind == _RATE_LIMIT_KIND:
+                self._latch_rate_limit("one of this read's option requests")
+        except Exception:
+            pass
+
+    def _reader_rate_limits(self) -> int | None:
+        """How many HTTP 429 answers the shared reader says it recorded (``rate_limits_seen``), or ``None`` when it keeps no count (a fake,
+        an older reader). Never raises."""
+        try:
+            count = getattr(self._reader, "rate_limits_seen", None)
+        except Exception:
+            return None
+        return count if isinstance(count, int) and not isinstance(count, bool) else None
+
+    def _check_reader_rate_limits(self) -> None:
+        """Latch when the shared reader's count of 429s has risen since this builder was made: a request of ANOTHER caller (a held read, an
+        entry read, the stock print, the listing) was told "too many requests", and he was told the extra reading "stops at once on any" such answer."""
+        seen, boot = self._reader_rate_limits(), self._rate_limits_seen_at_boot
+        if seen is not None and (boot is None or seen > boot):
+            self._latch_rate_limit("a request of the shared reader")
+
+    def _latch_rate_limit(self, source: str) -> None:
+        """From now on every warm pass asks the fallback counts, until the process restarts; one WARNING when it starts. Never raises."""
+        if self._rate_limit_latched:
+            return
+        self._rate_limit_latched = True
+        with contextlib.suppress(Exception):          # a fault in the log must never stop a read
+            log.warning("webull_chain: warm counts: Webull answered 'too many requests' (HTTP 429) to %s; from this read on every warm pass asks "
+                        "%d batches, %d for the window, and not the clean read's %d and %d, until the process restarts (R1 step 1: the extra "
+                        "reading stops at once on any such answer and stays off)", source, self._warm_requests_fallback,
+                        self._warm_priority_fallback, self._warm_requests_per_cycle, self._warm_priority_batches)
+
+    def _warm_counts_for_this_read(self, pre_warm_s: float = 0.0) -> tuple[int, int, str, int | None]:
+        """The warm pass's counts for THIS read, decided before it runs: ``(batches, priority batches, regime, failed)``.
+
+        **R1 step 1 (26 Nov 2026), with fix round 1.** In this order. ``rate_limited``: a 429 was seen by this builder or by the shared reader, in
+        this read or any earlier one (the latch): today's 6 with 4, until the process restarts. ``unknown_outcomes``: some request's outcome was
+        not read, or none was (the one-at-a-time path, which cannot see one; a reader without the ordered calls; an ``_ask`` that is replaced and
+        counts nothing): today's 6 with 4, and ``failed`` is ``None``, never 0. Unknown is not clean: a read is clean only on POSITIVE evidence,
+        at least one outcome read and every request sent read. ``failed_read``: a request failed before the pass (an option request, the stock
+        print that did not come back, a listing page that could not be read): today's 6 with 4. ``slow_read``: nothing failed, but the read had
+        already used more than :data:`WARM_CLEAN_MAX_PRE_WARM_S`: today's 6 with 4. ``clean``: the clean pair, 9 with 7. Pure over this read's
+        counters and the time it was given; the failures of the warm pass itself change nothing here (they come after), and the next read
+        starts from zero (the latch aside)."""
+        self._check_reader_rate_limits()
+        fallback = (self._warm_requests_fallback, self._warm_priority_fallback)
+        known = self._cycle_outcomes_seen > 0 and self._cycle_outcomes_seen == self._cycle_option_requests
+        failed = (self._cycle_failed_requests + self._cycle_other_failed) if known else None
+        if self._rate_limit_latched:
+            return fallback[0], fallback[1], "rate_limited", failed
+        if not known:
+            return fallback[0], fallback[1], "unknown_outcomes", None
+        if failed:
+            return fallback[0], fallback[1], "failed_read", failed
+        if not pre_warm_s <= WARM_CLEAN_MAX_PRE_WARM_S:      # `not <=`: a time that is not a number is not fast
+            return fallback[0], fallback[1], "slow_read", 0
+        return self._warm_requests_per_cycle, self._warm_priority_batches, "clean", 0
+
     def _reader_has_ordered_calls(self) -> bool:
         """True when the reader has ``snapshot_attempt`` and ``settle_snapshot_attempt``. Says
         nothing and changes nothing (the boot line asks it; :meth:`_reader_counts_in_order`
@@ -3319,6 +3542,7 @@ class WebullChainBuilder:
                     except Exception:     # `send` already turns a raise into None
                         attempt = None
                     finished[ticket] = attempt
+                    self._note_request_outcome(attempt)
                     if attempt is None:
                         continue
                     if getattr(attempt, "kind", None) == _RATE_LIMIT_KIND and not rate_limited:
@@ -3510,18 +3734,24 @@ class WebullChainBuilder:
             return False
         return ask > cap
 
-    def _warm_slice(self, prio: list[str], rest: list[str], warm_cap: int) -> list[str]:
+    def _warm_slice(self, prio: list[str], rest: list[str], warm_cap: int,
+                    priority_batches: int | None = None) -> list[str]:
         """The warm symbols to ask this cycle: at most ``warm_cap`` batches, the priority class first.
 
         ``prio`` and ``rest`` are each already stalest first. The priority class gets up to its reserved
-        share of the batches (:data:`WARM_PRIORITY_BATCHES` of :data:`WARM_REQUESTS_PER_CYCLE`, rounded up,
-        scaled to ``warm_cap``), the rest gets the others, and an empty or short class gives its unused
-        symbols to the other, so the total is the same as it always was: ``warm_cap`` batches, never one
-        more. The priority symbols come first in the list, so a budget that ends mid-pass cuts the rest
-        before it cuts the priority class. With no priority class this is the old
-        ``rest[:warm_cap * SYMBOLS_PER_REQUEST]``."""
+        share of the batches, the rest gets the others, and an empty or short class gives its unused
+        symbols to the other, so the total is ``warm_cap`` batches, never one more. The priority symbols
+        come first in the list, so a budget that ends mid-pass cuts the rest before it cuts the priority
+        class. With no priority class this is the old ``rest[:warm_cap * SYMBOLS_PER_REQUEST]``.
+
+        **The share is an absolute number of batches** (R1 step 1, 26 Nov 2026): ``priority_batches``, at most
+        ``warm_cap``. It is NOT scaled from a pair of constants any more: scaled from 7 of 9, a read of 6 batches
+        would split 5/1 and quietly move today's 4/2. ``None`` is today's share on a read that is not known to be
+        clean (:attr:`_warm_priority_fallback`: 4, or the caller's own number), so a caller that passes no share
+        gets the split every read had before step 1."""
         cap_syms = warm_cap * SYMBOLS_PER_REQUEST
-        reserved = -(-warm_cap * self._warm_priority_batches // WARM_REQUESTS_PER_CYCLE)
+        share = self._warm_priority_fallback if priority_batches is None else priority_batches
+        reserved = max(0, min(share, warm_cap))
         prio_take = min(len(prio), reserved * SYMBOLS_PER_REQUEST)
         rest_take = min(len(rest), cap_syms - prio_take)
         prio_take = min(len(prio), cap_syms - rest_take)
@@ -3574,6 +3804,30 @@ class WebullChainBuilder:
                 "none" if held is None else held, "none" if tier is None else tier)
         except Exception:
             log.warning("webull_chain: could not write the warm priority line")
+
+    def _log_warm_counts(self, warm_cap: int, priority_batches: int, regime: str, failed: int | None,
+                         pre_warm_s: float | None = None) -> None:
+        """Record, and log on its own line, which counts this read's warm pass used and why (R1 step 1, record only).
+
+        Written once a read that reaches the warm pass, before the pass runs, and kept in ``last_cycle_stats``
+        (``warm_cap_used``, ``warm_priority_used``, ``warm_regime``, ``pre_warm_failed_requests``). The line starts
+        ``webull_chain: warm counts this read`` and matches none of the data-quality monitor's patterns; the three lines
+        the monitor reads and ``hot coverage`` are untouched. It sends no request and decides nothing: the counts were
+        decided by :meth:`_warm_counts_for_this_read`. Never raises."""
+        try:
+            stats = self.last_cycle_stats
+            if stats is not None:
+                stats["warm_cap_used"] = warm_cap
+                stats["warm_priority_used"] = min(priority_batches, warm_cap)
+                stats["warm_regime"] = regime
+                stats["pre_warm_failed_requests"] = failed
+                stats["pre_warm_s"] = pre_warm_s
+            log.info("webull_chain: warm counts this read: batches %d, priority %d, regime %s, option requests "
+                     "before the warm pass %d, failed %s, elapsed before the warm pass %.1fs", warm_cap,
+                     min(priority_batches, warm_cap), regime, self._cycle_option_requests,
+                     "n/a" if failed is None else failed, pre_warm_s if pre_warm_s is not None else float("nan"))
+        except Exception:
+            log.warning("webull_chain: could not write the warm counts line")
 
     def _log_warm_batches(self, warm_asked: Sequence[str], warm_answers: Mapping[str, VendorQuote],
                           prio_syms: frozenset[str], warm_only: Mapping[str, VendorQuote]) -> None:
@@ -3894,6 +4148,9 @@ class WebullChainBuilder:
                 snap = None
             if snap is not None and snap.price == snap.price and snap.price > 0:
                 return snap.price, snap
+        # R1 step 1, fix round 1 (N9): this cycle's stock print did not come back (a failed request of the same host, or no budget
+        # left to ask): the read may go on with the previous book's spot, but it is not a read with no failed request.
+        self._cycle_other_failed += 1
         if self._last_book_spot is not None:
             prior_spot, shipped_at = self._last_book_spot
             if (now - shipped_at).total_seconds() <= _PRIOR_SPOT_MAX_AGE_S:
@@ -4094,6 +4351,7 @@ class WebullChainBuilder:
             self._listing_limiter.record(at)
             self._cycle_requests += 1
             if result is None:
+                self._cycle_other_failed += 1       # R1 step 1, fix round 1 (N9): a failed request of the same host, for the guard
                 # An unreadable page must never latch this refresh shut for
                 # the rest of the market date. Setting `_warm_refresh_started`
                 # BEFORE this check (the B1 defect) meant a page that failed
