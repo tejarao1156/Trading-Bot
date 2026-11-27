@@ -680,8 +680,9 @@ def test_parallel_batches_built_a_different_book_than_serial_order(tmp_path):
     assert key(parallel) == key(serial)
     assert parallel.spot == serial.spot and parallel.snapshot_ts == serial.snapshot_ts
     # 26 Nov 2026 (R1 step 1): the record of which counts a read used says how it knew (the one-at-a-time path cannot read an
-    # outcome); every other key agrees.
-    record = ("warm_regime", "pre_warm_failed_requests")
+    # outcome); every other key agrees. Fix round 1: `pre_warm_s` is the wall time the read had used before the warm pass, so it
+    # differs between two builds by nature (the two builders run one after the other on the real clock).
+    record = ("warm_regime", "pre_warm_failed_requests", "pre_warm_s")
     assert {k: v for k, v in pb.last_cycle_stats.items() if k not in record} == {
         k: v for k, v in sb.last_cycle_stats.items() if k not in record}
     assert (sb.last_cycle_stats["warm_regime"], sb.last_cycle_stats["pre_warm_failed_requests"]) == ("unknown_outcomes", None)
