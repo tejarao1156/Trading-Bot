@@ -252,6 +252,16 @@ def test_the_reachable_rule_read_a_bar_of_another_session():
     assert got.sigma == pytest.approx(sigma_of([400.0, 400.4, 399.9, 400.8, 401.2, 400.7, 401.5, 402.0]), rel=1e-12)
 
 
+def test_a_premarket_or_after_hours_bar_priced_the_sigma():
+    """Only the regular session counts: a wild pre-market tape of the same day, final long before the entry, must not move sigma, and the pair
+    09:29 -> 09:30 is no return."""
+    regular = [400.0, 400.4, 399.9, 400.8, 401.2, 400.7, 401.5, 402.0, 401.1]
+    pre = closes_bars(FULL, [380.0, 410.0, 385.0, 415.0, 390.0, 420.0, 395.0, 399.0], first_hour=9, first_min=22)       # 09:22 to 09:29
+    both = (*pre, *closes_bars(FULL, regular))
+    got = tps.sigma_before(at(FULL, 9, 30) + dt.timedelta(minutes=len(regular) + 2), both, finals_for(both))
+    assert got.sigma == pytest.approx(sigma_of(regular), rel=1e-12) and got.returns == len(regular) - 1 and got.holes == 0
+
+
 def test_the_estimator_took_fewer_than_five_returns():
     closes = [400.0, 400.4, 399.9, 400.8, 401.2]                                          # four returns
     bars = closes_bars(FULL, closes)

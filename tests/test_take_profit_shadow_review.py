@@ -305,6 +305,20 @@ def test_a_non_finite_number_reached_the_side_file():
     assert "NaN" not in blob and "Infinity" not in blob
 
 
+def test_a_nan_g_reached_the_side_file():
+    """The record is strict JSON: a NaN or an infinity anywhere in a figure is written as `null`, never as a number."""
+    import dataclasses
+
+    day = _nan_day()
+    bad = dataclasses.replace(day.candidates["fixed_20"], g=math.nan, all_sum=math.inf, targets=(math.nan, math.inf))
+    broken = dataclasses.replace(day, candidates={**day.candidates, "fixed_20": bad},
+                                 real={**day.real, "fixed_20": tps.RealStats(1, math.inf, math.nan)})
+    blob = tps.to_json(broken)
+    assert blob["candidates"]["rules"]["fixed_20"]["g"] is None and blob["candidates"]["rules"]["fixed_20"]["all_sum"] is None
+    assert blob["real"]["rules"]["fixed_20"]["sum"] is None and blob["real"]["rules"]["fixed_20"]["mean"] is None
+    json.dumps(blob, allow_nan=False)
+
+
 def _nan_day():
     bars = bars_with(FULL, o=400.0, c=380.0, hi=401.0, lo=378.0)
     from tests._take_profit_shadow_support import observations, row
