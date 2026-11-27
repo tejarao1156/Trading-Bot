@@ -613,7 +613,8 @@ def test_the_close_sale_for_a_hold_used_a_print_from_yesterday():
                 assert d.reason is ExitReason.HOLD, (field, bad, d)
 
 
-def test_a_fault_in_the_close_sale_for_a_hold_raised_out_of_decide(monkeypatch, caplog):
+@pytest.mark.parametrize("exc", [RuntimeError, TypeError, ValueError, KeyError, AttributeError, OSError, OverflowError, ZeroDivisionError])
+def test_a_fault_in_the_close_sale_for_a_hold_raised_out_of_decide(monkeypatch, caplog, exc):
     """``_stale_close_sale`` raising, and the calendar failing on its second read: each is a HOLD with today's text, logged at ERROR, and no exception
     out of ``decide`` (a raise there would skip the lot's whole exit check for the cycle)."""
     for opened, event, head in ((EARLIER, EVENT, "event flatten due"), (OLD_LOT, None, "max-hold reached")):
@@ -621,7 +622,7 @@ def test_a_fault_in_the_close_sale_for_a_hold_raised_out_of_decide(monkeypatch, 
         assert expected.detail.startswith(head)
 
         def boom(*a, **k):
-            raise RuntimeError("boom")
+            raise exc("boom")
 
         monkeypatch.setattr(lte, "_stale_close_sale", boom)
         with caplog.at_level(logging.ERROR):
@@ -635,7 +636,7 @@ def test_a_fault_in_the_close_sale_for_a_hold_raised_out_of_decide(monkeypatch, 
 
         def calendar_fails(day, _real=real, _calls=calls):
             _calls.append(day)
-            raise RuntimeError("the calendar could not answer")
+            raise exc("the calendar could not answer")
 
         # An earlier-day lot is due without the calendar (``_same_day_due`` answers from the Eastern dates), so the only read is the close sale's own
         # (the helper's fault path); a lot due by the window reads it twice (the rung's own reading, tested through ``test_a_stale_sale_helper_that_raised...``).
