@@ -317,9 +317,14 @@ def test_the_entry_claimed_a_gate_nobody_ran():
     """The adversarial review, the independent verifier and the full suite are the coordinator's. The entry says so, and says of the run
     that it is the builder's own."""
     entry = _entry()
-    assert "VERIFIED" not in entry.replace("NOT claimed", ""), "the entry claims a verdict that nobody has given"
+    assert "VERIFIED" not in entry.replace("NOT claimed", "").replace("VERIFIED WITH NOTES", ""), (
+        "the entry claims a verdict that nobody has given")
+    assert entry.count("VERIFIED WITH NOTES") == 1 and "VERIFIED WITH NOTES" in _fix_round_two_paragraph(), (
+        "the verifier's verdict is claimed outside the fix round 2 paragraph, or more than once")
     assert entry.count("MERGE AFTER FIXES") == 1 and "MERGE AFTER FIXES" in _fix_round_paragraph(), (
         "the review's verdict is claimed outside the fix-round paragraph, or more than once")
+    assert "the full suite is still the coordinator's" in _fix_round_two_paragraph(), (
+        "the fix round 2 paragraph does not say that the full suite has not run")
     claimed = entry[entry.index("**Not claimed.**"):entry.index("**Not locked to paper in code, said plainly.**")]
     for needle in ("The independent verifier and the full suite are the coordinator's and are NOT claimed here",
                    "the adversarial review has run and the fix round below answers it",
@@ -362,6 +367,24 @@ FIX_ROUND_TESTS = (
 """The tests the fix round added, each named in the fix-round paragraph."""
 
 
+FIX_ROUND_2_LEAD = "**Fix round 2 (26 Nov 2026, after the independent verifier).**"
+FIX_ROUND_2_TESTS = (
+    "test_a_lab_book_fold_followed_its_row_and_not_its_book",
+    "test_a_row_closed_when_a_field_outside_its_key_changed",
+    "test_a_scrolled_list_jumped_back_to_its_top_at_the_next_refresh",
+    "test_a_list_scrolled_a_few_pixels_was_put_back_at_its_top",
+    "test_the_page_sent_the_reader_to_a_tab_or_a_place_that_is_not_there",
+    "test_the_order_test_searched_above_its_clone_for_a_repository",
+    "test_the_bare_step_two_revert_was_said_to_apply",
+    "test_the_entry_said_the_bare_step_two_revert_applies",
+    "test_the_entry_had_no_fix_round_paragraph_for_the_verifier",
+)
+"""The tests the fix round 2 added or changed, each named in its paragraph (the first five are the verifier's survivors F4 to F8: they pass
+on the head, because the code is right, and each fails with its mutant put back)."""
+BARE_STEP2 = ("e0669a3c", "c0792562", "332ab310")
+"""The three commits of step 2 by themselves (the page, its tests first and the lab test). Not an order: see the rollback paragraph."""
+
+
 def _fix_round_paragraph() -> str:
     entry = _entry()
     assert FIX_ROUND_LEAD in entry, "the entry has no paragraph for the fix round that answered the review"
@@ -379,6 +402,46 @@ def test_the_entry_had_no_fix_round_paragraph_for_the_review():
     for needle in ("(S1)", "(S2)", "(S3)", "MERGE AFTER FIXES", "Not changed, said plainly", "has not been reviewed again",
                    "the independent verifier and the full suite are the coordinator's"):
         assert needle in para, f"the fix-round paragraph does not say {needle!r}"
+
+
+def _fix_round_two_paragraph() -> str:
+    entry = _entry()
+    assert FIX_ROUND_2_LEAD in entry, "the entry has no paragraph for the fix round that answered the verifier"
+    begin = entry.index(FIX_ROUND_2_LEAD)
+    return entry[begin:entry.index("**Rollback.**", begin)]
+
+
+def test_the_entry_had_no_fix_round_paragraph_for_the_verifier():
+    """The verifier of 26 Nov 2026 said VERIFIED WITH NOTES: no defect in the code, three false or weak sentences of this entry (F1 the bare
+    step 2 revert, F2 the git ceiling, F3 the cost on Paper), five gaps in the tests (F4 to F8) and one mutant that only Chromium makes
+    equivalent (F9). The paragraph gives each finding and what was done, names each test it added or changed, says that F9 has no test and why,
+    says what it did not do, and sits after the fix round 1 paragraph, before the rollback."""
+    para = _fix_round_two_paragraph()
+    for name in FIX_ROUND_2_TESTS:
+        assert f"`{name}`" in para, f"the fix round 2 paragraph does not name {name}"
+    for needle in ("(F1)", "(F2)", "(F3)", "(F4)", "(F5)", "(F6)", "(F7)", "(F8)", "(F9)", "VERIFIED WITH NOTES",
+                   "the full suite is still the coordinator's", "has not been reviewed again", "no test",
+                   "the code is right", "Not done, said plainly"):
+        assert needle in para, f"the fix round 2 paragraph does not say {needle!r}"
+    entry = _entry()
+    assert entry.index(FIX_ROUND_LEAD) < entry.index(FIX_ROUND_2_LEAD) < entry.index("**Rollback.**"), (
+        "the fix round 2 paragraph is not between the fix round 1 paragraph and the rollback")
+
+
+def test_the_entry_said_the_bare_step_two_revert_applies():
+    """Verifier note F1: the entry said a revert of step 2's three commits by themselves (``e0669a3c c0792562 332ab310``) applies and then
+    leaves two red entry tests. That was true at ``0b96ed39``. At the commit that last edited this test it does not apply at all: it conflicts in the
+    page and in step 2's test file, because the fix round edited both after those commits. The rollback paragraph says both, and says which."""
+    entry = _entry()
+    paragraph = entry[entry.index("**Rollback.**"):entry.index("**Deployment.**")]
+    for needle in ("At the commit that last edited this entry's test it does not apply",
+                   "conflicts in `src/tbot/web/static/index.html` and in `tests/test_what_the_reader_opened_stayed_open.py`",
+                   "because the fix round edited both after those commits", "At `0b96ed39`, before the fix round, it applied",
+                   "It is not an order either way", "`test_the_bare_step_two_revert_was_said_to_apply`"):
+        assert needle in paragraph, f"the rollback paragraph does not say {needle!r}"
+    assert " is NOT an order: it applies, and then" not in paragraph, "the rollback paragraph still says the bare revert applies at the head"
+    for sha in BARE_STEP2:
+        assert sha in paragraph
 
 
 def test_the_entry_gave_the_cap_a_limit_the_page_does_not_have():
@@ -400,11 +463,17 @@ def test_the_entry_gave_the_cap_a_limit_the_page_does_not_have():
 
 def test_the_entry_called_a_real_shadow_cost_noise():
     """The reviewer measured about +5 ms (+8%) on the Shadow tab's paint in two runs. The entry called the difference the noise of a loaded
-    host. It says the Shadow cost is small and real, gives the reviewer's figures as the reviewer's, and says Paper is within noise."""
+    host, then said the Shadow cost is real and Paper is "within noise". The verifier's PAIRED measure (the real ``keepOpen`` against a
+    pass-through, the two alternating call by call) is positive in all 16 cells, Paper included, so the entry gives both tabs' figures
+    as the verifier's, with the source and the load, and does not say Paper is within noise (verifier note F3)."""
     entry = _entry()
     cost = entry[entry.index("Cost, the median of 15 calls"):entry.index("The notes measured on the LIVE page")]
     assert "noise of a loaded host" not in cost, "the entry still calls the Shadow cost the noise of a loaded host"
-    for needle in ("The reviewer's own run", "about +5 ms (+8%) in both runs", "small and real, not only noise", "on Paper it is within noise"):
+    assert "within noise" not in cost, "the entry still says that the cost on Paper is within noise"
+    for needle in ("The reviewer's own run", "about +5 ms (+8%) in both runs", "small and real on both tabs",
+                   "The independent verifier's paired measure", "60 pairs for each cell", "a load average of 4 to 5",
+                   "all 16 cells", "Shadow +5.9 to +10.6 ms (+6 to +9%)", "Paper +3.1 to +12.8 ms (+3 to +16%)",
+                   "cannot see a cost of this size"):
         assert needle in cost, f"the cost paragraph does not say {needle!r}"
 
 
@@ -419,12 +488,18 @@ def test_the_entry_left_out_what_a_reload_does_after_a_rollback():
 
 
 # ---------------------------------------------------------------------------------------------- the rollback order
-def _clean_env():
-    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+def _clean_env(cwd):
+    """The environment of one git call: every ``GIT_*`` variable removed (a leaked one points git at another repository) and
+    ``GIT_CEILING_DIRECTORIES`` set to the PARENT of the folder git runs in, so git never walks above that folder. The operator's home
+    folder is itself a git repository: a clone that lost its own ``.git`` must fail, not read the home folder's history (review of
+    26 Nov 2026, F2: the entry said the ceiling was set and this function set none)."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["GIT_CEILING_DIRECTORIES"] = str(pathlib.Path(cwd).resolve().parent)
+    return env
 
 
 def _git(cwd, *args, timeout=300):
-    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=timeout, env=_clean_env(), check=False)
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=timeout, env=_clean_env(cwd), check=False)
 
 
 def _orders() -> tuple[list[str], list[str]]:
@@ -480,6 +555,35 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
     for rel in (*NEW_TESTS, ENTRY_TEST):
         assert not (clone / rel).exists(), f"{rel} is still there after the revert order"
     assert 'id="shadow"' in (clone / "src/tbot/web/static/index.html").read_text(encoding="utf-8")
+
+
+def test_the_order_test_searched_above_its_clone_for_a_repository(tmp_path):
+    """Verifier note F2: the entry said the order is tried "with ``GIT_CEILING_DIRECTORIES`` set" and ``_clean_env`` removed every ``GIT_*``
+    variable and set none. The operator's home folder is a git repository, so a folder with no ``.git`` of its own would have read its
+    history. A folder with no ``.git`` inside a folder that IS a repository must find no repository when git is called through ``_git``."""
+    outer, inner = tmp_path / "outer", tmp_path / "outer" / "inner"
+    inner.mkdir(parents=True)
+    made = _git(tmp_path, "init", "-q", str(outer))
+    assert made.returncode == 0, f"git init failed: {made.stderr.strip()[:200]}"
+    assert _git(outer, "rev-parse", "--show-toplevel").returncode == 0, "the outer folder is not a repository: the test cannot see a defect"
+    found = _git(inner, "rev-parse", "--show-toplevel")
+    assert found.returncode != 0, f"git walked above its folder and found a repository: {found.stdout.strip()}"
+    assert _clean_env(inner)["GIT_CEILING_DIRECTORIES"] == str(inner.resolve().parent)
+    assert not [k for k in _clean_env(inner) if k.startswith("GIT_") and k != "GIT_CEILING_DIRECTORIES"]
+
+
+def test_the_bare_step_two_revert_was_said_to_apply(tmp_path):
+    """Verifier note F1, applied: at the commit that last edited this test, a revert of step 2's three commits by themselves must
+    CONFLICT in the page and in step 2's test file, as the rollback paragraph says. (It applied at ``0b96ed39``; the fix round edited both
+    files after those commits.)"""
+    if not (ROOT / ".git").exists():
+        pytest.skip("not a git checkout (no .git)")
+    clone, _entry_commit = _clone_at_the_last_edit(tmp_path)
+    done = _git(clone, "revert", "--no-commit", *BARE_STEP2)
+    assert done.returncode != 0, "the bare revert of step 2's three commits applies: the entry says it conflicts"
+    conflicts = set(_git(clone, "diff", "--name-only", "--diff-filter=U").stdout.split())
+    assert {"src/tbot/web/static/index.html", "tests/test_what_the_reader_opened_stayed_open.py"} <= conflicts, (
+        f"the bare revert conflicts in other files than the entry says: {sorted(conflicts)}")
 
 
 def test_the_step_two_revert_order_did_not_apply(tmp_path):
