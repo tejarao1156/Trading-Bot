@@ -380,12 +380,19 @@ def test_the_script_declares_no_name_twice():
 def test_the_header_carries_realised_pnl_over_three_windows():
     """Day, week and all time, in the first thing anyone reads."""
     src = script_source()
-    for chip in ("c-pnl-day", "c-pnl-week", "c-pnl-all"):
-        assert chip in src, chip
+    # Layout C, group 1, step 7 (26 Nov 2026, his answer 4: "Header of 6 plain items: yes"): the header carries today only. The week and the
+    # all-time figures left it and are two cells of the money line (`renderHomeFigures`), with their n, their standard error and the words
+    # "every strategy that closed a lot". All three windows are still read from the one `/api/pnl` payload by `renderPnl`.
+    assert "c-pnl-day" in src
+    for gone in ("c-pnl-week", "c-pnl-all"):
+        assert f'"{gone}"' not in src and f'id="{gone}"' not in _html(), f"{gone} is back in the header"
     fn = re.search(r"function renderPnl\(.*?\n\}", src, re.S)
     assert fn, "renderPnl is gone"
-    for window in ("d.today", "d.week", "d.all_time"):
-        assert window in fn.group(0), window
+    figures = re.search(r"function renderHomeFigures\(.*?\n\}", src, re.S)
+    assert figures, "renderHomeFigures is gone: the week and all-time figures have no cell"
+    assert "d.today" in fn.group(0), "the header's day chip does not read today's window"
+    for window in ("pl.today", "pl.week", "pl.all_time"):
+        assert window in figures.group(0), f"the money line does not read {window}"
 
 
 def test_every_trade_can_be_opened_to_show_both_halves_of_the_why():
@@ -556,8 +563,9 @@ def test_the_unknown_news_bucket_panel_is_cut_with_the_news_tab():
     """
     src = script_source()
     assert 'id="news-unknown"' not in _html(), "the News tab's third-bucket element should be gone"
-    assert 'id="pane-paper"' in _html() and 'id="pane-shadow"' in _html(), \
-        "the two-tab redesign markup is missing"
+    # Layout C, group 1 (26 Nov 2026): the two panes are the two sections `sec-trades` and `sec-strategies`; the tabs are gone.
+    assert 'id="sec-trades"' in _html() and 'id="sec-strategies"' in _html(), \
+        "the layout C section markup is missing"
     # Read at its namespaced path since segregation H (the old path is an alias).
     assert '"/api/data/news"' in src or "'/api/data/news'" in src, \
         "the header's c-cal chip and the cycle log still need /api/news fetched"
@@ -674,6 +682,12 @@ def _node_eval(names, expr):
 
 
 # ------------------------------------------------------- every endpoint read
+READS_STOPPED_ON_PURPOSE = frozenset({
+    "/api/contracts", "/api/regime", "/api/forecast", "/api/watchlist", "/api/precedent", "/api/cost_alternatives",
+    "/api/event_study", "/api/research_daily"})
+"""The eight routes the page stopped reading on 26 Nov 2026 (layout C, group 1, step 8). Served, read by nothing on the page."""
+
+
 def test_every_endpoint_the_api_serves_has_a_reader_in_the_page():
     """An endpoint with no panel is a subsystem nobody looks at.
 
@@ -711,10 +725,18 @@ def test_every_endpoint_the_api_serves_has_a_reader_in_the_page():
             found = any(url.startswith(reads.split("{", 1)[0]) for url in asked)
         else:
             found = any(url.startswith(reads) for url in asked)
+        if not found and path in READS_STOPPED_ON_PURPOSE:
+            # Layout C, group 1, step 8 (26 Nov 2026, his answer 9: "Stop the 8 unused data reads: yes"): the page no longer reads these
+            # eight routes, because no panel draws them. They stay served, for two scripts and for their own API tests, so they are the
+            # one named exception to "every route has a reader in the page". tests/test_the_page_stopped_reading_what_nothing_draws.py
+            # holds that the page really does not read them and that they are still routes.
+            continue
         if not found:
             orphans.append(path)
     assert served, "no /api routes were enumerated at all"
     assert not orphans, f"served and never fetched by the page: {orphans}"
+    for path in READS_STOPPED_ON_PURPOSE:
+        assert path in served, f"{path} is on the stopped-reads list and the API no longer serves it: take it off the list"
 
 
 def test_the_reader_check_is_not_satisfied_by_a_comment():
@@ -918,7 +940,7 @@ def test_the_gamma_maps_provenance_panel_is_cut_with_the_market_tab():
     """
     html = INDEX.read_text(encoding="utf-8")
     assert 'id="gexprov"' not in html, "the Market tab's gamma-by-strike panel should be gone"
-    assert 'id="pane-paper"' in html and 'id="pane-shadow"' in html
+    assert 'id="sec-trades"' in html and 'id="sec-strategies"' in html          # layout C: the two panes are sections (26 Nov 2026)
 
 
 def test_the_api_publishes_every_provenance_field_the_gamma_map_computes(snapshot):

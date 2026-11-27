@@ -153,7 +153,8 @@ def test_header_counts_open_positions_before_the_first_trade_closes(tmp_path):
               "{open:__els['c-open'].textContent, cls:__els['c-open'].className,"
               " day:__els['c-pnl-day'].textContent}")
     assert "2" in out["open"] and out["open"].startswith("open positions")
-    assert "held" in out["cls"], "the held chip is not in the accent colour"
+    # layout C, step 7 (his answer 8: grey is normal): the held chip is grey, not the accent colour; amber says a lot has no price
+    assert "held" not in out["cls"] and "warn" not in out["cls"] and "dead" not in out["cls"], "the held chip is not grey"
     assert "none closed" in out["day"]
     assert "—" not in out["day"] and "day -" not in out["day"]
 
@@ -186,10 +187,11 @@ def test_a_simulated_only_week_hid_its_tier(tmp_path):
     empty = {"trades": 0, "net": None, "tier": None, "tiers": [], "held_apart": []}
     pnl = {"available": True, "sample_floor": 30, "by_day": [], "today": empty,
            "week": window, "all_time": window}
+    # layout C, group 1: the week is a cell of the money line (the header keeps one money chip, today's)
     out = run(tmp_path, {"/api/status": status(), "/api/pnl": pnl},
-              "__els['c-pnl-week'].textContent")
-    assert "simulated" in out, "a simulator-only week wore the real-venue face"
-    assert "week: 1 simulated" in out
+              "String(__els['home-today'].innerHTML)")
+    week = out[out.index("This week"):out.index("All time")]
+    assert "(simulated tier)" in week and "1 trade" in week, "a simulator-only week wore the real-venue face"
 
     # The real-venue tier is the ONE tier whose word is left off the face.
     real = {"trades": 6, "net": -31.72, "tier": "recorded",
@@ -211,9 +213,12 @@ def test_a_simulated_only_week_hid_its_tier(tmp_path):
                        {"tier": "mixed", "venues": ["webull->simulator"],
                         "trades": 1, "net": 5.0}],
              "held_apart": ["mixed", "simulated"]}
+    # layout C, group 1: the week is a cell of the money line; it says "no single total" and the count, and never a sum
     out = run(tmp_path, {"/api/status": status(), "/api/pnl": {**pnl, "week": mixed}},
-              "__els['c-pnl-week'].textContent")
-    assert out == "week: 3 closed · no single total"
+              "String(__els['home-today'].innerHTML)")
+    week = out[out.index("This week"):out.index("All time")]
+    assert "no single total" in week and "3 closed trades across tiers that are never added into one number" in week, week
+    assert "$" not in week, "a week with no single-tier headline was drawn with a dollar figure"
 
 
 def test_a_failed_pnl_read_left_yesterdays_days_table_up(tmp_path):
@@ -229,13 +234,14 @@ def test_a_failed_pnl_read_left_yesterdays_days_table_up(tmp_path):
 renderPnl({js(good)});
 const first=__els['days'].innerHTML;
 renderPnl(null);
+renderHomeFigures({{pl:null, pos:[]}});
 __out={{first:first, days:__els['days'].innerHTML, day:__els['c-pnl-day'].textContent,
-        week:__els['c-pnl-week'].textContent, all:__els['c-pnl-all'].textContent,
+        home:String(__els['home-today'].innerHTML),
         note:__els['daysnote'].textContent, orph:__els['daysorphans'].innerHTML}};
 """, tmp_path=tmp_path)
     assert "2026-09-28" in out["first"]
     assert "2026-09-28" not in out["days"], "yesterday's table stayed on screen"
     assert "did not answer" in out["days"]
-    for chip in ("day", "week", "all"):
-        assert "no reading" in out[chip]
+    assert "no reading" in out["day"]
+    assert out["home"].count("no reading") >= 3, "a window of the money line that did not answer was drawn as something else"
     assert out["note"] == "" and out["orph"] == ""

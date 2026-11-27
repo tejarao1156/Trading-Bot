@@ -9,6 +9,10 @@
 3. The daily review read the Kill-3 parameter version from a connection it had already closed, so the row always said "could not be
    read".
 Plus the test gaps the review found (D, E, G, H, J, P, Q, T3).
+
+Dashboard layout C, group 1 (26 Nov 2026): the header keeps one money chip (today). The week and all-time chips left it; the money line
+(`#home-today`) holds both. The tests below read the day chip where they read a chip, and the week and all-time CELLS of the money line
+(`renderHomeFigures`) where they read the other two chips: a cell's face is its text, its title is every `title=` of the cell.
 """
 from __future__ import annotations
 
@@ -53,19 +57,26 @@ def _with_a_day(pnl: dict) -> dict:
 def _render(tmp_path, pnl: dict) -> dict:
     return run_page(f"""
 renderPnl({js(pnl)});
-__out={{face:{{day:__els['c-pnl-day'].textContent, week:__els['c-pnl-week'].textContent, all:__els['c-pnl-all'].textContent}},
-        title:{{day:__els['c-pnl-day'].title, week:__els['c-pnl-week'].title, all:__els['c-pnl-all'].title}},
+renderHomeFigures({{pl:{js(pnl)}, pos:[]}});
+const cells=[...String(__els['home-today'].innerHTML).split('<div class="hfig">')].slice(1);
+const cell=name=>cells.find(c=>c.includes('>'+name+' '))||'';
+const text=h=>h.replace(/<[^>]*>/g,' ').replace(/&amp;/g,'&').replace(/\\s+/g,' ').trim();
+const titles=h=>[...h.matchAll(/title="([^"]*)"/g)].map(m=>m[1]).join(' | ');
+__out={{face:{{day:__els['c-pnl-day'].textContent, week:text(cell('This week')), all:text(cell('All time'))}},
+        title:{{day:__els['c-pnl-day'].title, week:titles(cell('This week')), all:titles(cell('All time'))}},
+        chips:{{week:__els['c-pnl-week'].textContent, all:__els['c-pnl-all'].textContent}},
         note:__els['daysnote'].textContent}};
 """, tmp_path=tmp_path)
 
 
 # ------------------------------------------------------------------------------------------ 1. the faces are the base text
-BASE_FACES = {"day": "today: 3 closed -$150.00", "week": "week: 25 closed -$285.28", "all": "all time: 106 closed +$324.26"}
+BASE_FACES = {"day": "today: 3 closed -$150.00", "week": ("25 trades", "-$285.28"), "all": ("106 trades", "+$324.26")}
 
 
 def test_a_chip_face_grew_a_suffix_and_the_header_wrapped_to_three_rows(tmp_path):
-    """The face is `label: n word net`, as at the base: no SE, no mean, no "all strategies" on it. A longer face is what pushed the
-    header to three rows (108 px against the cap of two rows, 77 px)."""
+    """The day chip's face is `label: n word net`, as at the base: no SE, no mean, no "all strategies" on it. A longer face is what pushed
+    the header to three rows (108 px against the cap of two rows, 77 px). The week and all time are cells of the money line now, with
+    their n and net, and no chip of theirs is drawn."""
     full = _pnl(today=_window(3, -150.0, **ONE_SESSION), week=_era_window(), all_time=_window(106, 324.26, **MANY_SESSIONS))
     for label, pnl in (("every window carries an SE", full),
                        ("an older server serves none", _pnl(today=_window(3, -150.0), week=_window(25, -285.28),
@@ -74,37 +85,40 @@ def test_a_chip_face_grew_a_suffix_and_the_header_wrapped_to_three_rows(tmp_path
                                                          week=_window(25, -285.28, se_why="one session: x", mean=-11.4),
                                                          all_time=_window(106, 324.26, se_why="one session: x", mean=3.0)))):
         out = _render(tmp_path, pnl)
-        assert out["face"] == BASE_FACES, f"{label}: {out['face']}"
+        assert out["face"]["day"] == BASE_FACES["day"], f"{label}: {out['face']['day']}"
+        for key in ("week", "all"):
+            assert all(word in out["face"][key] for word in BASE_FACES[key]), f"{label}: {out['face'][key]}"
+        assert out["chips"] == {"week": "", "all": ""}, f"{label}: a week or all-time chip is drawn in the header: {out['chips']}"
 
 
 def test_the_se_moved_to_the_chip_title(tmp_path):
     """The SE is not gone: the title (and the Home block, and the days note) carries it, with the mean it belongs to."""
     out = _render(tmp_path, _pnl(today=_window(3, -150.0, **ONE_SESSION), week=_era_window(),
                                  all_time=_window(106, 324.26, **MANY_SESSIONS)))
-    t = out["title"]
-    assert "mean +$3.06 a lot, SE ±$10.77" in t["all"] and "12 sessions" in t["all"] and "by session ±$16.30" in t["all"], t["all"]
+    t, f = out["title"], out["face"]
+    assert "mean +$3.06 a lot, SE ±$10.77" in f["all"] and "12 sessions" in f["all"] and "by session ±$16.30" in f["all"], f["all"]
     assert "lower bound -$14.70 per lot (one-sided 95%, t, 105 df" in t["all"], t["all"]
     assert "by session -$25.90 per lot (one-sided 95%, t, 11 df" in t["all"], t["all"]
     assert "SE n/a (one session)" in t["day"], t["day"]
-    assert "mean -$11.41 a lot, SE ±$25.41" in t["week"] and "lower bound -$54.88 per lot" in t["week"], t["week"]
+    assert "mean -$11.41 a lot, SE ±$25.41" in f["week"] and "lower bound -$54.88 per lot" in t["week"], (f["week"], t["week"])
     assert "a reading, not a finding" in t["all"], t["all"]
 
 
 def test_the_all_time_chip_pooled_four_strategies_and_said_so_nowhere(tmp_path):
-    """The all-time total pools every strategy that ever closed a lot. The face stays the base text, so the words live in the
-    title and in the days note (and not on the day or week chip)."""
+    """The all-time total pools every strategy that ever closed a lot. The all-time cell says so under its name ("every strategy that
+    closed a lot") and the days note says "all strategies" (and neither the day chip nor the week cell does)."""
     out = _render(tmp_path, _with_a_day(_pnl(today=_window(3, -150.0, **ONE_SESSION), week=_era_window(),
                                               all_time=_window(106, 324.26, **MANY_SESSIONS))))
-    assert "all strategies" in out["title"]["all"], out["title"]["all"]
-    assert "all strategies" not in out["title"]["day"] and "all strategies" not in out["title"]["week"]
+    assert "every strategy that closed a lot" in out["face"]["all"], out["face"]["all"]
+    assert "every strategy" not in out["face"]["week"] and "every strategy" not in out["title"]["day"]
     assert "all strategies" in out["note"], out["note"]
-    assert "all strategies" not in out["face"]["all"], "the face is the base text"
+    assert "all strategies" not in out["face"]["day"], "the day chip's face is the base text"
 
 
 def test_an_older_server_chip_said_nothing_about_its_missing_se(tmp_path):
     out = _render(tmp_path, _pnl(week=_window(6, -31.72)))
-    assert out["face"]["week"] == "week: 6 closed -$31.72"
-    assert "SE not served" in out["title"]["week"], out["title"]["week"]
+    assert "6 trades" in out["face"]["week"] and "-$31.72" in out["face"]["week"], out["face"]["week"]
+    assert "SE not served" in out["face"]["week"], out["face"]["week"]
 
 
 # ------------------------------------------------------------------------------------------ 2. ONE reading, a unit on every bound
