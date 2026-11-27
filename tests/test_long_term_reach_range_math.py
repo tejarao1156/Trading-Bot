@@ -607,3 +607,15 @@ def test_the_reach_group_slowed_the_proposer():
         rec.reachable_range(series, at=at_(11, 40), needed=needed, flatten_min_of=lambda now: 20.0, same_day_only=True)
         times.append(time.process_time() - start)
     assert statistics.median(times) < 0.020, times
+
+
+def test_the_day_was_taken_as_the_utc_date_in_the_evening():
+    """After 19:00 ET the UTC date is already the next day (CLAUDE.md section 1). A record built at 20:30 ET on Wed 25 Nov must still read WEDNESDAY's
+    bars and name WEDNESDAY's sale (the reviewer's mutant M23, which took the date in UTC, survived every earlier test)."""
+    series = series_of(minute_bars(walk(30)))
+    at = at_(20, 30)
+    assert at.astimezone(dt.UTC).date() == WED + dt.timedelta(days=1)
+    out = reach(series, at=at)
+    assert out["sigma_n"] == 29 and out["sigma_1m"] is not None, "the day's bars were looked for on the UTC date"
+    assert out["sale_at"] == "2026-11-25T15:40:00-05:00", "the sale was named on the UTC date"
+    assert out["minutes_left"] == pytest.approx(-290.0) and "already due" in (out["why"] or "")
