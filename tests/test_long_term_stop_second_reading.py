@@ -471,11 +471,11 @@ def test_the_candidate_step_judged_a_hypothetical_stop_on_one_reading(tmp_path):
     base = dict(now=NOW, asof=NOW.date(), config=cfg, occ_symbol="TSLA261030C00400000", entry_price=10.0, quantity=1, mark=8.7, sellable=8.7,
                 opened_at=OPENED, expiry=dt.date(2026, 10, 30), printed_bid=8.7, quote_age_s=5.0, next_event_date=None, close_before_end_min=20.0,
                 real_exit_reason="hold", stop_memory=True)
-    pc._long_term_exit_candidate(conn, "long_term_stop_fraction", 0.12, pc.LongTermCandidateContext(**base, stop_previous_bid=8.9))
+    pc._long_term_exit_candidate(conn, "long_term_stop_fraction", 0.10, pc.LongTermCandidateContext(**base, stop_previous_bid=8.9))
     assert conn.execute("SELECT count(*) FROM strategy_parameter_candidate").fetchone()[0] == 1, "the second reading under the proposed line sold nothing"
     conn2 = connect(tmp_path / "t2.sqlite3")
     migrate(conn2)
-    pc._long_term_exit_candidate(conn2, "long_term_stop_fraction", 0.12, pc.LongTermCandidateContext(**base, stop_previous_bid=9.5))
+    pc._long_term_exit_candidate(conn2, "long_term_stop_fraction", 0.10, pc.LongTermCandidateContext(**base, stop_previous_bid=9.5))
     assert conn2.execute("SELECT count(*) FROM strategy_parameter_candidate").fetchone()[0] == 0, "a first reading was judged as a sale"
 
 
