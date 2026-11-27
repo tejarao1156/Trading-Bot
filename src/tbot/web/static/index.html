@@ -924,7 +924,7 @@
       <table><thead><tr><th>Strategy</th><th>Rows</th><th>Non-overlapping holds</th>
         <th>Sessions</th><th>Result</th><th>Unknown</th><th>Set aside</th>
         <th>Last graded</th></tr></thead>
-        <tbody id="shadow"></tbody></table>
+        <tbody id="top-picks"></tbody></table>
     </div>
     <div id="shadowstatus" style="font-size:10.5px;margin-top:6px;line-height:1.6"></div>
   </section>
@@ -2938,6 +2938,62 @@ function renderBalanceNote(d){
     +(run.enabled===false?" The capital ledger is SWITCHED OFF, so money added or taken out is listed but not counted.":"");
 }
 
+// ---- B3 and B3b (step 2, 26 Nov 2026): what the reader opened stays open across a repaint, and a scrolled list keeps its place.
+// A repaint rebuilds a panel's HTML, so a row of "Every trade" opened "for why", a fold the script built (the "trades" fold of a
+// Strategy lab book, the "why · params" fold of a strategy box) and a list scrolled inside a panel all went back to closed and to
+// the top at the next refresh, five seconds after the click. Each such element now carries a stable key (data-keep for a row or a
+// fold, data-keep-scroll for a list). Before a panel is rebuilt the page READS which keys are open and how far each keyed list is
+// scrolled; after the rebuild it opens them again. Nothing is watched: no listener, no toggle handler, no request; the DOM is the
+// only record of what the reader opened. The key is the TRADE and never its place in the list: the list is newest first, so a key
+// by place opens the WRONG trade as soon as a new trade closes. A key on the page takes the page's state (a fold the reader closed
+// stays closed). A key that is not on the page this time (a read that failed and drew "did not answer") keeps its state, so it
+// opens again when it comes back. At most OPEN_KEEP_MAX keys are kept for a panel. The keys that are not on the page come first,
+// in the order they left it, and the keys open on the page now come last, in the order they are drawn, and the cap keeps the LAST
+// OPEN_KEEP_MAX: so a key that never returns ages out, the one that left longest ago first, and a fold the reader has open now is
+// never dropped for one that left, unless more than OPEN_KEEP_MAX are open on the page AT ONCE: then the ones drawn first close. Memory
+// only: a reload starts every row and fold closed and every list at its top. A list that is not shown (a hidden tab) has no layout,
+// so its position is not read and cannot be put back: it is rebuilt at its top. The node tests have no querySelectorAll, and
+// there keepOpen is a plain pass-through.
+const OPEN_KEEP_MAX=200;
+const openKept=new Map();                                  // panel id -> the keys the reader left open
+const detailsIsOpen=n=>n.tagName==="DETAILS"&&n.open===true;
+const openDetails=n=>{ if(n.tagName==="DETAILS") n.open=true; };
+const tradeRowOpen=row=>{ const p=$("why-"+row.dataset.i); return !!p&&p.hidden===false; };
+const openTradeRow=row=>{ const p=$("why-"+row.dataset.i); if(!p) return; p.hidden=false;
+  const c=row.querySelector(".caret"); if(c) c.textContent="−"; };
+function keepOpen(id,rebuild,isOpen,open){
+  isOpen=isOpen||detailsIsOpen; open=open||openDetails;
+  const el=$(id);
+  if(!el||typeof el.querySelectorAll!=="function"){ rebuild(); return; }
+  const was=openKept.get(id)||new Set();
+  const onPage=new Set(), openNow=[], keep=new Set(), scroll=new Map();
+  for(const n of el.querySelectorAll("[data-keep]")){ onPage.add(n.dataset.keep); if(isOpen(n)) openNow.push(n.dataset.keep); }
+  for(const k of was) if(!onPage.has(k)) keep.add(k);     // keys not drawn this time, the longest gone first (the cap drops these first)
+  for(const k of openNow) keep.add(k);                    // what is open on the page now goes last, so the cap drops it last
+  for(const n of el.querySelectorAll("[data-keep-scroll]")) if(n.scrollTop>0) scroll.set(n.dataset.keepScroll,n.scrollTop);
+  const kept=new Set([...keep].slice(-OPEN_KEEP_MAX));
+  openKept.set(id,kept);
+  rebuild();
+  const after=$(id);
+  if(!after||typeof after.querySelectorAll!=="function") return;
+  for(const n of after.querySelectorAll("[data-keep]")) if(kept.has(n.dataset.keep)) open(n);
+  for(const n of after.querySelectorAll("[data-keep-scroll]")){ const top=scroll.get(n.dataset.keepScroll); if(top) n.scrollTop=top; }
+}
+// A trade row's key: its two orders, the contract, both times and the lot; a repeat in the served order (two lots of one order
+// closed by one sell) gets #1, #2, the rule `tbot.learning.postmortem.trip_keys` uses for the same case. A trip with no order ids
+// (an older answer) still gets a key from its contract and times.
+function tradeKeys(rows){
+  const seen=new Map();
+  return rows.map(t=>{
+    const base=[t.entry_order_id,t.exit_order_id,t.occ_symbol,t.opened_at,t.closed_at,t.lot_no]
+      .map(v=>v==null?"":String(v)).join("|");
+    const n=seen.get(base)||0; seen.set(base,n+1);
+    return n?base+"#"+n:base;
+  });
+}
+// An entry fold's key. The prefix names the strategy and the list (or the Strategy lab book: a book and its inverted twin trade
+// the same contract at the same time, so the book id is part of the key).
+const entryKey=(e,prefix)=>prefix+":"+[e.occ_symbol,e.opened_at,e.closed_at].map(v=>v==null?"":String(v)).join("|");
 function renderTrades(d, pl){
   const tb=$("trades"); if(!tb) return;
   renderBalanceNote(d);
@@ -2999,6 +3055,7 @@ function renderTrades(d, pl){
   // A failed read says so; an API that predates the post-mortem says nothing.
   if(pms) pms.textContent=d.postmortem_summary
     ? (d.postmortem_summary.line||"") : (d.postmortem_note||"");
+  const tkeys=tradeKeys(rows);
   const parts=rows.map((t,i)=>{
     // A cross-venue artifact is held apart from the record, and the row says
     // so where a human looks first -- `as_row` serves `artifact` and
@@ -3064,7 +3121,7 @@ function renderTrades(d, pl){
     // halves agree and "entry->exit" when they do not, because naming one of
     // the two would be false about the other half of the trade.
     const cname = esc(occLabel(t.occ_symbol));
-    return `<tr class="trade${art?" muted":""}" data-i="${i}">`
+    return `<tr class="trade${art?" muted":""}" data-i="${i}" data-keep="${esc(tkeys[i])}">`
       +`<td><span class="caret">+</span>${cname}${mcChip(mcStrategyOf(b))}${pmChip(t.postmortem)}${art?' <span class="muted">held apart</span>':""}</td>`
       +`<td class="muted">${esc(etStamp(t.closed_at))}</td>`
       +`<td>${Number(t.quantity)||1}</td>`
@@ -3293,7 +3350,7 @@ function shadowPnlBlockHtml(spnl,atr){
     +`<dt>All time, modelled picks</dt><dd>${windowLine(spnl.all_time)}</dd>`
     +`<dt>Own picks open (not yet graded)</dt><dd>${openTotal}</dd>`
     +`<dt>What-if rows open today</dt><dd>${whatIfOpenHtml(atr)}</dd></dl>`
-    +`<div class="scroll" style="max-height:160px;margin-top:6px">`
+    +`<div class="scroll" data-keep-scroll="shadow-strategies" style="max-height:160px;margin-top:6px">`
     +`<table><thead><tr><th>Strategy</th><th>Tier</th><th>Own open</th><th>Note</th></tr></thead>`
     +`<tbody>${rows}</tbody></table></div></div>`;
 }
@@ -3337,7 +3394,7 @@ function renderShadowStats(lr,spnl,sbx,atr){
   // "mean_reversion"), a different record from the modelled picks in the block below.
   // P-9: `n` counts independent WINDOWS (concurrent lots are one trial), so the tag says windows, never trades.
   if(tag) tag.textContent=`${totalN} live-fill window${totalN===1?"":"s"} graded, across ${keys.length} path${keys.length===1?"":"s"} (not the modelled record below)`;
-  box.innerHTML=summary+`<div class="scroll" style="max-height:200px">`
+  box.innerHTML=summary+`<div class="scroll" data-keep-scroll="shadow-paths" style="max-height:200px">`
     +`<table><thead><tr><th>Strategy</th><th>Live-fill windows</th><th>Right on direction</th>`
     +`<th>Trend vs. the 80% promotion bar</th></tr></thead><tbody>`
     +rows.join("")+`</tbody></table></div>`
@@ -4693,7 +4750,7 @@ function renderPositions(pos, acct, mk, fr, st, cy){
 // split at all, so nothing here can be a finding the sample does not support.
 const TOP_PICKS_QUIET_DAYS=7;
 function renderShadow(d){
-  const tb=$("shadow"); if(!tb) return;
+  const tb=$("top-picks"); if(!tb) return;
   const plural=(k,one,many)=>`${k} ${k===1?one:(many||one+"s")}`;
   const tag=$("t-shadow"), note=$("shadownote"), st=$("shadowstatus");
   const row=(msg,style)=>`<tr><td colspan="8" class="empty"${style?` style="${style}"`:""}>${esc(msg)}</td></tr>`;
@@ -5558,7 +5615,7 @@ function featureList(v){
   const items=typeof v==="string"?[v]:v;
   return Array.isArray(items)?items.filter(x=>x!=null&&String(x).trim()!=="").map(String):[];
 }
-function featureReadoutHtml(f){
+function featureReadoutHtml(f,key){
   if(!f) return "";
   const pick=(pairs)=>pairs.filter(([k])=>f[k]!=null)
     .map(([k,lab,as])=>`${esc(lab)} ${fmtFeatureAs(f[k],as)}`);
@@ -5570,7 +5627,7 @@ function featureReadoutHtml(f){
   const lists=FEATURE_LIST_LABELS.map(([k,lab])=>[lab,featureList(f[k])])
     .filter(([,items])=>items.length&&!shown.includes(items.join("; ")));
   const groups=FEATURE_GROUPS.map(([heading,pairs])=>[heading,pick(pairs)]).filter(([,bits])=>bits.length);
-  const summaryOpen=`<details style="display:inline"><summary class="muted" `
+  const summaryOpen=`<details${key?` data-keep="${esc(key)}"`:""} style="display:inline"><summary class="muted" `
     +`style="font-size:9.5px;cursor:pointer;display:inline">`;
   if(!texts.length&&!lists.length&&!groups.length){
     // A row with only the numeric params (every row written before 13 Nov 2026) reads exactly
@@ -5591,13 +5648,13 @@ function featureReadoutHtml(f){
     +`<div style="font-size:10px;margin:2px 0 4px;padding-left:6px;border-left:2px solid var(--line)">`
     +textHtml+listHtml+plainHtml+`</div></details>`;
 }
-function tradeEntryLine(e){
+function tradeEntryLine(e,prefix){
   if(!e) return "";
   const when=e.closed_at?etStamp(e.closed_at):(e.opened_at?etStamp(e.opened_at)+" (open)":"—");
   const pnl=e.pnl_dollars==null?"—":money(e.pnl_dollars);
   return `<div class="muted" style="font-size:10.5px">${esc(e.occ_symbol||"—")} `
     +`<span class="${e.pnl_dollars>0?"pos":e.pnl_dollars<0?"neg":""}">${pnl}</span> `
-    +`<span class="muted">${when}</span> ${featureReadoutHtml(e.features)}</div>`;
+    +`<span class="muted">${when}</span> ${featureReadoutHtml(e.features,prefix?entryKey(e,prefix):undefined)}</div>`;
 }
 // Both columns are already sorted newest-first by the server and already
 // windowed to the last 30 days (TRADE-HISTORY-WINDOW, 7 Nov 2026); this only
@@ -5605,14 +5662,14 @@ function tradeEntryLine(e){
 // the rest of the page down -- the operator's own words: "can I have it to
 // be scrollable".
 const TRADE_LIST_MAX_HEIGHT="180px";
-function tradeListHtml(split,limit){
+function tradeListHtml(split,limit,prefix){
   if(!split) return '<span class="muted">none yet</span>';
   const wins=(split.wins||[]).slice(0,limit||undefined);
   const losses=(split.losses||[]).slice(0,limit||undefined);
   if(!wins.length&&!losses.length) return '<span class="muted">none yet</span>';
   const col=(heading,n,rows)=>`<div><div class="muted" style="font-size:10px">${heading} (${n})</div>`
-    +`<div style="max-height:${TRADE_LIST_MAX_HEIGHT};overflow-y:auto">`
-    +(rows.map(tradeEntryLine).join("")||'<span class="muted">none</span>')+`</div></div>`;
+    +`<div${prefix?` data-keep-scroll="${esc(prefix+":"+heading)}"`:""} style="max-height:${TRADE_LIST_MAX_HEIGHT};overflow-y:auto">`
+    +(rows.map(e=>tradeEntryLine(e,prefix)).join("")||'<span class="muted">none</span>')+`</div></div>`;
   return `<div style="display:grid;grid-template-columns:1fr 1fr;gap:6px">`
     +col("Losing",losses.length,losses)+col("Winning",wins.length,wins)+`</div>`;
 }
@@ -5720,7 +5777,7 @@ function changesColumnHtml(name,pp){
   if(!pp||pp.available===false) return '<span class="muted" style="font-size:9.5px">—</span>';
   const rows=(pp.proposals||[]).filter(p=>p.strategy===name);
   if(!rows.length) return '<span class="muted" style="font-size:9.5px">none yet</span>';
-  return `<div style="max-height:${TRADE_LIST_MAX_HEIGHT};overflow-y:auto">`
+  return `<div data-keep-scroll="${esc(name+":changes")}" style="max-height:${TRADE_LIST_MAX_HEIGHT};overflow-y:auto">`
     +rows.map(changeRowHtml).join("")+`</div>`;
 }
 // signal_desk's "Potential" would otherwise re-list the exact same desk
@@ -5731,7 +5788,7 @@ function changesColumnHtml(name,pp){
 // with no fuller version elsewhere, so only signal_desk is special-cased.
 function potentialBlockHtml(name,box){
   if(name==="signal_desk"){
-    return '<span class="muted">see "What it ranked this cycle" above for '
+    return '<span class="muted">see "What it ranked this cycle" for '
       +'the desk\'s full per-signal reads</span>';
   }
   // UIS-7 (20 Nov 2026): a null potential with a served `potential_note` means the feed is not wired,
@@ -5801,6 +5858,7 @@ function whatIfTodayHtml(strategy,atr,box){
   return wrap(t+asOf+atStaleTail(atr));
 }
 function strategyBoxHtml(name,box,pp,atr){
+  const openKey=name+":open", allKey=name+":all";
   const tierTag=box.tier==="paper"
     ?'<span class="pos">paper</span>':'<span class="muted">shadow</span>';
   const openCount=Array.isArray(box.open)?box.open.length:0;
@@ -5814,16 +5872,16 @@ function strategyBoxHtml(name,box,pp,atr){
     +(box.features_note?`<div class="muted" style="font-size:9.5px">${esc(box.features_note)}</div>`:"")
     +`<div style="margin-top:4px"><b>Potential</b> ${potentialHtml}</div>`
     +`<div style="margin-top:4px"><b>Own open (${openCount})</b> `
-    +(openCount?(`<div style="max-height:${TRADE_LIST_MAX_HEIGHT};overflow-y:auto">`
+    +(openCount?(`<div data-keep-scroll="${esc(openKey)}" style="max-height:${TRADE_LIST_MAX_HEIGHT};overflow-y:auto">`
       +box.open.map(o=>`<div class="muted" style="font-size:10.5px">`
-      +`${esc(o.occ_symbol)} opened ${etStamp(o.opened_at)} ${featureReadoutHtml(o.features)}</div>`).join("")+`</div>`)
+      +`${esc(o.occ_symbol)} opened ${etStamp(o.opened_at)} ${featureReadoutHtml(o.features,entryKey(o,openKey))}</div>`).join("")+`</div>`)
       :'<span class="muted">none</span>')+`</div>`
     // "Closed" used to sit beside "All trades" as a near-duplicate: the server
     // builds "closed" by trimming "all" to its most recent 20 (CLAUDE.md
     // section 7, upstream/downstream sync) -- one merged list, using the
     // fuller of the two, reads better than two lists that mostly repeat each
     // other (DASH-DEDUP, 13 Nov 2026).
-    +`<div style="margin-top:4px"><b>Own closed trades (last 30 days)</b> ${tradeListHtml(box.all)}</div>`;
+    +`<div style="margin-top:4px"><b>Own closed trades (last 30 days)</b> ${tradeListHtml(box.all,undefined,allKey)}</div>`;
   const changes=`<div style="overflow-wrap:anywhere"><div class="muted" style="font-size:10px;font-weight:600">Changes</div>`
     +changesColumnHtml(name,pp)+`</div>`;
   return `<div class="card" style="border:1px solid var(--line,#333);border-radius:6px;padding:8px;margin-bottom:8px">`
@@ -5893,7 +5951,7 @@ function shadowAutoPromotionsHtml(d){
   const rows=d.promotions||[];
   if(!rows.length) return '<span class="muted">none yet -- no candidate has cleared the 5-trade floor with a '
     +'genuinely positive verdict</span>';
-  return `<div style="max-height:${TRADE_LIST_MAX_HEIGHT};overflow-y:auto">`
+  return `<div data-keep-scroll="auto-promotions" style="max-height:${TRADE_LIST_MAX_HEIGHT};overflow-y:auto">`
     +rows.map(p=>`<div class="muted" style="font-size:10.5px;margin-bottom:3px">`
       +`${p.applied_at?etStamp(p.applied_at):"—"} &middot; ${esc(p.strategy)}/${esc(p.key)}: `
       +`${escOrDash(p.old_value)} &rarr; <b>${escOrDash(p.new_value)}</b> `
@@ -6336,7 +6394,7 @@ function renderSwitches(d){
   const table=(title,counts,rule,rows)=>`<div class="swgroup"><h3>${esc(title)}`
     +(counts?` <span class="tag">${counts.ON||0} on · ${counts.OFF||0} off · ${counts.UNKNOWN||0} unknown</span>`:"")
     +`</h3>`+(rule?`<div class="cap">${esc(rule)}</div>`:"")
-    +`<div class="scroll swbox"><table>${cols}<tbody>`
+    +`<div class="scroll swbox" data-keep-scroll="${esc("switches:"+title)}"><table>${cols}<tbody>`
     +(rows.length?rows.map(line).join("")
       :`<tr class="swempty"><td colspan="5" class="empty">No switch belongs to this group.</td></tr>`)
     +`</tbody></table></div></div>`;
@@ -6349,7 +6407,7 @@ function renderSwitches(d){
     : table("Every switch",null,"",rest));
   box.innerHTML=parts.length?parts.join(""):alone("/api/switches served no switch","color:var(--warn)");
   note.textContent=String(d.note||"")+(d.settings_copy_note?` Settings table: ${d.settings_copy_note}.`:"");
-  renderSwitchModes(d.modes);
+  keepOpen("switch-modes",()=>renderSwitchModes(d.modes));
   renderCostGate(d.cost_gate);
 }
 // P-14 (RULES-13, 21 Nov 2026): the nine string modes the boolean tables cannot show. Server-decided: the value, where it
@@ -6391,7 +6449,7 @@ function renderSwitchModes(modes){
     +`The four strategy modes show the live tier the bot is using now. The loader lower-cases a word and replaces one it `
     +`does not know with a safe word (and logs an error), so a typo in a TBOT_ line shows the replacement here, set by `
     +`the environment. A value is shown as unreadable only when this process holds something that is not a legal word.</div>`
-    +`<div class="scroll swbox"><table><thead><tr class="swcols"><th>Mode</th><th>Value</th><th>Set by</th>`
+    +`<div class="scroll swbox" data-keep-scroll="string-modes"><table><thead><tr class="swcols"><th>Mode</th><th>Value</th><th>Set by</th>`
     +`<th class="swl">What it does</th><th class="swl">Lines for .env (each says what it does)</th></tr></thead><tbody>`
     +modes.map(line).join("")+`</tbody></table></div></div>`;
 }
@@ -6622,16 +6680,16 @@ function ctxCaption(id, ct, extra){
 // `/api/strategy_boxes`'s own `lab_books[book_id]`; `null` when that read
 // has not answered yet or named no books, in which case this book's row
 // just carries no disclosure rather than a broken one.
-function labBookDetailHtml(box){
+function labBookDetailHtml(box,book){
   if(!box) return "";
   const all=box.all||{wins:[],losses:[]};
   if(!(all.wins&&all.wins.length)&&!(all.losses&&all.losses.length)) return "";
-  return `<details style="margin-top:2px"><summary class="muted" `
+  return `<details${book!=null?` data-keep="${esc("lab:"+book)}"`:""} style="margin-top:2px"><summary class="muted" `
     +`style="font-size:9.5px;cursor:pointer">trades`
     +` <span class="muted">(last trade `
     +`${box.last_trade_at?etStamp(box.last_trade_at):"none yet"})</span></summary>`
     +trendLineHtml(box.trend)
-    +`<div style="margin-top:4px"><b>All trades (last 30 days)</b> ${tradeListHtml(all)}</div>`
+    +`<div style="margin-top:4px"><b>All trades (last 30 days)</b> ${tradeListHtml(all,undefined,book!=null?"lab:"+book+":all":undefined)}</div>`
     +`</details>`;
 }
 function renderLab(d,sbx){
@@ -6691,7 +6749,7 @@ function renderLab(d,sbx){
         +`${esc(b.cleared_live_bar||0)} of ${esc(b.trades)} trades also cleared the live `
         +`bar">explore ${esc(b.act_threshold)}</span>` : "";
     return `<tr><td>${esc(b.book)}${bar?" "+bar:""}`
-      +labBookDetailHtml(labBooks[b.book])+`</td><td class="muted">${sig}</td>`
+      +labBookDetailHtml(labBooks[b.book],b.book)+`</td><td class="muted">${sig}</td>`
       +`<td>${esc(b.trades)}</td>`
       +`<td style="color:${col}">${net>0?"+":""}${money(net)}</td>`
       +`<td>${esc(b.open_positions)}</td><td>${money(b.equity||0)}</td>`
@@ -6900,7 +6958,7 @@ function capitalAccountRows(acct){
     if(cb.enabled===false)
       rows.push(["Capital ledger",warn("SWITCHED OFF — money added or taken out is ignored")]);
     else if(chN(cb.not_applied)>0)
-      rows.push(["Capital rows not applied",warn(`${esc(cb.not_applied)} recorded and not applied — see the Trades tab`)]);
+      rows.push(["Capital rows not applied",warn(`${esc(cb.not_applied)} recorded and not applied — see the capital rows in "Every trade"`)]);
   }
   if(acct.per_trade_cap!==undefined){
     rows.push(["Trading base → per-trade cap",
@@ -7445,6 +7503,7 @@ function chooseTab(loc){
 }
 function applyTab(){
   const t=chooseTab(typeof window!=="undefined"?window.location:null);
+  const prev=currentTab;          // the tab shown before this call (null at boot)
   currentTab=t;
   if(!t) return null;
   try{ window.localStorage.setItem(TAB_KEY,t); }catch(e){ /* a convenience only */ }
@@ -7460,6 +7519,17 @@ function applyTab(){
     if(!tabFromHash(window.location.hash)&&window.history&&window.history.replaceState)
       window.history.replaceState(null,"","#"+t);
   }catch(e){ /* the tab still shows; only its highlight failed */ }
+  // B1 (b) and B2 (26 Nov 2026): the page moved on its own. A reload restored the old depth while every panel
+  // was still empty, and scroll anchoring then followed the panels as the first refresh filled them (a reload
+  // opened 2,426 px down on the fixture and about 20,000 px down on the live page); a tab change kept the
+  // depth of the last tab. So the browser's own restoration is turned off once, at boot (a reload opens at the
+  // top), and the window goes to the top only when the TAB changes. A hash that keeps the tab (a filter
+  // address) and the 5-second repaint never come through here with a new tab, so they never scroll.
+  try{
+    if(prev===null&&window.history&&"scrollRestoration" in window.history)
+      window.history.scrollRestoration="manual";
+    if(prev!==null&&prev!==t&&typeof window.scrollTo==="function") window.scrollTo(0,0);
+  }catch(e){ /* the tab still shows */ }
   setPairTop();
   return t;
 }
@@ -8812,7 +8882,7 @@ function renderMacdWatch(mr,sym){
   const el=$("mw-body-"+low); if(!el) return;
   const tag=$("t-mw-"+low), asof=$("mw-asof-"+low), note=$("mw-note-"+low);
   const cap=(text,cls)=>{ asof.textContent=text; asof.className="cap"+(cls?" "+cls:""); };
-  note.textContent="Read only: this tab has no control. Every figure is served by /api/watch_macd_rsi from files the "
+  note.textContent="Read only: this panel has no control. Every figure is served by /api/watch_macd_rsi from files the "
     +"record-only watcher writes. Evidence: docs/audit/research/macd-rsi-2026-10-18.md.";
   const by=(mr&&typeof mr==="object"&&mr.symbols&&typeof mr.symbols==="object")?mr.symbols:{};
   const p=by[sym];
@@ -8916,8 +8986,8 @@ function renderDataTab(mk){
     return;
   }
   if(gexNote){
-    gexNote.textContent="Read from the same chain snapshot as the Market tab's "
-      +"gamma-by-strike chart.";
+    gexNote.textContent="Read from the same chain snapshot as the option flow and the near-the-money "
+      +"option chain.";
     gexNote.className="cap";
   }
   const dAge=dataChainAge(mk), gexTag=$("data-gex-tag");
@@ -9105,7 +9175,7 @@ function paint(D){
   // UI-8 step 1: the two top-of-tab stats panels. Pure reads over data already
   // in hand above -- no new fetch, no new backend.
   dr("paper","paper-stats",()=>renderPaperStats(tr,pl,D.sbx));
-  dr("shadow","shadow-stats",()=>renderShadowStats(lr,spnl,D.sbx,D.atr));
+  dr("shadow","shadow-stats",()=>keepOpen("shadow-stats",()=>renderShadowStats(lr,spnl,D.sbx,D.atr)));
 
   // Every renderer is drawn through `draw`: a panel that throws says so where
   // it failed and lets the rest of the page, and the header, be drawn.
@@ -9117,12 +9187,12 @@ function paint(D){
   dr("paper","ddkv",()=>renderDrawdown(dd));
   dr("paper","blockers",()=>renderBlockers(bl)); dr("paper","resilience",()=>renderResilience(rs));
   dr("paper","longterm",()=>renderLongTerm(D.lt));
-  dr("paper","strategy-boxes-paper",()=>{
+  dr("paper","strategy-boxes-paper",()=>keepOpen("strategy-boxes-paper",()=>{
     $("strategy-boxes-paper").innerHTML=strategyBoxesHtml(D.sbx,"paper",D.pp);
-  });
-  dr("shadow","strategy-boxes-shadow",()=>{
+  }));
+  dr("shadow","strategy-boxes-shadow",()=>keepOpen("strategy-boxes-shadow",()=>{
     $("strategy-boxes-shadow").innerHTML=strategyBoxesHtml(D.sbx,"shadow",D.pp,D.atr);
-  });
+  }));
   dr("shadow","all-trades-shadow",()=>{
     $("all-trades-shadow").innerHTML=allTradesHtml(D.atr,"shadow");
   });
@@ -9136,26 +9206,26 @@ function paint(D){
     $("drive-earn-back").innerHTML=driveEarnBackHtml(D.deb);
   });
   dr("shadow","rule-loop",()=>renderRuleLoop(D.rl));
-  dr("shadow","shadow-auto-promotions",()=>{
+  dr("shadow","shadow-auto-promotions",()=>keepOpen("shadow-auto-promotions",()=>{
     $("shadow-auto-promotions").innerHTML=shadowAutoPromotionsHtml(D.sap);
-  });
+  }));
   dr("paper","macdrsi",()=>renderMacdRsi(D.mr));
   dr("paper","macdrsi-rows",()=>renderMacdRsiRows(D.mr),"row");
   dr("paper","features",()=>renderFeatures(ft),"row");
   dr("shadow","stratfeatures",()=>renderStrategyStatus(D.ss),"row");
-  dr("shadow","lab",()=>renderLab(lb,D.sbx),"row"); draw("days",()=>renderPnl(pl),"row");
+  dr("shadow","lab",()=>keepOpen("lab",()=>renderLab(lb,D.sbx)),"row"); draw("days",()=>renderPnl(pl),"row");
   dr("data","data-gex",()=>renderDataTab(mk));
-  dr("paper","trades",()=>renderTrades(tr,pl),"row");
+  dr("paper","trades",()=>keepOpen("trades",()=>renderTrades(tr,pl),tradeRowOpen,openTradeRow),"row");
   dr("paper","positions",()=>renderPositions(pos,acct,mk,fr,st,cy),"row");
   lcWireButtons();     // (re)wire the Sell button(s) renderPositions may have just drawn
   draw("c-ext",()=>renderQuote(qt));
   dr("shadow","signals",()=>renderSignals(sg,marketOpen,pageCycleS),"row");
   dr("paper","refusals",()=>renderRefusals(rf),"row");
-  dr("shadow","shadow",()=>renderShadow(sh),"row");
+  dr("shadow","top-picks",()=>renderShadow(sh),"row");
   dr("shadow","exitarms",()=>renderExitArms(ea),"row");
   dr("shadow","premarket",()=>renderPremarket(pm));
   dr("shadow","mw-body-tsla",()=>renderMacdWatch(D.mw,"TSLA"));
-  dr("paper","switches",()=>renderSwitches(sw),"row");
+  dr("paper","switches",()=>keepOpen("switches",()=>renderSwitches(sw)),"row");
   draw("c-drive",()=>renderDrive(od));
   dr("paper","freshness",()=>renderFreshness(fr)); dr("paper","webullpos",()=>renderWebull(wb),"row");
   // Header chips that do not depend on the status read.
