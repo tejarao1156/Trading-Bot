@@ -5,9 +5,11 @@
     ./.venv/bin/python scripts/eod_review.py --date 2026-11-18   # a named session
 
 It reads the ledger ``mode=ro`` (``query_only``), the day's recorded bars and the option book, the bot's own
-log (``--log``, once, only the day's lines) and writes ONE file: ``docs/research/eod/<date>.md`` (or ``<out-dir>/<date>.md``), by a temporary file and
+log (``--log``, once, only the day's lines) and writes ONE report file: ``docs/research/eod/<date>.md`` (or ``<out-dir>/<date>.md``), by a temporary file and
 a rename. It prints one summary line of the daily invariants (``invariants: INV-01 held, INV-03 held, INV-04 held``) and, LAST, the path
-of the report. It sets no value, writes no row and never touches the data directory.
+of the report. It sets no value, writes no row and never touches the data directory. For a session from 19 Nov 2026 on it also writes the take-profit
+shadow's side file ``<out-dir>/take-profit-shadow/<date>.json`` (option A, 26 Nov 2026: ``tbot.research.take_profit_shadow``; one file per session, read
+again on later evenings for the running decision table); a session before the same-day regime writes the report only.
 The logic and the tests live in ``tbot.research.eod_review``; this file is the command.
 
 **Exit codes.** 0 the report was written; 2 a usage or data error (the report was not written);
@@ -24,6 +26,7 @@ import argparse
 import contextlib
 import dataclasses
 import datetime as dt
+import json
 import os
 import sys
 from collections.abc import Sequence
@@ -223,6 +226,25 @@ def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -
         except Exception as exc:                            # one section must not take the report down
             clock_lines = host_clock_lines.unbuilt_line(exc)
         review = dataclasses.replace(review, mirror=(*review.mirror, *clock_lines))
+        # TAKE-PROFIT SHADOW (option A, 26 Nov 2026): the offline shadow of seven take-profit rules, ONE block, the last of the `try:`. The import is LOCAL (the shared
+        # import line is not edited, so another block that adds its own import never touches this line). The block reads this connection, the day's bars and the option
+        # book, returns the report lines and the side file's record, writes the side file (`<out-dir>/take-profit-shadow/<date>.json`, for a session from 19 Nov 2026 on)
+        # BEFORE the report, and never raises into the report: a fault is one line and no side file. The lines ride on the Kill-3 carrier (only the renderer reads it, last in
+        # section 2). Said plainly: if the report write below then fails (exit 2), the side file stays; the next run of the same date overwrites both.
+        try:
+            from tbot.research import take_profit_shadow
+
+            tp_lines, tp_side = take_profit_shadow.day_section(
+                conn, day, round_trips=_round_trips(conn), bar_set=bar_set, bars_path=data_dir / "bars" / f"webull-{day.isoformat()}.jsonl",
+                quality=review.quality, settings=settings, book_root=book_root, out_dir=out_dir, now=clock)
+        except Exception as exc:                            # one section must not take the report down
+            tp_lines, tp_side = (f"the take-profit shadow could not be built ({type(exc).__name__}).",), None
+        if tp_side is not None:
+            try:
+                _write_atomic(out_dir / "take-profit-shadow" / f"{day.isoformat()}.json", json.dumps(tp_side, indent=1, sort_keys=True, allow_nan=False) + "\n")
+            except (OSError, ValueError) as exc:
+                tp_lines = (*tp_lines, f"  - The take-profit shadow's side file could not be written ({type(exc).__name__}): later evenings will not count this session.")
+        review = dataclasses.replace(review, kill3=(*review.kill3, *tp_lines))
     finally:
         conn.close()
 
