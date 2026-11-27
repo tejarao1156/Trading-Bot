@@ -55,6 +55,9 @@ GOOD = {
     "sw": {"rows": [], "counts": {"ON": 58, "OFF": 14, "UNKNOWN": 0}},
     "rf": {"available": True, "today": {"total": 0}},
     "cy": [{"at": "2026-11-26T15:59:28-05:00"}],
+    # Fix round 1 (S5c): the health line reads the resilience rows; a normal reading adds no words.
+    "rs": {"running": True, "stalled": False, "settings": {"source": "postgres", "needs_restart": False},
+           "host_clock": {"state": "ok"}, "mirror": {"enabled": True, "connected": True}},
 }
 
 

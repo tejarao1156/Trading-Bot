@@ -448,19 +448,20 @@ def test_the_side_column_was_in_the_wrong_place_or_order():
 
 @pytest.mark.parametrize("width,height", [(1440, 900), (1280, 800)])
 def test_a_side_section_opened_and_the_main_column_moved(browser, width, height):
-    """An opened side section widens to the left over the main column. Nothing above it or beside it moves: not the header, not the
-    held lots and the money line, not the scroll position. The two big sections under the columns are pushed down by the opened
-    section (the way any accordion pushes what is below it) and are exactly where they were once it is closed again. (The notes
-    said the two big sections do not move: that was measured with them in the main column.)"""
+    """An opened side section grows DOWN in the side column. Nothing above it or beside it moves: not the header, not the held lots and
+    the money line, not the main column's width, not the scroll position. The two big sections under the columns are pushed down by the
+    opened section (the way any accordion pushes what is below it) and are exactly where they were once it is closed again."""
     page, errors, _ = open_page(browser, width, height)
-    still = ("#attention", "header")
+    still = ("#attention", "header", "#cside")
     before = {s: _rect(page, s) for s in still}
     below = {s: _rect(page, s) for s in ("#sec-trades", "#sec-strategies")}
     y0 = _y(page)
     for sid in SIDE:
         _open(page, sid)
-        for s in still:
+        for s in ("#attention", "header"):
             assert _rect(page, s) == before[s], f"opening {sid} moved {s}: {before[s]} -> {_rect(page, s)}"
+        side = _rect(page, "#cside")
+        assert side["x"] == before["#cside"]["x"] and side["w"] == before["#cside"]["w"], f"opening {sid} moved or widened the side column"
         for s, r in below.items():
             now = _rect(page, s)
             assert now["x"] == r["x"] and now["w"] == r["w"] and now["y"] >= r["y"], f"opening {sid} moved {s} up or sideways: {r} -> {now}"
@@ -475,20 +476,24 @@ def test_a_side_section_opened_and_the_main_column_moved(browser, width, height)
 
 @pytest.mark.parametrize("width,height", [(1440, 900), (1280, 800)])
 def test_an_opened_side_section_was_too_narrow_for_its_panel(browser, width, height):
-    """At 380 px five of the seven sections hold content wider than the column (Switches 741 px, Learning 645, Logs 587, Market
-    450, Health 437). An opened side section is as wide as the page's content, and no scroll box inside it hides content."""
+    """At 380 px five of the seven sections hold content wider than the column (Switches 741 px, Learning 645, Logs 587, Market 450,
+    Health 437). An opened side section stays in its column (it is never lifted over the main column: B1 of the review of 26 Nov 2026),
+    so its body is its own horizontal scroll box: nothing pokes out of the section, the page does not scroll sideways, and every
+    scroll box inside it ends at the section's edge."""
     page, errors, _ = open_page(browser, width, height)
     for sid in SIDE:
         _open(page, sid)
         info = page.evaluate("""(id) => { const d = document.getElementById(id); const b = d.getBoundingClientRect();
-            const narrow = [...d.querySelectorAll('*')].filter(e => { const c = getComputedStyle(e);
-              return (c.overflowX === 'auto' || c.overflowX === 'scroll') && e.scrollWidth > e.clientWidth + 1; })
-              .map(e => (e.id || e.className || e.tagName) + ' ' + e.scrollWidth + '>' + e.clientWidth);
-            const out = [...d.querySelectorAll('*')].filter(e => e.getBoundingClientRect().right > b.right + 1).length;
-            return {w: Math.round(b.width), left: Math.round(b.left), right: Math.round(b.right), narrow, out}; }""", sid)
-        assert info["w"] >= width - 60, f"{sid} is {info['w']}px wide opened at {width}"
-        assert not info["narrow"], f"{sid} hides content behind a scrollbar: {info['narrow']}"
-        assert info["out"] == 0, f"{sid} has {info['out']} elements past its edge"
+            const body = d.querySelector(':scope > .secbody'); const cs = getComputedStyle(body);
+            const out = [...d.querySelectorAll('*')].filter(e => { const r = e.getBoundingClientRect();
+              if (!r.width) return false; let p = e.parentElement;
+              while (p && p !== d) { const o = getComputedStyle(p).overflowX; if (o === 'auto' || o === 'scroll') return false; p = p.parentElement; }
+              return r.right > b.right + 1; }).length;
+            return {w: Math.round(b.width), right: Math.round(b.right), bodyOverflow: cs.overflowX, reach: body.scrollWidth - body.clientWidth, out,
+                    page: document.documentElement.scrollWidth - document.documentElement.clientWidth}; }""", sid)
+        assert info["bodyOverflow"] == "auto", f"{sid}: the opened body is not its own scroll box: {info}"
+        assert info["out"] == 0, f"{sid} has {info['out']} elements past its edge outside a scroll box"
+        assert info["page"] <= 0, f"{sid} made the page scroll sideways"
         _close(page, sid)
     page.close()
     assert not errors, errors
@@ -544,9 +549,10 @@ def test_the_one_column_rule_was_taken_out_between_900_and_1100px(browser, width
 
 
 def test_the_widening_rule_was_taken_out():
-    """The rule that lets an opened side section reach over the main column is in the style sheet, and it is off at 1100 px or less
-    (one column: nothing to reach over)."""
+    """The side column is a fixed column and an opened section grows down in it: there is no rule that lifts an opened section over the
+    main column (B1 of the review of 26 Nov 2026; its own test is in tests/test_an_opened_side_section_covered_the_sell_buttons.py). The
+    body of an opened section scrolls sideways by itself."""
     css = HTML[HTML.index("<style>"):HTML.index("</style>")]
-    assert re.search(r"\.cside details\.sec\[open\]\{[^}]*margin-left:calc\(", css), "no widening rule"
-    assert re.search(r"@media\(max-width:1100px\)\{[^}]*\.cside details\.sec\[open\]\{[^}]*margin-left:18px", css)
+    assert not re.search(r"\.cside details\.sec\[open\]\{[^}]*margin-left:calc\(", css), "the widening rule is back"
+    assert re.search(r"\.cside details\.sec\[open\]>\.secbody\{[^}]*overflow-x:auto", css)
     assert re.search(r"\.shell\{display:grid;grid-template-columns:minmax\(0,1fr\) \d+px", css)

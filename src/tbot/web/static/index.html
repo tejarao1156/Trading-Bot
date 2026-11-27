@@ -37,8 +37,10 @@
      their panes are gone, and every element id stays. */
   .shell{display:grid;grid-template-columns:minmax(0,1fr) 380px;gap:0 6px;align-items:start}
   .cside{min-width:0;padding:0 0 10px}
-  .cside details.sec[open]{position:relative;z-index:6;margin-left:calc(398px - 100vw + var(--sbw,0px));box-shadow:0 8px 28px rgba(0,0,0,.55)}
-  @media(max-width:1100px){.cside details.sec[open]{margin-left:18px;box-shadow:none;z-index:auto}}
+  /* An opened side section grows DOWN in its own column. It is never lifted over the main column: the review of 26 Nov 2026 found that
+     the first build did that (a negative margin, a z-index) and covered both Sell buttons, the standing-sell head and the money line,
+     and the open state came back at every reload. Content wider than the column scrolls inside the section's own body. */
+  .cside details.sec[open]>.secbody{overflow-x:auto}
   .cside details.sec{margin:10px 18px 0 0}
   .cside details.sec>summary h2.big{font-size:13px}
   .cside .pane-grid{grid-template-columns:minmax(0,1fr)}
@@ -74,13 +76,9 @@
   .gstrip .gs.big a{color:#fff}
   /* The smaller parts: the retired-rules list is information, not an alarm. */
   .gstrip .gs.quiet{color:var(--dim);font-size:10.5px}
-  /* Narrow screens: the navigation becomes a scrolling bar along the top. */
+  /* Narrow screens (the tabs are gone): one column, and the strip scrolls away with the page. */
   @media(max-width:900px){
     .shell{display:block}
-    .tabs{position:sticky;top:0;z-index:18;flex-direction:row;overflow-x:auto;gap:4px;
-      padding:8px 18px;background:var(--bg);border-bottom:1px solid var(--line)}
-    .tab{flex:0 0 auto;border-left:1px solid var(--line);white-space:nowrap}
-    .tab.on{border-left-color:var(--accent2);border-bottom:2px solid var(--accent)}
     .gstrip{position:static}
   }
   /* Home. */
@@ -427,7 +425,7 @@
   /* UI-8 step 1 (2026-11-05): the side-by-side pair layout is gone with the candidates column
      (only "open positions" survives, folded into Paper Trading); the narrow-screen height cap on
      the one remaining scroll area stays. */
-  @media(max-width:1099px){.pairscroll{max-height:60vh}}
+  @media(max-width:1100px){.pairscroll{max-height:60vh}}
 
 </style></head>
 <body>
@@ -4739,9 +4737,13 @@ function renderPositions(pos, acct, mk, fr, st, cy){
       :p.quote_stamp==="future"?" · stamped in the future":"";
     // A mark with no known age is stale and says so: an unknown age is never drawn as nothing
     // (G13). `mark_stale` is `null` for a lot with no mark at all, which draws "no price" alone.
+    // Restored in fix round 1 (S2 of the review of 26 Nov 2026): the second list of held lots (gone in step 3) said "age not served" when the key was
+    // absent and "age unknown" when it was null; this list drew nothing in both cases. A lot with no price has no age to say.
     const wAge=p.mark_age_s==null
-      ?(p.mark!=null&&p.mark_stale===true
-        ?` <span class="muted" style="font-size:9.5px;color:var(--warn)" title="${esc(p.mark_basis||"")}">age unknown</span>`:"")
+      ?(p.mark==null?""
+        :!("mark_age_s" in p)
+          ?` <span class="muted" style="font-size:9.5px;color:var(--warn)">age not served</span>`
+          :` <span class="muted" style="font-size:9.5px;color:var(--warn)" title="${esc(p.mark_basis||"")}">age unknown</span>`)
       :` <span class="muted" style="font-size:9.5px${p.mark_stale?";color:var(--warn)":""}"`
        +` title="${p.mark_source==="watch"
          ?`marked at ${esc(p.marked_at||"an unrecorded time")}; received `
@@ -6916,10 +6918,13 @@ const LEVEL_WORDS={L4:"trading: normal",L3:"trading: smaller",L2:"trading: exits
   L1:"trading: no new risk (a held price is missing)",L0:"trading: stopped"};
 function levelWords(st){
   const lv=st&&st.level;
-  const who=st&&st.profile==="paper"?"paper money · ":st&&st.profile==="prod"?"REAL MONEY · ":"";
+  // A profile the page does not know is said, in amber: it never reads as paper money (fix round 1, S3 of the review of 26 Nov 2026).
+  const known=st&&(st.profile==="paper"||st.profile==="prod");
+  const who=st&&st.profile==="paper"?"paper money · ":st&&st.profile==="prod"?"REAL MONEY · ":"profile unknown · ";
+  const amber=c=>(!known&&c==="")?"warn":c;
   if(!(typeof lv==="string"&&LEVEL_WORDS[lv])) return {text:who+"trading: unknown",cls:"warn"};
-  if(lv==="L0"&&st.market_open===false) return {text:who+"trading: stopped (market closed)",cls:""};
-  return {text:who+LEVEL_WORDS[lv],cls:lv==="L4"?"":lv==="L0"?"dead":"warn"};
+  if(lv==="L0"&&st.market_open===false) return {text:who+"trading: stopped (market closed)",cls:amber("")};
+  return {text:who+LEVEL_WORDS[lv],cls:amber(lv==="L4"?"":lv==="L0"?"dead":"warn")};
 }
 function chip(el,t,c){el.textContent=t;el.className="chip"+(c?" "+c:"")}
 
@@ -6932,11 +6937,16 @@ function chip(el,t,c){el.textContent=t;el.className="chip"+(c?" "+c:"")}
 // the clamp did not run, and that is exactly the failure worth seeing.
 function renderProfileChip(st){
   const el=$("c-profile"); if(!el) return;
-  const p=st.profile||"paper";
-  el.hidden=(p!=="prod");
+  // Hidden for exactly "paper" and nothing else: a missing profile or one the page does not know is a state that is not normal, and it
+  // shows (fix round 1, S3 of the review of 26 Nov 2026). `||"paper"` invented a normal state for it.
+  const p=st.profile;
+  el.hidden=(p==="paper");
   const dd=st.drawdown_halt_fraction, kill=st.kill_switch_daily_loss_fraction;
   const pct=v=>v==null?"?":`${Math.round(v*100)}%`;
-  if(p==="prod"){
+  if(p!=="prod"&&p!=="paper"){
+    chip(el,"profile unknown","warn");
+    el.title="the status read served no profile the page knows ("+(p==null?"none":JSON.stringify(String(p)))+"): it is not drawn as paper money";
+  }else if(p==="prod"){
     // 0.30 is the prod ceiling; anything above it means real money is running
     // under learning-phase limits, which is the one state that must shout.
     const loose=(dd!=null&&dd>0.30)||(kill!=null&&kill>0.30);
@@ -8670,7 +8680,7 @@ function renderHomeFigures(D){
   el.innerHTML=figBlock("Today",dayTxt,ok?pl.today:null,ok)
     +figBlock("This week",ok&&pl.week_starts?`since ${pl.week_starts}`:"",ok?pl.week:null,ok)
     +figBlock("All time","every strategy that closed a lot",ok?pl.all_time:null,ok)
-    +heldBlock(D.pos);
+    +heldBlock(D.pos,D.acct);
   const tag=$("t-home");
   if(tag) tag.textContent=ok?`realised, after fees, Webull trades only · ${pl.asof||"date not served"}`:"no reading";
   // What is stopping a trade is said ONCE on Home, by the panel under the trades
@@ -8706,17 +8716,37 @@ function renderHomeTrades(D){
 }
 // Step 3: "held now", the fourth cell of the money line. The same rows as Open positions above; a mark, not money made.
 // A lot with no price makes the sum unknown, never a smaller number (unknown is not zero).
-function heldBlock(pos){
+function heldBlock(pos,acct){
   const head=`<div class="hl">Held now <span class="muted">marked, not realised</span></div>`;
   if(pos==null) return `<div class="hfig">${head}<div class="hbig muted">no reading</div><div class="muted">/api/positions did not answer — nothing here is current</div></div>`;
-  if(!pos.length) return `<div class="hfig">${head}<div class="hbig muted">0 lots</div><div class="muted">nothing is open</div></div>`;
-  let atCost=0, sum=0, known=true;
-  for(const p of pos){
-    atCost+=Number(p.cost_basis)||0;
-    const u=chN(p.unrealised); if(u==null) known=false; else sum=chCents(sum+u);
+  if(!pos.length){
+    // `/api/positions` answers [] for "nothing is open" AND for "nothing is published to this page yet"; the account read says which
+    // (renderPositions makes the same three cases). An unknown is never drawn as "0 lots".
+    if(acct&&acct.available===false)
+      return `<div class="hfig">${head}<div class="hbig muted">not published</div><div class="muted" style="color:var(--warn)">nothing is published to this page yet — not 'nothing open'</div></div>`;
+    if(acct==null)
+      return `<div class="hfig">${head}<div class="hbig muted">unknown</div><div class="muted" style="color:var(--warn)">no lots listed, and the account read did not answer, so whether the book is published is unknown</div></div>`;
+    return `<div class="hfig">${head}<div class="hbig muted">0 lots</div><div class="muted">nothing is open</div></div>`;
   }
+  let atCost=0, costKnown=true, sum=0, known=true, old=0, unaged=0, unserved=0;
+  for(const p of pos){
+    const c=chN(p.cost_basis); if(c==null) costKnown=false; else atCost+=c;
+    const u=chN(p.unrealised); if(u==null) known=false; else sum=chCents(sum+u);
+    // The age of each mark, the words renderPositions draws (UIS-4): a lot with no price has no age to say.
+    if(p.mark!=null){
+      if(!("mark_age_s" in p)) unserved++;
+      else if(chN(p.mark_age_s)==null) unaged++;
+      else if(p.mark_stale===true) old++;
+    }
+  }
+  const mk=n=>`${n} mark${n===1?"":"s"}`;
+  const ageBits=[];
+  if(old) ageBits.push(`${mk(old)} old`);
+  if(unaged) ageBits.push(`age unknown for ${mk(unaged)}`);
+  if(unserved) ageBits.push(`age not served for ${mk(unserved)}`);
   return `<div class="hfig">${head}<div class="hbig">${pos.length} lot${pos.length===1?"":"s"}</div>`
-    +`<div class="hrow muted"><span>${money(atCost)} at cost</span><span>unrealised ${known?signed(sum):"unknown (a price is missing)"}</span></div>`
+    +`<div class="hrow muted"><span>${costKnown?money(atCost)+" at cost":"cost unknown"}</span><span>unrealised ${known?signed(sum):"unknown (a price is missing)"}</span></div>`
+    +(ageBits.length?`<div class="hrow muted" style="color:var(--warn)"><span>${ageBits.join(" · ")}</span></div>`:"")
     +`<div class="hrow muted"><span>not realised: in no total on this page</span></div></div>`;
 }
 function renderGraphs(D){
@@ -9193,9 +9223,16 @@ function secLineN(w){
 SEC_LINE.trades=D=>{
   const pl=D.pl, pos=D.pos;
   if(!pl) return ["trades: no reading (/api/pnl did not answer)","warn"];
-  const t=secLineN(pl.today), w=secLineN(pl.week), held=Array.isArray(pos)?`${pos.length} held now`:"held: no reading";
+  const t=secLineN(pl.today), w=secLineN(pl.week);
+  // `/api/positions` answers [] for "nothing is open" AND for "nothing is published yet": the account read says which, and an unknown is
+  // never "0 held now" (the Held now cell and the positions table make the same three cases).
+  let held, heldOk=true;
+  if(!Array.isArray(pos)){ held="held: no reading"; heldOk=false; }
+  else if(!pos.length&&D.acct&&D.acct.available===false){ held="held: not published"; heldOk=false; }
+  else if(!pos.length&&D.acct==null){ held="held: unknown (the account read did not answer)"; heldOk=false; }
+  else held=`${pos.length} held now`;
   return [`today ${t==null?"unknown":t} closed · this week ${w==null?"unknown":w} closed · ${held}`,
-    (t==null||w==null||!Array.isArray(pos))?"warn":""];
+    (t==null||w==null||!heldOk)?"warn":""];
 };
 SEC_LINE.strategies=D=>{
   const t=D.st&&D.st.strategy_tiers, names=(t&&t.tiers)?Object.keys(t.tiers).sort():[];
@@ -9227,9 +9264,16 @@ SEC_LINE.money=D=>{
     const f=chN(dd.drawdown_fraction), h=chN(dd.halt_fraction);
     parts.push(f==null?"drawdown unknown":`drawn down ${(f*100).toFixed(1)}% of the float`);
     if(f==null) cls="warn";
-    if(dd.paper_halts_off===true) parts.push("loss halts off on paper");
-    else if(dd.breached===true){ parts.push("DRAWDOWN HALT"); cls="bad"; }
-    else parts.push(h==null?"halt level unknown":`halt at ${Math.round(h*100)}%`);
+    // An ARMED halt file stops entries whether or not the drawdown is breached now (the strip shows both red); with the halts off on
+    // paper a file that is armed is said, in grey, and is not obeyed (the strip's "Loss halt file armed, ignored").
+    const streak=dd.consecutive_losses, dArmed=dd.armed===true, sArmed=!!(streak&&streak.armed===true);
+    if(dd.paper_halts_off===true) parts.push("loss halts off on paper"+((dArmed||sArmed)?" (a halt file is armed and is ignored)":""));
+    else{
+      if(dd.breached===true){ parts.push("DRAWDOWN HALT"); cls="bad"; }
+      else if(dArmed){ parts.push("DRAWDOWN HALT file armed"); cls="bad"; }
+      else parts.push(h==null?"halt level unknown":`halt at ${Math.round(h*100)}%`);
+      if(sArmed){ parts.push("LOSING-STREAK HALT armed"); cls="bad"; }
+    }
   }
   if(!mc) { parts.push("money confidence: no reading"); if(!cls) cls="warn"; }
   else if(mc.available===false){ parts.push("money confidence: unavailable"); if(!cls) cls="warn"; }
@@ -9248,7 +9292,7 @@ SEC_LINE.learning=D=>{
   return [`${ready} · ${ks.length} graded path${ks.length===1?"":"s"}: ${past} past the sample floor, ${under} under it`,""];
 };
 SEC_LINE.health=D=>{
-  const st=D.st, hp=D.hp;
+  const st=D.st, hp=D.hp, rs=D.rs;
   const lvl=st&&st.level?`capability ${esc(st.level)}`:"capability unknown";
   let srcs, cls=(st&&st.level)?"":"warn";
   if(hp==null){ srcs="source health: no reading"; cls="warn"; }
@@ -9259,7 +9303,28 @@ SEC_LINE.health=D=>{
     srcs=`${hp.length} sources: `+(other.length?other.join(", "):"all healthy");
     if(hp.some(h=>h&&h.critical&&h.status==="dead")) cls="bad";
   }
-  return [`${lvl} · ${srcs}`,cls];
+  // The resilience rows (fix round 1, S5c of the review of 26 Nov 2026): the loop, the settings source, the host clock and the mirror. Only what is
+  // wrong is said; a normal row adds no words. The rest of that panel (the learning archive, the restarts list) is left to the section.
+  const bump=c=>{ if(c==="bad"||(c==="warn"&&cls!=="bad")) cls=c; };
+  const bits=[];
+  if(rs==null){ bits.push("resilience: no reading"); bump("warn"); }
+  else{
+    if(rs.stalled===true||rs.running===false){ bits.push(rs.stalled===true?"loop STALLED":"loop DOWN"); bump("bad"); }
+    const s=rs.settings;
+    if(s&&typeof s==="object"&&s.reported!==false){
+      if(s.source==="none"&&s.by_design!==true){ bits.push("settings: NO SOURCE"); bump("bad"); }
+      else if(s.needs_restart===true){ bits.push("settings: booted on the local copy or the defaults, restart while flat"); bump("bad"); }
+      else if(s.source==="local cache"&&s.by_design!==true){ bits.push("settings: on the local copy"); bump("warn"); }
+    }
+    const h=rs.host_clock;
+    if(h&&typeof h==="object"&&h.enabled!==false){
+      if(h.state==="fast"||h.state==="slow"){ bits.push(`host clock ${h.state==="fast"?"FAST":"SLOW"}`); bump("bad"); }
+      else if(h.state==="suspect"){ bits.push("host clock suspect"); bump("warn"); }
+    }
+    const m=rs.mirror;
+    if(m&&typeof m==="object"&&m.enabled&&!m.connected){ bits.push("mirror disconnected"); bump("warn"); }
+  }
+  return [`${lvl} · ${srcs}${bits.length?" · "+bits.join(" · "):""}`,cls];
 };
 SEC_LINE.market=D=>{
   const mk=D.mk;
@@ -9278,9 +9343,14 @@ SEC_LINE.switches=D=>{
 };
 SEC_LINE.logs=D=>{
   const rf=D.rf, cy=D.cy; let cls="";
-  const r=!rf?"refusals: no reading":rf.available===false?"the refusal log could not be read"
-    :rf.today?`${Number(chN(rf.today.total)||0).toLocaleString("en-US")} refusals today`:"refusals today: not served";
-  if(!rf||rf.available===false) cls="warn";
+  // `today` is null when the refusal ledger cannot be read (the API's own words), and a missing total is unknown: neither is "0 refusals".
+  let r;
+  if(!rf) r="refusals: no reading";
+  else if(rf.available===false) r="the refusal log could not be read";
+  else if(rf.today===null) r="refusals today: the refusal ledger could not be read";
+  else if(!rf.today||typeof rf.today!=="object") r="refusals today: not served";
+  else{ const n=chN(rf.today.total); r=n==null?"refusals today: unknown (no total served)":`${n.toLocaleString("en-US")} refusals today`; }
+  if(!rf||rf.available===false||rf.today===null||!rf.today||typeof rf.today!=="object"||chN(rf.today.total)==null) cls="warn";
   let c;
   if(cy==null){ c="cycles: no reading"; cls="warn"; }
   else{
