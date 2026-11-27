@@ -11271,6 +11271,12 @@ def create_app(state: DashboardState) -> FastAPI:
 
         The reason is read from the same VIEW as the quote: one cycle's `None`
         quote is never paired with the next cycle's flag.
+
+        The not-asked answer carries ``regular_session_now`` (the exchange
+        calendar's, per request). When it is true the bot should be asking, so
+        the answer is an OLD view (a loop that stopped at night keeps the
+        night's view) and the page draws it amber and says so (F2 of the
+        review of N1).
         """
         view = state.view
         q = view.quote

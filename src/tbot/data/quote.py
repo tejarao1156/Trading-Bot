@@ -47,8 +47,8 @@ information and is not.
 window the answer is the last close replayed, and nothing reads it: the spot
 rotation ignores a print the window has shut, the mark-correction veto is refused
 outside the regular session anyway, and the pre-market recorder reads it only
-from 09:25 to 09:30 ET. From 14 to 26 Nov 2026, 7,812 of the 14,768 requests the
-bot made (52.9%) fell outside the window. His answer of Thu 26 Nov 2026,
+from 09:25 to 09:30 ET. From 14 Nov to 17:22 ET on 26 Nov 2026, 7,973 of the
+14,929 requests the bot made (53.4%) fell outside the window. His answer of Thu 26 Nov 2026,
 13:52:25 ET, was "Yes, 04:00-20:00 only (Recommended)". :func:`quote_ask` is the
 one place that says when the quote is asked: the exchange calendar's own
 ``pre``/``post`` of the cycle's EASTERN date, so a weekend and a market holiday

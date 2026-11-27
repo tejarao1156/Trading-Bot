@@ -1780,8 +1780,9 @@ class Application:
     :meth:`_record_premarket` from ``run_once`` every cycle, after the history
     write; it writes only in the call window ``[09:25, 09:30)`` ET, on the first
     cycle at or after the open (``missed``), and while grading. Its inputs come
-    from writers that already run every cycle (the quote the cycle fetched, the
-    engine's clusters, the feed registry, ``gex_levels``, the Webull bar book).
+    from writers that already run every cycle (the quote the cycle fetched inside
+    the extended session, the engine's clusters, the feed registry, ``gex_levels``,
+    the Webull bar book).
     **Reader, and where visible:** the boot line at every start (including the
     07:00 kickstart), the per-cycle ``premarket:`` log line,
     ``scripts/premarket_report.py`` by hand; the panel and ``/api/premarket`` are
@@ -13793,7 +13794,8 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     market_detail_log = MarketDetailLog(config["data_dir"])
 
     # The watch-only pre-market call (PM-C). Built from objects held above; the quote
-    # reader is the very one the loop calls every cycle, so the recorder adds no request.
+    # reader is the very one the loop calls once a cycle inside the exchange's extended
+    # session (N1), so the recorder adds no request.
     # Off by default and in a read-only build; the boot lines are logged either way.
     def quote_reader() -> object:
         return quote_client.fetch(config["symbol"])
