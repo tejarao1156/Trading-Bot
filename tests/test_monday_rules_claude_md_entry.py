@@ -7,7 +7,7 @@ session transcript when it is on this machine (the repository's pattern, ``tests
 
 The revert order is applied at the commit that LAST edited this file (never at HEAD): that commit is the one that holds both entries with their gates
 paragraphs and the order, so editing this file again moves the anchor and the order must be written again (the top paragraph lists every commit before it).
-Written again on 27 Nov 2026 (RL) after the family run found the older entry tests red: the order starts with the commit that fixed them and the commit that first wrote the entries.
+Written again on 27 Nov 2026 (RL) after the family run found the older entry tests red: the order starts with the commits that fixed them and the commit that first wrote the entries (and again after the second family run: the STOP-COUNT test's anchor).
 """
 from __future__ import annotations
 
