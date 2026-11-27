@@ -14,9 +14,9 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_dashboard_render import INDEX
-from tests.test_the_tabbed_page_in_a_real_browser import open_page, routes_for_the_tabs
 from tbot.web.api_namespace import API_NAMESPACE, namespaced_path
+from tests.test_dashboard_render import INDEX
+from tests.test_the_tabbed_page_in_a_real_browser import open_page
 
 sync_api = pytest.importorskip("playwright.sync_api")
 

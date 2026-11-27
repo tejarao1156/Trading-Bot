@@ -12,6 +12,7 @@ named after the mistake it prevents.
 from __future__ import annotations
 
 import re
+
 import pytest
 
 from tests import ui3_support as S

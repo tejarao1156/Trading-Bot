@@ -192,7 +192,7 @@ def test_a_section_line_kept_old_figures_when_the_status_read_failed(browser):
     """`paint()` returns early when /api/status did not answer. The lines are drawn first, so each says what this repaint could read:
     the Health line after a failed status read says "capability unknown", not the level of the last good repaint."""
     routes = routes_for_the_tabs()
-    page, errors, _ = open_page(browser, routes=routes)
+    page, _errors, _ = open_page(browser, routes=routes)
     assert "capability L4" in page.evaluate("() => document.getElementById('sum-health').textContent")
     page.unroute("**/api/**")
     page.route("**/api/**", lambda route: route.fulfill(status=404, content_type="application/json", body="null"))
