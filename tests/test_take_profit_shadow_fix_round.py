@@ -7,8 +7,10 @@ the second group failed on `f96ea1b7` for the reason it names.
 """
 from __future__ import annotations
 
+import ast
 import dataclasses
 import datetime as dt
+import inspect
 import math
 from types import SimpleNamespace
 
@@ -274,3 +276,12 @@ def test_a_real_lot_sum_was_printed_without_its_n_its_standard_error_or_insuffic
     for ln in real_lines:
         assert "insufficient: n=2 of 30" in ln and "SE n/a (one session" in ln, ln
     assert any(r.name in ln for ln in real_lines for r in RIVALS)
+
+
+def test_the_decision_rule_read_the_standard_error_of_the_report():
+    """The standard error and the "insufficient" word are display: the decision rule, the bootstrap bound, the session record and the side file never name
+    the money summary or the report's reading (they read `g` by session and the bound)."""
+    for func in (tps.decision, tps.bootstrap_bound, tps.build_day, tps.to_json, tps._real_stats, tps.day_type):
+        tree = ast.parse(inspect.getsource(func))
+        names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} | {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+        assert not names & {"pnl", "_reading", "summarize", "summary_text", "se_text", "se"}, (func.__name__, names & {"pnl", "_reading", "summarize"})
