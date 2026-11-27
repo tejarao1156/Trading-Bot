@@ -205,6 +205,14 @@ def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -
         except Exception as exc:                            # one section must not take the report down
             fate_lines = desk_fates.unbuilt_line(exc)
         review = dataclasses.replace(review, desk_silence=(*review.desk_silence, "", *fate_lines))
+        # B (26 Nov 2026): the reachable range of each long_term buy, after the entry context. A module of its own (as the fates are), so
+        # `eod_review.py` is not edited; it reads this connection and never raises into the report.
+        try:
+            from tbot.research import reach_lines
+            reach = reach_lines.day_lines(conn, day)
+        except Exception as exc:                            # one section must not take the report down
+            reach = [f"Reachable range of the day's long_term buys: not built ({type(exc).__name__})."]
+        review = dataclasses.replace(review, entry_context=(*review.entry_context, *reach))
         # INV-01, INV-03 and INV-04 (25 Nov 2026, plan row 41): the daily checks of three invariants, section 1b of the report. A module
         # of its own; it reads this connection, judges each invariant alone and never raises. A broken invariant is a finding: the exit
         # code stays 0.

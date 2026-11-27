@@ -28,7 +28,14 @@ from tbot.paper_trading.storage.long_term_log import LongTermLog
 from tbot.risk.exits import ExitRules, event_aware_rules
 from tbot.web.api import DashboardState
 from tests.test_long_term_bought_whatever_direction_the_opening_drive_read import AT, DAY, tape
-from tests.test_long_term_entry_record_wiring import KEY, _drive, _History, _macd, _view, _without_record
+from tests.test_long_term_entry_record_wiring import (
+    KEY,
+    _drive,
+    _History,
+    _macd,
+    _view,
+    _without_record,
+)
 from tests.test_risk_rules import quote
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -168,7 +175,10 @@ def test_the_proposer_did_not_hand_the_exit_rules_on():
     inner = [n for n in ast.walk(make) if isinstance(n, ast.Call) and ast.unparse(n.func) == "_long_term_intents"]
     assert len(inner) == 1
     handed = _keyword(inner[0], "exit_rules")
-    assert isinstance(handed, ast.Name) and handed.id == "exit_rules"
+    # the closure assigns its own local ``exit_rules`` (decay arithmetic), so it must not read the parameter by that name
+    assert isinstance(handed, ast.Name) and handed.id == "engine_exit_rules"
+    alias = [n for n in make.body if isinstance(n, ast.Assign) and ast.unparse(n) == "engine_exit_rules = exit_rules"]
+    assert len(alias) == 1, "the parameter is not bound to the closure's name before `propose` is defined"
     intents_fn = _function(tree, "_long_term_intents")
     assert "exit_rules" in {a.arg for a in intents_fn.args.args + intents_fn.args.kwonlyargs}
     source = ast.unparse(intents_fn)
@@ -258,3 +268,27 @@ def test_the_reach_group_added_no_order_site_or_setting():
                 assert not called.endswith((".submit", "OrderIntent", ".place", ".cancel")), (name, called)
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 assert not node.value.startswith(("long_term_", "TBOT_")) or node.value == "long_term_entry_record_enabled", (name, node.value)
+
+
+def test_the_proposer_shadowed_the_exit_rules_it_was_handed():
+    """Through the REAL ``_make_proposer`` closure (not ``_long_term_intents`` called directly): ``propose`` assigns a local ``exit_rules`` of its
+    own further down, so a closure that read the parameter by that name raised UnboundLocalError, the long_term proposer failed, and the cycle
+    proposed no long_term order. The first build did exactly that (found by ``ruff`` F823, not by the tests above). The intent comes out, with the
+    engine's own flatten window in its reach group."""
+    config = load_config({"TBOT_LONG_TERM_ENABLED": "true"})
+    result = CycleResult(at=AT, level=Level.L4_FULL, market_open=True)
+    snapshot = ChainSnapshot(source="webull_chain", snapshot_ts=AT, ingest_ts=AT, spot=400.0, quotes=_quotes(DAY))
+    odd = dataclasses.replace(RULES, close_before_end_min=25.0)
+    propose = app_module._make_proposer(config, DashboardState(config=config), bar_stage=tape(DAY, AT, 401.0),
+                                        long_term_log=LongTermLog(path=None), exit_rules=odd)
+    intents = propose(snapshot, [], result)
+    assert not [e for e in result.errors if "UnboundLocalError" in e or "long_term: the proposer raised" in e], result.errors
+    ours = [i for i in intents if (i.meta or {}).get("strategy") == "long_term"]
+    assert len(ours) == 1, result.errors
+    out = ours[0].meta["long_term"]["entry_record"]["reach"]
+    assert out["flatten_min"] == 25.0 and out["sale_at"] == "2026-11-10T15:35:00-05:00" and out["why"] is None
+    bare = app_module._make_proposer(config, DashboardState(config=config), bar_stage=tape(DAY, AT, 401.0),
+                                     long_term_log=LongTermLog(path=None))
+    again = [i for i in bare(snapshot, [], CycleResult(at=AT, level=Level.L4_FULL, market_open=True))
+             if (i.meta or {}).get("strategy") == "long_term"]
+    assert len(again) == 1 and "flatten window was not handed" in again[0].meta["long_term"]["entry_record"]["reach"]["why"]

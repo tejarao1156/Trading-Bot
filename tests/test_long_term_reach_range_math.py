@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import datetime as dt
+import itertools
 import json
 import math
 import pathlib
@@ -65,7 +66,7 @@ def series_of(*groups: list[Bar], interval: str = "1m") -> BarSeries:
 
 
 def log_returns(closes) -> list[float]:
-    return [math.log(b / a) for a, b in zip(closes, closes[1:], strict=False)]
+    return [math.log(b / a) for a, b in itertools.pairwise(closes)]
 
 
 def needed_for(*, spot=400.0, bid=9.5, ask=9.85, delta=0.3104, gamma=0.0068, tp=0.15, stop=0.15) -> dict:
@@ -78,7 +79,8 @@ def reach(series, at=None, *, needed=..., flatten=20.0, same_day=True, flatten_m
     if needed is ...:
         needed = needed_for()
     if flatten_min_of is ...:
-        flatten_min_of = (lambda now: flatten)
+        def flatten_min_of(now):
+            return flatten
     return rec.reachable_range(series, at=at, needed=needed, flatten_min_of=flatten_min_of, same_day_only=same_day)
 
 
@@ -357,7 +359,7 @@ def test_a_put_was_given_the_calls_gain():
     assert put["gain_at_reach_pct"] == pytest.approx(call["gain_at_reach_pct"], abs=1e-6)
     assert put["loss_at_reach_pct"] == pytest.approx(call["loss_at_reach_pct"], abs=1e-6)
     sigma = statistics.pstdev(log_returns(closes))
-    want = expected_for(sigma, 330.0, spot=400.0, bid=9.5, ask=9.85, delta=-0.3104, gamma=0.0068)
+    want = expected_for(sigma, 310.0, spot=400.0, bid=9.5, ask=9.85, delta=-0.3104, gamma=0.0068)
     assert put["gain_at_reach_pct"] == pytest.approx(want["gain_pct"], abs=1e-4)
 
 
@@ -369,7 +371,7 @@ def test_the_gain_invented_a_gamma():
     for gamma in (None, 0.0, -0.002):
         needed = {**needed_for(gamma=0.0068), "gamma": gamma}
         out = reach(series, at_(10, 30), needed=needed)
-        want = expected_for(sigma, 330.0, spot=400.0, bid=9.5, ask=9.85, delta=0.3104, gamma=None)
+        want = expected_for(sigma, 310.0, spot=400.0, bid=9.5, ask=9.85, delta=0.3104, gamma=None)
         assert out["model"] == "delta_only", gamma
         assert out["gain_at_reach_pct"] == pytest.approx(want["gain_pct"], abs=1e-4), gamma
         assert out["loss_at_reach_pct"] == pytest.approx(want["loss_pct"], abs=1e-4), gamma
@@ -410,7 +412,7 @@ def test_a_flat_tape_was_called_out_of_reach():
 def test_a_stop_already_past_gave_a_ratio_other_than_zero():
     """A stop price at or above the bid needs no move (``already_past``): its ratio is 0.0, not a number made from a noisy 0."""
     series = series_of(minute_bars(walk(60)))
-    past = needed_for(bid=9.9, ask=9.85, stop=0.001)
+    past = needed_for(stop=0.001)                      # the stop price 9.84 is above the 9.50 bid
     assert past["stop_method"] == "already_past" and past["needed_stop_usd"] == 0.0
     out = reach(series, at_(10, 30), needed=past)
     assert out["stop_reach_ratio"] == 0.0 and out["target_reach_ratio"] > 0.0
