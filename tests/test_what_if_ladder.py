@@ -25,6 +25,7 @@ T0 = dt.datetime(2026, 11, 20, 10, 0, 0, tzinfo=ET)          # a Friday of the s
 T24 = dt.datetime(2026, 11, 24, 10, 0, 0, tzinfo=ET)         # after the 15% stop (06:03:58) and the floor (07:03:24)
 BOOT_25_NOV = dt.datetime.fromisoformat("2026-11-26T00:00:02.671447+00:00")   # the bot's own `process start` row (capability_event 1847): 19:00:02.671447 ET
 T27 = dt.datetime(2026, 11, 27, 10, 0, 0, tzinfo=ET)         # the first session after that boot (Thu 26 Nov is closed): floor level 0.05
+MON30 = dt.datetime(2026, 11, 30, 10, 0, 0, tzinfo=ET)        # the first session after the restart that loads the two Monday rules (RL, 27 Nov 2026): the table's last row
 OCC = "TSLA261218C00400000"
 
 
@@ -282,13 +283,15 @@ def test_the_grader_dials_table_disagreed_with_the_live_config():
 
 def test_the_dials_table_hid_a_drift_from_the_live_settings_cache():
     """The script lays the data folder's settings cache over the defaults and asks the table: any key that differs is named."""
-    when = T27                                                   # after the 10% row of Fri 27 Nov 06:32:42 ET, the boot's own process start (LONG-TERM-STOP-10)
+    # 27 Nov 2026 (RL): the live settings are the defaults, which carry the two Monday rules ON, so the table equals them from its Monday row on (it
+    # equalled them from the 10% row of Fri 27 Nov 06:32:42 ET, the boot's own process start (LONG-TERM-STOP-10), before the Monday row existed).
+    when = MON30
     live = {**DEFAULTS, **wl.SETTINGS_ROWS_OVER_DEFAULTS}
     assert wl.dials_drift(wl.LONG_TERM_LADDER, live, when) == []
     drifted = {**live, "long_term_stop_fraction": 0.25}
     lines = wl.dials_drift(wl.LONG_TERM_LADDER, drifted, when)
     assert len(lines) == 1 and "long_term_stop_fraction" in lines[0] and "0.25" in lines[0]
-    assert "the grader's table says 0.1," in lines[0], "the table at T27 says the 10% stop"
+    assert "the grader's table says 0.1," in lines[0], "the table on Monday says the 10% stop"
 
 
 # ------------------------------------------- the floor level row of 25 Nov 2026 19:00:02 ET (E2, the dated dials row)
@@ -325,9 +328,9 @@ def test_the_dials_changed_at_the_boot_that_loaded_the_floor_row():
 def test_the_floor_row_changed_one_key_and_moved_no_earlier_row():
     """The new row copies every key of the one before it and changes only the level: the stop stays 0.15, the floor stays on, the
     arm stays 0.10. A row before the boot keeps its dials and its hash, so no grade written before it changes. (Since 26 Nov 2026
-    it is the fourth row of five: the provisional 10% row of LONG-TERM-STOP-10 came after it and moved no earlier row.)"""
+    it is the fourth row of six: the 10% row of LONG-TERM-STOP-10 and the Monday row of the two Monday rules came after it and moved no earlier row.)"""
     rows = wl.GRADER_DIALS_BY_DATE[wl.LONG_TERM_LADDER]
-    previous, last = rows[-3], rows[-2]
+    previous, last = rows[-4], rows[-3]
     assert last.effective_from == BOOT_25_NOV and previous.effective_from < last.effective_from
     assert dict(last.values) == {**previous.values, "long_term_profit_floor_level": 0.05}
     assert last.values["long_term_stop_fraction"] == 0.15 and last.values["long_term_profit_floor_enabled"] is True
@@ -336,7 +339,7 @@ def test_the_floor_row_changed_one_key_and_moved_no_earlier_row():
     assert morning.values["long_term_profit_floor_level"] == 0.0
     assert morning.hash == wl._hash_of(wl.LONG_TERM_LADDER, previous.values), "the 25 Nov session grades as before"
     assert "19:00:02" in last.source and "long_term_profit_floor_level" in last.source and "E2" in last.source
-    assert len(rows) == 5 and wl.GRADER_VERSION == "wl2", "a dated row changes grades of rows after its date only: the label stays"
+    assert len(rows) == 6 and wl.GRADER_VERSION == "wl2", "a dated row changes grades of rows after its date only: the label stays"
 
 
 def test_the_dials_table_disagreed_with_the_live_settings_once_the_floor_row_existed():
@@ -347,7 +350,7 @@ def test_the_dials_table_disagreed_with_the_live_settings_once_the_floor_row_exi
 
     live = {**DEFAULTS, **{key: value for key, (value, _why) in OPERATOR_SET_ROWS.items()}}
     assert live["long_term_stop_fraction"] == 0.10 and live["long_term_profit_floor_level"] == 0.05
-    assert wl.dials_drift(wl.LONG_TERM_LADDER, live, T27) == [], "STALE: the table does not say what the bot runs"
+    assert wl.dials_drift(wl.LONG_TERM_LADDER, live, MON30) == [], "STALE: the table does not say what the bot runs"   # T27 until 27 Nov 2026 (RL): the Monday rules came after
     lines = wl.dials_drift(wl.LONG_TERM_LADDER, live, dt.datetime(2026, 11, 25, 10, 0, tzinfo=ET))
     level = [ln for ln in lines if "long_term_profit_floor_level" in ln]
     assert len(level) == 1 and "0.0," in level[0] and "0.05" in level[0], (
@@ -401,7 +404,7 @@ def test_the_stop_10_row_changed_one_key_and_moved_no_earlier_row():
     every key of the 25 Nov row and changes only the stop. One microsecond before it the stop is 0.15. The rows before keep their
     values and their hash, so no grade written before it changes; the label stays `wl2`."""
     rows = wl.GRADER_DIALS_BY_DATE[wl.LONG_TERM_LADDER]
-    previous, last = rows[-2], rows[-1]
+    previous, last = rows[-3], rows[-2]            # the Monday row of the two Monday rules (RL, 27 Nov 2026) is the last row now
     assert last.effective_from == STOP10_FROM and last.effective_from.utcoffset() is not None
     assert previous.effective_from == BOOT_25_NOV
     assert dict(last.values) == {**previous.values, "long_term_stop_fraction": 0.10}
@@ -423,7 +426,7 @@ def test_the_stop_10_row_was_dated_by_the_open_and_not_by_the_boot_that_loaded_i
     boot and the open ran at 10%, and the table said 15%."""
     when = dt.datetime(2026, 11, 27, 8, 0, 0, tzinfo=ET)
     assert wl.dials_at(wl.LONG_TERM_LADDER, when).values["long_term_stop_fraction"] == 0.10
-    last = wl.GRADER_DIALS_BY_DATE[wl.LONG_TERM_LADDER][-1]
+    last = next(r for r in wl.GRADER_DIALS_BY_DATE[wl.LONG_TERM_LADDER] if r.effective_from == STOP10_FROM)
     assert last.effective_from.astimezone(dt.UTC).isoformat() == "2026-11-27T11:32:42.221491+00:00"
     assert last.effective_from.astimezone(ET).strftime("%H:%M:%S.%f") == "06:32:42.221491"
     assert not any(r.effective_from == dt.datetime(2026, 11, 27, 9, 30, 0, tzinfo=ET)

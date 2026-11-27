@@ -64,7 +64,8 @@ def test_the_dials_table_disagreed_with_the_live_settings_on_monday():
     assert wl.dials_drift(wl.LONG_TERM_LADDER, live, dt.datetime(2026, 11, 30, 10, 0, tzinfo=ET)) == [], "STALE: the table does not say what the bot runs"
     friday = wl.dials_drift(wl.LONG_TERM_LADDER, live, dt.datetime(2026, 11, 27, 10, 0, tzinfo=ET))
     named = {line.split(":")[0] for line in friday}
-    assert set(KEYS) <= named, "before Monday the table says the rules are off and a drift check names all three"
+    # the hard line is 0.15 in the table before Monday and 0.15 live: no drift to name; the switch and the first buy differ (off then, on now)
+    assert {"long_term_stop_second_reading", "long_term_first_entry_min"} <= named and "long_term_stop_hard_fraction" not in named, named
 
 
 def test_the_first_buy_key_was_read_by_the_grader():
