@@ -566,9 +566,16 @@ def test_the_close_sale_for_a_hold_ran_with_the_same_day_sale_off_at_decision_le
         assert d.reason is ExitReason.HOLD and d.detail.startswith(head) and not d.should_close, d
 
 
-def test_the_close_sale_for_a_hold_ran_without_the_lead():
+def test_the_close_sale_for_a_hold_ran_without_the_lead(monkeypatch):
     """The replays, the nightly loop, the parameter-candidate test and the manual-Sell verdict line call ``decide`` with no lead: both holds keep today's
-    text at 15:55 whatever the print."""
+    text at 15:55 whatever the print, and the hold branches do not even read the calendar for them (the helper returns before the same-day reading)."""
+    reads = []
+    real = lte.session_for
+    monkeypatch.setattr(lte, "session_for", lambda day: reads.append(day) or real(day))
+    held = call(now=at(15, 55), next_event_date=EVENT, sellable=PAID, printed_bid=PAID, mark=PAID, quote_age_s=OLD)
+    assert held.reason is ExitReason.HOLD and held.detail.startswith("event flatten due"), held
+    assert reads == [], "a caller that passed no lead had the calendar read for the event flatten's hold"
+    monkeypatch.undo()
     for kw in ({}, {"stale_sale_before_end_min": None}):
         for opened, event, head in ((EARLIER, EVENT, "event flatten due"), (OLD_LOT, None, "max-hold reached")):
             base = dict(now=at(15, 55), entry_price=PAID, mark=PAID, sellable=PAID, opened_at=opened, expiry=EXPIRY, config={},
