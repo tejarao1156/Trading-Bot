@@ -403,8 +403,8 @@ the old split (the review brief of step 1, section 6.2)."""
 WARM_CLEAN_MAX_PRE_WARM_S = 4.0
 """The most seconds a read may have used BEFORE its warm pass and still get the clean counts (**R1 step 1, fix round 1, 26 Nov 2026**).
 The guard counted failed requests only, and a read whose answers were all slow but all arrived paid a whole extra round for the 3
-extra batches (25 Nov 2026, 09:58 to 10:32 ET: every request answered, request p50 up to 3.45 s; the review's model: the extras add up to
-4.7 s on such a read, 0.2 s on a fast one). A read that has used more than this (the clock of the builder, from the start of the read to the
+extra batches (25 Nov 2026, 09:58 to 10:32 ET: 35 reads, none with a failed request, read time median 5.3 s and at most 16.6 s; the review's
+model: the extras add up to 4.7 s on such a read, 0.2 s on a fast one). A read that has used more than this (the clock of the builder, from the start of the read to the
 moment the warm pass is decided, the listing, the stock print and the probe included) keeps :data:`WARM_REQUESTS_FALLBACK` and
 :data:`WARM_PRIORITY_FALLBACK`, and the record says ``slow_read``. **Where 4.0 comes from:** the bot's log of 24 and 25 Nov 2026 (the two normal days,
 388 and 389 reads): read time p50 1.65 and 1.70 s, p90 3.5 and 4.7 s; the time before the warm pass, estimated as the read less the
