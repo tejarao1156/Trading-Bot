@@ -1038,3 +1038,17 @@ def test_the_same_day_texts_said_a_due_lot_with_no_fresh_bid_always_holds():
     docs = (pathlib.Path(__file__).resolve().parents[1] / "docs" / "long-term.md").read_text()
     section = " ".join(docs[docs.index("## 4b."):].split("\n## ")[0].split())
     assert "printed bid HOLDS" in section and clause_key in section.split("printed bid HOLDS")[1][:500], "section 4b says HOLDS with no exception"
+
+
+def test_the_close_sale_for_a_hold_was_not_passed_on_the_report_day_itself():
+    """Event lead 0 (the report day, for example 27 Jan 2027 before the 16:05 ET report): the event flatten's hold gets the close sale too."""
+    d = stale_call(now=at(15, 55), opened_at=EARLIER, next_event_date=DAY)
+    assert d.reason is lte.LongTermExitReason.SESSION_END_STALE and d.should_close, d
+
+
+def test_the_close_sale_for_a_hold_was_passed_only_a_day_past_the_max_hold_ceiling():
+    """A lot held 45.5 days (past the 45-day ceiling by half a day, not by a whole one) gets the close sale at the max-hold hold."""
+    now = at(15, 55)
+    opened = now - dt.timedelta(days=45.5)
+    d = stale_call(now=now, opened_at=opened)
+    assert d.reason is lte.LongTermExitReason.SESSION_END_STALE and d.should_close, d
