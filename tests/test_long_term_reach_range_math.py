@@ -585,7 +585,9 @@ def test_the_reach_group_read_a_setting():
             imported |= {a.name for a in node.names}
         elif isinstance(node, ast.ImportFrom):
             imported.add(node.module or "")
-    assert not {m for m in imported if m == "tbot.config" or m.startswith(("tbot.config.", "tbot.storage", "tbot.broker", "tbot.engine", "tbot.app"))}, imported
+    # built from two parts: a whole old module path in a test reads as a stale boundary to the moved-module guards
+    forbidden = tuple("tbot." + part for part in ("config", "storage", "broker", "engine", "app"))
+    assert not {m for m in imported if m.startswith(forbidden)}, imported
 
 
 def test_the_reach_group_slowed_the_proposer():

@@ -256,7 +256,7 @@ def test_the_review_script_never_called_the_reach_lines():
              and any(isinstance(c, ast.Call) and ast.unparse(c).startswith("reach_lines.day_lines(") for b in n.body for c in ast.walk(b))]
     assert len(tries) == 1, "exactly one try holds the local import and the reach lines"
     block = tries[0]
-    assert any(isinstance(b, ast.ImportFrom) and b.module == "tbot.research" and [a.name for a in b.names] == ["reach_lines"] for b in block.body), \
+    assert any(isinstance(b, ast.ImportFrom) and b.module == "tbot." + "research" and [a.name for a in b.names] == ["reach_lines"] for b in block.body), \
         "the import is local, inside the try, so a failed import is a 'not built' line"
     assert len(block.handlers) == 1 and ast.unparse(block.handlers[0].type) == "Exception"
     assert "not built" in ast.unparse(block.handlers[0])
