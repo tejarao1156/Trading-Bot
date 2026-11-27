@@ -435,11 +435,13 @@ def _stats_json(s: cr.PeriodStats) -> dict:
 
 
 def _arms_report(day: dt.date, *, trips: Sequence | None, lot_paths: dict | None, settings: dict, data_dir: Path, out_dir: Path, book_for, inputs,
-                 changed_files: Sequence[str] | None = None, previous_version: str | None = None) -> ArmsReport:
+                 changed_files: Sequence[str] | None = None, previous_version: str | None = None, settings_are_current: bool = True) -> ArmsReport:
     """W3: the evening comparison table. Every session of the same-day era is recomputed from the lots and the book it is handed (a missed evening leaves
     no hole), through the live exit function with the rules in force at each lot's entry; the table then prints his target, the arms, the judging read
     and the paper changes with the response to each. Reads and writes nothing of its own (it only checks which day files exist); never raises for a bad
-    lot (that lot is left out with the cause)."""
+    lot (that lot is left out with the cause). The settings are compared with the grader's dials and the entry record only when they are the settings of
+    the SAME day (``settings_are_current``: the run's clock is that session's Eastern date): a catch-up run of a past session reads today's settings, which
+    say nothing about that session, so no LABEL CONFLICT is printed for it (found on the real ledger: 25 Nov read against the 10% stop of 27 Nov)."""
     all_lots = [t for t in (trips or ()) if getattr(t, "venue", None) == "webull"
                 and str((t.why_bought or {}).get("strategy") or "") == "long_term" and ps.LONG_TERM_BREAK <= t.closed_on <= day]
     days = sorted({t.closed_on for t in all_lots})
@@ -467,10 +469,10 @@ def _arms_report(day: dt.date, *, trips: Sequence | None, lot_paths: dict | None
             known = _number((needed or {}).get("stop_fraction")) if isinstance(needed, dict) else None
             if known is not None:
                 stops[t.occ_symbol] = known
-        arm_days[d] = ea.build_day(d, lots, settings=settings if d == day else None, entry_stops=stops, slot_refusals=inputs.slot_refusals.get(d),
+        arm_days[d] = ea.build_day(d, lots, settings=settings if d == day and settings_are_current else None, entry_stops=stops, slot_refusals=inputs.slot_refusals.get(d),
                                    cutoff_candidates=None, previous_version=previous_version if d == day else None)
     if day not in arm_days:
-        arm_days[day] = ea.build_day(day, [], settings=settings, entry_stops=None, slot_refusals=inputs.slot_refusals.get(day), previous_version=previous_version)
+        arm_days[day] = ea.build_day(day, [], settings=settings if settings_are_current else None, entry_stops=None, slot_refusals=inputs.slot_refusals.get(day), previous_version=previous_version)
     version = ea.arms_version()
     today = arm_days[day]
     # clean sessions: not degraded, the host clock not FAST or SLOW, and the replay matching the bot
@@ -934,7 +936,7 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
         arms_inputs.degraded = frozenset(degraded_days)
         arms = _arms_report(day, trips=learn.trips, lot_paths=learn.lot_paths, settings=settings, data_dir=data_dir, out_dir=out_dir,
                             book_for=lambda d, occs: _read_lot_book(book_root, d, occs) if occs else ({}, None), inputs=arms_inputs,
-                            changed_files=_paper_files_changed(arms_inputs.starts))
+                            changed_files=_paper_files_changed(arms_inputs.starts), settings_are_current=clock.astimezone(ET).date() == day)
         if learn.trips is None:
             notes.append("the round trips could not be read: the arms table has no lot (unknown, not 'no lot')")
     except Exception as exc:

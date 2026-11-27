@@ -202,3 +202,18 @@ def test_the_arms_inputs_were_read_after_the_ledger_connection_was_closed(tmp_pa
     assert seen == ["1"], seen
     assert "ProgrammingError" not in md and "could not be read" not in md.split("## 5b.")[1].split("## 5c.")[0]
     assert "the arms table could not be built" not in md
+
+
+def test_a_catch_up_run_compared_todays_settings_with_a_past_sessions_dials(tmp_path):
+    """Run for a past session (the clock is a later day), the settings the script reads are today's and say nothing about that session: the first build
+    printed LABEL CONFLICT on 25 Nov because the cache holds the 10% stop of 27 Nov, and suppressed every ranking of the day. With ``settings_are_current``
+    False no setting is compared (the dials and the entry record still are); with True a real disagreement is still named."""
+    script = _script()
+    d = dt.date(2026, 11, 25)
+    trip = _trip(d)
+    common = dict(trips=[trip], lot_paths=_paths(trip), settings={**SETTINGS, "long_term_stop_fraction": 0.05}, data_dir=tmp_path, out_dir=tmp_path / "rd",
+                  book_for=lambda day, occs: (_book(day), None), inputs=_inputs([d]))
+    past = script._arms_report(d, settings_are_current=False, **common)
+    assert past.json["arms"]["label_conflict"] is None and "LABEL CONFLICT" not in "\n".join(past.lines)
+    same_day = script._arms_report(d, settings_are_current=True, **common)
+    assert same_day.json["arms"]["label_conflict"] is not None and "LABEL CONFLICT" in "\n".join(same_day.lines)
