@@ -501,7 +501,7 @@ def test_an_arm_that_held_longer_kept_every_later_entry_without_a_word():
     """An arm that holds a lot longer would have blocked later real entries (R22: the opposite side; R15: more than the open slots). The count
     is printed per arm, with no dollars."""
     m = ea()
-    call = lot(held=minutes("10:01", "10:10", lambda i: 8.0 - 0.1 * i), after=flat(5.0, "10:11", "15:45"), opened="10:00", closed="10:10")
+    call = lot(held=minutes("10:01", "10:10", lambda i: 8.0 - 0.1 * i), after=flat(7.0, "10:11", "15:45"), opened="10:00", closed="10:10")
     put = lot(held=flat(8.0, "10:31", "15:45"), opened="10:30", decided="10:29:50", occ="TSLA261218P00355000")
     rows = [m.evaluate_lot(call), m.evaluate_lot(put)]
     limits = m.Limits(max_open=5, capital=2000.0)
