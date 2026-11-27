@@ -34,11 +34,14 @@ LEAD = "- **The page stops moving on its own and keeps what the reader opened (d
 HALF = "- **The half-day rehearsal: every stage of a 13:00 early close on the real `Engine.tick`"
 BASE = "b1c52a8e"
 """The live ``base_tsla`` this build was made on (the SPY and QQQ removal went live on it, 26 Nov 2026)."""
-CODE_COMMITS = ("e666ad34", "6b32395a", "621c1cc4", "d3b38f5d", "ce2d5400", "0b96ed39", "e0669a3c", "c0792562", "332ab310", "c1d8a7e2", "be1d5d91")
+CODE_COMMITS = ("597cad39", "194ab7b0", "bfd474b6", "e666ad34", "6b32395a", "621c1cc4", "d3b38f5d", "ce2d5400", "0b96ed39", "e0669a3c",
+                "c0792562", "332ab310", "c1d8a7e2", "be1d5d91")
 """The commits of this build, newest first, after the commit that LAST edited this test (the entry cannot name that one: a commit cannot name
-itself): the fix round's tests and its fix (``e666ad34``, ``6b32395a``, ``621c1cc4``, ``d3b38f5d``, ``ce2d5400``), the commit that added this
-entry and its test (``0b96ed39``), step 2 and step 1."""
-STEP2_COMMITS = ("e666ad34", "6b32395a", "621c1cc4", "d3b38f5d", "ce2d5400", "0b96ed39", "e0669a3c", "c0792562", "332ab310")
+itself): the tests of fix round 2 (``597cad39`` the entry's tests, ``194ab7b0`` the page tests), the text and the constants of fix round 1
+(``bfd474b6``), its tests and its fix (``e666ad34``, ``6b32395a``, ``621c1cc4``, ``d3b38f5d``, ``ce2d5400``), the commit that added this entry
+and its test (``0b96ed39``), step 2 and step 1."""
+STEP2_COMMITS = ("597cad39", "194ab7b0", "bfd474b6", "e666ad34", "6b32395a", "621c1cc4", "d3b38f5d", "ce2d5400", "0b96ed39", "e0669a3c",
+                 "c0792562", "332ab310")
 """What takes step 2 out alone, newest first, after the commit that last edited this test: the entry goes with it (a revert of step 2's three
 commits by themselves leaves an entry that names the test file they took out: review S2)."""
 STEP1_HEAD = "c1d8a7e2"
