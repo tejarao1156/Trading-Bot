@@ -304,7 +304,7 @@ def test_the_baseline_was_a_typed_flag_and_not_the_rules_in_force():
     assert ro.exit.decided_bid == pytest.approx(6.8) and rn.exit.decided_bid == pytest.approx(7.2), (ro.exit, rn.exit)
 
 
-def test_the_effect_of_a_rule_flipped_sign_at_its_go_live(monkeypatch):
+def test_the_effect_of_a_rule_flipped_sign_at_its_go_live():
     """The effect of R is (with R) minus (without R), whichever side is live. P2 not live: the P2 arm minus LIVE. P2 live (its dial keys in the
     entry's dials): LIVE minus the arm with P2 switched off. The sign of 'helps' does not change at the go-live."""
     m = ea()
@@ -318,9 +318,8 @@ def test_the_effect_of_a_rule_flipped_sign_at_its_go_live(monkeypatch):
     assert p2.label.startswith("with P2") and row.p2_live is False
     before = m.effect([row], "P2", "next")
     assert before.live_side == "without P2" and before.total == pytest.approx(p2.dollars(lt, "next") - live.dollars(lt, "next"))
-    monkeypatch.setattr(m, "P2_DIAL_KEYS", ("long_term_stop_confirm_readings",))
-    monkeypatch.setattr(m, "P2_OFF_OVERRIDES", {"long_term_stop_confirm_readings": 0, "long_term_stop_fraction": 0.10})
-    dials = replace(lt.dials, values={**lt.dials.values, "long_term_stop_confirm_readings": 2, "long_term_stop_fraction": 0.15})
+    dials = replace(lt.dials, values={**lt.dials.values, "long_term_stop_second_reading": True, "long_term_stop_hard_fraction": 0.15,
+                                      "long_term_stop_fraction": 0.10})
     live_lot = replace(lt, dials=dials)
     row2 = m.evaluate_lot(live_lot)
     after_go = m.effect([row2], "P2", "next")
@@ -478,19 +477,18 @@ def test_the_entry_arm_added_a_lot_it_never_saw():
     assert "not read" in "\n".join(m.render_lines(unread))
 
 
-def _cutoff_live(monkeypatch, lt):
+def _cutoff_live(lt):
     from dataclasses import replace
 
     m = ea()
-    monkeypatch.setattr(m, "CUTOFF_DIAL_KEYS", ("long_term_first_buy_minutes",))
-    return m, replace(lt, dials=replace(lt.dials, values={**lt.dials.values, "long_term_first_buy_minutes": 20}))
+    return m, replace(lt, dials=replace(lt.dials, values={**lt.dials.values, "long_term_first_entry_min": 20.0}))
 
 
-def test_the_0931_arm_read_as_equal_to_live_when_no_candidate_row_was_recorded(monkeypatch):
+def test_the_0931_arm_read_as_equal_to_live_when_no_candidate_row_was_recorded():
     """With the 09:50 cutoff live and no record of the candidates it refused, the 09:31 arm is not computable: it says so and gives no effect.
     It never reads as 'equal to live'."""
     lt = lot(held=flat(8.0, "10:11", "15:45"), opened="10:10", decided="10:09:50")
-    m, live_lot = _cutoff_live(monkeypatch, lt)
+    m, live_lot = _cutoff_live(lt)
     row = m.evaluate_lot(live_lot)
     arm = row.arms["CUTOFF"]
     assert row.cutoff_live is True and arm.not_computable and "no record of the candidates" in arm.not_computable
@@ -500,10 +498,10 @@ def test_the_0931_arm_read_as_equal_to_live_when_no_candidate_row_was_recorded(m
     assert "not computable" in "\n".join(m.render_lines(day))
 
 
-def test_a_book_only_lot_was_shown_as_a_held_lot(monkeypatch):
+def test_a_book_only_lot_was_shown_as_a_held_lot():
     """With a record, the added lot is priced on the option book alone and every line says so, with the known bias of a book-only replay."""
     lt = lot(held=flat(8.0, "10:11", "15:45"), opened="10:10", decided="10:09:50")
-    m, live_lot = _cutoff_live(monkeypatch, lt)
+    m, live_lot = _cutoff_live(lt)
     candidate = lot(held=(), after=flat(7.0, "09:52", "15:45"), opened="09:51", decided="09:50:50", occ="TSLA261218P00355000", modelled=True)
     day = m.build_day(MON, [live_lot], settings={"long_term_stop_fraction": 0.10, "long_term_take_profit_fraction": 0.15},
                       cutoff_candidates=[candidate])
@@ -656,3 +654,44 @@ def test_the_stop_pair_helpers_stayed_shared():
     m = ea()
     assert m.FRESH_AGE_S == sp.FRESH_AGE_S and m.START_GAP_S == sp.START_GAP_S and m.NEXT_FILL_MAX_GAP_S == 130.0
     assert SimpleNamespace(**{"x": 1}).x == 1
+
+
+# ------------------------------------------------------------------------------------------ the sibling build's key names (RL, 27 Nov 2026)
+def test_the_sibling_builds_key_names_were_not_the_ones_the_arms_read():
+    """The arms read the three keys the sibling build RL pins in every dials row, by those names: ``long_term_stop_second_reading`` (P2 live),
+    ``long_term_stop_hard_fraction`` (P2's hard line), ``long_term_first_entry_min`` (the cutoff; its rollback value 1.0 is off) and the refusal code
+    ``R23``. A row that lacks a key reads as NOT live (an old row)."""
+    m = ea()
+    assert m.P2_DIAL_KEYS == ("long_term_stop_second_reading",)
+    assert m.P2_HARD_KEY == "long_term_stop_hard_fraction"
+    assert m.P2_OFF_OVERRIDES == {"long_term_stop_second_reading": False}
+    assert m.CUTOFF_DIAL_KEYS == ("long_term_first_entry_min",) and m.CUTOFF_OFF_VALUE == 1.0 and m.CUTOFF_RULE_CODE == "R23"
+    from dataclasses import replace
+
+    lt = lot(held=flat(8.0, "10:11", "15:45"))
+    assert m.evaluate_lot(lt).p2_live is False and m.evaluate_lot(lt).cutoff_live is False       # the row of today pins neither key
+    off = replace(lt, dials=replace(lt.dials, values={**lt.dials.values, "long_term_stop_second_reading": False, "long_term_first_entry_min": 1.0}))
+    assert m.evaluate_lot(off).p2_live is False and m.evaluate_lot(off).cutoff_live is False     # an old row after RL: pinned off
+    on = replace(lt, dials=replace(lt.dials, values={**lt.dials.values, "long_term_stop_second_reading": True, "long_term_first_entry_min": 20.0}))
+    assert m.evaluate_lot(on).p2_live is True and m.evaluate_lot(on).cutoff_live is True
+
+
+def test_a_candidate_other_rules_refused_was_counted_by_the_0931_arm():
+    """The 09:31 arm counts ONLY candidates the cutoff alone refused: a ``refusing_rule`` of exactly ``R23``. R23 with another code beside it (a full slot,
+    the day's budget) would not have been bought without the cutoff, and an empty record is not a refusal."""
+    m = ea()
+    only = m.refused_only_by_the_cutoff
+    assert only("R23") is True and only(" R23 ") is True
+    assert only("R23;R15") is False and only("R15;R23") is False and only("R15") is False
+    assert only("") is False and only(None) is False and only("NONE") is False and only("R230") is False
+
+
+def test_the_cutoff_arm_with_no_record_stays_not_computable_until_the_sibling_build_joins():
+    """Until RL is merged no refused-candidate record exists: the script hands ``cutoff_candidates=None`` and every cutoff line says not computable."""
+    from dataclasses import replace
+
+    m = ea()
+    lt = lot(held=flat(8.0, "10:11", "15:45"), opened="10:10", decided="10:09:50")
+    live_lot = replace(lt, dials=replace(lt.dials, values={**lt.dials.values, "long_term_first_entry_min": 20.0}))
+    day = m.build_day(MON, [live_lot], settings={"long_term_stop_fraction": 0.10, "long_term_take_profit_fraction": 0.15}, cutoff_candidates=None)
+    assert day.cutoff_record is False and "The cutoff arm is not computable" in "\n".join(m.render_lines(day))

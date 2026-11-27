@@ -78,6 +78,7 @@ __all__ = [
     "judge_family",
     "paired_lots",
     "rank_arms",
+    "refused_only_by_the_cutoff",
     "render_judging_lines",
     "render_lines",
     "replay",
@@ -107,6 +108,8 @@ P2_OFF_OVERRIDES: Mapping[str, Any] = {"long_term_stop_second_reading": False}
 CUTOFF_DIAL_KEYS: tuple[str, ...] = ("long_term_first_entry_min",)
 """The dials key whose value above :data:`CUTOFF_OFF_VALUE` says the first-entry cutoff is LIVE at an entry (the rollback value is the off value)."""
 CUTOFF_OFF_VALUE = 1.0
+CUTOFF_RULE_CODE = "R23"
+"""The risk rule of the sibling build RL (``r23_long_term_first_entry``) whose refusal code a candidate carries when the cutoff alone refused it."""
 CUTOFF_MINUTES = 20.0
 """The cutoff the arm tests: no long_term buy decided before the open plus this many minutes."""
 REF_STOPS: Mapping[str, float] = {"REF15": 0.15, "REF20": 0.20}
@@ -287,6 +290,16 @@ def _num(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
         return None
     return float(value)
+
+
+def refused_only_by_the_cutoff(refusing_rule: str | None) -> bool:
+    """Was a candidate refused by the first-entry cutoff ALONE? The recorded ``refusing_rule`` is the refusing codes joined by ``;``. A candidate that
+    other rules refused too (a full slot, the day's budget) would not have been bought without the cutoff either, so the 09:31 arm never counts it.
+    No record, or an empty one, is not a cutoff refusal."""
+    if not refusing_rule:
+        return False
+    codes = [c.strip() for c in str(refusing_rule).split(";") if c.strip()]
+    return codes == [CUTOFF_RULE_CODE]
 
 
 def _p2_live(dials: Any) -> bool:
