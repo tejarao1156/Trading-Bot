@@ -1026,7 +1026,7 @@ def test_a_bad_settings_copy_on_a_host_with_no_database_raised_out_of_the_load(m
     """A host with no database reads the copy by design and the watch is silent by design, so the WARNING is the only line; the load still returns ``{}``."""
     cache = tmp_path / "config_cache.json"
     cache.write_text("[]")
-    table = ConfigTable(mirror=None if mirror == "none" else FakeMirror(enabled=False), cache_path=cache)
+    table = ConfigTable(mirror=None if mirror == "none" else FakeMirror(enabled=False, connects=False), cache_path=cache)
     with caplog.at_level(logging.DEBUG, logger=LOGGER):
         assert table.load(dict(DEFAULTS)) == {}
     assert len([m for m in said(caplog, logging.WARNING) if m.startswith(NOT_A_TABLE)]) == 1
