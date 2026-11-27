@@ -87,7 +87,7 @@ PRIME_AT = (11, 0)
 UPSIDE_BID = 11.00
 """Dollars a share: +10% of PAID, the floor's arm level, below the +15% target."""
 STOP_BID = 8.00
-"""Dollars a share: -20% of PAID, through the 15% stop in force."""
+"""Dollars a share: -20% of PAID, through the stop in force (any stop from 10% to 20% sells it: 15% on 24 and 25 Nov, 10% from 27 Nov)."""
 
 QUOTE_AGE_S = 60.0
 UNDERLYING_AGE_S = 5.0
@@ -403,7 +403,7 @@ def stage_long_term_exit(world: World, now: dt.datetime) -> Cell:
 
 
 def stage_stop_label(world: World, now: dt.datetime) -> Cell:
-    """S5: the same lot with a fresh printed bid of $8.00, -20%, through the 15% stop in force."""
+    """S5: the same lot with a fresh printed bid of $8.00, -20%, through the stop in force (any stop from 10% to 20% sells it: 15% on 24 and 25 Nov, 10% from 27 Nov)."""
     scene = build_engine(world, now, lot=True, strategy=None, lot_bid=STOP_BID, scratch_name="s5")
     return exit_cell(tick(scene, now), scene)
 
@@ -521,7 +521,7 @@ STOP_AT = (12, 20)
 
 def _stop_gate(world: World, now: dt.datetime, *, scratch_name: str, overrides: dict) -> Cell:
     """The stop-count gate (``ll/p25-stop-pause``), when this build has it: a lot is stopped at 12:20 (a fresh printed bid of -20%
-    through the 15% stop), then a ``long_term`` candidate in a DIFFERENT contract is proposed at ``now`` (the stopped contract has its
+    through the stop in force), then a ``long_term`` candidate in a DIFFERENT contract is proposed at ``now`` (the stopped contract has its
     own re-buy hold, which would refuse first). Both keys ship OFF, so the scenario SETS them; the row says it is a what-if."""
     if "long_term_pause_after_stop_min" not in DEFAULTS or "long_term_max_stops_per_day" not in DEFAULTS:
         return Cell(ABSENT, "this build has no stop-count gate")

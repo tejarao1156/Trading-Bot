@@ -58,7 +58,7 @@ GOLDEN_STAGES = {
     "S3": row(("ENTER", 2), ("BUFFER", 2), ("WINDOW", 5), ("CLOSED", 4)),
     # a long_term lot at its price paid: held to 12:39:59, the same-day sale from 12:40:00
     "S4": row(("HOLD", 5), ("SESSION_END", 4), ("CLOSED", 4)),
-    # the same lot through the 15% stop: its own label all the way, never session_end
+    # the same lot through the stop in force (15% on 24 and 25 Nov, 10% from 27 Nov): its own label all the way, never session_end
     "S5": row(("STOP", 9), ("CLOSED", 4)),
     # an armed profit floor: the floor's label before the window, the same-day sale (rung 6 beats 7a) from 12:40:00
     "S6": row(("PROFIT_FLOOR", 5), ("SESSION_END", 4), ("CLOSED", 4)),

@@ -253,16 +253,16 @@ def test_the_replay_and_the_live_engine_disagreed_about_which_buys_keep_r7():
 
 # ------------------------------------------------------------------------ no key, no hash, no new producer
 GOLDEN_RULE_HASHES = {
-    "seed/long_term@base": "a28970e932bb411058120202019479b3f0cd1fe84b20ce77ed12c9e4d7f1063c",
-    "seed/long_term@dte21": "b0aaedc4ed869e04008b9d89e81e0c765bba0156f15ec0bb591f74bdeb833efd",
-    "seed/long_term@floor_ride": "a1c6b76fbfebe6d709e911c7b97a5dce5704ccd66a3dc38abb5f15350ccd2bc6",
-    "seed/long_term@one_a_day": "70315d5e22775abfce7597d7bf394efb24946972a33c084fedacab9f94248444",
-    "seed/long_term@one_lot": "5ee1192affdac14f083c4aa0b3c6f20f02908e0d7634ba8f728655e24449a2a1",
-    "seed/long_term@overnight": "785636730f2a11d9e96af1b13387a4e9eaa58928f31c32b108040ff123575f40",
-    "seed/long_term@stop20": "352c5cf06732a2b98541e87371b93697c2ed6d7aaeeb947b2edb410aa9d3dc77",
-    "seed/long_term@stop25": "d08cb87c6b66c8039c7bcaabe1c39fb4b2b5d5e03122204ee0b69b571deba869",
-    "seed/long_term@target20": "dd35cc809a67a2884188467012c5bfe9433144a2d325c1e93dcc328a2384bc7c",
-    "seed/long_term@trendhold": "45ae77662348999f8d9f51ec9966581c99202af5d6cf30bf708313c58f44d11f",
+    "seed/long_term@base": "f9548a238ca710f3d0591f3a9151ef47e1ad9f54a222f7dcfb825f2b51a80e62",
+    "seed/long_term@dte21": "c528323ddff52eea2064c16e4249bb546aadb2d40f3f1526fef074a819bcd8eb",
+    "seed/long_term@floor_ride": "675aefa54733edd61134c6e910a85ac419c51b8cd7034159343fda3dd345a3d5",
+    "seed/long_term@one_a_day": "836a8e1893766b4b1039f9494a67b524273a24a1169562e3c8ef23387fb0a298",
+    "seed/long_term@one_lot": "d714856f604092517d836c5b02ced6b2344f3a9de27ac8a9517d1d70dce185b6",
+    "seed/long_term@overnight": "54e0a04a3478aee4c6a78a4f00100ee897f55e7547585cbbf5ded785ed64c0ea",
+    "seed/long_term@stop20": "34300492bce89ef801b1140af17642aea2f4026993f81efb305c8563eb9a31c6",
+    "seed/long_term@stop25": "16df59db2d95169a861bc6b49f26994b0c5eb459fcd4daa337a13beab834e935",
+    "seed/long_term@target20": "65bef82b889428cf36f06c3b657b990b030c7aee319153e651d2f49ae77217ef",
+    "seed/long_term@trendhold": "d52696d8078027d558c7c9d4c2e1d57a186a6df12f797af9c808cd8c70a25bfe",
     "seed/macd_rsi@base": "065b4fb54a0148aa4366b1b90f7868637635d374e08f9317e5140e61e8ac9efb",
     "seed/macd_rsi@trendhold": "c07c633c770fe8d03b54e93ac127dfa9c2021ea7c93c49ebd590298b6b976c34",
     "seed/opening_drive@adx20": "1d32d24d546c4b927bc4b4aa37feea2314edf90a29d4c302db680c0780fc8893",
@@ -280,7 +280,10 @@ GOLDEN_RULE_HASHES = {
     "versions/opening_drive@inverse": "bf4dd363285f3b824ff3e77d5f88a9788192adf0109f8728e11b07204df9742f",
 }
 """The registered rule hash of each seed and version file under the sealed freeze fixture of 22 Nov
-(``tests/fixtures/od_arms_freeze_2026_11_22.json``, the stop row of 15% on top), computed on ``20529576`` before this fix."""
+(``tests/fixtures/od_arms_freeze_2026_11_22.json``, the stop row of 15% on top), computed on ``20529576`` before this fix.
+Re-pinned on 26 Nov 2026 (LONG-TERM-STOP-10): the ten ``long_term@`` seeds are held under the same fixture with the stop row of 10% on top (the
+live stop from his answer of 26 Nov, 20:40:38 ET: the control is refused under a freeze that says 15%), so their ten hashes moved with their
+edit and with the freeze. The other fifteen files are held under the 15% row exactly as before and did not move."""
 
 
 def test_a_replay_r7_change_moved_a_registered_rules_hash_or_the_freeze():
@@ -292,12 +295,15 @@ def test_a_replay_r7_change_moved_a_registered_rules_hash_or_the_freeze():
     record = json.loads((ROOT / "tests" / "fixtures" / "od_arms_freeze_2026_11_22.json").read_text(encoding="utf-8"))
     record["values"]["long_term_stop_fraction"] = 0.15
     frozen = FrozenConfig.from_record(record)
+    record_stop10 = {**record, "values": {**record["values"], "long_term_stop_fraction": 0.10}}
+    frozen_stop10 = FrozenConfig.from_record(record_stop10)                 # the ten long_term@ seeds: the live stop is 10%
     for key in ("profile", R7, "long_term_mode"):
         assert key in frozen.hashed_part()["values"], f"the freeze does not hold {key}"
     seen = {}
     for folder in ("seed", "versions"):
         for path in sorted((ROOT / "rules" / folder).glob("*.json")):
-            out = sc.validate_rule(intake.read_rule_file(path), frozen=frozen, dead_families=real_dead_families())
+            freeze = frozen_stop10 if path.stem.startswith("long_term@") else frozen
+            out = sc.validate_rule(intake.read_rule_file(path), frozen=freeze, dead_families=real_dead_families())
             seen[f"{folder}/{path.stem}"] = out.rule_hash if isinstance(out, sc.Rule) else "REFUSED"
     moved = {k: (v, seen.get(k)) for k, v in GOLDEN_RULE_HASHES.items() if seen.get(k) != v}
     assert not moved, f"a sealed rule file's registered hash moved (expected, seen): {moved}"

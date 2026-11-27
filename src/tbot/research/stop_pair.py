@@ -1,7 +1,13 @@
 """A daily table of the 15% stop against the 20% stop on the same lots (F14, 24 Nov 2026). Hindsight, before fees.
 
+Since 26 Nov 2026 (LONG-TERM-STOP-10) the live stop is 10% from the Fri 27 Nov open: the two arms below are the two ALTERNATIVES to it (15%, which
+was live on 24 and 25 Nov, and the shipped 20%), and ``stop_now`` prints the live value. The arms stay fixed values 0.15 and 0.20 and the
+JSON keys keep their names (``sum_15`` and ``sum_20``): the running table reads them from earlier day files. A 10% arm needs a three-arm table
+and new keys: not built (the research brief of 26 Nov 2026, question Q2).
+
 THE REQUEST. His words, 24 Nov 2026, 03:04:26 ET: "Maybe let's have the stop loss of 15%, not 20%." and "I'm good with what all you
-suggested." The stop is 15% for the sessions of 24, 25 and 27 Nov. Each evening he wants to see what the same lots would have made at 20%.
+suggested." The stop was 15% for the sessions of 24 and 25 Nov (a one-week trial of 24 Nov; on 26 Nov he answered "10%" for the sessions from 27 Nov).
+Each evening he wants to see what the same lots would have made at 20%.
 
 THE MISTAKE THIS KEEPS OUT. The review's existing paper replay (``practice_splits.replay_exit``) scans only a lot's HELD path and returns the
 lot's real exit ("actual") when nothing triggers. The held path ends at the real exit. So (1) a lot that really stopped at 15% has no bid after
@@ -51,8 +57,9 @@ __all__ = [
 ]
 
 STOP_ARMS: tuple[float, float] = (0.15, 0.20)
-"""The two stops compared, as fixed VALUES: the week's live stop first, then the comparator. Not "live" and "old": a catch-up run after the week
-(when the setting reads 0.20 again) prints the same pair for the day."""
+"""The two stops compared, as fixed VALUES: 15% (the live stop on 24 and 25 Nov) and the shipped 20%; since 26 Nov 2026 they are the two
+alternatives to the live 10%. Not "live" and "old": a catch-up run after the trial (when the setting reads 0.10 or 0.20) prints the same pair
+for the day, and ``stop_now`` says what the settings held when the record was written."""
 FRESH_AGE_S = 30.0
 """The exits' own bound on a bid they sell off (``ExitRules.trail_max_quote_age_s``; ``eod_review.FRESH_QUOTE_AGE_S``; a test compares them)."""
 HELD_WINS_WITHIN_S = 20.0
@@ -318,7 +325,8 @@ HEADER = ("Hindsight on recorded fresh bids, one a cycle, before fees. A replay 
 def render_lines(day: StopPairDay) -> list[str]:
     out = [HEADER]
     now = "not read" if day.stop_now is None else f"{day.stop_now:.0%}"
-    out.append(f"The arms are the fixed values 15% and 20% (the week's live stop, then the comparator), with the target at +{day.target:.0%} in both. "
+    out.append(f"The arms are the fixed values 15% and 20%: the two alternatives to the live stop (15% was live on 24 and 25 Nov, 10% from 27 Nov), "
+               f"with the target at +{day.target:.0%} in both. "
                f"The settings hold a stop of {now} when this record was written; a stopped lot's own stop is in its row.")
     out.append("Each arm walks the lot's recorded fresh bids while held and the option book's fresh bids after its real exit, to the first fresh "
                f"bid at or after the same-day sale ({day.flatten_at:%H:%M} ET). A path that ends before that is left out of BOTH arms, never read "

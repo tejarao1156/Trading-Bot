@@ -88,7 +88,7 @@ entries elsewhere, CLAUDE.md included, still name the paths they had before.
 | `long_term_session_end_stale_ok` (24 Nov 2026, section 4d) | `True` | `False` (`LONG_TERM_SESSION_END_STALE_PINNED`) | bool |
 
 (The stop and the daily-cap rows above are the 27 Oct build. The shipped defaults are 0.20 and 10; on 24 Nov 2026 a
-settings row holds the stop at 0.15 for one week, see CLAUDE.md section 4, LONG-TERM-STOP-15.)
+settings row held the stop at 0.15 for one week, see CLAUDE.md section 4, LONG-TERM-STOP-15; from the restart for the Fri 27 Nov 2026 open a row holds it at 0.10, his answer of 26 Nov 2026, 20:40:38 ET, see LONG-TERM-STOP-10 in the same entry.)
 
 ## 4c. Profit floor (LONG-TERM-PROFIT-FLOOR, 24 Nov 2026)
 
