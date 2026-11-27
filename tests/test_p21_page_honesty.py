@@ -290,7 +290,7 @@ def test_home_positions_drew_a_four_minute_old_mark_as_current(tmp_path):
         "a stale mark was not drawn as stale"
     live = _draw_home(tmp_path, [_home_row(mark_age_s=3.0, mark_stale=False, mark_source="watch",
                                            quote_stamp="stamped")])
-    assert "live 3 s old" in live["rows"]
+    assert "live 3 s" in live["rows"] and "live 3 s old" not in live["rows"]      # Open positions says "old" only for a stale mark
     unknown = _draw_home(tmp_path, [_home_row(mark_age_s=None, mark_stale=True)])
     assert "age unknown" in unknown["rows"]
     unstamped = _draw_home(tmp_path, [_home_row(mark_age_s=3.0, mark_stale=False, mark_source="watch", quote_stamp="unstamped")])

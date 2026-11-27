@@ -254,7 +254,8 @@ def test_the_page_markup_carries_the_experiment_line_before_any_data():
     for ident in ("mw-body", "mw-asof", "t-mw", "mw-note"):
         assert f'id="{ident}-tsla"' in sec, ident
     # Layout C (26 Nov 2026): the tabs and their links are gone; the panel sits in the section "Strategies" (`sec-strategies`).
-    assert 'data-tab=' not in page and '<a class="tab"' not in page, "a tab link is back on the page"
+    # (The strip's link to a section, `<a data-tab="open=sec-...">`, is built by the page's script and is not a tab link.)
+    assert not re.search(r'data-tab="(?:paper|shadow|data|mw[a-z]*)"', page) and '<a class="tab"' not in page, "a tab link is back on the page"
     assert 'id="mw-sec-tsla"' in page.split('id="sec-strategies"')[1], "the MACD/RSI panel is not in the Strategies section"
 
 

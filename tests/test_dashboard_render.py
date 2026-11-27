@@ -682,10 +682,12 @@ def _node_eval(names, expr):
 
 
 # ------------------------------------------------------- every endpoint read
-READS_STOPPED_ON_PURPOSE = frozenset({
-    "/api/contracts", "/api/regime", "/api/forecast", "/api/watchlist", "/api/precedent", "/api/cost_alternatives",
-    "/api/event_study", "/api/research_daily"})
-"""The eight routes the page stopped reading on 26 Nov 2026 (layout C, group 1, step 8). Served, read by nothing on the page."""
+_STOPPED_READS = ("/api/contracts", "/api/regime", "/api/forecast", "/api/watchlist", "/api/precedent", "/api/cost_alternatives",
+                  "/api/event_study", "/api/research_daily")
+READS_STOPPED_ON_PURPOSE = frozenset(
+    {*_STOPPED_READS, *(p.replace("/api/", "/api/data/", 1) for p in _STOPPED_READS)})
+"""The eight routes the page stopped reading on 26 Nov 2026 (layout C, group 1, step 8), each in its old spelling (`/api/forecast`) and in its
+namespaced spelling (`/api/data/forecast`): the router lists both, and the guard below walks both. Served, read by nothing on the page."""
 
 
 def test_every_endpoint_the_api_serves_has_a_reader_in_the_page():

@@ -338,12 +338,15 @@ def test_a_fold_opened_in_one_book_opened_the_same_fold_of_its_inverted_twin(bro
     page.evaluate("""() => { const rows = [...document.querySelectorAll('#lab tr')];
         const row = n => rows.find(r => r.cells[0] && r.cells[0].textContent.trim().startsWith(n));
         for (const name of ['B0', 'B0_inv']) row(name).querySelector('details').open = true;
-        row('B0').querySelector('details details').open = true; }""")
+        row('B0').querySelectorAll('details')[1].open = true; }""")
     refresh_now(page)
     state = page.evaluate("""() => { const rows = [...document.querySelectorAll('#lab tr')];
         const row = n => rows.find(r => r.cells[0] && r.cells[0].textContent.trim().startsWith(n));
         return ['B0', 'B0_inv', 'B1'].map(n => [row(n).querySelector('details').open,
-                                                row(n).querySelector('details details').open]); }""")
+                                                row(n).querySelectorAll('details')[1].open]); }""")
+    # Layout C, group 1 (26 Nov 2026): the Strategy lab sits inside a `<details class="sec">`, so `row.querySelector('details details')`
+    # (a descendant selector is matched against the whole document) now returns the book's own fold and not its first entry fold.
+    # The entry fold is the second `<details>` of the row, and the test says so.
     assert state == [[True, True], [True, False], [False, False]], \
         f"a fold opened in one book opened a fold of another: {state}"
     page.close()
