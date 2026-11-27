@@ -349,7 +349,9 @@ def test_a_trades_list_with_no_answer_kept_a_running_balance_caption(tmp_path):
 
 def columns_of_the_trades_table() -> int:
     markup, _script = _split(INDEX.read_text(encoding="utf-8"))
-    m = re.search(r'<table class="stick"><thead><tr>(.*?)</tr></thead>\s*<tbody id="trades">', markup, re.S)
+    # layout C (26 Nov 2026): the Open positions table now comes first on the page and is also `<table class="stick">`, so the match may not
+    # run across a table boundary (the lazy `.*?` started at the positions table and counted 120 header cells).
+    m = re.search(r'<table class="stick"><thead><tr>((?:(?!<table).)*?)</tr></thead>\s*<tbody id="trades">', markup, re.S)
     assert m, "the Trades table is gone from the page"
     return len(re.findall(r"<th[ >]", m.group(1)))
 

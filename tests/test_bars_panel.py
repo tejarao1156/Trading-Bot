@@ -209,8 +209,9 @@ def test_the_three_and_ten_minute_bars_had_no_reader_in_the_page(tmp_path):
     from tests.test_dashboard_render import script_code
 
     code = script_code()
-    assert 'get("/api/data/regime")' in code
-    assert 'dr("market","bars",()=>renderBars(rg))' not in code
+    # Layout C, group 1, step 8 (26 Nov 2026, his answer 9): the page stopped reading /api/regime, because nothing draws it.
+    assert 'get("/api/data/regime")' not in code
+    assert 'draw("bars",()=>renderBars(rg))' not in code and 'dr("market","bars",()=>renderBars(rg))' not in code
     assert 'id="bars"' not in _index(), "the Bars panel's markup should be gone"
     assert 'id="bars-asof"' not in _index()
 

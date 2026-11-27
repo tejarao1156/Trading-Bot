@@ -62,7 +62,7 @@ def test_market_open_true_is_completely_unaffected_by_the_new_third_argument():
     now = "2026-09-24T19:36:00-04:00"
     chip = _node_eval(NAMES, f'sessionChip({SESSION},true,"{now}")')
     assert chip["text"] == "market open · closes 16:00"
-    assert chip["cls"] == "live"
+    assert chip["cls"] == ""         # layout C, step 7 (26 Nov 2026, his answer 8): grey is normal; green is for money, so "open" is no longer green
 
 
 def test_a_missing_now_argument_still_works_from_the_wall_clock():

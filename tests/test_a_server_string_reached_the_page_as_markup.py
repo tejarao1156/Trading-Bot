@@ -57,6 +57,12 @@ def routes() -> dict:
               "/api/webull": S.webull_ok(), "/api/intraday": S.intraday(),
               "/api/positions": [position(), position("TSLA261002C00360000", mark=1.1)]})
     r.update(proposal_routes())
+    # Layout C, fix round 1 (S4 of the review of 26 Nov 2026): the Why line draws the long-term gate's strings, and no fixture served the gate.
+    bl = dict(r.get("/api/blockers") or {})
+    bl.update({"market_open": True, "long_term_gate": {"available": True, "rules": [
+        {"rule_code": "R14", "plain": "buying power", "today": 4,
+         "newest": {"as_of": "2026-11-26T15:28:00-05:00", "names_long_term": True}}]}})
+    r["/api/blockers"] = bl
     return r
 
 

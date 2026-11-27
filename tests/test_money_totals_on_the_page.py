@@ -2,6 +2,10 @@
 error. Each test runs the SERVED script in node (``tests/page_harness.py``) against canned payloads, so the real renderers
 draw. A money total is drawn with its n and an SE, or with the words "SE n/a (why)"; a server that sends neither key is an
 older one and the page says "SE not served". Display only: no number here decides, colours or hides a figure.
+
+Dashboard layout C, group 1 (26 Nov 2026): the header keeps ONE money chip (today). The week and all-time chips left the header; the money
+line (`#home-today`, drawn by `renderHomeFigures`) holds both, with the same words: the n, the standard error, the bound with its method.
+The tests below read the day chip where they read a chip, and the money line's cells where they read the week and all-time chips.
 """
 from __future__ import annotations
 
@@ -30,44 +34,54 @@ def _pnl(**windows) -> dict:
 
 
 def _chips(tmp_path, pnl: dict) -> dict:
+    """The day chip (`renderPnl`) and the week and all-time CELLS of the money line (`renderHomeFigures`), each cell as its text (tags
+    taken out) and its titles (every `title=` of the cell, joined)."""
     return run_page(f"""
 renderPnl({js(pnl)});
-__out={{day:__els['c-pnl-day'].textContent, week:__els['c-pnl-week'].textContent, all:__els['c-pnl-all'].textContent,
-        allTitle:__els['c-pnl-all'].title, dayTitle:__els['c-pnl-day'].title, weekTitle:__els['c-pnl-week'].title,
-        note:__els['daysnote'].textContent}};
+renderHomeFigures({{pl:{js(pnl)}, pos:[]}});
+const cells=[...String(__els['home-today'].innerHTML).split('<div class="hfig">')].slice(1);
+const cell=name=>cells.find(c=>c.includes('>'+name+' '))||'';
+const text=h=>h.replace(/<[^>]*>/g,' ').replace(/&amp;/g,'&').replace(/\\s+/g,' ').trim();
+const titles=h=>[...h.matchAll(/title="([^"]*)"/g)].map(m=>m[1]).join(' | ');
+__out={{day:__els['c-pnl-day'].textContent, dayTitle:__els['c-pnl-day'].title, week:text(cell('This week')), all:text(cell('All time')),
+        weekTitle:titles(cell('This week')), allTitle:titles(cell('All time')),
+        hasWeekChip:'c-pnl-week' in __els&&!!__els['c-pnl-week'].textContent, note:__els['daysnote'].textContent}};
 """, tmp_path=tmp_path)
 
 
 def test_the_page_drew_a_bare_net_where_the_payload_had_no_se(tmp_path):
     """A total whose SE is null says why; a total whose SE is served shows it; a payload with neither key is an older server and
-    the chip says so. None of the three is a bare net. The FACE of the chip is the base text (a longer face wrapped the header to
-    three rows); the words are in the title, the Home block and the days note."""
+    the page says so. None of the three is a bare net. The header holds today's chip (its face is the base text: a longer face wrapped
+    the header to three rows); the week and all time are cells of the money line, which carry the words in their text and title."""
     one = _chips(tmp_path, _pnl(today=_window(3, -150.0, **ONE_SESSION)))
     assert one["day"] == "today: 3 closed -$150.00", one["day"]
     assert "SE n/a (one session)" in one["dayTitle"], one["dayTitle"]
     many = _chips(tmp_path, _pnl(all_time=_window(106, 324.26, **MANY_SESSIONS)))
-    assert many["all"] == "all time: 106 closed +$324.26", many["all"]
+    assert "+$324.26" in many["all"] and "106 trades" in many["all"], many["all"]
+    assert "SE ±$10.77" in many["all"] and "12 sessions" in many["all"] and "by session ±$16.30" in many["all"], many["all"]
     t = many["allTitle"]
-    assert "±$10.77" in t and "12 sessions" in t and "by session ±$16.30" in t, t
+    assert "-$14.70 per lot" in t and "by session -$25.90 per lot" in t, t
     bare = _chips(tmp_path, _pnl(week=_window(6, -31.72)))
-    assert bare["week"] == "week: 6 closed -$31.72" and "SE not served" in bare["weekTitle"], bare
+    assert "-$31.72" in bare["week"] and "6 trades" in bare["week"] and "SE not served" in bare["week"], bare["week"]
+    assert many["hasWeekChip"] is False, "the week chip is back in the header"
 
 
 def test_the_all_time_chip_pooled_four_strategies_and_did_not_say_so(tmp_path):
     """`pnl_summary(trips)["all_time"]` on the live ledger is 106 lots across four strategies (62 opening_drive, 39 long_term,
-    4 mean_reversion, 1 macd_rsi). An SE beside that figure is the SE of a pool, and the title and the days note say "all
-    strategies" (the face is the base text)."""
+    4 mean_reversion, 1 macd_rsi). An SE beside that figure is the SE of a pool: the all-time cell says "every strategy that closed a lot"
+    and the days note says "all strategies" (the day chip is not relabelled)."""
     pnl = _pnl(today=_window(3, -150.0, **ONE_SESSION), all_time=_window(106, 324.26, **MANY_SESSIONS))
     pnl["by_day"] = [{"day": "2026-11-24", "trades": 3, "wins": 1, "gross": -150.0, "fees": 0.0, "net": -150.0, "tier": "recorded",
                       "tiers": ["recorded"], "se": None, "se_why": ONE_SESSION["se_why"]}]
     out = _chips(tmp_path, pnl)
-    assert "all strategies" in out["allTitle"] and "all strategies" in out["note"], (out["allTitle"], out["note"])
+    assert "every strategy that closed a lot" in out["all"] and "all strategies" in out["note"], (out["all"], out["note"])
     assert "all strategies" not in out["dayTitle"], "the day chip was relabelled"
+    assert "every strategy" not in out["week"], "the week cell was relabelled"
 
 
 def test_a_chip_title_drew_a_bound_with_no_method(tmp_path):
     """The title names the method of every bound it shows, so the page never carries two lower bounds that look alike, and it
-    says the figure is a reading, not a finding."""
+    says the figure is a reading, not a finding. (The bounds of the week and all time are titles of the money line's cells.)"""
     out = _chips(tmp_path, _pnl(all_time=_window(106, 324.26, **MANY_SESSIONS)))
     t = out["allTitle"]
     assert "-$14.70 per lot (one-sided 95%, t, 105 df" in t, t

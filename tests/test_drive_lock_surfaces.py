@@ -95,6 +95,7 @@ def test_the_page_renders_the_judged_record_without_innerhtml():
     """Server strings are drawn with textContent: nothing from the file reaches innerHTML unescaped."""
     page = PAGE.read_text(encoding="utf-8")
     start = page.index("const judgedBox=")
-    block = page[start:page.index('if(want("paper"))', start)]
+    # Layout C (26 Nov 2026): `if(want("paper")){` became a bare block (the tabs, and `want`, are gone); the next block starts at `cycles`.
+    block = page[start:page.index('const cb=$("cycles")', start)]
     assert "lr.judged_at_floor" in block, block
     assert "textContent" in block and "innerHTML" not in block, block

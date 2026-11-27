@@ -82,7 +82,8 @@ def test_the_cadence_banner_never_drew(tmp_path):
         assert "not watched in that time" in html
         assert "BOT NOT RUNNING" not in html, "the loop is turning again; that would be false"
     text, cls = go(tmp_path, st, CHIP)
-    assert text == "asleep" and "dead" in cls, (text, cls)
+    # Layout C, step 7 (26 Nov 2026, his answer 7: "Plain words on the main view: yes"): "asleep (the machine slept)", red; was "asleep".
+    assert text.startswith("asleep") and "dead" in cls, (text, cls)
 
 
 def test_a_page_served_by_a_stalled_loop_draws_the_banner_on_the_first_read(tmp_path):
@@ -114,7 +115,8 @@ def test_a_late_loop_is_amber_and_still_live(tmp_path):
     hidden, html = go(tmp_path, st, STRIP)
     assert hidden is False and "LOOP LATE" in html and "HOST ASLEEP" not in html
     text, cls = go(tmp_path, st, CHIP)
-    assert text == "live · late" and "warn" in cls
+    # step 7: the status chip says "running late · paper money · trading: normal" (was "live · late"); still amber
+    assert text.startswith("running late") and "warn" in cls and "live" not in cls.split(), (text, cls)
 
 
 def test_a_gap_closed_earlier_today_stays_on_the_page_after_the_loop_is_back(tmp_path):
@@ -124,7 +126,7 @@ def test_a_gap_closed_earlier_today_stays_on_the_page_after_the_loop_is_back(tmp
     assert hidden is False and "MISSED CYCLES" in html
     assert "exits and entries were not evaluated in that time" in html
     text, _ = go(tmp_path, st, CHIP)
-    assert text == "live"
+    assert text.startswith("running") and "late" not in text, text           # step 7: "running · ...", was "live"
 
 
 def test_a_healthy_session_lights_nothing(tmp_path):

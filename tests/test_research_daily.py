@@ -898,7 +898,10 @@ def test_the_research_runner_is_actually_called_by_something():
 def test_the_page_never_fetched_the_research_report():
     from tests.test_dashboard_render import fetched_paths
 
-    assert any(u.startswith("/api/data/research_daily") for u in fetched_paths())
+    # LAYOUT C, group 1, step 8 (26 Nov 2026, his answer 9: "Stop the 8 unused data reads: yes"): the report has no panel on the page (it was
+    # cut on 5 Nov 2026), so the page stopped reading the route. It stays served; tests/test_the_page_stopped_reading_what_nothing_draws.py
+    # holds that the page does not read it and that the route is still there.
+    assert not any(u.startswith("/api/data/research_daily") for u in fetched_paths())
 
 
 def test_the_replay_cache_was_written_outside_the_data_directory(env):

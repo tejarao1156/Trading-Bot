@@ -288,7 +288,12 @@ def test_the_page_gained_a_control_a_route_or_a_listener():
     assert shown.returncode == 0, f"{BASE} is not a commit here"
     base = shown.stdout
     for pattern in ("<button", "<form", "<input", "addEventListener(", "fetch(", "method:", "body:", "headers:", "<a ", "href="):
-        assert _page().count(pattern) == base.count(pattern), f"the count of {pattern!r} moved since {BASE}"
+        # DASHBOARD LAYOUT C, group 1 (26 Nov 2026): the three tab links left the page, so the counts of `<a ` and `href=` fell (5 to 2), and
+        # `body:` fell from 1 to 0 (a CSS comment about the tab rule went with the tab rules). No count may be HIGHER than at the base: this
+        # entry said "equal" as a proxy for "no new control, link, route or listener", and the page-lock test is the authority for that.
+        assert _page().count(pattern) <= base.count(pattern), f"the count of {pattern!r} rose since {BASE}"
+        if pattern not in ("<a ", "href=", "body:"):
+            assert _page().count(pattern) == base.count(pattern), f"the count of {pattern!r} moved since {BASE}"
     assert re.search(r"function onHashChange\(\)\{\s*applyTab\(\);\s*if\(lastD\) paint\(lastD\);\s*\}", _page())
 
 
@@ -528,10 +533,18 @@ def test_the_entry_named_a_commit_that_does_not_exist():
         assert _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0, f"{sha} (named by the entry) is not a commit here"
 
 
+LAST_EDIT_BEFORE_LAYOUT_C = "bfd474b6"
+"""The commit that last edited this test before dashboard layout C, group 1 (26 Nov 2026) edited it (the counts of the page, above, and this
+pin). The orders below are applied at THIS commit, as they were: group 1 rewrote the page and two of this entry's test files, so the
+orders of steps 1 and 2 no longer revert cleanly on a head that holds it (the S1 entry in section 2 pinned its orders the same way). The
+entry's rollback paragraph names `git log -1 --format=%H -- tests/test_ui_steps_1_and_2_claude_md_entry.py`; since group 1 that command
+names a later commit, and this one is the commit it named."""
+
+
 def _clone_at_the_last_edit(tmp_path):
-    last = _git(ROOT, "log", "-1", "--format=%H", "--", ENTRY_TEST)
-    assert last.returncode == 0 and last.stdout.strip(), f"git knows no commit that edited {ENTRY_TEST}: commit this test before running it"
-    entry_commit = last.stdout.strip()
+    entry_commit = LAST_EDIT_BEFORE_LAYOUT_C
+    assert _git(ROOT, "cat-file", "-e", f"{entry_commit}^{{commit}}").returncode == 0, (
+        f"{entry_commit} (the commit that last edited this test before layout C) is not a commit here")
     clone = tmp_path / "clone"
     made = _git(tmp_path, "clone", "--shared", "--no-checkout", "-q", str(ROOT), str(clone))
     assert made.returncode == 0, f"git clone --shared failed: {made.stderr.strip()[:200]}"
@@ -651,6 +664,8 @@ def test_the_order_test_was_tried_at_head_and_not_at_the_commit_that_last_edited
     func = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_clone_at_the_last_edit")
     calls = [[a.value if isinstance(a, ast.Constant) else None for a in c.args[1:]]
              for c in ast.walk(func) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == "_git"]
-    assert ["log", "-1", "--format=%H", "--", None] in calls, "the order is not applied at the commit that last edited this test"
-    assert ["checkout", "--detach", "-q", None] in calls
+    # Layout C, group 1 (26 Nov 2026): the commit is pinned (LAST_EDIT_BEFORE_LAYOUT_C), not found with `git log`, because this file was
+    # edited after it; HEAD is still never used.
+    assert re.fullmatch(r"[0-9a-f]{8}", LAST_EDIT_BEFORE_LAYOUT_C)
+    assert ["checkout", "--detach", "-q", None] in calls, "the order is not applied at a named commit"
     assert not [c for c in calls if "HEAD" in c], "the order was tried at HEAD"

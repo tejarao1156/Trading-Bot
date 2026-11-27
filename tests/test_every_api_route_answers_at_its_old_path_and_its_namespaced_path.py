@@ -39,7 +39,7 @@ from tbot.web.api_namespace import (
     namespaced_path,
 )
 from tests.page_harness import legacy_path
-from tests.test_dashboard_render import fetched_paths, script_code
+from tests.test_dashboard_render import READS_STOPPED_ON_PURPOSE, fetched_paths, script_code
 
 #: Pinned by name. Changing a route's bucket must change this file too.
 PAPER = {"/api/long_term"}
@@ -216,15 +216,18 @@ def test_the_page_reads_every_route_at_its_namespaced_path_and_no_old_path(app):
     served = set(_api_routes(app))
     unserved = sorted(u for u in api_asked if u not in served)
     assert not unserved, f"the page reads a path the API does not serve: {unserved}"
-    unread = sorted({namespaced_path(p) for p in API_NAMESPACE} - api_asked)
+    # Layout C, group 1, step 8 (26 Nov 2026, his answer 9): eight routes stay served and the page does not read them.
+    stopped = {namespaced_path(p) for p in READS_STOPPED_ON_PURPOSE}
+    unread = sorted({namespaced_path(p) for p in API_NAMESPACE} - api_asked - stopped)
     assert not unread, f"a namespaced route the page never reads: {unread}"
+    assert not (stopped & api_asked), f"the page reads a route it stopped reading: {sorted(stopped & api_asked)}"
 
 
 def test_every_url_the_page_fetches_is_answered_by_the_real_app(app):
     client = TestClient(app, raise_server_exceptions=False)
     urls = sorted(u for u in fetched_paths() if u.startswith("/api/")
                   and not any(u.startswith(p) for p in ACTION_ROUTE_PREFIXES))
-    assert len(urls) == len(API_NAMESPACE), urls
+    assert len(urls) == len(API_NAMESPACE) - len(READS_STOPPED_ON_PURPOSE), urls         # step 8: eight routes are served and not read
     for url in urls:
         response = client.get(url)
         assert response.status_code == 200, (url, response.status_code, response.text[:300])

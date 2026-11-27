@@ -153,16 +153,24 @@ def refresh_now(page) -> None:
 
 
 def open_the_page(browser, width, height, tab, routes=None):
+    """The page with every section open. ``tab`` is the old tab the test is about (the panels it names now sit in sections: Paper's
+    and Shadow's panels are both on the one page); it no longer opens anything."""
     routes = routes if routes is not None else step2_routes()
-    page, errors, requests = open_page(browser, width, height, routes=routes, tab=tab)
-    page.evaluate("() => { document.getElementById('trust-detail').open = true; }")
+    page, errors, requests = open_page(browser, width, height, routes=routes, tab=None)
+    page.evaluate("() => document.querySelectorAll('details.sec').forEach(d => { d.open = true; })")
     refresh_now(page)
     return page, errors, requests, routes
 
 
-def follow_tab_link(page, tab: str) -> None:
-    page.evaluate("(t) => document.querySelector(`a.tab[data-tab=${t}]`).click()", tab)
-    page.wait_for_timeout(500)
+def leave_and_return(page) -> None:
+    """What a trip to another tab was: the reader's place is left and come back to. Every section is closed, the page is repainted
+    twice with them closed, and they are opened again."""
+    page.evaluate("() => document.querySelectorAll('details.sec').forEach(d => { d.open = false; })")
+    page.wait_for_timeout(200)
+    refresh_now(page)
+    refresh_now(page)
+    page.evaluate("() => document.querySelectorAll('details.sec').forEach(d => { d.open = true; })")
+    page.wait_for_timeout(300)
 
 
 def trade_row(page, strike: int):
@@ -192,7 +200,9 @@ def open_trades(page) -> list[int]:
             .map(r => Number(r.cells[0].textContent.match(/(\\d{3})/)[1]))""")
 
 
-SCRIPT_FOLDS = """(scope) => [...document.querySelectorAll(scope + ' details')].map(d => d.open)"""
+SCRIPT_FOLDS = """(scope) => [...document.querySelectorAll(scope.split(',').map(x => x.trim() + ' details').join(','))].map(d => d.open)"""
+SHADOW = "#sec-strategies, #sec-learning"
+"""The sections that held the Shadow tab's script-built folds (the strategy boxes, the Strategy lab, the stats): after layout C they are in two sections."""
 
 
 # ----------------------------------------------------------------------------- B3: the rows of "Every trade"
@@ -265,10 +275,10 @@ def test_a_row_opened_on_paper_closed_while_the_reader_was_on_shadow(browser, wi
     page, errors, _, _ = open_the_page(browser, width, height, "paper")
     click_row(page, 2)
     assert open_trades(page) == [338]
-    follow_tab_link(page, "shadow")
+    leave_and_return(page)
     refresh_now(page)
     refresh_now(page)
-    follow_tab_link(page, "paper")
+    leave_and_return(page)
     assert open_trades(page) == [338], "a row closed itself while Paper was behind another tab"
     page.close()
     assert not errors, errors
@@ -319,28 +329,28 @@ def test_an_opened_section_closed_itself_at_the_next_refresh(browser, width, hei
     live Shadow tab. After the fix each stays open after the next refresh and after a trip to another tab and back;
     a fold the reader then closes stays closed."""
     page, errors, _, _ = open_the_page(browser, width, height, "shadow")
-    page.evaluate("() => document.querySelectorAll('#pane-shadow details, #pane-paper #strategy-boxes-paper details')"
+    page.evaluate("() => document.querySelectorAll('#sec-strategies details, #sec-learning details')"
                   ".forEach(d => { d.open = true; })")
-    before_shadow = page.evaluate(SCRIPT_FOLDS, "#pane-shadow")
+    before_shadow = page.evaluate(SCRIPT_FOLDS, SHADOW)
     before_paper = page.evaluate(SCRIPT_FOLDS, "#strategy-boxes-paper")
     assert len(before_shadow) > 40 and all(before_shadow), "the fixture drew too few folds for this test to fail"
     assert len(before_paper) > 10 and all(before_paper)
     refresh_now(page)
-    assert page.evaluate(SCRIPT_FOLDS, "#pane-shadow") == before_shadow, \
+    assert page.evaluate(SCRIPT_FOLDS, SHADOW) == before_shadow, \
         "a fold the reader opened on Shadow closed itself at the next refresh"
     assert page.evaluate(SCRIPT_FOLDS, "#strategy-boxes-paper") == before_paper, \
         "a fold the reader opened in the long_term box closed itself at the next refresh"
-    follow_tab_link(page, "paper")
+    leave_and_return(page)
     refresh_now(page)
-    follow_tab_link(page, "shadow")
-    assert page.evaluate(SCRIPT_FOLDS, "#pane-shadow") == before_shadow, \
+    leave_and_return(page)
+    assert page.evaluate(SCRIPT_FOLDS, SHADOW) == before_shadow, \
         "a fold the reader opened closed itself after a trip to another tab and back"
     # The reader closes five folds: they stay closed, the others stay open.
-    page.evaluate("() => { [...document.querySelectorAll('#pane-shadow details')].slice(0, 5)"
+    page.evaluate("() => { [...document.querySelectorAll('#sec-strategies details, #sec-learning details')].slice(0, 5)"
                   ".forEach(d => { d.open = false; }); }")
     expected = [False] * 5 + [True] * (len(before_shadow) - 5)
     refresh_now(page)
-    assert page.evaluate(SCRIPT_FOLDS, "#pane-shadow") == expected, "a fold the reader closed was opened again"
+    assert page.evaluate(SCRIPT_FOLDS, SHADOW) == expected, "a fold the reader closed was opened again"
     page.close()
     assert not errors, errors
 
@@ -354,12 +364,15 @@ def test_a_fold_opened_in_one_book_opened_the_same_fold_of_its_inverted_twin(bro
     page.evaluate("""() => { const rows = [...document.querySelectorAll('#lab tr')];
         const row = n => rows.find(r => r.cells[0] && r.cells[0].textContent.trim().startsWith(n));
         for (const name of ['B0', 'B0_inv']) row(name).querySelector('details').open = true;
-        row('B0').querySelector('details details').open = true; }""")
+        row('B0').querySelectorAll('details')[1].open = true; }""")
     refresh_now(page)
     state = page.evaluate("""() => { const rows = [...document.querySelectorAll('#lab tr')];
         const row = n => rows.find(r => r.cells[0] && r.cells[0].textContent.trim().startsWith(n));
         return ['B0', 'B0_inv', 'B1'].map(n => [row(n).querySelector('details').open,
-                                                row(n).querySelector('details details').open]); }""")
+                                                row(n).querySelectorAll('details')[1].open]); }""")
+    # Layout C, group 1 (26 Nov 2026): the Strategy lab sits inside a `<details class="sec">`, so `row.querySelector('details details')`
+    # (a descendant selector is matched against the whole document) now returns the book's own fold and not its first entry fold.
+    # The entry fold is the second `<details>` of the row, and the test says so.
     assert state == [[True, True], [True, False], [False, False]], \
         f"a fold opened in one book opened a fold of another: {state}"
     page.close()
@@ -602,9 +615,9 @@ def test_a_server_string_in_a_key_reached_the_page_as_markup(browser, width, hei
         click_row(page, i)
     page.evaluate("() => document.querySelectorAll('#strategy-boxes-paper details').forEach(d => { d.open = true; })")
     page.evaluate("() => { const s = document.querySelector('#switches .swbox'); if (s) s.scrollTop = 90; }")
-    follow_tab_link(page, "shadow")
-    page.evaluate("() => document.querySelectorAll('#pane-shadow details').forEach(d => { d.open = true; })")
-    folds_before = page.evaluate(SCRIPT_FOLDS, "#pane-shadow")
+    leave_and_return(page)
+    page.evaluate("() => document.querySelectorAll('#sec-strategies details, #sec-learning details').forEach(d => { d.open = true; })")
+    folds_before = page.evaluate(SCRIPT_FOLDS, SHADOW)
     keys = page.evaluate("() => [...document.querySelectorAll('[data-keep]')].map(n => n.dataset.keep).filter(k => k.includes('<img'))")
     scroll_keys = page.evaluate(
         "() => [...document.querySelectorAll('[data-keep-scroll]')].map(n => n.dataset.keepScroll).filter(k => k.includes('<img'))")
@@ -613,9 +626,9 @@ def test_a_server_string_in_a_key_reached_the_page_as_markup(browser, width, hei
     assert all(HOSTILE in k for k in keys[:5]), "a hostile key did not read back intact from the page"
     refresh_now(page)
     refresh_now(page)
-    assert page.evaluate(SCRIPT_FOLDS, "#pane-shadow") == folds_before and all(folds_before), \
+    assert page.evaluate(SCRIPT_FOLDS, SHADOW) == folds_before and all(folds_before), \
         "a fold with a hostile key was not kept open"
-    follow_tab_link(page, "paper")
+    leave_and_return(page)
     refresh_now(page)
     assert open_trades_by_index(page) == [0, 1, 2], "a trade row with a hostile key was not kept open"
     page.wait_for_timeout(400)

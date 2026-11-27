@@ -2,7 +2,9 @@
 
 ``scripts/verify_ui.py`` lists every panel it asserts is non-blank (``PANELS`` and
 ``HOME_AND_GRAPHS``), and ``tests/test_the_tabbed_page_in_a_real_browser.py`` runs that list in
-Chromium. The guards that existed ran ONE way: every row in the list exists on the page
+Chromium. (Dashboard layout C, group 1, 26 Nov 2026: the tabs and panes are gone. The page's groups are the header, the always-visible
+block ``#attention`` and the nine ``details.sec`` sections; the model below reads "pane" as that group, and ``dr()`` is gone, so every
+panel is painted through ``draw()``.) The guards that existed ran ONE way: every row in the list exists on the page
 (``test_a_panel_vanished_when_the_tabs_were_introduced``). Nothing ran the other way, so a panel
 the page paints and the list never names could go blank for good and nothing would say so,
 which is CLAUDE.md section 7 ("a dashboard that looks fine while a feed is dead is worse than
@@ -43,7 +45,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 INDEX = ROOT / "src" / "tbot" / "web" / "static" / "index.html"
 VERIFY_UI = ROOT / "scripts" / "verify_ui.py"
-TABS = ("paper", "shadow", "data")
+TABS = ("sec-trades", "sec-strategies", "sec-why", "sec-money", "sec-learning", "sec-health", "sec-market", "sec-switches",
+        "sec-logs", "attention")
+"""The groups the browser check visits besides the header: the nine sections and the always-visible block (the name TABS is kept)."""
 SCRIPT_RE = re.compile(r"<script[^>]*>(.*?)</script>", re.S)
 
 # Painted through the page's own helpers and deliberately NOT a row, with the reason. Every
@@ -55,6 +59,8 @@ EXCUSED: dict[str, str] = {
               "prints that group; test_the_landing_page_hid_the_halt_banner drives it in Chromium",
     "c-ext": "hidden by design while the regular session is on (renderQuote), so blank is the "
              "healthy state and a row would call it broken",
+    "c-mode": "hidden while the orders go to Webull paper and the bot is not dry (layout C, step 7); shown, with its reason, when not",
+    "c-chain": "hidden while the option prices are current or the market is shut since the last close (layout C, step 7); shown when not",
     "c-cal": "hidden unless a calendar has lapsed or is pencilled in (renderCalChip), so blank "
              "is the healthy state and a row would call it broken",
     "c-view": "hidden unless the check's parts disagree or no chain was fetched "
@@ -96,8 +102,10 @@ class _PageParser(HTMLParser):
             return
         pane, header = None, False
         for t, aa, _s in self._open:
-            if "pane" in aa.get("class", "").split() and aa.get("data-pane"):
-                pane = aa["data-pane"]
+            if t == "details" and "sec" in aa.get("class", "").split() and aa.get("id"):
+                pane = aa["id"]
+            elif aa.get("id") == "attention":
+                pane = "attention"
             header = header or t == "header"
         self.elements[eid] = {"tag": tag, "section": sec,
                               "where": pane or ("header" if header else "outside")}
@@ -152,7 +160,7 @@ def verify_ui_rows(path: Path = VERIFY_UI) -> dict[str, tuple[str, bool]]:
 
 
 def painted_through_helpers(script: str) -> dict[str, set[str]]:
-    """id -> the helpers that paint it (`dr` and `draw`), from the script as text."""
+    """id -> the helpers that paint it (`draw`; `dr` went with the tabs), from the script as text."""
     out: dict[str, set[str]] = {}
     for _tab, eid in _DR.findall(script):
         out.setdefault(eid, set()).add("dr")
@@ -200,6 +208,10 @@ def sections_without_a_row(page: Page, script: str, rows: dict, excused: dict) -
         found.append(f"section {s['heading']!r} in the {s['pane']} tab (paints "
                      + ", ".join("#" + i for i in sorted(mine)[:6]) + ")")
     for eid in sorted(written):
+        if eid in TABS:
+            # Layout C (26 Nov 2026): the nine `<details>` sections ARE the groups the browser check visits, and the script names them
+            # (`SECTIONS`, `SEC_TITLES`, `open=`); a group is not a panel painted into a group.
+            continue
         el = page.elements[eid]
         if el["where"] in TABS and el["section"] is None and eid not in rows:
             found.append(f"#{eid} in the {el['where']} tab, outside every section")
@@ -289,12 +301,12 @@ def test_the_panel_guard_found_the_page_it_was_meant_to_scan():
     painted = painted_through_helpers(script)
     helpers = [h for hs in painted.values() for h in hs]
     pane_sections = [s for s in page.sections if s["pane"] in TABS]
-    assert helpers.count("dr") >= 30, helpers.count("dr")
-    assert helpers.count("draw") >= 8, helpers.count("draw")
+    assert helpers.count("dr") == 0, "dr() is back: the tabs went and every panel is painted through draw()"
+    assert helpers.count("draw") >= 45, helpers.count("draw")
     assert len(page.elements) >= 160, len(page.elements)
     assert len(pane_sections) >= 30, len(pane_sections)
     assert all(s["heading"] for s in pane_sections), "a section heading was not read"
-    assert len(rows) >= 65, len(rows)
+    assert len(rows) >= 70, len(rows)
     assert len([i for i in painted if i in rows]) >= 35, "too few painted ids are rows"
     assert len(written_into(page, script)) >= 130
     # the three of the original six still drawn (fcastnote/n2t/precedent are cut, see above),
@@ -309,9 +321,11 @@ def test_the_panel_guard_found_the_page_it_was_meant_to_scan():
 # ------------------------------------------- the guard fails on the mistake it is named for
 
 def _with_added(pane: str, element: str, call: str) -> tuple[Page, str]:
-    """A copy of the page with `element` first inside `pane` and `call` appended to its script."""
+    """A copy of the page with `element` first inside the section `pane` (an old tab name stands for the section that holds most of its
+    panels) and `call` appended to its script."""
     markup, script = page_parts()
-    opener = re.search(rf'<div class="pane" id="pane-{pane}"[^>]*>', markup)
+    section = {"paper": "sec-trades", "shadow": "sec-learning"}.get(pane, pane)
+    opener = re.search(rf'<details class="sec" id="{section}">.*?<div class="pane-grid secbody">', markup, re.S)
     assert opener, pane
     changed = markup[:opener.end()] + element + markup[opener.end():]
     return Page(changed), script + "\n" + call
@@ -322,7 +336,7 @@ def test_the_guard_reports_a_painted_id_added_without_a_row():
     assert ids_without_a_row(page, script, rows, EXCUSED) == []
     mutated, mscript = _with_added(
         "paper", '<div id="brandnewpanel"></div>',
-        'dr("paper","brandnewpanel",()=>renderBrandNew(x),"row");')
+        'draw("brandnewpanel",()=>renderBrandNew(x),"row");')
     found = ids_without_a_row(mutated, mscript, rows, EXCUSED)
     assert len(found) == 1 and "#brandnewpanel" in found[0], found
     # and the same through the other helper
@@ -372,7 +386,7 @@ def test_the_guard_reports_an_excuse_that_went_stale():
         page, script, rows, {"c-deleted": "was a chip"}, {}))
     # still on the page, no longer painted through the helpers
     assert any("no longer painted" in f for f in stale_excuses(
-        page, script, rows, {"pane-paper": "a container nobody paints"}, {}))
+        page, script, rows, {"attention": "a container nobody paints"}, {}))
     # became a row
     assert any("is a row" in f for f in stale_excuses(
         page, script, {**rows, "c-ext": ("Extended hours", True)}, EXCUSED, {}))
@@ -387,7 +401,7 @@ def test_the_guard_reports_an_excuse_that_went_stale():
 def test_the_guard_reports_a_row_on_an_element_nobody_visits():
     page, _script, rows = _real()
     assert rows_the_browser_check_skips(page, rows) == []
-    # `gstrip` is the page's one element that is neither in a pane nor in the header
+    # `gstrip` is the page's one element that is in no section, not in `#attention` and not in the header
     assert page.elements["gstrip"]["where"] == "outside"
     assert rows_the_browser_check_skips(page, {**rows, "gstrip": ("Halt strip", True)})
 
@@ -447,7 +461,7 @@ def _blank_or_hidden(page, eids: list[str]) -> list[str]:
     return out
 
 
-@pytest.mark.parametrize("tab", ["paper", "shadow"])
+@pytest.mark.parametrize("tab", ["sec-strategies", "sec-learning", "sec-health"])
 def test_a_panel_this_guard_added_said_so_when_its_endpoint_did_not_answer(browser, tab):
     """The answered state is the existing tab test's. This is the other one: every endpoint
     that feeds a new row unanswered at once, on a page whose header still answers."""
@@ -462,7 +476,7 @@ def test_a_panel_this_guard_added_said_so_when_its_endpoint_did_not_answer(brows
            if page_model.elements[i]["where"] == tab]
     assert ids, f"no new row on {tab}"
     assert all(i in rows and rows[i][1] is False for i in ids)
-    page, errors, _ = open_page(browser, routes=routes, tab=tab)
+    page, errors, _ = open_page(browser, routes=routes, tab=None)
     problems = _blank_or_hidden(page, ids)
     page.close()
     assert not problems, problems
@@ -484,8 +498,8 @@ def test_the_header_rows_render_in_a_real_browser(browser, answered):
             routes.pop(endpoint, None)
     ids = [i for i, (_l, may_be_empty) in rows.items()
            if page_model.elements.get(i, {}).get("where") == "header" and not may_be_empty]
-    assert {"c-live", "c-level", "c-session", "c-drive", "c-mode", "c-chain", "c-open"} <= set(ids)
-    page, errors, _ = open_page(browser, routes=routes, tab="paper")
+    assert {"c-live", "c-session", "c-open"} <= set(ids), "the header rows the page always shows are not all rows"
+    page, errors, _ = open_page(browser, routes=routes, tab=None)
     problems = _blank_or_hidden(page, ids)
     page.close()
     assert not problems, problems

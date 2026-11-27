@@ -92,6 +92,9 @@ def test_the_replay_panel_fits_the_screen_and_says_what_it_is(browser, width, he
                                           for i in range(12)])
     routes["/api/rule_loop"] = RL.served(doc)
     page, errors = _open(browser, width, height, routes, tab="shadow")
+    # Layout C (26 Nov 2026): the replay panel is in the section "Learning and research", shut on a first visit; open it as a reader would.
+    page.evaluate("() => { document.getElementById('sec-learning').open = true; }")
+    page.wait_for_timeout(100)
     m = page.evaluate("""() => {
       const el = document.getElementById('rule-loop');
       const sec = document.getElementById('rule-loop-sec');

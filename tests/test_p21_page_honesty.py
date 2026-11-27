@@ -272,32 +272,30 @@ def _home_row(**kw):
 
 
 def _draw_home(tmp_path, rows):
+    """LAYOUT C, group 1, step 3 (26 Nov 2026): the "Current trades" mini table (`renderHomePositions`, `#homepos`) was a second list of the
+    held lots, without Sell, and is gone. The mark's age is drawn by the one list that is left, Open positions (`renderPositions`), in
+    the cell of the mark: the same words, from the same fields."""
     return _run(tmp_path, f"""
-renderHomePositions({js(rows)}, {{available:true}}, null, null, null);
-__out={{rows: __els['homepos'].innerHTML, note: __els['homepos-note'].textContent}};
+renderPositions({js(rows)}, {{available:true}}, null, null, null);
+__out={{rows: __els['positions'].innerHTML}};
 """)
 
 
 def test_home_positions_drew_a_four_minute_old_mark_as_current(tmp_path):
+    """Retargeted at Open positions (layout C, step 3: the mini table of Home is gone): a mark 4 minutes old is drawn with its age and
+    in the warning colour, a venue quote that carries the venue's stamp is "live", and an unknown age says so."""
     old = _draw_home(tmp_path, [_home_row()])
-    assert "4 min old" in old["rows"], "the mark's age was not drawn on Home"
+    assert "4 min old" in old["rows"], "the mark's age was not drawn on the held lot"
     assert 'color:var(--warn)' in old["rows"].split("4 min old")[0].rsplit("<span", 1)[1], \
         "a stale mark was not drawn as stale"
-    assert "last chain price" in old["note"] and "age" in old["note"]
     live = _draw_home(tmp_path, [_home_row(mark_age_s=3.0, mark_stale=False, mark_source="watch",
                                            quote_stamp="stamped")])
-    assert "3 s old" in live["rows"] and "live" in live["rows"]
-    assert "last chain price" not in live["note"], \
-        "a venue quote was described as the last chain price"
-    assert "venue quote" in live["note"]
+    assert "live 3 s" in live["rows"] and "live 3 s old" not in live["rows"]      # Open positions says "old" only for a stale mark
     unknown = _draw_home(tmp_path, [_home_row(mark_age_s=None, mark_stale=True)])
     assert "age unknown" in unknown["rows"]
-    unserved = _draw_home(tmp_path, [{k: v for k, v in _home_row().items()
-                                      if not k.startswith("mark_") and k != "marked_at"}])
-    assert "age not served" in unserved["rows"], "an API without the age drew an unaged mark"
-    mixed = _draw_home(tmp_path, [_home_row(), _home_row(mark_source="watch", mark_age_s=2.0,
-                                                          mark_stale=False)])
-    assert "chain price" in mixed["note"] and "venue quote" in mixed["note"]
+    unstamped = _draw_home(tmp_path, [_home_row(mark_age_s=3.0, mark_stale=False, mark_source="watch", quote_stamp="unstamped")])
+    assert "live" not in unstamped["rows"].split("3 s")[0].rsplit("<span", 1)[1] and "not stamped" in unstamped["rows"]
+
 
 
 # ------------------------------------------------------------------ UIS-12

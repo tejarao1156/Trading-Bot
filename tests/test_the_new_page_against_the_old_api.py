@@ -50,13 +50,14 @@ def test_the_new_page_against_the_old_api_did_not_blank_every_panel(tmp_path):
     named after."""
     routes = load_pre_ui7_fixture()
     out = run(tmp_path, routes, "Object.fromEntries("
-              "['c-live','c-open','c-cal','c-ext','c-chain','c-pnl-day','c-pnl-all',"
+              "['c-live','c-open','c-cal','c-ext','c-chain','c-pnl-day',"
               "'pairasof','positions','top-picks','deskline','refusalwriter',"
               "'daysorphans','floatbasis','account',"
               "'trades','t-trades','refusals','blockers'].map("
               "id=>[id,{t:__els[id].textContent,h:__els[id].innerHTML,"
               "cls:__els[id].className,hidden:__els[id].hidden}]))")
-    assert out["c-live"]["t"] in ("live", "starting up") or "stale" in out["c-live"]["t"], (
+    # Layout C, step 7 (26 Nov 2026): the status chip says "running · paper money · trading: ..." in plain words (was "live").
+    assert out["c-live"]["t"].startswith(("running", "starting up", "stopped", "bot not running")), (
         "the header did not get drawn")
     # New blocks say "not served" or keep their old behaviour -- never a bare
     # number, never a "0", never hidden.
@@ -95,7 +96,7 @@ def test_one_panel_that_threw_blanked_the_header(tmp_path):
     out = run(tmp_path, routes,
               "{live:__els['c-live'].textContent, upd:__els['c-updated'].textContent,"
               " sh:__els['top-picks'].innerHTML}")
-    assert out["live"] == "live", "one malformed panel blanked the header"
+    assert out["live"].startswith("running"), "one malformed panel blanked the header"        # step 7: "running · ...", was "live"
     assert out["upd"].endswith(" ET")
     assert "failed to draw" in out["sh"]
     assert "TypeError" in out["sh"]
@@ -126,7 +127,7 @@ def test_every_ui7_panel_that_threw_left_the_header_and_its_neighbours_drawn(tmp
             "h:__els[i].innerHTML,k:__els[i].className}]))")
     out = run(tmp_path, routes, read,
               pre='renderOpenChip=function(){ throw new RangeError("boom"); };')
-    assert out["c-live"]["t"] == "live", "a panel that threw blanked the header"
+    assert out["c-live"]["t"].startswith("running"), "a panel that threw blanked the header"    # step 7: "running · ...", was "live"
     assert out["c-updated"]["t"].endswith(" ET")
     for chip_id in ("c-open", "c-cal"):
         assert out[chip_id]["t"].startswith("this panel failed to draw: "), (
@@ -269,7 +270,7 @@ def test_every_key_ui7_adds_has_a_reader_in_the_page():
     assert not unread, f"served and read by nothing that draws it: {unread}"
 
 
-def test_the_page_makes_fifty_reads_per_refresh(tmp_path):
+def test_the_page_makes_forty_two_reads_per_refresh(tmp_path):
     routes = {**load_pre_ui7_fixture(), "/api/shadow": {"available": True, "by_signal": []},
               "/api/shadow_pnl": {"available": True, "by_signal": []},
               "/api/strategy_boxes": {"available": True, "paper": {}, "shadow": {},
@@ -324,9 +325,14 @@ __out=made;""", tmp_path=tmp_path)
     # Navigation adds none: every tab draws from these same reads.
     # D12 (25 Nov 2026): five reads went with the model layer (/api/model_proposed_books, /api/llm_council,
     # /api/daily_review, /api/llm_console and /api/router), hence 55 to 50.
-    assert sum(fetches.values()) == 50, sorted(fetches.items())
-    for path in ("/api/exit_arms", "/api/cost_alternatives", "/api/switches",
-                 "/api/event_study", "/api/premarket", "/api/research_daily", "/api/macd_rsi",
+    # Layout C, group 1, step 8 (26 Nov 2026, his answer 9: "Stop the 8 unused data reads: yes"): eight reads went (contracts, regime,
+    # forecast, watchlist, precedent, cost_alternatives, event_study, research_daily), because no panel draws them: 50 to 42.
+    assert sum(fetches.values()) == 42, sorted(fetches.items())
+    for stopped in ("/api/contracts", "/api/regime", "/api/forecast", "/api/watchlist", "/api/precedent", "/api/cost_alternatives",
+                    "/api/event_study", "/api/research_daily"):
+        assert stopped not in fetches, f"the page reads {stopped} again"
+    for path in ("/api/exit_arms", "/api/switches",
+                 "/api/premarket", "/api/macd_rsi",
                  "/api/watch_macd_rsi", "/api/long_term", "/api/strategy_status",
                  "/api/shadow_pnl", "/api/strategy_boxes",
                  "/api/parameter_proposals",

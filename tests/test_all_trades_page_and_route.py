@@ -324,16 +324,19 @@ def test_d_at_stayed_the_refresh_clock():
 
 
 def test_the_page_drew_the_trades_twice_from_one_read_into_two_panes():
+    """LAYOUT C, group 1 (26 Nov 2026): the two panes are two panels of the one section "Trades and results" (`sec-trades`): the paper
+    lots first, then the shadow what-ifs. Still ONE read and two draws, each in its own `draw`; the two panels never share an id."""
     src = script_source()
-    assert re.search(r'dr\("shadow","all-trades-shadow",\(\)=>\{\s*'
+    assert re.search(r'draw\("all-trades-shadow",\(\)=>\{\s*'
                      r'\$\("all-trades-shadow"\)\.innerHTML=allTradesHtml\(D\.atr,"shadow"\);', src)
-    assert re.search(r'dr\("paper","all-trades-paper",\(\)=>\{\s*'
+    assert re.search(r'draw\("all-trades-paper",\(\)=>\{\s*'
                      r'\$\("all-trades-paper"\)\.innerHTML=allTradesHtml\(D\.atr,"paper"\);', src)
     html = INDEX.read_text(encoding="utf-8")
-    shadow_pane = html.split('id="pane-shadow"')[1].split('id="pane-llm-council"')[0]
-    paper_pane = html.split('id="pane-paper"')[1].split('id="pane-shadow"')[0]
-    assert 'id="all-trades-shadow"' in shadow_pane and 'id="all-trades-paper"' not in shadow_pane
-    assert 'id="all-trades-paper"' in paper_pane and 'id="all-trades-shadow"' not in paper_pane
+    trades_section = html.split('id="sec-trades"')[1].split('id="sec-strategies"')[0]
+    paper_panel = trades_section.split('id="all-trades-paper-sec"')[1].split('id="all-trades-shadow-sec"')[0]
+    shadow_panel = trades_section.split('id="all-trades-shadow-sec"')[1]
+    assert 'id="all-trades-shadow"' in shadow_panel and 'id="all-trades-paper"' not in shadow_panel
+    assert 'id="all-trades-paper"' in paper_panel and 'id="all-trades-shadow"' not in paper_panel
     # the strings the lock forbids in script text never appear in the new functions
     new = _extract(src, PAGE_NAMES[7:])
     for banned in ("<a ", "<a>", "body:", "headers:", "<select", "<input", "<button", "fetch("):
