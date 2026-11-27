@@ -473,7 +473,8 @@ def test_the_default_day_was_not_the_last_closed_session(tmp_path):
         out = tmp_path / f"out-{name}-{now.day}"
         assert script.main(["--data-dir", str(data), "--out-dir", str(out), "--log", str(fixture_log(tmp_path))],
                            now=now) == 0
-        assert [p.name for p in out.iterdir()] == [name], (now, name)
+        # The take-profit shadow (option A, 26 Nov 2026) may add its side folder `take-profit-shadow/`; the REPORT is still one file.
+        assert [p.name for p in out.iterdir() if p.is_file()] == [name], (now, name)
 
 
 def test_a_failing_trades_view_took_the_report_down(tmp_path, monkeypatch):
