@@ -273,6 +273,15 @@ REVIEWED_READERS: dict[str, tuple[str, str, dict[str, int]]] = {
         "the trading path reads it.",
         {"uses LONG_TERM_PREDICTION_TABLE": 3},
     ),
+    "src/tbot/research/take_profit_shadow.py": (
+        DISPLAY,
+        "The offline take-profit shadow (option A, 26 Nov 2026) reads the table's rows of ONE session at a time, from the 19 Nov 2026 "
+        "06:18 ET boot on (wl.SAME_DAY_REGIME_START: a row before it is an overnight hold, another strategy, and is dropped). The sessions "
+        "of 19 to 25 Nov are in sample and never counted; only sessions from Fri 27 Nov feed its decision rule. It grades each row under seven "
+        "take-profit rules through the what-if grader and writes a side file of its own; it adds no outcome to any count a learner reads and "
+        "decides nothing on the trading path.",
+        {"uses LONG_TERM_PREDICTION_TABLE": 1},
+    ),
     "src/tbot/web/trades_view.py": (
         DISPLAY,
         "Shows every row with its own gate. A window that spans 19 Nov 2026 mixes the two meanings "
