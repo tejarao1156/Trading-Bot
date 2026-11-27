@@ -306,6 +306,70 @@ def _order() -> list[str]:
     return found.group(1).split()
 
 
+CODE_COMMITS = ("66659ec2", "b5b4609d", "c5cfbdf7", "6e673b3f", "c663ad71", "14b298f5", "aa43eb09", "6abb78f8")
+"""The commits of this part, newest first, without the commit that last edited this test (the order names it by ``git log``)."""
+PART2_TEST = "tests/test_bad_settings_copy_claude_md_entry.py"
+P1_LEAD = "- **The Pyth standby price source was removed: the bot asks nobody for a TSLA price it cannot read (P1, 26 Nov 2026)"
+P1_TREE = "b1c52a8e"
+
+
+def test_the_stated_order_left_out_a_commit_that_edited_the_entry():
+    """Every commit that edited this part's entry test or its CLAUDE.md paragraphs, other than the last one, is in the order: a commit left out conflicts when the older ones
+    are reverted (the first order of fix round 1 left out the commit that first wrote the paragraph)."""
+    assert tuple(_order()) == CODE_COMMITS
+
+
+def _order_in(paragraph_start: str, marker_test: str) -> list[str]:
+    text = _flat(CLAUDE[CLAUDE.index(paragraph_start):])
+    rollback = text[text.index("**Rollback.**"):text.index("**Deployment.**")]
+    found = re.search(r"`git revert --no-commit ((?:[0-9a-f]{8} ?)+)`", rollback)
+    assert found and f"`git log --oneline -- {marker_test}`" in rollback, paragraph_start
+    return found.group(1).split()
+
+
+def test_the_two_orders_and_then_p1s_order_did_not_apply(tmp_path):
+    """The review's note 6, applied. In a throwaway ``git clone --shared`` (with ``GIT_CEILING_DIRECTORIES`` set: the home folder is a git repository) checked out at the commit that
+    LAST EDITED THIS TEST: the order of this part (that commit first), committed; the order of decision 2 (the commit that last edited ITS test first, when that is not the
+    same commit), committed; then P1's stated order (the commit that last edited P1's entry test first). The tree equals ``b1c52a8e``, with nothing left behind. A sha that
+    is not a commit FAILS when a ``.git`` exists."""
+    part1 = _order()
+    part2 = _order_in("*Amended 26 Nov 2026 (a settings copy that is not an object; his answer of 20:33:21 ET).*", PART2_TEST)
+    p1_text = _flat(CLAUDE[CLAUDE.index(P1_LEAD):])
+    p1_text = p1_text[:p1_text.index("**Deployment.**", p1_text.index("**Rollback.**"))]
+    found = re.search(r"`git revert --no-commit ((?:[0-9a-f]{8} ?)+)`", p1_text[p1_text.index("**Rollback.**"):])
+    assert found, "P1's entry states no order"
+    p1 = found.group(1).split()
+    if not (ROOT / ".git").exists():
+        pytest.skip("not a git checkout (no .git)")
+    for sha in (BASE, P1_TREE, *part1, *part2, *p1):
+        assert _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0, f"{sha} is not a commit here"
+    at = _git(ROOT, "log", "-1", "--format=%H", "--", THIS).stdout.strip()
+    at2 = _git(ROOT, "log", "-1", "--format=%H", "--", PART2_TEST).stdout.strip()
+    assert at and at2
+    clone = tmp_path / "clone"
+    ceiling = tmp_path.parent
+    ident = ("-c", "user.name=test", "-c", "user.email=test@example.invalid")
+    assert _git(tmp_path, "clone", "--shared", "--no-checkout", "-q", str(ROOT), str(clone), ceiling=ceiling).returncode == 0
+    assert _git(clone, "checkout", "--detach", "-q", at, ceiling=ceiling).returncode == 0
+    done = _git(clone, "revert", "--no-commit", at, *part1, ceiling=ceiling)
+    assert done.returncode == 0, f"this part's order failed: {done.stdout[-300:]} {done.stderr[-300:]}"
+    assert _git(clone, *ident, "commit", "-q", "-m", "decision 1 taken out", ceiling=ceiling).returncode == 0
+    rest = [x for x in ([at2] if at2 != at else []) + part2 if _git(clone, "merge-base", "--is-ancestor", x, "HEAD", ceiling=ceiling).returncode == 0]
+    done = _git(clone, "revert", "--no-commit", *rest, ceiling=ceiling)
+    assert done.returncode == 0, f"the order of decision 2 failed after decision 1 was taken out: {done.stdout[-300:]} {done.stderr[-300:]}"
+    assert _git(clone, "diff", "--quiet", BASE, ceiling=ceiling).returncode == 0 and _git(clone, "diff", "--cached", "--quiet", BASE, ceiling=ceiling).returncode == 0, \
+        f"the tree is not the text of {BASE} after both orders"
+    assert _git(clone, *ident, "commit", "-q", "-m", "decision 2 taken out", ceiling=ceiling).returncode == 0
+    p1_test = _git(clone, "log", "-1", "--format=%H", "--", "tests/test_remove_pyth_claude_md_entry.py", ceiling=ceiling).stdout.strip()
+    assert p1_test
+    done = _git(clone, "revert", "--no-commit", p1_test, *p1, ceiling=ceiling)
+    assert done.returncode == 0, f"P1's order failed after decisions 1 and 2 were taken out: {done.stdout[-300:]} {done.stderr[-300:]}"
+    assert _git(clone, "diff", "--quiet", P1_TREE, ceiling=ceiling).returncode == 0, f"the tree is not the text of {P1_TREE} after the three orders"
+    assert _git(clone, "diff", "--cached", "--quiet", P1_TREE, ceiling=ceiling).returncode == 0
+    stray = _git(clone, "ls-files", "--others", "--exclude-standard", ceiling=ceiling).stdout.split()
+    assert not stray, f"the orders left files behind: {stray}"
+
+
 def test_the_entry_named_a_commit_that_does_not_exist():
     shas = _order()
     assert len(shas) == len(set(shas)) >= 3, shas

@@ -347,6 +347,16 @@ def _order() -> list[str]:
     return found.group(1).split()
 
 
+CODE_COMMITS = ("b3830f0b", "08d1cf48", "97c09f38", "7644f4e3", "53dc3b29", "72c714fb", "6028b3fe")
+"""The commits of this part, newest first, without the commit that last edited this test (the order names it by ``git log``)."""
+
+
+def test_the_stated_order_left_out_a_commit_that_edited_the_pointer():
+    """Every commit that edited this part's pointer or its test, other than the last one, is in the order (the first order of fix round 1 left out ``08d1cf48``, which first
+    wrote the pointer)."""
+    assert tuple(_order()) == CODE_COMMITS
+
+
 def test_the_entry_named_a_commit_that_does_not_exist():
     shas = _order()
     assert len(shas) == len(set(shas)) >= 3, shas
