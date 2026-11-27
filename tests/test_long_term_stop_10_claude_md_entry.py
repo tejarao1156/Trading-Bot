@@ -341,9 +341,11 @@ def test_the_entry_left_out_the_break_the_restart_makes():
 def test_the_entry_gave_the_grader_no_row_or_the_wrong_one():
     """The grader's dials table gets a provisional 10% row dated Fri 27 Nov 2026 09:30:00 ET in the same change as the list, and the entry says
     it is replaced after the restart by the boot's own process-start stamp (the E2 pattern)."""
-    last = wl.GRADER_DIALS_BY_DATE[wl.LONG_TERM_LADDER][-1]
-    assert last.values["long_term_stop_fraction"] == 0.10 and "PROVISIONAL" in last.source
-    assert last.effective_from.astimezone(wl.ET).strftime("%Y-%m-%d %H:%M:%S") == "2026-11-27 09:30:00"
+    # W3 (27 Nov 2026): the provisional instant (09:30:00 ET) was replaced by the boot's own process start, 06:32:42.221491 ET; the entry's
+    # words (the record of 26 Nov) stay as they were and a dated note says so. The row is found by its instant: a later change may add rows after it.
+    last = next(r for r in wl.GRADER_DIALS_BY_DATE[wl.LONG_TERM_LADDER]
+                if r.effective_from.astimezone(wl.ET).strftime("%Y-%m-%d %H:%M:%S") == "2026-11-27 06:32:42")
+    assert last.values["long_term_stop_fraction"] == 0.10 and "PROVISIONAL" not in last.source and last.effective_from.microsecond == 221491
     for words in ("provisional", "Fri 27 Nov 2026 09:30:00 ET", "process-start", "research commit"):
         assert words in AMENDMENT, words
     assert "PROVISIONAL" in WHATIF_AMENDMENT and "REQUIRED" in WHATIF_AMENDMENT, "the grader amendment must say the row is provisional and the replacement REQUIRED"

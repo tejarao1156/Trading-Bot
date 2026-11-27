@@ -197,6 +197,7 @@ from tbot.learning.rule_loop_boot import report_rule_loop_switches
 from tbot.learning.state_archive_boot import report_learning_archive
 from tbot.learning.tier_promotion import STRATEGY_MODE_KEYS, promoted_strategies
 from tbot.market_calendar import ET, session_for
+from tbot.ops.build_id import report_build
 from tbot.ops.cadence import (
     HOST_CADENCE_SOURCE_NAME,
     CadenceMonitor,
@@ -2063,6 +2064,10 @@ class Application:
         return self.checkpoint.load() if self.checkpoint else {}
 
     supervisor: Supervisor | None = None
+    build_token: str = ""
+    """The build this process loaded (E2, W3, 27 Nov 2026: ``; build <commit> code <fingerprint>``, from :func:`tbot.ops.build_id.report_build`),
+    appended to the FIRST ``process start`` row of the ladder so a later reader can date a change by the bot's own start rows. Empty (a bare
+    application, a build with the line switched off, a fault in the read) writes the old text."""
 
     def request_stop_loop(self) -> None:
         """Break the current loop so the supervisor restarts it.
@@ -5157,7 +5162,7 @@ class Application:
                 return
             reason = ladder.describe()
             if previous is None:
-                reason = f"process start; {reason}"
+                reason = f"process start; {reason}{getattr(self, 'build_token', '') or ''}"
             if record_capability_event(self.conn, now, key[0], reason):
                 self._capability_key = key
                 log.info("capability: %s %s", key[0], reason)
@@ -13831,7 +13836,12 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         config, measured_quotes, webull_chain_builder, bar_stage, read_only=read_only,
         env=_merged_env)
 
+    # E2 (W3, 27 Nov 2026): the commit and the code fingerprint of this boot, in the log and on the first ladder row. Record only; a fault is
+    # one WARNING and an empty token (the line is never allowed to stop a boot).
+    build_token = report_build(config, log=log)
+
     app = Application(
+        build_token=build_token,
         held_watch=held_watch,
         macd_rsi_watcher=macd_rsi_watcher,
         watchdog=Watchdog(timeout_s=watchdog_timeout_s(config)),

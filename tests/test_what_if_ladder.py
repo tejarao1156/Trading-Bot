@@ -376,8 +376,9 @@ def test_the_last_rows_level_differed_from_what_the_settings_rows_over_defaults_
     assert set(wl.SETTINGS_ROWS_OVER_DEFAULTS) == {"long_term_stop_fraction", "long_term_profit_floor_level"}
 
 
-# ------------------------------------------- the 10% stop row of Fri 27 Nov 2026 09:30 ET (LONG-TERM-STOP-10, the dated dials row)
-STOP10_FROM = dt.datetime(2026, 11, 27, 9, 30, 0, tzinfo=ET)
+# ------------------------------------------- the 10% stop row of Fri 27 Nov 2026 (LONG-TERM-STOP-10, the dated dials row)
+STOP10_FROM = dt.datetime(2026, 11, 27, 6, 32, 42, 221491, tzinfo=ET)
+"""The bot's own process start that loaded the row (2026-11-27T11:32:42.221491+00:00). W3 (27 Nov 2026) replaced the provisional instant (09:30:00 ET) with it."""
 STOP10_PATH = [9.9, 9.5, 9.2, 8.9, 8.8, 8.8, 8.8, 8.8]            # down 12%: a hold at a 15% stop, a stop at 10% (8.9 is -11%)
 
 
@@ -399,7 +400,8 @@ def test_the_stop_10_row_changed_one_key_and_moved_no_earlier_row():
     is closed) copies every key of the 25 Nov row and changes only the stop. One microsecond before it the stop is 0.15. The rows
     before keep their values and their hash, so no grade written before it changes; the label stays `wl2`."""
     rows = wl.GRADER_DIALS_BY_DATE[wl.LONG_TERM_LADDER]
-    previous, last = rows[-2], rows[-1]
+    index = next(i for i, r in enumerate(rows) if r.effective_from == STOP10_FROM)          # later rows (a later change) may follow it
+    previous, last = rows[index - 1], rows[index]
     assert last.effective_from == STOP10_FROM and last.effective_from.utcoffset() is not None
     assert previous.effective_from == BOOT_25_NOV
     assert dict(last.values) == {**previous.values, "long_term_stop_fraction": 0.10}
@@ -409,8 +411,8 @@ def test_the_stop_10_row_changed_one_key_and_moved_no_earlier_row():
     at = wl.dials_at(wl.LONG_TERM_LADDER, STOP10_FROM)
     assert before.values["long_term_stop_fraction"] == 0.15 and at.values["long_term_stop_fraction"] == 0.10
     assert before.hash == wl._hash_of(wl.LONG_TERM_LADDER, previous.values), "the 25 Nov row grades as before"
-    assert "PROVISIONAL" in last.source and "LONG-TERM-STOP-10" in last.source and "process start" in last.source, (
-        "the row says it is provisional and what replaces it: the boot's own process-start stamp, in a research commit")
+    assert "PROVISIONAL" not in last.source and "LONG-TERM-STOP-10" in last.source and "process start" in last.source, (
+        "the row carries the boot's own process-start stamp (W3, 27 Nov 2026), not a typed instant")
     assert wl.GRADER_VERSION == "wl2", "a dated row changes grades of rows after its date only: the label stays"
 
 

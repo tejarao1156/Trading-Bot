@@ -122,8 +122,8 @@ def test_the_table_disagreed_with_the_graders_dials():
     live = m.derive_live_from(stop10, starts()).at
     assert dials_at(LONG_TERM_LADDER, live).values["long_term_stop_fraction"] == 0.10
     assert dials_at(LONG_TERM_LADDER, live - dt.timedelta(seconds=2)).values["long_term_stop_fraction"] == 0.15
-    last = GRADER_DIALS_BY_DATE[LONG_TERM_LADDER][-1]
-    assert "PROVISIONAL" not in last.source and last.effective_from.astimezone(UTC).replace(microsecond=0) == live.replace(microsecond=0)
+    row = next(r for r in GRADER_DIALS_BY_DATE[LONG_TERM_LADDER] if r.effective_from.astimezone(UTC).replace(microsecond=0) == live.replace(microsecond=0))
+    assert "PROVISIONAL" not in row.source and row.values["long_term_stop_fraction"] == 0.10
 
 
 def test_a_disagreeing_dials_row_was_not_named():
