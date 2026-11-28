@@ -2110,7 +2110,8 @@ def _first_start_after(written_at: dt.datetime, latest_start: dt.datetime | None
 
     1. **The durable record:** the first `process start` row (`capability_event`) after the write. It survives later restarts, which
        the lock file's time does not (the bot restarts every day, so by the time a run is made the lock file may name a start days
-       after the step went live: fix round 2, V-1).
+       after the step went live: fix round 2, V-1). ``starts`` are the starts of the LIVE bot: ``eod_review.load_process_starts`` leaves out a
+       row that ends ``; dry_run`` (a ``--once``, ``--dry-run`` or candidate start, W3's S8; 28 Nov 2026), which loaded no change into the live bot.
     2. **No such row** (the record is off, or empty): the first start is NOT known. It is the next scheduled 06:00 ET restart of a
        trading day, or the lock file's time when that is earlier, and only when the lock file's time is after the write (the bot has
        started since). This is an assumption, and the detail says so."""

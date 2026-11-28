@@ -1037,17 +1037,31 @@ PROCESS_START_PREFIX = "process start;"
 after a boot writes a ``process start;`` row; stored rows survive")."""
 
 
+_DRY_RUN_START = re.compile(r"; dry_run\s*$")
+"""A ``process start`` reason of a dry-run start ends ``; dry_run`` (``tbot.ops.build_id.mark_dry_run``: the mark is the LAST thing the first ladder row says). This module may not import
+``tbot.ops.build_id`` (the W3 entry says that only ``app.py`` imports it), so the one pattern is written here and a test holds it equal to ``build_id.parse_start_reason(...).dry_run`` on every
+text the writer produces."""
+
+
 def load_process_starts(conn: sqlite3.Connection, since: dt.datetime) -> list[dt.datetime]:
     """The instants of the bot's own `process start` rows at or after ``since``, oldest first: a DURABLE record of each start of the
     bot (it survives later restarts, which the lock file's time does not). The row is written by the first cycle after a boot, so it is
     a little later than the boot itself (about a minute), and always before the session it starts. ``capability_events_enabled`` false
-    writes none: the caller then has no record and says so. Raises ``sqlite3.Error`` when the table cannot be read."""
+    writes none: the caller then has no record and says so. Raises ``sqlite3.Error`` when the table cannot be read.
+
+    **A dry-run start is not a start of the live bot (W3 delta verify 1, 28 Nov 2026).** A ``--once`` or ``--dry-run`` start, or a blue-green candidate,
+    writes its first row ending ``; dry_run`` (``tbot.ops.build_id.mark_dry_run``, W3's S8): it loaded the code of its own checkout and left the live bot running what
+    it ran. The caller's use is to date the FIRST start after a write (``rule_review._first_start_after``: when a shadow step went live), and a dry-run start would
+    stamp the step live while the bot still ran the old settings. Such a row is left out (:data:`_DRY_RUN_START`, the mark ``build_id.parse_start_reason`` reads, as the arms table
+    and ``paper_changes`` do). A row the pattern does not match is a live start (unknown is not a dry run). A bot that runs with the build line off
+    (``build_id.BUILD_LINE_ENABLED`` False) writes no token and so no mark: its dry-run starts are not told apart (documented)."""
     out: list[dt.datetime] = []
-    for row in conn.execute("SELECT at FROM capability_event WHERE reason LIKE ? AND at >= ? ORDER BY at",
+    for row in conn.execute("SELECT at, reason FROM capability_event WHERE reason LIKE ? AND at >= ? ORDER BY at",
                             (PROCESS_START_PREFIX + "%", since.astimezone(dt.UTC).isoformat())):
         when = _aware(row["at"])
-        if when is not None:
-            out.append(when)
+        if when is None or _DRY_RUN_START.search(str(row["reason"])):
+            continue
+        out.append(when)
     return out
 
 

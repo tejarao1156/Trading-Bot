@@ -164,8 +164,8 @@ def test_the_build_check_ran_a_subprocess_or_wrote_the_repo(tmp_path):
 
 
 def test_the_build_line_and_token_say_dry_run_and_a_dry_run_start_is_not_a_restart(tmp_path):
-    """A candidate or a ``--dry-run`` start is not a restart that loaded a change: its token says so, and the reader of the start rows
-    (E1) ignores it."""
+    """A candidate or a ``--dry-run`` start is not a restart that loaded a change: its token says so, and the readers of the start rows that decide
+    from it (E1's table, `_load_starts`, and the rule review's live stamp, `eod_review.load_process_starts`, since 28 Nov 2026) skip it."""
     m = bid()
     b = m.read_build(_repo(tmp_path, FILES, commit="e" * 40))
     live, dry = m.build_token(b), m.build_token(b, dry_run=True)
