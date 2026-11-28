@@ -26,6 +26,8 @@ NAMES = {"pnl_summary", "PnlSummary", "clustered_se", "se_text", "summary_text",
 
 REVIEWED_READERS = {
     "research/eod_review.py": "the end-of-day review's streams, paper line, break-even lines and the Kill-3 report (a report)",
+    # W3 (27 Nov 2026): the evening arm table's pre-registered family read takes the session-clustered SE and the one-sided t bound of a paired effect from the one formula (offline research, a report: nothing decides from it)
+    "research/evening_arms.py": "the evening arm table's family read: the session-clustered SE and t bound of a paired effect (offline; proposes nothing live)",
     "research/rule_review.py": "the daily review's money text (display); profit_lock, judge_money and losing_streak do not read it",
     "research/rule_review_record.py": "the day file and its JSON",
     "research/take_profit_shadow.py": "the take-profit shadow's report lines only (`_reading`); `decision`, `bootstrap_bound`, `build_day` and `to_json` do not read it",

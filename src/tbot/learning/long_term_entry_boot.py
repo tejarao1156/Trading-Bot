@@ -37,8 +37,8 @@ from tbot.storage.config_sync import value_sources
 
 log = logging.getLogger(__name__)
 
-__all__ = ["report_long_term_entry_read", "report_long_term_gate_first", "report_long_term_one_side",
-           "report_long_term_stop_hold"]
+__all__ = ["report_long_term_entry_read", "report_long_term_first_entry", "report_long_term_gate_first", "report_long_term_one_side",
+           "report_long_term_stop_hold", "report_long_term_stop_rule"]
 
 ONE_SIDE_KEY = next(iter(LONG_TERM_ONE_SIDE_PINNED))
 """``long_term_one_side_only``, read from the pin so this file does not spell the key a second time."""
@@ -251,4 +251,111 @@ def report_long_term_stop_hold(config: Mapping[str, Any], built_in: Mapping[str,
         return [line]
     except Exception:
         log.exception("could not report the long_term stop gate; trading is unaffected")
+        return []
+
+
+FIRST_ENTRY_KEY = "long_term_first_entry_min"
+
+
+def _first_buy_clock(minutes: float) -> str:
+    """The clock the first buy opens at, ``HH:MM`` (and seconds when the minutes are fractional), from the exchange calendar's open of the next trading day
+    plus ``minutes`` (RL fix round 1, 27 Nov 2026): the calendar R23 reads, never a typed 09:30. When the calendar cannot answer the line names no clock, and
+    says what R23 reads instead. Display only; never raises."""
+    try:
+        import datetime as dt
+
+        from tbot.market_calendar import ET, session_for
+
+        day = dt.datetime.now(ET).date()
+        for _ in range(10):
+            session = session_for(day)
+            if session is not None:
+                start = session.open.astimezone(ET) + dt.timedelta(minutes=minutes)
+                return f"{start:%H:%M}" + (f":{start:%S}" if start.second else "")
+            day += dt.timedelta(days=1)
+    except Exception:
+        log.exception("could not read the exchange calendar for the first buy's clock")
+    return f"the exchange calendar's open plus {minutes:g} minutes (the calendar could not be read here)"
+
+
+def report_long_term_first_entry(config: Mapping[str, Any], built_in: Mapping[str, Any],
+                                 rows: Mapping[str, Any],
+                                 env: Mapping[str, str] | None) -> list[str]:
+    """Log, at INFO, one line: the first `long_term` buy of the day, from the open plus ``long_term_first_entry_min`` minutes
+    (LONG-TERM-FIRST-ENTRY, R23, 27 Nov 2026). The value, its source, that the direction is read from 09:31 and nothing else
+    moves, and the way back. Arguments are those of ``report_long_term_same_day``. Returns the lines it logged. Never raises:
+    this runs in ``build``, and a broken report must not stop the bot."""
+    try:
+        from tbot.risk.rules import _first_entry_minutes
+
+        minutes = _first_entry_minutes(config)
+        if minutes is None:
+            minutes = 1.0                       # the key is not in this configuration: R23 is off there, which is the old rule
+        source = _source(FIRST_ENTRY_KEY, config, built_in, rows, env)
+        clock = _first_buy_clock(minutes)
+        if minutes <= 1.0:
+            line = (f"long_term first buy: from 09:31 ET (the old rule: R23 refuses nothing the old rules allowed). "
+                    f"{FIRST_ENTRY_KEY}={config.get(FIRST_ENTRY_KEY)!r} [{source}]. Set it to 20 to hold the first buy to the exchange "
+                    "calendar's open plus 20 minutes (a paper change that needs the operator's word); the direction is read from 09:31 "
+                    "whatever the value.")
+        else:
+            from_clock = f"{clock} ET" if clock[:1].isdigit() else clock
+            line = (f"long_term first buy: from {from_clock} (R23: the exchange calendar's open plus {minutes:g} minutes on the Eastern "
+                    f"date, the same minutes after the open on a half day). {FIRST_ENTRY_KEY}="
+                    f"{config.get(FIRST_ENTRY_KEY)!r} [{source}]. A candidate before that is refused by R23 with the rule's own words "
+                    "and leaves its prediction row and its refusal row as every refused candidate does; the direction is read from 09:31 "
+                    "and nothing else moves (the target, the stop, the floor, the same-day sale, R6, R14, R15, R20, R21 and R22). It "
+                    "binds a long_term BUY only: a held lot is sold by its own rules at any time. Rollback: set "
+                    f"{FIRST_ENTRY_KEY} to 1 (a settings row, kept by a bare config_sync --apply) and restart while flat.")
+        log.info("%s", line)
+        return [line]
+    except Exception:
+        log.exception("could not report the long_term first buy; trading is unaffected")
+        return []
+
+
+SECOND_READING_KEY = "long_term_stop_second_reading"
+HARD_LINE_KEY = "long_term_stop_hard_fraction"
+
+
+def report_long_term_stop_rule(config: Mapping[str, Any], built_in: Mapping[str, Any],
+                               rows: Mapping[str, Any],
+                               env: Mapping[str, str] | None) -> list[str]:
+    """Log, at INFO, one line: which stop rule the bot runs, the values and where each came from (LONG-TERM-STOP-2READINGS, 27 Nov 2026).
+
+    On: the stop sells at the second fresh printed bid in a row at or under the line, or at once at the hard line. Off: the plain stop, sold
+    at the first fresh reading at or under the line; and the REASON when the rule switched itself off (a hard line not above the stop, a value
+    that is not usable) or the profile pinned it off. Arguments are those of ``report_long_term_same_day``. Returns the lines it logged. Never
+    raises: this runs in ``build``, and a broken report must not stop the bot."""
+    try:
+        from tbot.paper_trading.compute.long_term import profile_from_config
+
+        prof = profile_from_config(config)
+        stop, hard = prof.stop_fraction, config.get(HARD_LINE_KEY)
+        sources = value_sources((SECOND_READING_KEY, HARD_LINE_KEY), built_in, rows, env=env)
+        values = (f"Values and sources: {SECOND_READING_KEY}={config.get(SECOND_READING_KEY)!r} [{sources[SECOND_READING_KEY]}], "
+                  f"{HARD_LINE_KEY}={hard!r} [{sources[HARD_LINE_KEY]}], long_term_stop_fraction={stop!r}")
+        if prof.stop_second_reading:
+            line = (f"long_term stop: sold at the second fresh reading in a row at or under -{stop:.0%}, or at once at "
+                    f"-{prof.stop_hard_fraction:.0%}. A first fresh printed bid at or under the line is a HOLD that says so; a reading back "
+                    "above the line ends the wait; a cycle with no fresh bid neither counts nor resets; a lot opened before this process "
+                    "started gets the plain stop (its reading path is unknown); the same-day sale and the profit floor decide first. The "
+                    "stop's reason, price and head text are unchanged. Rollback: set long_term_stop_second_reading to false, then restart "
+                    f"while flat (a settings row, kept by a bare config_sync --apply). {values}")
+        elif config.get(SECOND_READING_KEY) is True:
+            if isinstance(hard, (int, float)) and not isinstance(hard, bool) and not hard > stop:
+                why = (f"{HARD_LINE_KEY}={hard!r} is not above long_term_stop_fraction={stop!r} (the hard line must be above the stop; "
+                       "raise it or leave the rule off)")
+            else:
+                why = f"{HARD_LINE_KEY}={hard!r} is not a number from 0.10 to 0.50"
+            line = (f"long_term stop: plain, sold at the first fresh reading at or under -{stop:.0%}. The second-reading rule switched "
+                    f"itself OFF: {why}. {values}")
+        else:
+            line = (f"long_term stop: plain, sold at the first fresh reading at or under -{stop:.0%} ({SECOND_READING_KEY} is "
+                    f"{config.get(SECOND_READING_KEY)!r}; a prod profile pins it off). To wait for a second reading, set "
+                    f"{SECOND_READING_KEY} to true (paper; the operator's word) and restart while flat. {values}")
+        log.info("%s", line)
+        return [line]
+    except Exception:
+        log.exception("could not report the long_term stop rule; trading is unaffected")
         return []

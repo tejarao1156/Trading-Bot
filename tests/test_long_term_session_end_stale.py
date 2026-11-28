@@ -686,14 +686,36 @@ def test_the_exit_decision_lost_a_statement_or_reordered_two():
     old = ast.parse("def _f():\n" + fixture.read_text()).body[0].body
     assert len(old) == 18, "the fixture is not the 18 statements of the body at 1590431c"
 
+    stop_test = ast.dump(ast.parse("_reached_stop(gain_fraction, prof.stop_fraction)").body[0].value)
+    pending_test = ast.dump(ast.parse("pending_stop is not None").body[0].value)
+
     class _Strip(ast.NodeTransformer):
         pairs = 0
+        second_reading = 0      # 27 Nov 2026 (LONG-TERM-STOP-2READINGS): the three places that rule changed, counted so that a fourth cannot hide
 
         def _strip(self, stmts):
             out, i = [], 0
             while i < len(stmts):
                 node = stmts[i]
                 nxt = stmts[i + 1] if i + 1 < len(stmts) else None
+                # (a) the initialiser of the pending-stop text, (b) the pending HOLD return after the floor rung: taken out;
+                # (c) the stop rung: its body is rebuilt to the old single return from the `head` it now names (the plain path of the new body is that return).
+                if (isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "pending_stop"
+                        and isinstance(node.value, ast.Constant) and node.value.value is None):
+                    _Strip.second_reading += 1
+                    i += 1
+                    continue
+                if isinstance(node, ast.If) and ast.dump(node.test) == pending_test and len(node.body) == 1 and isinstance(node.body[0], ast.Return) \
+                        and not node.orelse:
+                    _Strip.second_reading += 1
+                    i += 1
+                    continue
+                if (isinstance(node, ast.If) and ast.dump(node.test) == stop_test and node.body and isinstance(node.body[0], ast.Assign)
+                        and isinstance(node.body[0].targets[0], ast.Name) and node.body[0].targets[0].id == "head"):
+                    plain = ast.parse("ExitDecision(LongTermExitReason.STOP, __head__, urgency='immediate')").body[0].value
+                    plain.args[1] = node.body[0].value
+                    node.body = [ast.Return(value=plain)]
+                    _Strip.second_reading += 1
                 if (isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
                         and isinstance(node.value.func, ast.Name) and node.value.func.id == "_stale_sale_for_a_hold"
                         and isinstance(nxt, ast.If) and ast.dump(nxt.test) == ast.dump(ast.parse("stale is not None").body[0].value)
@@ -722,6 +744,7 @@ def test_the_exit_decision_lost_a_statement_or_reordered_two():
     func.body = body
     _Strip().visit(func)
     assert _Strip.pairs == 2, f"expected the call and its return in rung 3 and in rung 4 (2 pairs), found {_Strip.pairs}"
+    assert _Strip.second_reading == 3, f"expected the initialiser, the stop rung and the pending HOLD (3 places), found {_Strip.second_reading}"
     assert [ast.dump(n) for n in func.body] == [ast.dump(n) for n in old], "decide lost a statement or reordered two"
 
 

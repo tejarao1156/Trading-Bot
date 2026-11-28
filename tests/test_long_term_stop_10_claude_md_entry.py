@@ -26,9 +26,11 @@ BASE = "1590431c"
 """The live ``base_tsla`` this build started from (the P1 fix round 1 head). The order below leaves exactly this tree."""
 THIS = "tests/test_long_term_stop_10_claude_md_entry.py"
 ORDER_AT = "a234f9d9"
-"""Join fix of 27 Nov 2026 (the same pattern as T-STAMP): the commit that last edited THIS test before the join fix that cut the what-if entry at the next bullet. The revert order is
-applied here and no longer at ``git log -1``, which now names the join fix: a clone checked out there holds the offline take-profit shadow's entry beside the what-if entry, and the
-commits below it edit the lines next to it, so the order would conflict."""
+"""The commit the stated order is applied at: the one that last edited THIS test before the build of the two Monday rules (RL) and before the
+join fix of 27 Nov 2026 that cut the what-if entry at the next bullet (`a234f9d9` is dated 27 Nov 2026, 00:49 ET, so the date alone does not say it).
+The revert order is applied here and no longer at ``git log -1``, which names a later commit: a clone checked out there holds the offline take-profit
+shadow's entry beside the what-if entry, and the commits below it edit the lines next to it, so the order would conflict. The pattern of the S1, C1
+and T-STAMP entries."""
 
 START = "  *Amended 26 Nov 2026 (LONG-TERM-STOP-10, paper account only)"
 END = "  *Amended 24 Nov 2026 (wave 5, LONG-TERM-PROFIT-FLOOR"
@@ -353,12 +355,17 @@ def test_the_entry_left_out_the_break_the_restart_makes():
 def test_the_entry_gave_the_grader_no_row_or_the_wrong_one():
     """The grader's dials table gets a provisional 10% row dated Fri 27 Nov 2026 09:30:00 ET in the same change as the list, and the entry says
     it is replaced after the restart by the boot's own process-start stamp (the E2 pattern)."""
-    last = wl.GRADER_DIALS_BY_DATE[wl.LONG_TERM_LADDER][-1]
-    assert last.values["long_term_stop_fraction"] == 0.10 and "PROVISIONAL" in last.source
-    assert last.effective_from.astimezone(wl.ET).strftime("%Y-%m-%d %H:%M:%S") == "2026-11-27 09:30:00"
-    for words in ("provisional", "Fri 27 Nov 2026 09:30:00 ET", "process-start", "research commit"):
+    # W3 and RL (27 Nov 2026): the provisional instant (09:30:00 ET) was replaced by the boot's own process start, 06:32:42.221491 ET; the entry's
+    # words (the record of 26 Nov) stay as they were and a dated note says so. The Monday row (RL) came after it, so the 27 Nov row is found by its
+    # instant: a later change may add rows after it.
+    last = next(r for r in wl.GRADER_DIALS_BY_DATE[wl.LONG_TERM_LADDER]
+                if r.effective_from.astimezone(wl.ET).strftime("%Y-%m-%d %H:%M:%S") == "2026-11-27 06:32:42")
+    assert last.values["long_term_stop_fraction"] == 0.10 and "PROVISIONAL" not in last.source and last.effective_from.microsecond == 221491
+    for words in ("provisional", "Fri 27 Nov 2026 09:30:00 ET", "09:30:00 ET", "process-start", "06:32:42.221491", "`capability_event` row 1854",
+                  "research commit", "replaced"):
         assert words in AMENDMENT, words
-    assert "PROVISIONAL" in WHATIF_AMENDMENT and "REQUIRED" in WHATIF_AMENDMENT, "the grader amendment must say the row is provisional and the replacement REQUIRED"
+    assert "provisional" in WHATIF_AMENDMENT and "REQUIRED" in WHATIF_AMENDMENT and "06:32:42.221491" in WHATIF_AMENDMENT, (
+        "the grader amendment must say the row was provisional, that the replacement was REQUIRED and that it is the boot's own process start")
 
 
 def test_the_list_amendment_was_missing_or_not_at_the_end_of_the_list_entry():
@@ -378,7 +385,7 @@ def test_the_grader_amendment_was_missing_or_not_at_the_end_of_the_regrade_entry
     assert WHATIF_AMENDMENT, "the amendment is not inside the WHATIF-REGRADE entry"
     assert "\n- **" not in WHATIF_ENTRY[WHATIF_ENTRY.index(WHATIF_POINTER):]
     assert WHATIF_ENTRY.index("*Amended 25 Nov 2026 (E2, the grader's dials gain a row") < WHATIF_ENTRY.index(WHATIF_POINTER)
-    for words in ("2026-11-27 09:30:00", "`wl2`", "a row is history", "SETTINGS_ROWS_OVER_DEFAULTS", "after the restart"):
+    for words in ("2026-11-27 09:30:00", "2026-11-27T06:32:42.221491-05:00", "`wl2`", "a row is history", "SETTINGS_ROWS_OVER_DEFAULTS", "after the restart"):
         assert words in WHATIF_AMENDMENT, words
 
 

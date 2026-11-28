@@ -753,6 +753,15 @@ class LongTermCandidateContext:
     The exit candidate hands it to its hypothetical ``decide`` so the live lot and the hypothetical one run the same floor
     and differ in the proposed key only. Never handed to an entry candidate's hypothetical lot (another contract, another
     price paid, no recorded bid path)."""
+    stop_previous_bid: float | None = None
+    """LONG-TERM-STOP-2READINGS (27 Nov 2026): the engine's memory of this lot's PREVIOUS fresh printed bid, as the real cycle handed it
+    to ``long_term_exits.decide`` (``None``: no fresh bid seen yet, a stale cycle only, or the memory does not apply)."""
+    stop_memory: bool = False
+    """Whether the engine had a reading path for this lot (a lot opened since this process started, the rule on): handed to the
+    hypothetical ``decide`` with :attr:`stop_previous_bid`, so a proposed stop fraction is judged on the SAME two readings the live lot
+    had. **False** (the default: every entry candidate's hypothetical lot, which has no recorded bid path, and a hand-built context) is
+    the plain stop: sold at the first fresh reading at or under the proposed line. Said plainly: for an entry candidate the proposed
+    stop is therefore judged on one reading, as before."""
 
     lots: tuple[LongTermCandidateContext, ...] = ()
     """EVERY open long_term lot's own context this cycle (PAPER-5, 21 Nov 2026): this context's
@@ -954,7 +963,8 @@ def _long_term_exit_candidate(conn: sqlite3.Connection, key: str, proposed_value
         sellable=context.sellable, opened_at=context.opened_at, expiry=context.expiry,
         config=hypothetical_config, next_event_date=context.next_event_date,
         printed_bid=context.printed_bid, quote_age_s=context.quote_age_s,
-        close_before_end_min=context.close_before_end_min, floor_peak=context.floor_peak)
+        close_before_end_min=context.close_before_end_min, floor_peak=context.floor_peak,
+        stop_previous_bid=context.stop_previous_bid, stop_memory=context.stop_memory)
     if not hyp_decision.should_close:
         return
     hyp_reason = str(hyp_decision.reason)

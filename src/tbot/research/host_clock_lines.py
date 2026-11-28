@@ -27,7 +27,7 @@ from collections.abc import Mapping
 from tbot.market_calendar import ET
 from tbot.ops import clock_lead as cl
 
-__all__ = ["day_lines", "unbuilt_line"]
+__all__ = ["day_lines", "day_state", "unbuilt_line"]
 
 HAND_CHECK_EDGE_S = 1.0
 """A lower edge above this, or an upper edge below its negative, earns the hand cross-check line even when no alarm fires."""
@@ -48,6 +48,15 @@ def _reasons(left: Mapping[str, int]) -> str:
 def unbuilt_line(exc: BaseException) -> list[str]:
     """The line the report carries when the section raised: it says so, and that the fills are still in the ledger. Never ok."""
     return [f"Host clock: the section could not be built ({type(exc).__name__}); the day's fills are in the ledger. This is not ok."]
+
+
+def day_state(conn: sqlite3.Connection, day: dt.date) -> str:
+    """The host clock's state for the Eastern ``day``: ``ok``, ``suspect``, ``fast``, ``slow`` or ``unknown``. A day with no fill that carries a send
+    time, and a ledger that cannot be read, are ``unknown`` (never ``ok``): the caller that needs a clean clock must treat ``unknown`` as not clean."""
+    try:
+        return str(cl.read_day(conn, day).reading.state)
+    except Exception:
+        return cl.STATE_UNKNOWN
 
 
 def day_lines(conn: sqlite3.Connection, day: dt.date) -> list[str]:

@@ -133,7 +133,10 @@ def test_the_entry_named_a_constant_or_a_function_the_code_does_not_have():
         assert text in entry, text
     assert wl.SAME_DAY_REGIME_START.strftime("%H:%M:%S") == "06:18:23"
     assert [r.effective_from.strftime("%d %b %H:%M:%S") for r in wl.GRADER_DIALS_BY_DATE[wl.LONG_TERM_LADDER]] == [
-        "19 Nov 06:18:23", "24 Nov 06:03:58", "24 Nov 07:03:24", "25 Nov 19:00:02", "27 Nov 09:30:00"]
+        # 27 Nov 2026 (W3): the provisional 09:30:00 row of 26 Nov is replaced by the bot's own start of that day, the research commit its amendment called required
+        # 27 Nov 2026 (RL, the build of the two Monday rules): the Monday row, provisional, is the sixth
+        "19 Nov 06:18:23", "24 Nov 06:03:58", "24 Nov 07:03:24", "25 Nov 19:00:02", "27 Nov 06:32:42",
+        "30 Nov 09:30:00"]
 
 
 def test_the_entry_named_a_file_or_a_test_that_does_not_exist():
@@ -240,9 +243,10 @@ def test_the_dials_row_amendment_was_missing_or_said_what_the_code_does_not_hold
     assert CLAUDE.index(LEAD) < CLAUDE.index("Files: `src/tbot/research/what_if_ladder.py`") < CLAUDE.index(AMENDMENT_LEAD) < CLAUDE.index(
         "## 6. Failure and resilience"), "the amendment is not at the end of the entry"
     text = _flat(CLAUDE[CLAUDE.index(AMENDMENT_LEAD):CLAUDE.index("## 6. Failure and resilience")])
-    # 26 Nov 2026 (LONG-TERM-STOP-10): a fifth row (the provisional 10% stop of Fri 27 Nov 09:30 ET) came after the 25 Nov row, so the E2 row is
+    # 26 Nov 2026 (LONG-TERM-STOP-10): a fifth row (the 10% stop of Fri 27 Nov, first dated 09:30 ET as a provisional row and since 27 Nov 2026 06:32:42 ET, the boot's own process start) came after the 25 Nov row, so the E2 row is
     # the second from last now; this amendment still describes it.
-    last = wl.GRADER_DIALS_BY_DATE[wl.LONG_TERM_LADDER][-2]
+    # 27 Nov 2026 (RL): the Monday row of the two Monday rules came after the 10% row, so the E2 row is the third from last now.
+    last = wl.GRADER_DIALS_BY_DATE[wl.LONG_TERM_LADDER][-3]
     assert last.effective_from.astimezone(dt.UTC).isoformat() == "2026-11-26T00:00:02.671447+00:00"
     assert last.effective_from.astimezone(wl.ET).strftime("%H:%M:%S.%f") == "19:00:02.671447"
     assert last.values["long_term_profit_floor_level"] == 0.05 and wl.SETTINGS_ROWS_OVER_DEFAULTS["long_term_profit_floor_level"] == 0.05

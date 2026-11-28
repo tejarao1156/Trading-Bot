@@ -177,9 +177,11 @@ from tbot.learning.drive_lock_boot import report_drive_lock
 from tbot.learning.earned import earned_confidence
 from tbot.learning.long_term_entry_boot import (
     report_long_term_entry_read,
+    report_long_term_first_entry,
     report_long_term_gate_first,
     report_long_term_one_side,
     report_long_term_stop_hold,
+    report_long_term_stop_rule,
 )
 from tbot.learning.long_term_entry_readings import entry_record_for
 from tbot.learning.long_term_profit_floor_boot import report_long_term_profit_floor
@@ -197,6 +199,7 @@ from tbot.learning.rule_loop_boot import report_rule_loop_switches
 from tbot.learning.state_archive_boot import report_learning_archive
 from tbot.learning.tier_promotion import STRATEGY_MODE_KEYS, promoted_strategies
 from tbot.market_calendar import ET, session_for
+from tbot.ops.build_id import mark_dry_run, report_build
 from tbot.ops.cadence import (
     HOST_CADENCE_SOURCE_NAME,
     CadenceMonitor,
@@ -2063,6 +2066,10 @@ class Application:
         return self.checkpoint.load() if self.checkpoint else {}
 
     supervisor: Supervisor | None = None
+    build_token: str = ""
+    """The build this process loaded (E2, W3, 27 Nov 2026: ``; build <commit> code <fingerprint>``, from :func:`tbot.ops.build_id.report_build`),
+    appended to the FIRST ``process start`` row of the ladder so a later reader can date a change by the bot's own start rows. Empty (a bare
+    application, a build with the line switched off, a fault in the read) writes the old text."""
 
     def request_stop_loop(self) -> None:
         """Break the current loop so the supervisor restarts it.
@@ -4146,7 +4153,11 @@ class Application:
                 real_exit_reason=exit_snapshot.get("real_exit_reason"),
                 # LONG-TERM-PROFIT-FLOOR: the lot's own memory of its highest fresh printed bid, so the hypothetical
                 # decision runs the floor the live lot ran and the pair differs in the proposed key only.
-                floor_peak=exit_snapshot.get("floor_peak"))
+                floor_peak=exit_snapshot.get("floor_peak"),
+                # LONG-TERM-STOP-2READINGS: the previous fresh bid and whether the engine had a reading path for the lot, so a
+                # hypothetical stop fraction is judged on the SAME two readings the live lot had.
+                stop_previous_bid=exit_snapshot.get("stop_previous_bid"),
+                stop_memory=exit_snapshot.get("stop_memory") is True)
 
         if not lot_snapshots:
             return _context_for({})
@@ -5157,7 +5168,10 @@ class Application:
                 return
             reason = ladder.describe()
             if previous is None:
-                reason = f"process start; {reason}"
+                # ``main`` forces a dry run for ``--once`` and ``--dry-run`` AFTER ``build`` reported the build, so the dry-run mark is read from the
+                # configuration as it stands now (W3 fix round 1, S8).
+                token = mark_dry_run(getattr(self, 'build_token', '') or '', config.get("dry_run") is True)
+                reason = f"process start; {reason}{token}"
             if record_capability_event(self.conn, now, key[0], reason):
                 self._capability_key = key
                 log.info("capability: %s %s", key[0], reason)
@@ -13568,6 +13582,10 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # LONG-TERM-STOP-COUNT (24 Nov 2026): the stop gate's two numbers (0 = off), where each came from, and that exits are never held
     # back by it. Never raises, like the reports around it.
     report_long_term_stop_hold(config, _built_in, _settings_rows, _merged_env)
+    # LONG-TERM-FIRST-ENTRY and LONG-TERM-STOP-2READINGS (27 Nov 2026): the two Monday rules, one line each, the value and where it came
+    # from. Never raise (each logs its own failure), like the reports around them.
+    report_long_term_first_entry(config, _built_in, _settings_rows, _merged_env)
+    report_long_term_stop_rule(config, _built_in, _settings_rows, _merged_env)
     _report_shadow_auto_promotion(config, _built_in, _settings_rows, _merged_env)
     # LEARNING-LOOP (17 Nov 2026): the nightly loop's and the Apply gate's switches, each with its
     # value and its source. Never raises (it logs its own failure), like the reports around it.
@@ -13831,7 +13849,12 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         config, measured_quotes, webull_chain_builder, bar_stage, read_only=read_only,
         env=_merged_env)
 
+    # E2 (W3, 27 Nov 2026): the commit and the code fingerprint of this boot, in the log and on the first ladder row. Record only; a fault is
+    # one WARNING and an empty token (the line is never allowed to stop a boot).
+    build_token = report_build(config, log=log)
+
     app = Application(
+        build_token=build_token,
         held_watch=held_watch,
         macd_rsi_watcher=macd_rsi_watcher,
         watchdog=Watchdog(timeout_s=watchdog_timeout_s(config)),

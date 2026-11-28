@@ -106,7 +106,7 @@ def _g(gate: str, status: str, note: str) -> GateNote:
 
 
 _COMMON_GATES = (
-    _g("R1-R22 risk engine", "replayed",
+    _g("R1-R23 risk engine", "replayed",
        "the live rule list, run by tbot.risk.rules.evaluate on the rule's own virtual book, "
        "an account recomputed for every candidate"),
     _g("R9 quote freshness", "replayed",
@@ -143,6 +143,9 @@ GATE_TABLES: Mapping[str, tuple[GateNote, ...]] = {
         _g("R20/R21/R22", "replayed",
            "daily fires, capital envelope and one side (no opposite-side lot while one is held), from the "
            "book across nights"),
+        _g("R23 first entry (long_term)", "replayed",
+           "no long_term buy before the exchange's open plus long_term_first_entry_min (20 minutes: 09:50 ET) when the rule's frozen config "
+           "holds the key; a rule frozen before it has none and buys from 09:31 as before (LONG-TERM-FIRST-ENTRY, 27 Nov 2026)"),
         _g("R7 friction budget", "replayed",
            "not enforced for a long_term buy when the rule's frozen config says profile paper, "
            "paper_friction_budget_enabled false and long_term_mode act (as the live engine, "
@@ -152,6 +155,10 @@ GATE_TABLES: Mapping[str, tuple[GateNote, ...]] = {
            "plus long_term_profit_floor_level (the built-in level 0.0 is the price paid itself; a settings row can set "
            "it higher), and makes no new entry for 15 trading minutes after such a sale; the replay has no floor memory "
            "(the profile's flag is off), so neither happens"),
+        _g("stop on a second fresh reading", "dropped",
+           "the live strategy (from Mon 30 Nov 2026, LONG-TERM-STOP-2READINGS) sells at the stop only at the SECOND fresh printed bid in a row "
+           "at or under the line, or at once at the hard line (15%); the replay keeps no reading memory (decide is called with "
+           "stop_memory False, the plain stop), so it sells at the first fresh reading at or under the line"),
         _g("entry read and re-send", "dropped",
            "the live bot reads one fresh price before a long_term buy and re-sends once after a cancel; the "
            "replay fills at the next snapshot's ask if it is at or under the limit"),
@@ -344,7 +351,7 @@ class Plan:
 
     @property
     def order_tag(self) -> dict[str, str]:
-        """The order's ``meta``: R16's carve-out, R20, R21 and R22 act only on a long_term order."""
+        """The order's ``meta``: R16's carve-out, R20, R21, R22 and R23 act only on a long_term order."""
         return {"strategy": "long_term"} if self.is_long_term else {}
 
 
@@ -771,7 +778,10 @@ def long_term_profile_for(plan: Plan) -> LongTermProfile:
         # `floor_peak` is ever handed to `decide` there), so the profile says so: the frozen paper configuration has the
         # floor ON and a rule that is judged against the live strategy must not read as if it carried one. A rule cannot say
         # a floor (a new vocabulary version would be needed; not built).
-        profit_floor_enabled=False)
+        profit_floor_enabled=False,
+        # LONG-TERM-STOP-2READINGS (27 Nov 2026): the same for the stop's second reading. The replay keeps no reading memory (`decide` is called
+        # with `stop_memory` False), so the profile says the plain stop; a rule's own `stop_fraction` may also be at or above the hard line.
+        stop_second_reading=False)
 
 
 def _long_term_pick(plan: Plan, quotes: Sequence[OptionQuote], bet: str, asof: dt.date,

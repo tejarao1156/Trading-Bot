@@ -199,6 +199,19 @@ His decisions of 21 Nov 2026 (times ET, from the transcript; the record is in `d
    (from 24 Nov) is built from the day files already written. The week of the 15% trial ends Fri 27 Nov: after it the section is deleted from
    `tbot/research/stop_pair.py` and `rule_review_record.py` (or left printing the pair, harmlessly). `practice_splits.replay_exit` (S10) still
    scans the held path only; its "looser" arm has the same fault (not fixed here, its own plan row).
+   **Since 27 Nov 2026 (W3) section 5b is the evening arms table and F14's pair is section 5d, drawn only when a caller builds it.** 5b starts with his
+   target (paper winning days against losing days, an exact 95% interval, net, worst lot, worst day) and keeps the rules-only record apart from his
+   hand Sells (never pooled). It replays every lot of the same-day era through the live exit function (`tbot/research/evening_arms.py`), with the rules in
+   force at each lot's entry (read from the grader's dated dials), under two fill models: the arms LIVE (no override: the dials of the entry), REF15 and REF20 (plain stops, the second reading off), P2 (the second
+   reading under the line: the live rule, `decide` handed the engine's memory of each lot, forgotten at a restart as the engine forgets it; watch-only before its
+   dials row) and P4 (a watch-only soft layer on the stop) and CUTOFF (no new buy before 09:50: it removes real lots, or, once the rule is live, adds the candidates it refused, priced on the option
+   book alone and labelled modelled; not computable until a refusal record exists). The family is read at two looks (the first 30 and the first 60 independent windows,
+   which must lie on 15 clean sessions), never before Mon 30 Nov and never before the first day the current arms version ran. A clean session is not
+   degraded (over the whole era), has a host clock that READ ok that day (unknown is not clean) and a replay that matches the bot. Section 5c is the dated log of the paper changes the table holds, which is not every paper change (`live_from` is read from the bot's own `process start` rows,
+   never typed; the 20 and 21 Nov joins, D12 and the 26 Nov builds have no row, and option A and T-STAMP touch no file of the paper path, so they have none either).
+   A change that is built and not yet live is PENDING and printed apart: `stop-2readings`, `first-entry-20` and `build-id-token` are pending until the go-live
+   record of Mon 30 Nov exists, and `more-warm-batches` (R1 step 1) is live from the first start after 27 Nov 18:59 ET with a before-and-after per change and the market of each session beside it; an UNLISTED PAPER CHANGE is printed and refused. Hindsight on
+   recorded rows, one regime: a comparison, not a vote.
 10. **Frozen for promotion** (14:13:07 ET, 22 Nov 2026: "yes"). Promotion needs 30 trades over 5 days on ONE parameter version, and every
     step of this review bumps the version. To promote a shadow strategy, it is frozen first: `./.venv/bin/python scripts/review_freeze.py
     freeze <strategy> --words "<his words>"` (dry run first; `--apply` writes `<data_dir>/rules-daily/promotion_freeze.json`). Only that

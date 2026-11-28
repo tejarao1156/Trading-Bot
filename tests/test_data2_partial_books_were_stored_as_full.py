@@ -302,6 +302,9 @@ INVENTORY: dict[str, tuple[str, bool, str]] = {
     "storage/premarket_call.py": ("reader", False,
                                   "gex_candidates(): the newest gex_levels rows of one source, newest "
                                   "first -- the last row before 09:25 is a pre-market partial book"),
+    "research/cycle_spots.py": ("reader", True,
+                                "W3 (27 Nov 2026): the in-session rows (session_phase = 'session') WRITTEN on one Eastern day, oldest write first, "
+                                "to give each cycle the TSLA price its own chain row recorded; neither the first nor the last row of a date"),
     "storage/chain_iv_history.py": ("reader", False,
                                     "LONG-TERM-ENTRY-RECORD (24 Nov 2026): the atm_iv of the row NEAREST one in-session "
                                     "clock (within 5 minutes) of each earlier Eastern date, to rank today's value; neither the "

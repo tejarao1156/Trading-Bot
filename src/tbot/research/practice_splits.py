@@ -74,6 +74,7 @@ __all__ = [
     "side_stats",
     "splits_tested",
     "step_size",
+    "stop_rule_hard",
     "tighten_test",
     "welch_t",
 ]
@@ -825,13 +826,30 @@ EDGE_TOLERANCE = 1e-9
 """The exits' own tolerance at an exact edge (`long_term_exits.EDGE_TOLERANCE`, W2-MONEY M-1): a bid at exactly +15% sells."""
 
 
-def replay_exit(lot: LotInput, stop: float, target: float | None) -> tuple[float, str, dt.datetime | None]:
+def stop_rule_hard(settings: Mapping[str, Any], stop: float) -> float | None:
+    """The hard line of the stop's second reading as the BOT reads it from ``settings`` (LONG-TERM-STOP-2READINGS, 27 Nov 2026), or ``None``
+    when the rule is off: the switch is not exactly ``True``, the hard line is not a number from 0.10 to 0.50, or it is not above ``stop``
+    (the live reader, ``long_term.stop_second_reading_from_config``, switches itself off then). The review models the live rule in both
+    arms of S10 from this."""
+    if settings.get("long_term_stop_second_reading") is not True:
+        return None
+    hard = settings.get("long_term_stop_hard_fraction")
+    if not _finite(hard) or isinstance(hard, bool) or not 0.10 <= float(hard) <= 0.50 or not float(hard) > stop:
+        return None
+    return float(hard)
+
+
+def replay_exit(lot: LotInput, stop: float, target: float | None, hard: float | None = None
+                ) -> tuple[float, str, dt.datetime | None]:
     """``(exit price, reason, time)`` the `long_term` rules would have given on the lot's recorded FRESH bids with this ``stop`` and
     ``target``: the first fresh printed bid at or past +target sells (``target``), at or past -stop sells (``stop``); a lot that never
     reached either keeps the exit it really had (``actual``). **Hindsight on a sample of bids, one a cycle: not a fill model.** A bid
     between two cycles is invisible; a stale, unstamped or missing bid is never used. **It models the target and the stop only, not the
     profit floor** (LONG-TERM-PROFIT-FLOOR, 24 Nov 2026: an armed lot sold when a fresh printed bid falls back to its floor level, a share of its price paid), so a proposal read from it is
-    "without the profit floor"; nothing applies it."""
+    "without the profit floor"; nothing applies it. With ``hard`` (LONG-TERM-STOP-2READINGS, 27 Nov 2026: :func:`stop_rule_hard`) the stop
+    is the live rule: a bid at or under the line sells only when the PREVIOUS fresh bid was at or under it too, or at once at ``hard`` below
+    the price paid; a stale bid neither counts nor resets, as the engine's memory does."""
+    previous: float | None = None
     for at, bid, age in sorted(lot.bids, key=lambda b: b[0]):
         if bid is None or age is None or not 0.0 <= age <= er.FRESH_QUOTE_AGE_S or lot.entry <= 0:
             continue
@@ -839,7 +857,11 @@ def replay_exit(lot: LotInput, stop: float, target: float | None) -> tuple[float
         if target is not None and change >= target - EDGE_TOLERANCE:
             return float(bid), "target", at
         if change <= -stop + EDGE_TOLERANCE:
-            return float(bid), "stop", at
+            if hard is None or change <= -hard + EDGE_TOLERANCE:
+                return float(bid), "stop", at
+            if previous is not None and (previous - lot.entry) / lot.entry <= -stop + EDGE_TOLERANCE:
+                return float(bid), "stop", at
+        previous = float(bid)
     return lot.exit, "actual", None
 
 
@@ -936,8 +958,8 @@ def evaluate_long_term(lots: Sequence[LotInput], settings: Mapping[str, Any], da
             net_now = net_with = 0.0
             worst: tuple[float, LotInput, dt.datetime | None] | None = None
             for lot in kept:
-                now_px, _r, _t = replay_exit(lot, stop, target)
-                new_px, reason, at = replay_exit(lot, float(new), target)
+                now_px, _r, _t = replay_exit(lot, stop, target, hard=stop_rule_hard(settings, stop))
+                new_px, reason, at = replay_exit(lot, float(new), target, hard=stop_rule_hard(settings, float(new)))
                 d = (new_px - now_px) * 100.0 * lot.quantity
                 net_now += (now_px - lot.entry) * 100.0 * lot.quantity
                 net_with += (new_px - lot.entry) * 100.0 * lot.quantity

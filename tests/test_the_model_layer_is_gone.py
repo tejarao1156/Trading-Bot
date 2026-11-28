@@ -169,8 +169,9 @@ def test_rules_holds_no_r19_and_no_rule_reads_a_model_board():
     assert not hasattr(rules, "jev_hook")
     assert not any(getattr(r, "after_the_others", False) for r in rules.RULES), (
         "the after_the_others branch of evaluate() was only R19's")
-    assert names[-1] == "r22_long_term_one_side", names
-    for code in ("R20", "R21", "R22", "R18"):
+    # R23 (LONG-TERM-FIRST-ENTRY, 27 Nov 2026) is appended after R22: it is the last rule now, and R22 the one before it.
+    assert names[-1] == "r23_long_term_first_entry" and names[-2] == "r22_long_term_one_side", names
+    for code in ("R20", "R21", "R22", "R23", "R18"):
         assert any(n.startswith(code.lower()) for n in names), code
 
 

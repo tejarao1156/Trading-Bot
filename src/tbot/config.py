@@ -63,6 +63,7 @@ __all__ = [
     "LONG_TERM_ENTRY_READ_PINNED",
     "LONG_TERM_ENTRY_READ_ROLLBACK",
     "LONG_TERM_ENTRY_RECORD_ROLLBACK",
+    "LONG_TERM_FIRST_ENTRY_ROLLBACK",
     "LONG_TERM_GATE_FIRST_PINNED",
     "LONG_TERM_GATE_FIRST_ROLLBACK",
     "LONG_TERM_ONE_SIDE_PINNED",
@@ -78,6 +79,8 @@ __all__ = [
     "LONG_TERM_SAME_DAY_ROLLBACK",
     "LONG_TERM_SESSION_END_STALE_PINNED",
     "LONG_TERM_SESSION_END_STALE_ROLLBACK",
+    "LONG_TERM_STOP_SECOND_READING_PINNED",
+    "LONG_TERM_STOP_SECOND_READING_ROLLBACK",
     "MACD_RSI_PINNED",
     "MACD_RSI_RANGES",
     "MACD_RSI_ROLLBACK",
@@ -1975,6 +1978,31 @@ DEFAULTS: dict[str, Any] = {
     # (`LONG_TERM_PINNED`), so the gate is unreachable there. A float 0.0 default is a restraint that is not applied, not a cost.
     "long_term_max_stops_per_day": 0,
     "long_term_pause_after_stop_min": 0.0,
+    # --- LONG-TERM-FIRST-ENTRY (27 Nov 2026, paper account only; brief docs/audit/research/long-term-first-buy-0950-2026-11-27.md) --- R23
+    # (`tbot.risk.rules.r23_long_term_first_entry`, the last of `RULES`): no `long_term` BUY before the exchange calendar's open plus this many
+    # minutes on the Eastern date (09:50 ET on every session, a 13:00 half day too). A risk refusal, so a refused candidate keeps its
+    # `long_term_prediction` row (`risk_allowed` 0, `refusing_rule` R23) and a refusal row: the evening table's 09:31 arm reads the rows refused
+    # ONLY by R23. The direction is still read from 09:31 (`DIRECTION_FIRST_ENTRY_MIN` is untouched). Decided by his dialog answer "Live from
+    # Monday" of Fri 27 Nov 2026, 14:27:50 ET (the bot's recommended "Watch-only first" was not the option he chose); the 20 minutes was picked
+    # after the data was seen (a forking path), so the key is NOT tunable and no review may step it. Bounds 1.0 to 60.0 (`LONG_TERM_RANGES`);
+    # at 1.0 the rule refuses nothing (the direction window opens at the same minute). Not locked to paper in code: the rule only refuses and
+    # `long_term` is pinned off on a prod profile (`LONG_TERM_PINNED`), so there is no pin. Rollback is one row to SET, not clear:
+    # `long_term_first_entry_min` 1.0 (`LONG_TERM_FIRST_ENTRY_ROLLBACK`; `standing_rollback_rows` keeps it), then a restart (read once at boot).
+    # The key is NEW: no stale settings row can outrank it.
+    "long_term_first_entry_min": 20.0,
+    # --- LONG-TERM-STOP-2READINGS (27 Nov 2026, paper account only; brief docs/audit/research/long-term-stop-2readings-2026-11-27.md) --- the
+    # `long_term` stop sells at the SECOND fresh printed bid in a row at or under -`long_term_stop_fraction`, or at once at or under
+    # -`long_term_stop_hard_fraction`. The engine keeps each lot's previous fresh printed bid (a stale cycle neither counts nor resets; a lot
+    # opened before this process started gets the plain stop) and hands it to `long_term_exits.decide`. Decided by his dialog answer "Live from
+    # Monday (Recommended)" of Fri 27 Nov 2026, 14:27:50 ET. **Not a measured edge**: a stop change is in the dead family
+    # `exit_tuning_on_current_entries`; the replay's gain rests on 2 or 3 lots. **Paper only, and enforced**:
+    # `LONG_TERM_STOP_SECOND_READING_PINNED` holds a prod profile (or any real-money venue's credentials) at False at every door. Rollback is one
+    # row to SET, not clear: `long_term_stop_second_reading` false (`LONG_TERM_STOP_SECOND_READING_ROLLBACK`; `standing_rollback_rows` keeps it),
+    # then a restart. The hard line must be ABOVE the stop: with the hard line at or under the stop (a later stop row of 0.15 or 0.20) the rule
+    # reads itself OFF (the plain stop) and says so once at ERROR; it is deliberately not a `config_table.RELATIONS` entry, which would REFUSE his
+    # stop row. Both keys are NEW: no stale settings row can outrank them; neither is tuned (no parameter version bump).
+    "long_term_stop_second_reading": True,
+    "long_term_stop_hard_fraction": 0.15,
     # --- LONG-TERM-ENTRY-READ (wave 3, plan row 16; L-C1 and L-C2) --- the price a `long_term` entry
     # is struck at. `off`: the chain row's ask, as before this feature. `shadow`: the contract is read
     # once before an entry and the fresh price is RECORDED (`meta.long_term.entry_read`), nothing is
@@ -3336,6 +3364,8 @@ LONG_TERM_RANGES: dict[str, tuple[float, float]] = {
     "long_term_profit_floor_pause_min": (0.0, 60.0),
     "long_term_max_stops_per_day": (0.0, 10.0),
     "long_term_pause_after_stop_min": (0.0, 60.0),
+    "long_term_first_entry_min": (1.0, 60.0),
+    "long_term_stop_hard_fraction": (0.10, 0.50),
 }
 """The closed range each long-term dial may take, from ANY source (LONG-TERM, 27 Oct 2026).
 
@@ -3507,6 +3537,31 @@ once at boot.
 A row to **keep**, not to clear: the built-in default (``True``) is the paper decision, so deleting the ``False`` row would re-seed
 ``True`` under the rollback. The key is NEW, so no old default can have seeded a stale ``False``. A lot due for the same-day sale
 with no fresh printed bid is then held and asked again every cycle, as before.
+"""
+
+LONG_TERM_FIRST_ENTRY_ROLLBACK: dict[str, Any] = {"long_term_first_entry_min": 1.0}
+"""The one row that puts the first buy back at 09:31 (LONG-TERM-FIRST-ENTRY, 27 Nov 2026): at 1.0 R23 refuses nothing, because the direction window
+opens at the same minute (`DIRECTION_FIRST_ENTRY_MIN`). Then a restart: the configuration is read once at boot.
+
+A row to **keep**, not to clear: the built-in default (20.0) is the decision, so deleting the 1.0 row would re-seed 20.0 under the rollback
+(:func:`standing_rollback_rows`; an exact real number, never a bool: `True == 1.0`). The key is NEW, so no old default can have seeded a stale
+1.0. There is NO pin for this key (R23 only refuses, and ``long_term`` is off on a prod profile by ``LONG_TERM_PINNED``): not locked to paper in code.
+"""
+
+LONG_TERM_STOP_SECOND_READING_PINNED: dict[str, Any] = {"long_term_stop_second_reading": False}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (LONG-TERM-STOP-2READINGS, 27 Nov 2026).
+
+Selling a falling lot one reading later is the paper account's own decision (his dialog answer of 27 Nov 2026, 14:27:50 ET) and rests on no measured
+edge (the replay's gain sits on 2 or 3 lots): on real money the conservative reading is the plain stop, the first fresh reading. Moot today
+(``long_term`` is off on prod: ``LONG_TERM_PINNED``), held anyway at every door: the environment, the settings table and ``enforce_profile`` called
+again after it. Judged with ``is not`` so a ``1``, a string or ``None`` is replaced by the real boolean. A separate dict from :data:`PROD_PINNED`.
+"""
+
+LONG_TERM_STOP_SECOND_READING_ROLLBACK: dict[str, Any] = {"long_term_stop_second_reading": False}
+"""The one row that puts the plain stop back (LONG-TERM-STOP-2READINGS): sold at the first fresh printed bid at or under the line. Then a restart.
+
+A row to **keep**, not to clear: the built-in default (``True``) is the paper decision, so deleting the ``False`` row would re-seed ``True`` under
+the rollback (:func:`standing_rollback_rows`). The key is NEW, so no old default can have seeded a stale ``False``. Only a paper profile can hold it.
 """
 
 LONG_TERM_ENTRY_READ_MODES: tuple[str, ...] = ("off", "shadow", "read", "read_resend")
@@ -4681,6 +4736,13 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # LONG-TERM-SESSION-END-STALE (24 Nov 2026): the way back is one row (`long_term_session_end_stale_ok` false), a NEW key with no
     # stale seeded copy; a bare `--apply` would delete it and re-seed True under the rollback. A bool only, judged with `is`.
     kept |= frozenset(k for k, v in LONG_TERM_SESSION_END_STALE_ROLLBACK.items() if k in rows and rows[k] is v)
+    # LONG-TERM-STOP-2READINGS (27 Nov 2026): the way back is one row (`long_term_stop_second_reading` false), a NEW key with no stale seeded
+    # copy; a bare `--apply` would delete it and re-seed True under the rollback. A bool only, judged with `is`.
+    kept |= frozenset(k for k, v in LONG_TERM_STOP_SECOND_READING_ROLLBACK.items() if k in rows and rows[k] is v)
+    # LONG-TERM-FIRST-ENTRY (27 Nov 2026): the way back is one NUMBER row (`long_term_first_entry_min` 1.0), a NEW key with no stale seeded copy:
+    # an exact real number (never a bool: `True == 1.0`), or a bare `--apply` would delete it and re-seed 20.0.
+    kept |= frozenset(k for k, v in LONG_TERM_FIRST_ENTRY_ROLLBACK.items()
+                      if k in rows and type(rows[k]) in (int, float) and rows[k] == v)
     # PAPER-LOSS-HALTS-OFF (18 Nov 2026): the way back is one row per switch (each set to True), both
     # NEW keys with no stale seeded copy; a bare `--apply` would delete either and re-seed the paper
     # default (False) under the rollback. A bool only, judged with `is`, so a `1` is not the
@@ -5162,6 +5224,14 @@ def enforce_profile(cfg: dict[str, Any],
                 log.warning(
                     "prod: %s=%r would sell a long_term lot off an old print; using %r. The close sale off the last known "
                     "bid runs on paper only", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # LONG-TERM-STOP-2READINGS (27 Nov 2026): selling a falling lot one reading later is the paper account's own decision. A prod profile (or any
+        # real-money venue's credentials) holds it OFF (the plain stop) at every door, judged with `is not`.
+        for key, pinned in LONG_TERM_STOP_SECOND_READING_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r would sell a long_term lot one reading later than the plain stop; using %r. The second-reading stop "
+                    "runs on paper only", key, cfg[key], pinned)
                 cfg[key] = pinned
         # The floor's pause (fix round): moot on prod, and held at 0 like the switch beside it. Exact number, exact type.
         for key, pinned in LONG_TERM_PROFIT_FLOOR_PAUSE_PINNED.items():

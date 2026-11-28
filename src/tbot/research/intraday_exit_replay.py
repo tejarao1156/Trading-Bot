@@ -1018,6 +1018,11 @@ RULES_APPLIED: tuple[str, ...] = (
     # the rule's own open lots to `_ReplayBook.account_state` (`long_term_open_rights`), so R22 binds there as
     # it does live. No divergence to disclose.
     "r22_long_term_one_side",
+    # LONG-TERM-FIRST-ENTRY (27 Nov 2026): R23, no long_term buy in the first 20 minutes after the open. The same shape as R20 to R22: a no-op for
+    # every untagged candidate, which is every candidate THIS replay builds. The rule loop (`shadow_learning.rules.research.replay`) tags its
+    # `long_term` plans, so R23 binds there when the rule's frozen configuration holds the key (a rule frozen before it has none: off). No
+    # divergence to disclose.
+    "r23_long_term_first_entry",
 )
 """The live rules run in full on every entry candidate, before anything is taken.
 

@@ -95,6 +95,9 @@ class DayRecord:
     """The day's paper lots against a modelled fair-price null (F12, :mod:`tbot.research.fair_price_null`); ``None`` = not built."""
     stop_pair: sp.StopPairDay | None = None
     """The day's paper lots replayed at a 15% stop and at a 20% stop (F14, :mod:`tbot.research.stop_pair`); ``None`` = not built."""
+    arms: Any | None = None
+    """The evening arms table (W3, 27 Nov 2026: ``scripts/daily_rule_review.py`` ``ArmsReport``): the lines of sections 5b and 5c and their JSON keys; ``None`` = not built.
+    It replaces F14's 15%-against-20% table, which stays importable and is no longer drawn."""
     kill3_lines: tuple[str, ...] = ()
     """The Kill-3 report (MONEY-FIGURES, 25 Nov 2026): the lines of :func:`tbot.research.eod_review.kill3_lines`, the SAME lines the
     end-of-day review prints. A report: it stops nothing."""
@@ -590,14 +593,29 @@ def render_markdown(rec: DayRecord) -> str:
     held = "; ".join(f"`{k}` ({why})" for k, why in rr.PAPER_HELD_KEYS.items())
     w(f"- Not proposed, held by you: {held}.")
     w("")
-    w("## 5b. The 15% and the 20% stop on the same lots (hindsight); the live stop is in the first line")
+    version = "not built" if rec.arms is None else rec.arms.version
+    w(f"## 5b. The arms against the live rules (arms version {version}); his target first")
     w("")
-    if rec.stop_pair is None:
-        w("The stop comparison was not built for this record (unknown, not zero).")
+    if rec.arms is None:
+        w("The arms table was not built for this record (unknown, not zero).")
     else:
-        for line in sp.render_lines(rec.stop_pair):
+        for line in rec.arms.lines:
             w(line)
     w("")
+    w("## 5c. Paper changes and how each responded")
+    w("")
+    if rec.arms is None:
+        w("The change log was not built for this record (unknown, not zero).")
+    else:
+        for line in rec.arms.change_lines:
+            w(line)
+    w("")
+    if rec.stop_pair is not None:
+        w("## 5d. The 15% and the 20% stop on the same lots (F14, kept for a caller that builds it; the arms table above supersedes it)")
+        w("")
+        for line in sp.render_lines(rec.stop_pair):
+            w(line)
+        w("")
     if rec.week:
         w("## 6. The week (Friday, or the last session of the week by the exchange calendar)")
         w("")
@@ -686,6 +704,12 @@ def record_json(rec: DayRecord) -> dict[str, Any]:
         "paper_held": dict(rr.PAPER_HELD_KEYS),
         "fair_price": None if rec.fair_price is None else fp.to_json(rec.fair_price),
         "stop_pair": None if rec.stop_pair is None else sp.to_json(rec.stop_pair),
+        "arms": None if rec.arms is None else rec.arms.json["arms"],
+        "paper_changes": None if rec.arms is None else rec.arms.json["paper_changes"],
+        "before_after": None if rec.arms is None else rec.arms.json["before_after"],
+        "target": None if rec.arms is None else rec.arms.json["target"],
+        "judging": None if rec.arms is None else rec.arms.json["judging"],
+        "arms_history": None if rec.arms is None else rec.arms.json["history"],
         "kill3": list(rec.kill3_lines),
     }
 

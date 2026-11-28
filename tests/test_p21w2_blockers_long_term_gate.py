@@ -29,6 +29,7 @@ from tbot.risk.rules import (
     r20_long_term_daily_limits,
     r21_long_term_capital_envelope,
     r22_long_term_one_side,
+    r23_long_term_first_entry,
 )
 from tbot.storage.db import connect, migrate
 from tbot.storage.trades import record_rejection
@@ -53,6 +54,8 @@ def _real_refusals() -> dict[str, str]:
                                                            config=CFG)),
         "R22": r22_long_term_one_side(intent, ctx(account=account(long_term_open_rights=frozenset({"P"})),
                                                   config=CFG)),
+        # 27 Nov 2026 (LONG-TERM-FIRST-ENTRY): R23 joined the gate the page names; its real text at 09:40 ET, before the 09:50 cut.
+        "R23": r23_long_term_first_entry(intent, ctx(now=dt.datetime(2026, 9, 3, 9, 40, tzinfo=ET), asof=dt.date(2026, 9, 3), config=CFG)),
     }
     for code, v in verdicts.items():
         assert not v.passed and v.rule == code and v.detail, f"the premise: {code} refused ({v})"
@@ -115,7 +118,7 @@ def test_a_refusal_that_names_no_strategy_was_called_long_terms(tmp_path):
     refusals = _real_refusals()
     gate = _served(tmp_path, refusals)["long_term_gate"]
     named = {r["rule_code"]: r["newest"]["names_long_term"] for r in gate["rules"]}
-    assert named == {"R6": True, "R14": False, "R15": False, "R20": True, "R21": True, "R22": True}, named
+    assert named == {"R6": True, "R14": False, "R15": False, "R20": True, "R21": True, "R22": True, "R23": True}, named
     html = _drawn(tmp_path, {"long_term_gate": gate, "factors": []})
     r15 = [ln for ln in html.split("</div>") if refusals["R15"] in ln]
     assert r15 and "does not say which strategy" in r15[0], r15

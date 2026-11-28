@@ -215,6 +215,12 @@ _LONG_TERM_BASE: dict[str, object] = {
     "long_term_same_day_only": True,
     "long_term_profit_floor_arm": 0.10,
     "long_term_profit_floor_level": 0.0,
+    # LONG-TERM-STOP-2READINGS and LONG-TERM-FIRST-ENTRY (27 Nov 2026): the two Monday rules, OFF in every row before the Monday row (the
+    # stop's second reading False, its hard line at the shipped 0.15, the first buy at 1.0 minute: the old rules). The what-if grader walks
+    # the stop's keys; the first-buy key is pinned for the evening table (a row's entry is given), and the grader ignores it.
+    "long_term_stop_second_reading": False,
+    "long_term_stop_hard_fraction": 0.15,
+    "long_term_first_entry_min": 1.0,
     "close_before_end_min": 20.0,
     "pre_release_extra_flatten_min": 10.0,
     "trail_max_quote_age_s": 30.0,
@@ -255,13 +261,23 @@ GRADER_DIALS_BY_DATE: Mapping[str, tuple[DialsRow, ...]] = {
                  "later fresh printed bid at or below its price paid plus 5%; arm 10% and the 15% stop unchanged",
                  {**_LONG_TERM_BASE, "long_term_stop_fraction": 0.15, "long_term_profit_floor_enabled": True,
                   "long_term_profit_floor_level": 0.05}),
-        DialsRow(dt.datetime(2026, 11, 27, 9, 30, 0, tzinfo=ET),
-                 "PROVISIONAL (LONG-TERM-STOP-10): Fri 27 Nov 2026 09:30:00 ET, the open of the first session after the restart that loads the "
-                 "settings row long_term_stop_fraction 0.10 (his answer of Thu 26 Nov 2026, 20:40:38 ET; Thu 26 Nov is closed, so no "
-                 "long_term row is dated between the restart and the open). To be replaced after the restart, in a research commit, by the "
-                 "boot's own process start stamp; the stop is 0.10, the floor (arm 10%, level 5%) unchanged",
+        DialsRow(dt.datetime(2026, 11, 27, 6, 32, 42, 221491, tzinfo=ET),
+                 "the boot of Fri 27 Nov 2026 06:32:42 ET (the bot's own process start, 2026-11-27T11:32:42.221491+00:00, "
+                 "event 1854 of its process-start record) that loaded the settings row long_term_stop_fraction 0.10 (LONG-TERM-STOP-10, his "
+                 "answer of Thu 26 Nov 2026, 20:40:38 ET): it replaces the provisional row of Fri 27 Nov 2026 09:30:00 ET, which "
+                 "was the first form of this row and said so; the stop is 0.10, the floor (arm 10%, level 5%) unchanged",
                  {**_LONG_TERM_BASE, "long_term_stop_fraction": 0.10, "long_term_profit_floor_enabled": True,
                   "long_term_profit_floor_level": 0.05}),
+        DialsRow(dt.datetime(2026, 11, 30, 9, 30, 0, tzinfo=ET),
+                 "PROVISIONAL: the first boot that loads the two Monday rules (LONG-TERM-FIRST-ENTRY: no long_term buy before the "
+                 "open plus 20 minutes; LONG-TERM-STOP-2READINGS: the stop sells at the second fresh reading in a row at or under "
+                 "-10%, or at once at -15%), dated by the open of Mon 30 Nov 2026 because the boot instant is not known before the "
+                 "restart. A research commit replaces it with the boot's own process start (the pattern of the 25 and 27 Nov rows); "
+                 "it is REQUIRED, not optional, if the go-live slips past 09:30 ET on Mon 30 Nov. The stop 0.10 and the floor (arm "
+                 "10%, level 5%) are unchanged",
+                 {**_LONG_TERM_BASE, "long_term_stop_fraction": 0.10, "long_term_profit_floor_enabled": True,
+                  "long_term_profit_floor_level": 0.05, "long_term_stop_second_reading": True,
+                  "long_term_stop_hard_fraction": 0.15, "long_term_first_entry_min": 20.0}),
     ),
     SHARED_LADDER: (
         DialsRow(dt.datetime(2026, 10, 20, 0, 0, 0, tzinfo=ET),
@@ -569,6 +585,8 @@ def _grade_row(pred: shadow_db.PredictionRow, observations: Sequence[Observation
         flatten_rules = ExitRules(close_before_end_min=float(values["close_before_end_min"]),          # type: ignore[arg-type]
                                   pre_release_extra_flatten_min=float(values["pre_release_extra_flatten_min"]))  # type: ignore[arg-type]
 
+        stop_prev: list[float | None] = [None]
+
         def decide_fn(*, now: dt.datetime, entry_price: float, mark: float | None, sellable: float | None,
                       opened_at: dt.datetime, expiry: dt.date | None, printed_bid: float | None,
                       quote_age_s: float | None):
@@ -577,7 +595,11 @@ def _grade_row(pred: shadow_db.PredictionRow, observations: Sequence[Observation
                 config=values, next_event_date=_next_event_date(now, calendar), printed_bid=printed_bid,
                 quote_age_s=quote_age_s, profile=profile,
                 close_before_end_min=event_aware_rules(now, flatten_rules, calendar).close_before_end_min,
-                floor_peak=peak[0])
+                floor_peak=peak[0],
+                # The grader walks the lot from its entry, so the engine's memory applies to the whole walk: the previous fresh bid is
+                # the one before this observation (LONG-TERM-STOP-2READINGS), and `profile.stop_second_reading` says whether the
+                # dials row had the rule on.
+                stop_previous_bid=stop_prev[0], stop_memory=True)
             if extra_rung is not None and not decision.should_close:
                 extra = extra_rung(now=now, entry_price=entry_price, printed_bid=printed_bid, quote_age_s=quote_age_s)
                 if extra is not None:
@@ -615,6 +637,8 @@ def _grade_row(pred: shadow_db.PredictionRow, observations: Sequence[Observation
             # The engine updates the floor's memory with this cycle's reading BEFORE it asks `decide`.
             peak[0] = long_term_exits.next_floor_peak(peak[0], obs.bid, obs.bid, obs.quote_age_s)
             step = walker.observe(obs.at, quote, quote_age_s=obs.quote_age_s, printed_bid=obs.bid)
+            # ... and the stop's memory AFTER it: `decide` is handed the PREVIOUS fresh bid, never its own reading.
+            stop_prev[0] = long_term_exits.next_stop_reading(stop_prev[0], obs.bid, obs.bid, obs.quote_age_s)
         else:
             walker.rules = event_aware_rules(obs.at, base_rules, calendar)       # type: ignore[arg-type]
             theta = obs.theta if obs.theta is not None else _usable_theta(pred.theta)

@@ -51,19 +51,27 @@ import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from tbot.learning import change_ledger_door as door
 from tbot.market_calendar import ET, is_trading_day, session_for
 from tbot.ops import change_ledger as ledger
+from tbot.ops.build_id import parse_start_reason
+from tbot.research import change_response as cr
+from tbot.research import cycle_spots as cs
 from tbot.research import eod_review as er
+from tbot.research import evening_arms as ea
 from tbot.research import fair_price_null as fp
+from tbot.research import host_clock_lines as hcl
+from tbot.research import paper_changes as pcs
 from tbot.research import practice_splits as ps
 from tbot.research import promotion_freeze as pf
 from tbot.research import rule_review as rr
 from tbot.research import rule_review_record as rec
 from tbot.research import stop_pair as sp
+from tbot.research import target_record as tgt
 from tbot.research import trade_book as tb
 from tbot.storage.shadow import all_degraded_windows, load_shadow_predictions
 
@@ -362,6 +370,389 @@ def _stop_pair(day: dt.date, trips: Sequence | None, lot_paths: dict | None, set
     return dataclasses.replace(built, week=sp.trend_lines(day, records))
 
 
+# ------------------------------------------------------------------------------------------------ W3: the evening arms table
+class ArmsReport(NamedTuple):
+    """What ``_arms_report`` hands the day record: the lines of section 5b (his target, the arms, the running table, the judging), the lines of section 5c
+    (the paper changes and how each responded), the JSON keys and the sessions that have a lot."""
+
+    lines: tuple[str, ...]
+    change_lines: tuple[str, ...]
+    json: dict
+    sessions: tuple[dt.date, ...]
+    version: str
+
+
+def _arm_lot(trip, path, rows, spots_at, entry_order, starts, book_note: str | None, *, paths_unreadable: bool = False) -> ea.ArmLot:
+    """One closed paper lot as the arms table reads it: the held path, the book after the real exit, the entry record's price, the dials of the entry
+    instant and the bot's own starts inside the day. A path that could not be read is a ``path_why``, never an empty path read as a hold."""
+    from tbot.research.what_if_ladder import LONG_TERM_LADDER, dials_at
+
+    held = tuple(sp.PathPoint(at, _number(bid), _number(age)) for at, bid, age in (path.samples if path is not None else ()))
+    after: list[sp.PathPoint] = []
+    spots: dict[dt.datetime, float] = {}
+    for p in held:
+        known = spots_at(p.at) if spots_at is not None else None
+        if known is not None:
+            spots[p.at] = known
+    for r in rows or ():
+        if not str(r.get("source") or "webull").startswith("webull"):
+            continue
+        point = sp.PathPoint(r["snapshot_ts"], _number(r.get("bid")), _number(r.get("quote_age_s")), _flag(r.get("carried")))
+        after.append(point)
+        spot = _number(r.get("spot"))
+        if spot is not None and spot > 0:
+            spots[point.at] = spot
+    record = ((entry_order or {}).get("entry_record") or {}) if isinstance(entry_order, dict) else {}
+    needed = record.get("needed") if isinstance(record, dict) and isinstance(record.get("needed"), dict) else {}
+    why: str | None = None
+    if paths_unreadable:
+        why = "the held paths could not be read, so there is no path of the hold"
+    elif path is None:
+        why = "no held path was recorded for this lot (the position-price record has no entry for it)"
+    elif rows is None:
+        why = book_note or "the option book could not be read, so there is no path after the sale"
+    closes = session_for(trip.closed_on)
+    end = closes.close if closes is not None else trip.closed_at
+    restarts = tuple(sorted(s.at for s in (starts or ()) if not getattr(s, "dry_run", False) and trip.opened_at < s.at <= end))
+    return ea.ArmLot(
+        day=ea.eastern_day(trip.closed_at), occ_symbol=trip.occ_symbol, quantity=int(trip.quantity), opened_at=trip.opened_at, closed_at=trip.closed_at,
+        paid=float(trip.entry_price), exit_price=_number(trip.exit_price), net=float(trip.net), fees=float(trip.fees),
+        reason=str((trip.why_sold or {}).get("reason") or "") or None, detail=str((trip.why_sold or {}).get("detail") or "") or None,
+        decided_at=(entry_order or {}).get("at") if isinstance(entry_order, dict) else None, held=held, continuation=tuple(after), spots=spots,
+        entry_spot=_number(needed.get("spot")), entry_delta=_number(needed.get("delta")), entry_bid=_number(needed.get("bid")),
+        dials=dials_at(LONG_TERM_LADDER, trip.opened_at), restarts=restarts, path_why=why)
+
+
+def _judging_json(judgements: dict) -> dict:
+    return {name: {"verdict": j.verdict, "windows": j.windows, "sessions": j.sessions, "excluded_sessions": j.excluded_sessions, "read": j.read,
+                   "mean": j.mean, "t": j.t, "p_help": j.p_help, "p_hurt": j.p_hurt, "note": j.note,
+                   "conditions": {k: [ok, text] for k, (ok, text) in j.conditions.items()}} for name, j in judgements.items()}
+
+
+def _stats_json(s: cr.PeriodStats) -> dict:
+    return {"lots": s.lots, "sessions": s.sessions, "windows": s.windows, "wins": s.wins, "stops": s.stops, "net": s.net, "mean": s.mean,
+            "stop_share": s.stop_share, "loss_per_stop": s.loss_per_stop, "lots_per_session": s.lots_per_session, "firings": dict(s.firings),
+            "floor": s.floor_word}
+
+
+def _arms_report(day: dt.date, *, trips: Sequence | None, lot_paths: dict | None, settings: dict, data_dir: Path, out_dir: Path, book_for, inputs,
+                 changed_files: Sequence[str] | None = None, previous_version: str | None = None, settings_are_current: bool = True) -> ArmsReport:
+    """W3: the evening comparison table. Every session of the same-day era is recomputed from the lots and the book it is handed (a missed evening leaves
+    no hole), through the live exit function with the rules in force at each lot's entry; the table then prints his target, the arms, the judging read
+    and the paper changes with the response to each. Reads and writes nothing of its own (it only checks which day files exist); never raises for a bad
+    lot (that lot is left out with the cause). The settings are compared with the grader's dials and the entry record only when they are the settings of
+    the SAME day (``settings_are_current``: the run's clock is that session's Eastern date): a catch-up run of a past session reads today's settings, which
+    say nothing about that session, so no LABEL CONFLICT is printed for it (found on the real ledger: 25 Nov read against the 10% stop of 27 Nov)."""
+    all_lots = [t for t in (trips or ()) if getattr(t, "venue", None) == "webull"
+                and str((t.why_bought or {}).get("strategy") or "") == "long_term" and ps.LONG_TERM_BREAK <= t.closed_on <= day]
+    days = sorted({t.closed_on for t in all_lots})
+    starts = [s if isinstance(s, pcs.StartRow) else pcs.StartRow(s) for s in (inputs.starts or ())]
+    notes: list[str] = []
+    if inputs.starts is None:
+        notes.append(getattr(inputs, "starts_note", None) or "the bot's own start rows could not be read: no live-from instant and no period can be derived (unknown, not 'no change')")
+    if getattr(inputs, "final_bars_note", None):
+        notes.append(inputs.final_bars_note)
+    # the arms version: the previous day file's version names the change (and, when it differs, restarts the count today); the first day of the run of
+    # day files that carry the CURRENT version is the day the count starts from (a missed evening is not a change of version)
+    current_version = ea.arms_version()
+    prior_version, version_start = _arms_version_start(_previous_arms_versions(out_dir, day), current_version, day)
+    if previous_version is None:
+        previous_version = prior_version
+    arm_days: dict[dt.date, ea.ArmsDay] = {}
+    for d in days:
+        day_trips = [t for t in all_lots if t.closed_on == d]
+        book, book_note = book_for(d, [t.occ_symbol for t in day_trips])
+        spots_at = ea.cycle_spots_from_rows(inputs.chain_rows.get(d, ()))
+        lots = []
+        for t in day_trips:
+            path = (lot_paths or {}).get((t.occ_symbol, t.closed_at))
+            rows = None if book is None else book.get(t.occ_symbol, [])
+            order = inputs.entry_orders.get(getattr(t, "entry_order_id", None))
+            lots.append(_arm_lot(t, path, rows, spots_at, order, starts, book_note, paths_unreadable=lot_paths is None))
+        stops = dict(inputs.entry_stops or {})
+        for t in day_trips:
+            order = inputs.entry_orders.get(getattr(t, "entry_order_id", None))
+            needed = ((order or {}).get("entry_record") or {}).get("needed") if isinstance((order or {}).get("entry_record"), dict) else None
+            known = _number((needed or {}).get("stop_fraction")) if isinstance(needed, dict) else None
+            if known is not None:
+                stops[t.occ_symbol] = known
+        arm_days[d] = ea.build_day(d, lots, settings=settings if d == day and settings_are_current else None, entry_stops=stops, slot_refusals=inputs.slot_refusals.get(d),
+                                   cutoff_candidates=None, previous_version=previous_version if d == day else None)
+    if day not in arm_days:
+        arm_days[day] = ea.build_day(day, [], settings=settings if settings_are_current else None, entry_stops=None, slot_refusals=inputs.slot_refusals.get(day), previous_version=previous_version)
+    version = current_version
+    today = arm_days[day]
+    # clean sessions: not degraded (over the whole era), the host clock READ ok that day (unknown is not clean), and the replay matching the bot
+    clean: set[dt.date] = set()
+    excluded_notes: list[str] = []
+    for d in days:
+        state = (inputs.clock_states or {}).get(d)
+        word = state.lower() if isinstance(state, str) else ""
+        mismatch = [r for r in arm_days[d].rows if r.model_ok is False]
+        if d in (inputs.degraded or ()):
+            excluded_notes.append(f"{d:%a %d %b}: a degraded session: shown, kept out of the family read.")
+        elif word in ("fast", "slow", "suspect"):
+            excluded_notes.append(f"{d:%a %d %b}: clock suspect (the host clock read {state}): shown, kept out of the family read.")
+        elif word != "ok":
+            if d >= ea.FIRST_COUNTED_DAY:
+                excluded_notes.append(f"{d:%a %d %b}: the host clock was not measured (no fill with a send time that day, or the ledger could not be read): "
+                                      "unknown is not clean, so the session is shown and kept out of the family read.")
+        elif mismatch:
+            excluded_notes.append(f"{d:%a %d %b}: the replay does not match the bot on {len(mismatch)} lot(s): shown, kept out of the family read.")
+        else:
+            clean.add(d)
+    paired = {arm: [pl for d in days for pl in ea.paired_lots(arm_days[d].rows, arm)] for arm in ea.FAMILY}
+    judgements = ea.judge_family(paired, clean_days=clean, first_day=version_start)
+    # his target and the record apart from his hand sells
+    real = [tgt.real_lot_from(t.closed_at, net=float(t.net), hand_sale=str((t.why_sold or {}).get("reason") or "") == "operator_manual") for t in all_lots]
+    target = tgt.target_record(real)
+    # the paper changes, each loaded by the first start after it was on disk
+    periods = pcs.group_periods(pcs.PAPER_CHANGES, starts)
+    try:
+        from tbot.config import DEFAULTS
+
+        defaults = dict(DEFAULTS)
+    except Exception:
+        defaults = {}
+    unlisted = pcs.unlisted_findings(settings or {}, defaults=defaults, changed_files=list(changed_files or ()))
+    disagree = pcs.dials_disagreements(starts)
+    # before and after, one block per period (restart group)
+    by_period: list[tuple[pcs.Period, list[ea.ArmLot]]] = []
+    flat_lots = [r.lot for d in days for r in arm_days[d].rows if not r.lot.modelled]
+    for period in periods:
+        end = period.end
+        by_period.append((period, [lot for lot in flat_lots if lot.opened_at >= period.start and (end is None or lot.opened_at < end)]))
+    responses: list[cr.ChangeResponse] = []
+    closes = {d: (float(b[-1][4]) if b else None) for d, b in (inputs.bars or {}).items()}
+    period_lots = [lots for _, lots in by_period]
+    for i, (period, lots_after) in enumerate(by_period):
+        before_lots, before_index = cr.before_period(period_lots, i)
+        before_label = None if before_index is None or before_index == i - 1 else "+".join(by_period[before_index][0].ids)
+        market = tuple(cr.market_day(d, (inputs.bars or {}).get(d), previous_close=(inputs.previous_close or {}).get(d))
+                       for d in sorted({lot.day for lot in lots_after}))
+        for change in period.changes:
+            paired_effect = cr.paired_effect(lots_after, change, "next")
+            responses.append(cr.ChangeResponse(change, cr.period_stats(before_lots), cr.period_stats(lots_after), paired_effect, market,
+                                               bool(unlisted) and i == len(by_period) - 1, cr.direction_share(lots_after, closes), before_label))
+    # text
+    lines: list[str] = list(tgt.render_target_lines(target))
+    lines += ["", "The arms for this session:", *ea.render_lines(today)]
+    for text in notes + excluded_notes:
+        lines.append(text)
+    missing = [d for d in days if d != day and not (out_dir / f"{d.isoformat()}.json").is_file()]
+    if missing:
+        lines.append("Sessions with no day file of its own (recomputed here, so the running table has no hole): " + ", ".join(f"{d:%a %d %b}" for d in missing) + ".")
+    lines.append("")
+    counted = [d for d in days if d >= ea.FIRST_COUNTED_DAY and d in clean and ea.counted_days(arm_days[d].rows)]
+    lines.append(f"Sessions counted in the family read so far: {len(counted)} (from {ea.FIRST_COUNTED_DAY:%a %d %b %Y}, clean sessions with a lot that could be replayed).")
+    lines.append("The read of the family (pre-registered: K = 3, two looks, one-sided alpha 0.025 with Holm; sessions before Mon 30 Nov 2026 are in-sample history and never counted):")
+    lines += ea.render_judging_lines(judgements)
+    for finding in unlisted:
+        lines.append(finding)
+    change_lines = ["The dated log of the paper changes the table holds (not every paper change: the 20 and 21 Nov joins, D12 and the 26 Nov builds have no row). `live_from` is read from the bot's own start rows, never typed.", ""]
+    change_lines += pcs.render_change_log(periods) if periods else ["- No change is dated: no `process start` row of the bot could be read after any change was written (unknown, not 'no change')."]
+    change_lines += pcs.pending_lines()                                  # built and not live: PENDING, never a period (no go-live record exists)
+    for finding in unlisted + [f"TABLE DISAGREES WITH THE GRADER'S DIALS: {x}" for x in disagree]:
+        change_lines.append(finding)
+    change_lines.append("")
+    change_lines.append("How each change responded (before and after, the paired replay of the previous value where one exists, the market beside it):")
+    for resp in responses:
+        change_lines += cr.render_change_lines(resp)
+    if not responses:
+        change_lines.append("- No lot has been traded since any change went live in this record.")
+    report_json = {
+        "arms": {"version": version, "label_conflict": today.label_conflict, "day": ea.to_json(today)},
+        "history": {"sessions": len(days), "counted_sessions": [d.isoformat() for d in counted], "days": {d.isoformat(): ea.to_json(arm_days[d]) for d in days}},
+        "judging": _judging_json(judgements),
+        "target": tgt.target_json(target),
+        "paper_changes": {
+            "changes": [{"id": c.id, "kind": c.kind, "summary": c.summary, "entry": c.entry, "commit": c.commit, "written_at": c.written_at.isoformat(),
+                         "live_from": (lambda found: None if found is None else {"at": found.at.isoformat(), "source": found.source})(pcs.derive_live_from(c, starts)),
+                         "keys": {k: list(v) for k, v in c.keys.items()}, "aim": c.aim, "measure": c.measure,
+                         "replayable": c.replay is not None, "pending": bool(c.pending)} for c in pcs.PAPER_CHANGES],
+            "periods": [{"ids": list(p.ids), "start": p.start.isoformat(), "end": p.end.isoformat() if p.end else None} for p in periods],
+            "unlisted": list(unlisted), "dials_disagreements": list(disagree)},
+        "before_after": [{"id": r.change.id, "before": _stats_json(r.before), "after": _stats_json(r.after), "unlisted": r.unlisted,
+                          "before_period": r.before_label,
+                          "paired": None if r.paired is None else {"replayable": r.paired.replayable, "total": r.paired.total, "lots": r.paired.lots,
+                                                                      "why": r.paired.why},
+                          "market": [{"day": m.day.isoformat(), "open": m.open_px, "close": m.close, "gap_pct": m.gap_pct,
+                                      "close_to_close_pct": m.close_to_close_pct, "open_to_close_pct": m.open_to_close_pct,
+                                      "range_pct": m.range_pct, "up_minutes": m.up_minutes} for m in r.market_after]} for r in responses],
+        "notes": notes + excluded_notes,
+    }
+    return ArmsReport(tuple(lines), tuple(change_lines), report_json, tuple(days), version)
+
+
+def _load_starts(conn, since: dt.datetime) -> list[pcs.StartRow] | None:
+    """The bot's own ``process start`` rows with the build each named (E2): ``None`` when the table cannot be read."""
+    try:
+        out = []
+        for row in conn.execute("SELECT at, reason FROM capability_event WHERE reason LIKE ? AND at >= ? ORDER BY at",
+                                (er.PROCESS_START_PREFIX + "%", since.astimezone(dt.UTC).isoformat())):
+            when = er._aware(row["at"])
+            if when is None:
+                continue
+            named = parse_start_reason(str(row["reason"]))
+            out.append(pcs.StartRow(when, named.commit, named.code, named.dry_run))
+        return out
+    except Exception:
+        return None
+
+
+def _previous_session(day: dt.date) -> dt.date:
+    """The trading session before ``day``, from the exchange calendar (Thanksgiving and weekends are the calendar's)."""
+    cursor = day - dt.timedelta(days=1)
+    for _ in range(14):
+        if is_trading_day(cursor):
+            return cursor
+        cursor -= dt.timedelta(days=1)
+    return day - dt.timedelta(days=1)
+
+
+def _previous_closes(days: Sequence[dt.date], bars: dict, load) -> dict:
+    """``{day: the close of the PREVIOUS TRADING SESSION}``. The first build read the previous day of the LIST, which is the previous session only while
+    every session had a closed lot. A session that is not in ``bars`` is read through ``load(date)`` (``None`` when it has no bar): unknown, never zero."""
+    out: dict = {}
+    seen: dict = {}
+    for d in days:
+        prior = _previous_session(d)
+        rows = bars.get(prior) if prior in bars else None
+        if prior not in bars:
+            if prior not in seen:
+                try:
+                    seen[prior] = load(prior)
+                except Exception:
+                    seen[prior] = None
+            rows = seen[prior]
+        out[d] = float(max(rows, key=lambda b: b[0])[4]) if rows else None
+    return out
+
+
+def _era_capability_events(conn, days: Sequence[dt.date]) -> list:
+    """The capability events across the whole era: the review's loader looks a fixed number of days back from the day it is given, so it is asked at
+    steps of 20 days (its look-back is 25) and the answers are joined."""
+    if not days:
+        return []
+    out: set = set()
+    low, cursor = min(days), max(days)
+    while True:
+        out.update(er.load_capability_events(conn, cursor))
+        if cursor <= low:
+            break
+        cursor = max(low, cursor - dt.timedelta(days=20))
+    return sorted(out)
+
+
+def _era_degraded_days(era_days: Sequence[dt.date], windows: Sequence, events: Sequence) -> frozenset:
+    """The degraded sessions of the WHOLE era (a ledger window, or capability L2 or worse, that leaves under half a session usable). The first build worked
+    this out over the 10-session look-back only, so a degraded session further back counted as clean."""
+    every = list(windows)
+    for d in era_days:
+        session = session_for(d)
+        if session is not None:
+            every += er.bad_level_windows(events, session)
+    return frozenset(rr.degraded_session_days(list(era_days), every))
+
+
+def _previous_arms_versions(out_dir: Path, day: dt.date) -> dict:
+    """``{date: arms.version}`` of every EARLIER day file (``None`` for a file that cannot be read or has no ``arms`` key)."""
+    out: dict = {}
+    try:
+        names = sorted(out_dir.glob("????-??-??.json"))
+    except OSError:
+        return out
+    for path in names:
+        try:
+            when = dt.date.fromisoformat(path.stem)
+        except ValueError:
+            continue
+        if when >= day:
+            continue
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            version = (loaded.get("arms") or {}).get("version") if isinstance(loaded, dict) else None
+        except (OSError, ValueError, AttributeError):
+            version = None
+        out[when] = version if isinstance(version, str) and version else None
+    return out
+
+
+def _arms_version_start(versions: dict, current: str, day: dt.date) -> tuple[str | None, dt.date]:
+    """``(the previous day file's version, the first day of the run of day files that carry ``current`` and end at the latest earlier file)``. A version
+    no earlier file carries starts ``day``; a file with another version (or none) ends the run; a missed evening has no file and does not end it."""
+    earlier = sorted(d for d in versions if d < day)
+    if not earlier:
+        return None, day
+    start = day
+    for d in reversed(earlier):
+        if versions[d] != current:
+            break
+        start = d
+    return versions[earlier[-1]], start
+
+
+def _arms_inputs(conn, data_dir: Path, days: Sequence[dt.date], degraded_days) -> object:
+    """The inputs of the arms table beyond the lots: entry orders, chain rows, the bot's start rows, the bars and each session's previous close.
+    Every read is wrapped: a part that cannot be read is said (unknown, not zero)."""
+    import types
+
+    entry_orders: dict = {}
+    chain_rows: dict = {}
+    bars: dict = {}
+    notes: list[str] = []
+    for d in days:
+        try:
+            for order in er.load_entry_orders(conn, d):
+                entry_orders[str(order["order_id"])] = order
+        except Exception as exc:
+            notes.append(f"the entry orders of {d} could not be read ({type(exc).__name__}): the entry record is unknown for that day")
+        try:
+            chain_rows[d] = cs.load_chain_rows(conn, d)
+        except Exception as exc:
+            chain_rows[d] = []
+            notes.append(f"the chain rows of {d} could not be read ({type(exc).__name__}): the stock price at each reading is unknown for that day")
+        session = session_for(d)
+        try:
+            loaded = er.load_final_bars(data_dir / "bars" / f"webull-{d.isoformat()}.jsonl", session=session)
+            bars[d] = [(b.ts, b.o, b.hi, b.lo, b.c) for b in loaded.bars] or None
+        except Exception:
+            bars[d] = None
+
+    def _load_prior(prior_day: dt.date):
+        prior_session = session_for(prior_day)
+        if prior_session is None:
+            return None
+        loaded_prior = er.load_final_bars(data_dir / "bars" / f"webull-{prior_day.isoformat()}.jsonl", session=prior_session)
+        return [(b.ts, b.o, b.hi, b.lo, b.c) for b in loaded_prior.bars] or None
+
+    previous = _previous_closes(sorted(days), bars, _load_prior)
+    starts = _load_starts(conn, dt.datetime.combine(min(days) - dt.timedelta(days=3), dt.time(0, 0), tzinfo=ET)) if days else []
+    return types.SimpleNamespace(entry_orders=entry_orders, chain_rows=chain_rows, starts=starts,
+                                 starts_note=None if starts is not None else "the bot's start rows could not be read", bars=bars,
+                                 previous_close=previous, slot_refusals={}, entry_stops={}, clock_states={d: hcl.day_state(conn, d) for d in days}, degraded=frozenset(degraded_days),
+                                 final_bars_note="; ".join(notes) or None)
+
+
+def _paper_files_changed(starts: Sequence | None) -> list[str]:
+    """The files of the paper path that changed since the last LISTED build (the last row of the change table that names a commit), read offline from git
+    (``git diff --name-only``, no network, no write): an UNLISTED PAPER CHANGE is printed, never absorbed. The build compared is the one the newest
+    non-dry start row names (E2), else the checkout's HEAD. Any failure is an empty list and a stated absence is not claimed: the settings check still runs."""
+    import subprocess
+
+    last = next((c.commit for c in reversed(pcs.PAPER_CHANGES) if c.commit), None)
+    if last is None:
+        return []
+    named = next((s.commit for s in reversed(list(starts or ())) if getattr(s, "commit", None) and not getattr(s, "dry_run", False)), None)
+    env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(REPO.parent), "GIT_OPTIONAL_LOCKS": "0"}
+    try:
+        done = subprocess.run(["git", "-C", str(REPO), "diff", "--name-only", f"{last}..{named or 'HEAD'}"], capture_output=True, text=True, env=env,
+                              timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [line.strip() for line in done.stdout.splitlines() if line.strip()] if done.returncode == 0 else []
+
+
 def _fair_price(day: dt.date, trips: Sequence | None, settings: dict, data_dir: Path, session, book: dict[str, list[dict]] | None,
                 book_note: str | None, out_dir: Path) -> fp.FairPriceDay | None:
     """F12: the day's paper lots against a fair-price null. Never raises (the caller also wraps it)."""
@@ -460,6 +851,7 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
             round_trips=None)
         sessions = rr.sessions_back(day)
         windows = list(all_degraded_windows(conn))
+        ledger_windows = list(windows)
         events = er.load_capability_events(conn, day)
         for d in sessions:
             s = session_for(d)
@@ -472,6 +864,18 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
             silence = None
         bars_raw = er.load_macd_bars(conn, day)
         learn = _read_learning_inputs(conn, day, sessions, clock)
+        # W3 (27 Nov 2026): the arms table's own reads (entry orders, chain rows, the bot's start rows, the bars) are made HERE, while the connection is open:
+        # the first build read them after the ``finally`` below closed it, every one raised ProgrammingError, and the table printed "could not be read" for
+        # ever (found on the real ledger of 27 Nov, the same mistake the Kill-3 version read had).
+        arms_inputs: object | None = None
+        arms_inputs_error: str | None = None
+        try:
+            era_days = sorted({t.closed_on for t in (learn.trips or ()) if getattr(t, "venue", None) == "webull"
+                               and str((t.why_bought or {}).get("strategy") or "") == "long_term" and ps.LONG_TERM_BREAK <= t.closed_on <= day} | {day})
+            era_degraded = _era_degraded_days(era_days, ledger_windows, _era_capability_events(conn, era_days))
+            arms_inputs = _arms_inputs(conn, data_dir, era_days, era_degraded)
+        except Exception as exc:
+            arms_inputs_error = f"{type(exc).__name__}: {str(exc)[:160]}"
         # MONEY-FIGURES: long_term's parameter version, for the Kill-3 report. Read HERE: the connection is closed below, and a read on a
         # closed connection is "could not be read" for ever (the review of 25 Nov 2026 found exactly that).
         try:
@@ -636,15 +1040,22 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
         fair = None
         notes.append(f"the fair-price null could not be built ({type(exc).__name__}: {str(exc)[:160]}): no line is printed (unknown, not "
                      "'no lot')")
-    # F14: the same lots at a 15% stop and at a 20% stop, on the same book read. Wrapped like the null.
+    # W3 (27 Nov 2026): F14's 15%-against-20% table is replaced by the evening arms table (every arm through the live exit function, the baseline read
+    # from the rules in force at each lot's entry, his target and the rules-only record, the judging read and the paper changes). Wrapped like the null.
+    pair = None
+    arms: ArmsReport | None = None
     try:
-        pair = _stop_pair(day, learn.trips, learn.lot_paths, settings, session, book_rows, book_note, out_dir)
-        if pair is None and learn.trips is not None:
-            notes.append("the stop comparison was not built: the take-profit setting could not be read (unknown, not zero)")
+        if arms_inputs is None:
+            raise RuntimeError(f"the arms table's inputs could not be read ({arms_inputs_error})")
+        arms_inputs.degraded = frozenset(arms_inputs.degraded) | frozenset(degraded_days)
+        arms = _arms_report(day, trips=learn.trips, lot_paths=learn.lot_paths, settings=settings, data_dir=data_dir, out_dir=out_dir,
+                            book_for=lambda d, occs: _read_lot_book(book_root, d, occs) if occs else ({}, None), inputs=arms_inputs,
+                            changed_files=_paper_files_changed(arms_inputs.starts), settings_are_current=clock.astimezone(ET).date() == day)
+        if learn.trips is None:
+            notes.append("the round trips could not be read: the arms table has no lot (unknown, not 'no lot')")
     except Exception as exc:
-        pair = None
-        notes.append(f"the stop comparison could not be built ({type(exc).__name__}: {str(exc)[:160]}): no line is printed (unknown, not "
-                     "'no lot')")
+        arms = None
+        notes.append(f"the arms table could not be built ({type(exc).__name__}: {str(exc)[:160]}): no line is printed (unknown, not 'no lot')")
     paper_notes: list[str] = []
     lots = []
     break_days = [d for d in sessions if d >= ps.LONG_TERM_BREAK and d <= day]
@@ -669,7 +1080,7 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
         verdicts=verdicts, paper_lines=paper, notes=tuple(notes), week=tuple(_week_lines(day, practice, rows, verdicts, money)),
         events_written=tuple(events_written), code_items=tuple(dict.fromkeys(code_items)), money=money, book=book,
         paper_results=paper_results, paper_proposals=proposals, paper_notes=tuple(paper_notes), freeze_lines=freeze_lines,
-        splits_k=sum(ps.splits_tested(r) for r in split_results.values()), fair_price=fair, stop_pair=pair, kill3_lines=kill3)
+        splits_k=sum(ps.splits_tested(r) for r in split_results.values()), fair_price=fair, stop_pair=pair, arms=arms, kill3_lines=kill3)
     md = out_dir / f"{day.isoformat()}.md"
     js = out_dir / f"{day.isoformat()}.json"
     _write_atomic(md, rec.render_markdown(record))

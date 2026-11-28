@@ -195,6 +195,10 @@ def make_frozen(**over) -> FrozenConfig:
     written before LONG-TERM-SAME-DAY (18 Nov 2026); see ``_rule_loop_support.PRE_SAME_DAY_SEEDS``."""
     values = {k: v for k, v in DEFAULTS.items() if k not in NEVER_SHARED}
     values["long_term_same_day_only"] = False
+    # 27 Nov 2026 (LONG-TERM-FIRST-ENTRY): R23 refuses a `long_term` buy before 09:50 ET when the freeze holds the key at 20.0, and these tests buy at
+    # 09:3x ET; they were written for the first buy from 09:31 (the key's rollback value, 1.0). The replay applying R23 is tested in
+    # `tests/test_long_term_first_entry.py`.
+    values["long_term_first_entry_min"] = 1.0
     values.update(over)
     return FrozenConfig(values)
 
