@@ -15,7 +15,8 @@ from tbot.market_calendar import ET
 FIXTURE = pathlib.Path(__file__).resolve().parent / "fixtures" / "evening_arms_2026_11_27.json"
 STARTS = pathlib.Path(__file__).resolve().parent / "fixtures" / "process_starts_2026_11_17_to_27.json"
 MON = dt.date(2026, 11, 30)
-"""A full session (16:00 close, same-day sale at 15:40) after the 27 Nov 09:30 row of the dials table (stop 10%, floor arm 10% level 5%)."""
+"""A full session (16:00 close, same-day sale at 15:40) after RL's Mon 30 Nov 09:30 row of the dials table (stop 10% with the second reading and a hard line of
+15%, floor arm 10% level 5%, the first entry at 20 minutes). A lot of MON reads that row by its entry instant: ``friday_dials()`` is the row before it."""
 HALF = dt.date(2026, 11, 27)
 
 
@@ -23,6 +24,17 @@ def ea():
     import tbot.research.evening_arms as module
 
     return module
+
+
+def friday_dials():
+    """The grader's row of Fri 27 Nov 06:32:42 ET: the rules in force before the sibling build RL's Monday row (stop 10%, ONE reading, no cutoff). A lot of MON
+    reads RL's Monday row (second reading on, hard line 15%, first entry at 20 minutes) by its own entry instant; a test that needs the rules before it hands
+    this row to ``lot(dials=...)``."""
+    from tbot.research.what_if_ladder import LONG_TERM_LADDER, dials_at
+
+    dials = dials_at(LONG_TERM_LADDER, dt.datetime(2026, 11, 27, 10, 0, tzinfo=ET))
+    assert dials is not None and dials.values["long_term_stop_second_reading"] is False and dials.values["long_term_first_entry_min"] == 1.0
+    return dials
 
 
 def at(hhmm: str, day: dt.date = MON) -> dt.datetime:

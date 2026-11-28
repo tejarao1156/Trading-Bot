@@ -27,6 +27,7 @@ from tests._evening_arms_support import (
     fixture,
     fixture_lots,
     flat,
+    friday_dials,
     lot,
     minutes,
     points,
@@ -134,7 +135,7 @@ def test_two_fill_models_were_mixed_in_one_pair():
     # falls 1% a minute to -10% at 10:09 (7.2); the next reading is 7.0 (LIVE's two fills differ); then 6.9, and 6.5 crosses the 15% line (6.8): its next is 6.4
     held = minutes("10:01", "10:20", lambda i: 8.0 - 0.1 * i if i <= 8 else {9: 7.0, 10: 6.9, 11: 6.5}.get(i, 6.4))
     after = minutes("10:21", "15:45", lambda i: 5.0)
-    lt = lot(held=held, after=after)
+    lt = lot(held=held, after=after, dials=friday_dials())           # the rules before RL's Monday row: ONE reading sells at -10% (on Monday the second reading sells)
     rows = [m.evaluate_lot(lt)]
     nxt, same = m.effect(rows, "REF15", "next"), m.effect(rows, "REF15", "same")
     live, ref = rows[0].arms["LIVE"], rows[0].arms["REF15"]
@@ -296,7 +297,8 @@ def test_the_table_named_a_live_stop_the_bot_did_not_run():
 
 
 def test_the_baseline_was_a_typed_flag_and_not_the_rules_in_force():
-    """Each lot's LIVE arm uses the dials of its OWN entry instant: a lot entered on 25 Nov ran the 15% stop, one entered on 30 Nov the 10%."""
+    """Each lot's LIVE arm uses the dials of its OWN entry instant: a lot entered on 25 Nov ran the 15% stop, one entered on 27 Nov the 10% stop with ONE
+    reading, one entered on 30 Nov the 10% stop with the second reading (the sibling build RL's row: it sells at the second reading under the line)."""
     m = ea()
     old_day = dt.date(2026, 11, 25)
 
@@ -304,9 +306,12 @@ def test_the_baseline_was_a_typed_flag_and_not_the_rules_in_force():
         return 8.0 - 0.05 * i                                        # -0.05 a minute: -10% at i=16, -15% at i=24
 
     old = lot(day=old_day, held=minutes("10:01", "10:40", fall, day=old_day), after=flat(5.0, "10:41", "15:45", day=old_day), opened="10:00", closed="10:30")
-    new = lot(held=minutes("10:01", "10:40", fall), after=flat(5.0, "10:41", "15:45"), opened="10:00", closed="10:30")
-    ro, rn = m.replay(old), m.replay(new)
-    assert ro.exit.decided_bid == pytest.approx(6.8) and rn.exit.decided_bid == pytest.approx(7.2), (ro.exit, rn.exit)
+    fri = lot(day=HALF, held=minutes("10:01", "10:40", fall, day=HALF), after=flat(5.0, "10:41", "12:39", day=HALF), opened="10:00", closed="10:30")
+    mon = lot(held=minutes("10:01", "10:40", fall), after=flat(5.0, "10:41", "15:45"), opened="10:00", closed="10:30")
+    ro, rf, rm = m.replay(old), m.replay(fri), m.replay(mon)
+    assert ro.exit.decided_bid == pytest.approx(6.8) and rf.exit.decided_bid == pytest.approx(7.2), (ro.exit, rf.exit)
+    assert rm.exit.decided_bid == pytest.approx(7.15), "the Monday row sells at the SECOND reading under the line (7.20 is the first, 7.15 the second)"
+    assert rm.exit.decided_at == at("10:18") and rf.exit.decided_at == at("10:17", HALF)
 
 
 def test_the_effect_of_a_rule_flipped_sign_at_its_go_live():
@@ -317,15 +322,14 @@ def test_the_effect_of_a_rule_flipped_sign_at_its_go_live():
 
     held = minutes("10:01", "10:20", lambda i: 8.0 - 0.1 * i)
     after = minutes("10:21", "15:45", lambda i: 8.0)                    # recovers fully
-    lt = lot(held=held, after=after)
+    lt = lot(held=held, after=after, dials=friday_dials())           # before the go-live: the dials of Fri 27 Nov pin the second reading off
     row = m.evaluate_lot(lt)
     p2, live = row.arms["P2"], row.arms["LIVE"]
     assert p2.label.startswith("with P2") and row.p2_live is False
     before = m.effect([row], "P2", "next")
     assert before.live_side == "without P2" and before.total == pytest.approx(p2.dollars(lt, "next") - live.dollars(lt, "next"))
-    dials = replace(lt.dials, values={**lt.dials.values, "long_term_stop_second_reading": True, "long_term_stop_hard_fraction": 0.15,
-                                      "long_term_stop_fraction": 0.10})
-    live_lot = replace(lt, dials=dials)
+    live_lot = lot(held=held, after=after)                              # Mon 30 Nov: RL's row (second reading on, stop 0.10, hard line 0.15) by its own entry instant
+    assert live_lot.dials.values["long_term_stop_second_reading"] is True
     row2 = m.evaluate_lot(live_lot)
     after_go = m.effect([row2], "P2", "next")
     assert row2.p2_live is True and after_go.live_side == "with P2" and row2.arms["P2"].label.startswith("without P2")
@@ -455,8 +459,8 @@ def test_a_buy_decided_before_the_cutoff_and_filled_after_was_kept():
     decided 09:50:10 is kept."""
     m = ea()
     held = flat(8.0, "09:51", "15:45")
-    before = lot(held=held, opened="09:50:10", decided="09:49:50")
-    after = lot(held=held, opened="09:50:30", decided="09:50:10")
+    before = lot(held=held, opened="09:50:10", decided="09:49:50", dials=friday_dials())     # the rules before RL's row: the cutoff is not live
+    after = lot(held=held, opened="09:50:30", decided="09:50:10", dials=friday_dials())
     assert m.evaluate_lot(before).arms["CUTOFF"].removed is True
     assert m.evaluate_lot(after).arms["CUTOFF"].removed is False
 
@@ -464,7 +468,7 @@ def test_a_buy_decided_before_the_cutoff_and_filled_after_was_kept():
 def test_a_removed_lot_kept_its_fee():
     """A lot the cutoff removes is $0 in that arm: no gain, no loss, no fee."""
     m = ea()
-    lt = lot(held=flat(8.0, "09:41", "15:45"), opened="09:40", decided="09:39:50", fees=0.13)
+    lt = lot(held=flat(8.0, "09:41", "15:45"), opened="09:40", decided="09:39:50", fees=0.13, dials=friday_dials())
     arm = m.evaluate_lot(lt).arms["CUTOFF"]
     assert arm.removed and arm.dollars(lt, "next") == 0.0 and arm.dollars(lt, "same") == 0.0
 
@@ -811,8 +815,10 @@ def test_the_sibling_builds_key_names_were_not_the_ones_the_arms_read():
     assert m.CUTOFF_DIAL_KEYS == ("long_term_first_entry_min",) and m.CUTOFF_OFF_VALUE == 1.0 and m.CUTOFF_RULE_CODE == "R23"
     from dataclasses import replace
 
-    lt = lot(held=flat(8.0, "10:11", "15:45"))
-    assert m.evaluate_lot(lt).p2_live is False and m.evaluate_lot(lt).cutoff_live is False       # the row of today pins neither key
+    lt = lot(held=flat(8.0, "10:11", "15:45"), dials=friday_dials())
+    assert m.evaluate_lot(lt).p2_live is False and m.evaluate_lot(lt).cutoff_live is False       # the row of Fri 27 Nov pins both keys off
+    mon = lot(held=flat(8.0, "10:11", "15:45"))
+    assert m.evaluate_lot(mon).p2_live is True and m.evaluate_lot(mon).cutoff_live is True       # RL's row of Mon 30 Nov pins both on
     off = replace(lt, dials=replace(lt.dials, values={**lt.dials.values, "long_term_stop_second_reading": False, "long_term_first_entry_min": 1.0}))
     assert m.evaluate_lot(off).p2_live is False and m.evaluate_lot(off).cutoff_live is False     # an old row after RL: pinned off
     on = replace(lt, dials=replace(lt.dials, values={**lt.dials.values, "long_term_stop_second_reading": True, "long_term_first_entry_min": 20.0}))
