@@ -235,7 +235,9 @@ def _app(conn, token: str | None):
             return "all observed sources healthy"
 
     app = app_mod.Application.__new__(app_mod.Application)
-    app.config = {**DEFAULTS, "capability_events_enabled": True}
+    # 27 Nov 2026 (W3 fix round 1, S8): the first start row now reads the configuration, so a start that is a dry run ends "; dry_run"; the
+    # application of this helper is a live one (DEFAULTS holds dry_run true), and the dry case is pinned in tests/test_evening_arms_fix_round_1.py.
+    app.config = {**DEFAULTS, "capability_events_enabled": True, "dry_run": False}
     app.conn = conn
     app.engine = SimpleNamespace(ladder=Ladder())
     if token is not None:
