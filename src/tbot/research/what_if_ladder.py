@@ -73,7 +73,7 @@ import json
 import logging
 import math
 import statistics
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -530,7 +530,8 @@ def _shared_rules(values: Mapping[str, object]) -> ExitRules:
 
 
 def grade_row(pred: shadow_db.PredictionRow, observations: Sequence[Observation], *,
-              dials: Dials | None = None, schedule: Sequence[object] | None = None) -> LadderGrade:
+              dials: Dials | None = None, schedule: Sequence[object] | None = None,
+              extra_rung: Callable[..., object | None] | None = None) -> LadderGrade:
     """The what-if row ``pred`` replayed through the live exit of its strategy (:data:`SHARED_LADDER_OMISSIONS` for a row that is
     not ``long_term``) over ``observations``.
 
@@ -541,17 +542,26 @@ def grade_row(pred: shadow_db.PredictionRow, observations: Sequence[Observation]
     a list, empty included, is used as given) and feeds both the release-aware flatten window and the next event date,
     as the engine reads one calendar for both.
 
+    ``extra_rung`` (keyword only, default ``None``: the grade is then byte for byte what it was before the keyword existed, label ``wl2``) is a callable
+    ``extra_rung(now=, entry_price=, printed_bid=, quote_age_s=)`` returning an ``ExitDecision`` or ``None``. It is asked only for a ``long_term`` row, AFTER the live
+    ``decide`` and only when that held (a closing decision of ``decide`` stands, the rung is not asked), at every observation the walk reads. It exists for the
+    take-profit shadow's trail (``tbot.research.take_profit_shadow``), which used to patch ``long_term_exits.decide`` in a research script. A row of the shared ladder
+    has no such hook: ``extra_rung`` with one is a ``ValueError`` (a programming error is never swallowed into an "unknown" grade).
+
     **A row that raises is an unknown, with the exception named in ``unknown_why``** (and logged): a night's run grades about
     1,400 rows and one bad row must not take the other 1,399 with it. The report lists every reason, so it is not silent."""
+    if extra_rung is not None and _ladder_of(pred) != LONG_TERM_LADDER:
+        raise ValueError("extra_rung is the long_term walk's hook: a row of the shared ladder has none")
     try:
-        return _grade_row(pred, observations, dials=dials, schedule=schedule)
+        return _grade_row(pred, observations, dials=dials, schedule=schedule, extra_rung=extra_rung)
     except Exception as exc:                                    # one row must not stop the run
         log.warning("what-if re-grade: row %s of %s raised %s", pred.id, pred.table, type(exc).__name__, exc_info=True)
         return _unknown(pred, f"the replay raised {type(exc).__name__}: {exc}")
 
 
 def _grade_row(pred: shadow_db.PredictionRow, observations: Sequence[Observation], *,
-               dials: Dials | None, schedule: Sequence[object] | None) -> LadderGrade:
+               dials: Dials | None, schedule: Sequence[object] | None,
+               extra_rung: Callable[..., object | None] | None = None) -> LadderGrade:
     """The walk itself (see :func:`grade_row`)."""
     ladder_name = _ladder_of(pred)
     entry = pred.entry_price
@@ -580,7 +590,7 @@ def _grade_row(pred: shadow_db.PredictionRow, observations: Sequence[Observation
         def decide_fn(*, now: dt.datetime, entry_price: float, mark: float | None, sellable: float | None,
                       opened_at: dt.datetime, expiry: dt.date | None, printed_bid: float | None,
                       quote_age_s: float | None):
-            return long_term_exits.decide(
+            decision = long_term_exits.decide(
                 now=now, entry_price=entry_price, mark=mark, sellable=sellable, opened_at=opened_at, expiry=expiry,
                 config=values, next_event_date=_next_event_date(now, calendar), printed_bid=printed_bid,
                 quote_age_s=quote_age_s, profile=profile,
@@ -590,6 +600,11 @@ def _grade_row(pred: shadow_db.PredictionRow, observations: Sequence[Observation
                 # the one before this observation (LONG-TERM-STOP-2READINGS), and `profile.stop_second_reading` says whether the
                 # dials row had the rule on.
                 stop_previous_bid=stop_prev[0], stop_memory=True)
+            if extra_rung is not None and not decision.should_close:
+                extra = extra_rung(now=now, entry_price=entry_price, printed_bid=printed_bid, quote_age_s=quote_age_s)
+                if extra is not None:
+                    return extra
+            return decision
 
         walker = ExitLadder(entry_price=entry, opened_at=pred.cycle_at, expiry=pred.expiry,
                             occ_symbol=pred.occ_symbol, decide_fn=decide_fn)

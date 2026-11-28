@@ -800,6 +800,11 @@ KNOWN_READERS = {
         "the real lots' fills). Every row keeps its own table, signal and risk_allowed in the grade; counterfactual signals "
         "and the mirror are labelled by name (stream_kind) and summarised per (table, signal), so a re-grade can never "
         "stand for the bot's own record of a strategy"),
+    "src/tbot/research/take_profit_shadow.py": (
+        "the offline take-profit shadow (option A, 26 Nov 2026): reads load_shadow_predictions of the long_term table only, one session "
+        "at a time, read only, and grades each row under seven take-profit rules through the what-if grader. A row is a what-if "
+        "(a fill at the row's ask that no order may have had) and is labelled so; it never adds a row to any strategy's own record, writes "
+        "no prediction row and no ledger row, and feeds no learner: its one output is a report block and a side file of its own"),
     "src/tbot/learning/tier_promotion.py": (
         "the promotion gate: filters on the EXACT real strategy tags "
         "(opening_drive/macd_rsi/long_term/strategy_space/the five signal_desk sub-signals) -- "

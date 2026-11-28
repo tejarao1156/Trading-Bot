@@ -8,12 +8,11 @@ commit past later items): it reads this pointer as part of its entry, so every t
 
 **Join-safe by construction.** (1) The entry is cut at the first top-level bullet or section heading after it; (2) the revert order is applied in a throwaway
 ``git clone --shared`` checked out at the commit that LAST EDITED THIS TEST FILE (never at HEAD), with that commit reverted first, and afterwards only the files of THIS part
-are compared with the base; (3) a sha that is not a commit FAILS when a ``.git`` exists.
+are compared with the base (since the T-STAMP fix of 27 Nov 2026 that commit is the pinned ``ORDER_AT``, not ``git log -1``, which now names the T-STAMP commit); (3) a sha that is not a commit FAILS when a ``.git`` exists.
 """
 from __future__ import annotations
 
 import contextlib
-import datetime as dt
 import json
 import logging
 import mmap
@@ -27,6 +26,7 @@ import pytest
 
 from tbot.config import DEFAULTS, load_config
 from tbot.storage import config_table as ct
+from tests._transcript_stamp import eastern_stamp
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
@@ -119,9 +119,10 @@ def _dialog_records(path: pathlib.Path):
             at = mm.find(needle, end)
 
 
-def _moment(record: dict) -> str:
-    when = dt.datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00")).astimezone(ET)
-    return when.strftime("%Y-%m-%d %H:%M:%S")
+def _moment(record: dict) -> str | None:
+    """The record's Eastern time, or ``None`` for a record with no usable ``timestamp`` (T-STAMP, 27 Nov 2026: an ``api-request-blob`` holds the dialog and has none; it
+    was ``record["timestamp"]`` and raised ``KeyError``). ``None`` never equals a stated time, so such a record is never a match."""
+    return eastern_stamp(record)
 
 
 def test_a_quotation_of_his_is_not_in_the_transcript():
@@ -349,6 +350,10 @@ def _order() -> list[str]:
 
 CODE_COMMITS = ("b3830f0b", "08d1cf48", "97c09f38", "7644f4e3", "53dc3b29", "72c714fb", "6028b3fe")
 """The commits of this part, newest first, without the commit that last edited this test (the order names it by ``git log``)."""
+ORDER_AT = "e92b5023"
+"""T-STAMP (27 Nov 2026): the commit that last edited THIS test before the T-STAMP commit. The rollback order is applied here and no longer at ``git log -1``, which now names the
+T-STAMP commit: a clone checked out there would not have ``e92b5023`` reverted first and the order would conflict. ``tests/test_close_sale_holds_claude_md_entry.py`` pins the same
+commit for this test (``PART2_AT``)."""
 
 
 def test_the_stated_order_left_out_a_commit_that_edited_the_pointer():
@@ -374,9 +379,9 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
         pytest.skip("not a git checkout (no .git)")
     for sha in (BASE, *shas):
         assert _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0, f"{sha} is not a commit in this repository"
-    last = _git(ROOT, "log", "-1", "--format=%H", "--", THIS)
-    at = last.stdout.strip()
-    assert last.returncode == 0 and at, f"git log found no commit that edited {THIS}"
+    at = _git(ROOT, "rev-parse", f"{ORDER_AT}^{{commit}}").stdout.strip()
+    assert at, f"{ORDER_AT} is not a commit here"
+    assert _git(ROOT, "log", "-1", "--format=%H", at, "--", THIS).stdout.strip() == at, f"{ORDER_AT} is not a commit that edited {THIS}"
     clone = tmp_path / "clone"
     ceiling = tmp_path.parent
     made = _git(tmp_path, "clone", "--shared", "--no-checkout", "-q", str(ROOT), str(clone), ceiling=ceiling)

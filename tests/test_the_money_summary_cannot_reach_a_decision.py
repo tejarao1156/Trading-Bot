@@ -28,6 +28,7 @@ REVIEWED_READERS = {
     "research/eod_review.py": "the end-of-day review's streams, paper line, break-even lines and the Kill-3 report (a report)",
     "research/rule_review.py": "the daily review's money text (display); profit_lock, judge_money and losing_streak do not read it",
     "research/rule_review_record.py": "the day file and its JSON",
+    "research/take_profit_shadow.py": "the take-profit shadow's report lines only (`_reading`); `decision`, `bootstrap_bound`, `build_day` and `to_json` do not read it",
     "storage/roundtrips.py": "the /api/pnl windows (display)",
     "web/api.py": "the exit-arms report's clustered SE (one formula) and the page's payloads",
     "web/trades_view.py": "the /api/all_trades blocks (display)",

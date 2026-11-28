@@ -255,7 +255,9 @@ def test_the_chain_entry_said_it_was_locked_to_paper_when_the_code_does_not_lock
             f"config.py now names {name}: the entry's claim is stale"
     # 3 became 4 on 20 Nov 2026 (N5, the 4/2 warm split). The 18 Nov entry keeps its own "3" as
     # history, with a dated pointer; tests/test_evening_20_nov_claude_md_entries.py owns the 4.
-    assert wc.WARM_PRIORITY_BATCHES == 4 and wc._RATE_LIMIT_KIND == "rate_limit"
+    # 26 Nov 2026 (R1 step 1): 4 is the share of a read that is not known to be clean (`WARM_PRIORITY_FALLBACK`); a clean read
+    # reserves 7 of 9 (`WARM_PRIORITY_BATCHES`).
+    assert wc.WARM_PRIORITY_FALLBACK == 4 and wc._RATE_LIMIT_KIND == "rate_limit"
     assert "the rollback is the branch" in CHAIN
     assert "`ll/r4-rollback`" in CHAIN and "cannot fast-forward from tonight's merge" in CHAIN
     assert "`ll/m-rollback-tonight`" in CHAIN and "`ll/m-rollback-r4`" in CHAIN

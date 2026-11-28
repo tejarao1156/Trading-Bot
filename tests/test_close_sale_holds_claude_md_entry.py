@@ -6,7 +6,8 @@ as the bot's), tie each number to the code, keep both amendments where the older
 
 **Join-safe by construction.** Other items' entries land beside this one at a join. So (1) each entry is cut at the first top-level bullet that follows it,
 never at a fixed next heading; (2) the revert order is applied in a throwaway ``git clone --shared`` checked out at the commit that LAST EDITED THIS TEST FILE
-(never at HEAD), with that commit reverted first, and afterwards only the files of THIS part are compared with the base; (3) a sha that is not a commit FAILS
+(never at HEAD), with that commit reverted first, and afterwards only the files of THIS part are compared with the base (since the T-STAMP fix of 27 Nov 2026 that
+commit is the pinned ``ORDER_AT``, not ``git log -1``, which now names the T-STAMP commit); (3) a sha that is not a commit FAILS
 when a ``.git`` exists (a skip is for an export with no git at all). The older entry test of LONG-TERM-SESSION-END-STALE is not edited: it reads this paragraph as
 part of its entry, so every test name written in backticks here is one that it can find.
 """
@@ -27,6 +28,7 @@ import pytest
 from tbot.config import DEFAULTS
 from tbot.paper_trading.risk import long_term_exits as lte
 from tbot.risk.exits import exit_concession_ticks
+from tests._transcript_stamp import eastern_stamp
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
@@ -124,9 +126,10 @@ def _dialog_records(path: pathlib.Path):
             at = mm.find(needle, end)
 
 
-def _moment(record: dict) -> str:
-    when = dt.datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00")).astimezone(ET)
-    return when.strftime("%Y-%m-%d %H:%M:%S")
+def _moment(record: dict) -> str | None:
+    """The record's Eastern time, or ``None`` for a record with no usable ``timestamp`` (T-STAMP, 27 Nov 2026: an ``api-request-blob`` holds the dialog and has none; it
+    was ``record["timestamp"]`` and raised ``KeyError``). ``None`` never equals a stated time, so such a record is never a match."""
+    return eastern_stamp(record)
 
 
 def test_a_quotation_of_his_is_not_in_the_transcript():
@@ -308,6 +311,20 @@ def _order() -> list[str]:
 
 CODE_COMMITS = ("62a77bae", "e92b5023", "66659ec2", "b5b4609d", "c5cfbdf7", "6e673b3f", "c663ad71", "14b298f5", "aa43eb09", "6abb78f8")
 """The commits of this part, newest first, without the commit that last edited this test (the order names it by ``git log``)."""
+ORDER_AT = "eba882dc"
+"""T-STAMP (27 Nov 2026): the commit that last edited THIS test before the T-STAMP commit. The rollback orders are applied here and no longer at ``git log -1``, which now names the
+T-STAMP commit: a clone checked out there would not have ``eba882dc`` reverted and the order would conflict (``eba882dc`` and the commits below it edit the same lines of CLAUDE.md)."""
+PART2_AT = "e92b5023"
+"""The same for the settings-copy part's test (``PART2_TEST``): the commit that last edited it before its own T-STAMP commit."""
+
+
+def _pinned(sha: str, path: str) -> str:
+    """The full hash of ``sha``, after checking that it is a commit and that it edited ``path`` (so it is the last edit of ``path`` as of itself)."""
+    full = _git(ROOT, "rev-parse", f"{sha}^{{commit}}").stdout.strip()
+    assert full, f"{sha} is not a commit here"
+    last = _git(ROOT, "log", "-1", "--format=%H", full, "--", path).stdout.strip()
+    assert last == full, f"{sha} is not a commit that edited {path}"
+    return full
 PART2_TEST = "tests/test_bad_settings_copy_claude_md_entry.py"
 P1_LEAD = "- **The Pyth standby price source was removed: the bot asks nobody for a TSLA price it cannot read (P1, 26 Nov 2026)"
 P1_TREE = "b1c52a8e"
@@ -343,9 +360,8 @@ def test_the_two_orders_and_then_p1s_order_did_not_apply(tmp_path):
         pytest.skip("not a git checkout (no .git)")
     for sha in (BASE, P1_TREE, *part1, *part2, *p1):
         assert _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0, f"{sha} is not a commit here"
-    at = _git(ROOT, "log", "-1", "--format=%H", "--", THIS).stdout.strip()
-    at2 = _git(ROOT, "log", "-1", "--format=%H", "--", PART2_TEST).stdout.strip()
-    assert at and at2
+    at = _pinned(ORDER_AT, THIS)
+    at2 = _pinned(PART2_AT, PART2_TEST)
     clone = tmp_path / "clone"
     ceiling = tmp_path.parent
     ident = ("-c", "user.name=test", "-c", "user.email=test@example.invalid")
@@ -388,9 +404,7 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
         pytest.skip("not a git checkout (no .git)")
     for sha in (BASE, *shas):
         assert _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0, f"{sha} is not a commit in this repository"
-    last = _git(ROOT, "log", "-1", "--format=%H", "--", THIS)
-    at = last.stdout.strip()
-    assert last.returncode == 0 and at, f"git log found no commit that edited {THIS}"
+    at = _pinned(ORDER_AT, THIS)
     clone = tmp_path / "clone"
     ceiling = tmp_path.parent
     made = _git(tmp_path, "clone", "--shared", "--no-checkout", "-q", str(ROOT), str(clone), ceiling=ceiling)
