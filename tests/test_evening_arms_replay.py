@@ -318,7 +318,6 @@ def test_the_effect_of_a_rule_flipped_sign_at_its_go_live():
     """The effect of R is (with R) minus (without R), whichever side is live. P2 not live: the P2 arm minus LIVE. P2 live (its dial keys in the
     entry's dials): LIVE minus the arm with P2 switched off. The sign of 'helps' does not change at the go-live."""
     m = ea()
-    from dataclasses import replace
 
     held = minutes("10:01", "10:20", lambda i: 8.0 - 0.1 * i)
     after = minutes("10:21", "15:45", lambda i: 8.0)                    # recovers fully
