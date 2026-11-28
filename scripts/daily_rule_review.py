@@ -549,7 +549,7 @@ def _arms_report(day: dt.date, *, trips: Sequence | None, lot_paths: dict | None
     lines += ea.render_judging_lines(judgements)
     for finding in unlisted:
         lines.append(finding)
-    change_lines = ["The dated log of every paper change. `live_from` is read from the bot's own start rows, never typed.", ""]
+    change_lines = ["The dated log of the paper changes the table holds (not every paper change: the 20 and 21 Nov joins, D12 and the 26 Nov builds have no row). `live_from` is read from the bot's own start rows, never typed.", ""]
     change_lines += pcs.render_change_log(periods) if periods else ["- No change is dated: no `process start` row of the bot could be read after any change was written (unknown, not 'no change')."]
     for finding in unlisted + [f"TABLE DISAGREES WITH THE GRADER'S DIALS: {x}" for x in disagree]:
         change_lines.append(finding)

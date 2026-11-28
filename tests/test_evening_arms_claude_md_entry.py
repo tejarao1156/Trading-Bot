@@ -16,6 +16,7 @@ import ast
 import datetime as dt
 import glob
 import itertools
+import json
 import mmap
 import os
 import pathlib
@@ -24,17 +25,23 @@ import subprocess
 
 import pytest
 
+from tests._transcript_stamp import eastern_stamp
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
 ENTRY_TEST = "tests/test_evening_arms_claude_md_entry.py"
 LEAD = "- **The evening comparison: his target in paper days, every arm replayed through the live exit function"
 WHATIF = "- **The what-if re-grade: each graded what-if row replayed through the live exit"
 NOTE = "*Amended 27 Nov 2026 (W3; the entry \"The evening comparison"
-BASE = "9911e0e6"
-"""The live ``base_tsla`` this build was made on (the join of 27 Nov 2026)."""
-CODE_COMMITS: tuple[str, ...] = tuple(["499d43d5", "b8a81866", "92bd4f5d", "55659fe8", "7cdef822", "ac773d57", "25171234", "0646c0c3", "993d89c5", "8b735785", "6818672a", "55b045cf", "55d2f982", "9f06099d", "f5ec6860", "77aa299b", "07d5bce8"])
-"""The commits of this build before the commit that last edited this test, newest first. The commit that last edited this test is reverted first and is not
-named (it cannot name itself)."""
+BASE = "9c22ab19"
+"""The live ``base_tsla`` merged into the branch at fix round 1 (live since 19:01 ET on 27 Nov): the tree the revert order leaves."""
+MERGE = "9ece1ad7"
+"""The merge of ``BASE`` into the branch. Reverted with ``-m 2`` (the mainline is the second parent, ``BASE``), it takes out everything W3 built before it."""
+FIRST_BASE = "9911e0e6"
+"""The ``base_tsla`` the first delivery was built on (the join of 27 Nov)."""
+FIX_COMMITS: tuple[str, ...] = tuple(["@@FIXORDER@@"])
+"""The commits AFTER the merge, before the commit that last edited this test, newest first. The commit that last edited this test is reverted first and is
+not named (it cannot name itself)."""
 
 # His words, as the transcript holds them (the whole of each quotation; found there by a string match).
 WORDS = (
@@ -44,6 +51,16 @@ WORDS = (
     "Yes, go with it (Recommended)",
     "Live from Monday (Recommended)",
 )
+
+
+STAMPED = (
+    (WORDS[0], "2026-11-27 12:31:59", "message"),
+    (WORDS[1], "2026-11-27 14:12:44", "answer"),
+    (WORDS[2], "2026-11-27 14:12:44", "answer"),
+    (WORDS[3], "2026-11-27 14:13:20", "answer"),
+    (WORDS[4], "2026-11-27 14:27:50", "answer"),
+)
+"""Each quotation, the Eastern second of the record of his that holds it, and the kind of record: his own message, or his answer in a dialog."""
 
 
 def _flat(text: str) -> str:
@@ -120,24 +137,71 @@ def _transcripts() -> list[str]:
     return sorted(glob.glob(os.path.join(home, ".claude", "projects", "*Trading-Bot*", "*.jsonl")))
 
 
+def _his_records(path: str, needle: bytes):
+    """The records of the transcript that hold ``needle`` (parsed; a line that is not JSON is passed over)."""
+    with open(path, "rb") as handle:
+        if os.fstat(handle.fileno()).st_size == 0:
+            return
+        with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            at, seen = mm.find(needle), set()
+            while at != -1:
+                start = mm.rfind(b"\n", 0, at) + 1
+                end = mm.find(b"\n", at)
+                end = len(mm) if end == -1 else end
+                if start not in seen:
+                    seen.add(start)
+                    try:
+                        record = json.loads(mm[start:end])
+                    except ValueError:
+                        record = None
+                    if isinstance(record, dict):
+                        yield record
+                at = mm.find(needle, end)
+
+
+def _holds(record: dict, quote: str, kind: str) -> bool:
+    """Is ``quote`` in a record of HIS (not the bot's own prompt that quotes him)? His message is a ``user`` record of human origin; his answer is the
+    ``answers`` of a ``user`` record's tool result."""
+    if record.get("type") != "user":
+        return False
+    if kind == "message":
+        if (record.get("origin") or {}).get("kind") != "human":
+            return False
+        content = (record.get("message") or {}).get("content")
+        text = content if isinstance(content, str) else " ".join(x.get("text", "") for x in (content or []) if isinstance(x, dict))
+        return quote in text
+    result = record.get("toolUseResult")
+    return isinstance(result, dict) and isinstance(result.get("answers"), dict) and quote in json.dumps(result["answers"], ensure_ascii=False)
+
+
+def _in_transcript(files: list[str], quote: str, stamp: str, kind: str) -> bool:
+    return any(eastern_stamp(record) == stamp and _holds(record, quote, kind) for path in files for record in _his_records(path, quote.encode("utf-8")))
+
+
 def test_a_quotation_of_his_is_not_in_the_transcript():
-    """Every quotation of his in the entry is found in the session transcript, character for character. Skipped where the transcript is not on the
-    machine (an export, another host)."""
-    files = _transcripts()
+    """Every quotation of his in the entry is in a record OF HIS, at the Eastern time the entry states: his message at 12:31:59 ET, his answers at 14:12:44,
+    14:13:20 and 14:27:50 ET. A byte search found the quotation anywhere, in the bot's own agent prompts and in an answer of 26 Nov too, so it could not
+    catch a wrong time or a quotation copied from the bot. Skipped where the transcript is not on the machine (set TBOT_TRANSCRIPT to use another copy)."""
+    env = os.environ.get("TBOT_TRANSCRIPT")
+    files = [env] if env and os.path.exists(env) else _transcripts()
     if not files:
         pytest.skip("the session transcript is not on this machine")
-    for quote in WORDS:
-        needle = quote.encode("utf-8")
-        found = False
-        for path in files:
-            with open(path, "rb") as handle:
-                if os.fstat(handle.fileno()).st_size == 0:
-                    continue
-                with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-                    if mm.find(needle) != -1:
-                        found = True
-                        break
-        assert found, f"his words {quote!r} are not in the transcript"
+    for quote, stamp, kind in STAMPED:
+        assert _in_transcript(files, quote, stamp, kind), f"his words {quote!r} are not in a record of his at {stamp} ET"
+    # the control: the same words at another time, or as the bot's own text, are not found
+    assert not _in_transcript(files, WORDS[0], "2026-11-27 12:34:58", "message"), "the check accepted the time of the bot's own agent prompt"
+    assert not _in_transcript(files, WORDS[3], "2026-11-27 14:13:15", "answer"), "the check accepted the time of the question"
+
+
+def test_the_entry_gave_a_quotation_the_wrong_time():
+    """The ``His words`` paragraph states the Eastern time of each quotation, and they are the times of ``STAMPED``: the first build said 12:34:58 ET (the
+    bot's own prompt) and 14:13:15 ET (the question)."""
+    words = _section(_entry(), "**His words", "**Readings, said plainly")
+    for stamp in ("12:31:59 ET", "14:12:44 ET", "14:13:20 ET", "14:27:50 ET"):
+        assert stamp in words, f"the entry does not state {stamp}"
+    first = words[:words.index("The first text of this entry")]
+    assert "12:34:58" not in first and "14:13:15 ET:" not in first, "the entry still gives a wrong time as the time of a quotation"
+    assert [s[1][11:] + " ET" for s in STAMPED if s[1][11:] in ("12:31:59", "14:12:44", "14:13:20", "14:27:50")]
 
 
 def test_the_entry_put_a_paraphrase_in_his_mouth():
@@ -183,6 +247,63 @@ def test_the_entry_counted_the_change_rows_wrongly():
     assert len(pc.PAPER_CHANGES) == 10 and "ten rows" in _entry()
     for change_id in pc.PAPER_CHANGES:
         assert change_id.id.split("+")[0] in _entry(), f"the entry does not name the change {change_id.id}"
+
+
+def test_the_entry_called_the_change_table_every_paper_change():
+    """N1 of the review: ``PAPER_CHANGES`` is not every paper change. The entry says what it holds and what it leaves out, names the paper-path files that
+    are on the list, and no text of the build (the entry's title, the day file, the module) calls the table 'every paper change'."""
+    entry = _entry()
+    holds = _section(entry, "**What the table holds, said plainly", "A table in code, never rows")
+    for needle in ("not every paper change", "`32c4ed56`", "`c621dc5e`", "D12", "S1, P1 and N1", "`PAPER_PATH_PREFIXES`", "R1 step 1 and option A", "the join's"):
+        assert needle in holds, f"the entry does not say {needle!r} about the table"
+    pc = _module("tbot.research.paper_changes")
+    for name in ("src/tbot/app.py", "src/tbot/data/webull_held_read.py", "src/tbot/data/webull_quotes.py"):
+        assert name in pc.PAPER_PATH_PREFIXES, f"{name} is not on the paper-path list the entry names"
+    assert "a dated log of every paper change" not in entry and "dated list of every paper change" not in entry
+    for path in ("src/tbot/research/paper_changes.py", "scripts/daily_rule_review.py", "docs/rules-daily/README.md"):
+        text = (ROOT / path).read_text()
+        assert "dated log of every paper change" not in text, f"{path} still calls the table every paper change"
+
+
+def test_the_entry_claimed_the_old_clean_session_rule():
+    """S6: a clean session is one whose host clock READ ok (unknown is not clean), not degraded over the whole era, and whose replay matches the bot. The
+    first text said 'the host clock not FAST or SLOW', which let an unmeasured day count."""
+    entry = _entry()
+    assert "the host clock not FAST or SLOW" not in entry
+    for needle in ("the host clock READ ok that day", "unknown is not clean", "not degraded over the whole era", "which must lie on 15 clean sessions",
+                   "p = 1 for a member that has no p-value", "the first day of the run of day files that carry the current version"):
+        assert needle in entry, f"the entry does not say {needle!r}"
+
+
+def test_the_entry_left_out_the_limits_of_the_review():
+    """N9 and N10 (E2 hashes the files on disk at the end of ``build()``; a FIFO under ``src/tbot`` would block ``open()``), N6 and N7 (a typed limit and
+    the ranking's CUTOFF row) and S1, S2 and N4 (part (b): RL's stateless ``decide``) are said under Not claimed; N2 and N3 are said in the fix round."""
+    entry = _entry()
+    claimed = _section(entry, "**Not claimed.**", "**Not locked to paper in code, said plainly.**")
+    for needle in ("at the END of `build()`", "a merge during the boot would be named as loaded", "a FIFO there would block `open()`",
+                   "`Limits(max_open=5, capital=2000.0)`", "`totals()` leaves the modelled candidates out", "S1, S2 and N4 of the review", "RL's stateless `decide`"):
+        assert needle in claimed, f"Not claimed does not say {needle!r}"
+    fix = _section(entry, "**Fix round 1 (27 Nov 2026", "Files:")
+    for needle in ("N2 (the ancestor check", "N3 (the join adds the rows)", "Part (b) is NOT in this round"):
+        assert needle in fix, f"the fix round does not say {needle!r}"
+
+
+def test_the_entry_had_no_fix_round_paragraph_for_the_review():
+    """The fix round has its own paragraph with every item of the review that was fixed, the step 0 merge, and the tests that guard each item, and it ends
+    before ``Files:``. The review's verdict is said there and not in the gates paragraph."""
+    entry = _entry()
+    fix = _section(entry, "**Fix round 1 (27 Nov 2026", "Files:")
+    for needle in ("MERGE AFTER FIXES", "`9ece1ad7`", "**S3**", "**S4**", "**S5**", "**S6**", "**S7**", "**S8**", "**S9**", "**S10**", "**S11**", "**S12**",
+                   "**S13**", "**N1**", "**N5**", "**N8**", "`wa-rules-2`", "M06", "M07", "M18", "M26"):
+        assert needle in fix, f"the fix round paragraph does not hold {needle!r}"
+    ea = _module("tbot.research.evening_arms")
+    assert ea.RULES_TAG == "wa-rules-2"
+    names = set(re.findall(r"`(test_\w+)`", fix))
+    known: set[str] = set()
+    for path in (ROOT / "tests").glob("test_*.py"):
+        known |= set(re.findall(r"^def (test_\w+)", path.read_text(), re.M))
+    assert len(names) >= 30 and not sorted(names - known), f"the fix round names tests that do not exist: {sorted(names - known)}"
+    assert "MERGE AFTER FIXES" not in _section(entry, "**Gates, said plainly.**", "**Rollback.**")
 
 
 def test_the_entry_gave_a_figure_the_fixture_does_not_hold():
@@ -255,7 +376,7 @@ def test_the_entry_missed_a_test_of_the_build():
     """Every test function of the build's own test files is named in the entry."""
     entry = _entry()
     for name in ("test_build_id", "test_paper_changes", "test_evening_arms_replay", "test_evening_before_after", "test_evening_arms_script",
-                 "test_evening_target_record", "test_evening_arms_cannot_reach_the_live_desk"):
+                 "test_evening_target_record", "test_evening_arms_cannot_reach_the_live_desk", "test_evening_arms_fix_round_1"):
         for func in re.findall(r"^def (test_\w+)", (ROOT / "tests" / f"{name}.py").read_text(), re.M):
             assert f"`{func}`" in entry, f"{name}.py::{func} is not named in the entry"
 
@@ -294,28 +415,30 @@ def _order() -> list[str]:
     paragraph = _section(entry, "**Rollback.**", "**Deployment.**")
     found = re.search(r"`git revert --no-commit ((?:[0-9a-f]{8} ?)+)`", paragraph)
     assert found, "the entry states no `git revert --no-commit ...` order"
+    assert f"`git revert --no-commit -m 2 {MERGE}`" in paragraph, "the entry does not take the merge out with -m 2"
     assert "`git log --oneline -- tests/test_evening_arms_claude_md_entry.py`" in paragraph
     return found.group(1).split()
 
 
 def test_the_entry_named_a_commit_that_does_not_exist():
     shas = _order()
-    assert tuple(shas) == CODE_COMMITS, f"the entry's order {shas} is not the commits of the build {CODE_COMMITS}"
-    assert len(shas) == len(set(shas)) >= 8
+    assert tuple(shas) == FIX_COMMITS, f"the entry's order {shas} is not the commits of the fix round {FIX_COMMITS}"
+    assert len(shas) == len(set(shas)) >= 5
     if not (ROOT / ".git").exists():
         pytest.skip("not a git checkout (no .git)")
-    for sha in (BASE, *shas):
+    for sha in (BASE, MERGE, FIRST_BASE, *shas):
         assert _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0, f"{sha} (named by the entry) is not a commit here"
 
 
 def test_a_commit_of_the_build_was_left_out_of_the_order():
-    """The order names EVERY commit between the base and the commit that last edited this test, nothing more."""
+    """The order names EVERY commit between the merge and the commit that last edited this test, nothing more (the commits before the merge go out with
+    the merge, reverted with ``-m 2``)."""
     shas = _order()
     if not (ROOT / ".git").exists():
         pytest.skip("not a git checkout (no .git)")
     last = _git(ROOT, "log", "-1", "--format=%H", "--", ENTRY_TEST).stdout.strip()
     assert last, f"git knows no commit that edited {ENTRY_TEST}"
-    listed = _git(ROOT, "rev-list", "--no-merges", f"{BASE}..{last}^").stdout.split()
+    listed = _git(ROOT, "rev-list", "--no-merges", f"{MERGE}..{last}^").stdout.split()
     assert {s[:8] for s in listed} == set(shas), f"the order and the history of the build differ: {sorted({s[:8] for s in listed} ^ set(shas))}"
 
 
@@ -326,7 +449,7 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
     shas = _order()
     if not (ROOT / ".git").exists():
         pytest.skip("not a git checkout (no .git)")
-    for sha in (BASE, *shas):
+    for sha in (BASE, MERGE, *shas):
         assert _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0, f"{sha} is not a commit here"
     last = _git(ROOT, "log", "-1", "--format=%H", "--", ENTRY_TEST)
     assert last.returncode == 0 and last.stdout.strip(), f"git knows no commit that edited {ENTRY_TEST}: commit this test before running it"
@@ -337,6 +460,8 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
     assert _git(clone, "checkout", "--detach", "-q", entry_commit).returncode == 0, f"could not check out {entry_commit} in the clone"
     done = _git(clone, "revert", "--no-commit", entry_commit, *shas)
     assert done.returncode == 0, f"git revert --no-commit {entry_commit[:8]} {' '.join(shas)} failed: {done.stdout[-300:]} {done.stderr[-300:]}"
+    merged = _git(clone, "revert", "--no-commit", "-m", "2", MERGE)
+    assert merged.returncode == 0, f"git revert --no-commit -m 2 {MERGE} failed: {merged.stdout[-300:]} {merged.stderr[-300:]}"
     assert _git(clone, "diff", "--quiet", BASE).returncode == 0, f"the tree is not the text of {BASE} after the revert order"
     assert _git(clone, "diff", "--cached", "--quiet", BASE).returncode == 0, f"the index is not the text of {BASE}"
     stray = _git(clone, "ls-files", "--others", "--exclude-standard").stdout.split()

@@ -204,8 +204,9 @@ His decisions of 21 Nov 2026 (times ET, from the transcript; the record is in `d
    hand Sells (never pooled). It replays every lot of the same-day era through the live exit function (`tbot/research/evening_arms.py`), with the rules in
    force at each lot's entry (read from the grader's dated dials), under two fill models: the arms LIVE, REF15, REF20, P2 and P4 (watch-only soft layers
    on the stop) and CUTOFF (no new buy before 09:50: it removes real lots, or, once the rule is live, adds the candidates it refused, priced on the option
-   book alone and labelled modelled; not computable until a refusal record exists). The family is read at two looks (30 and 60 independent windows, 15
-   clean sessions), never before Mon 30 Nov. Section 5c is the dated log of every paper change (`live_from` is read from the bot's own `process start` rows,
+   book alone and labelled modelled; not computable until a refusal record exists). The family is read at two looks (the first 30 and the first 60 independent windows,
+   which must lie on 15 clean sessions), never before Mon 30 Nov and never before the first day the current arms version ran. A clean session is not
+   degraded (over the whole era), has a host clock that READ ok that day (unknown is not clean) and a replay that matches the bot. Section 5c is the dated log of the paper changes the table holds, which is not every paper change (`live_from` is read from the bot's own `process start` rows,
    never typed) with a before-and-after per change and the market of each session beside it; an UNLISTED PAPER CHANGE is printed and refused. Hindsight on
    recorded rows, one regime: a comparison, not a vote.
 10. **Frozen for promotion** (14:13:07 ET, 22 Nov 2026: "yes"). Promotion needs 30 trades over 5 days on ONE parameter version, and every

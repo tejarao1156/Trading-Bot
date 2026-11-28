@@ -1,4 +1,4 @@
-"""The dated log of every paper change, with the instant each went live READ from the bot's own start rows (E1, W3, 27 Nov 2026).
+"""The dated log of the paper changes the table holds (it is not every paper change: the entry says which are missing), with the instant each went live READ from the bot's own start rows (E1, W3, 27 Nov 2026).
 
 THE MISTAKE. "Compare with the previous trades, what changes we made, and how did it respond" had no list to compare against. The changes of 18 to 27 Nov
 were dated from memory and from go-live prose, the grader's dials table typed a PROVISIONAL instant (27 Nov 09:30:00; the boot was 06:32:42), and a
