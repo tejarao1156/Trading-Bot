@@ -44,7 +44,8 @@ QUOTES = {
     "keep in mind": "2026-11-27 14:36:45",
 }
 """His typed messages and the Eastern time the repository's helper finds each at (the ``attachment`` record of a message typed while a turn ran)."""
-ANSWER_BOX = {"i want to have enahncced paper trading, what ruels needed to be enhaced": "2026-11-27 14:26:39"}
+ANSWER_BOX = {"i want to have enahncced paper trading, what ruels needed to be enhaced": "2026-11-27 14:26:39",
+              "if you are confident build it and go live make sure you are 100% sure": "2026-11-27 14:35:44"}
 """Typed into the box of a question: the transcript holds it inside a tool result, which the helper for typed messages cannot read."""
 DIALOG = (
     ("Live from Monday (Recommended)", "2026-11-27 14:27:50", "answer"),
@@ -128,6 +129,11 @@ def test_a_quotation_of_his_is_not_in_the_transcript():
         assert f'"{words}"' in flat_a, f"entry A does not quote {words[:50]!r} whole"
         assert stamp.split()[1] + " ET" in flat_a, f"the time {stamp} is not given in entry A"
     assert '"main thing is making money not losing much"' in _flat(ENTRY_B) and '"keep in mind"' in _flat(ENTRY_B)
+    # RL fix round 1 (N2): his answer of 14:35:44 ET is quoted whole, with its time, in BOTH entries, and read as support for both go-lives only if every gate passes.
+    for entry in (ENTRY_A, ENTRY_B):
+        flat = _flat(entry)
+        assert '"if you are confident build it and go live make sure you are 100% sure"' in flat and "14:35:44 ET" in flat
+        assert "only if every gate passes" in flat and "a NEW change" in flat
     from tests.test_night_21_nov_claude_md_entries import _found_in_transcript, _transcript
 
     path = _transcript()
@@ -334,6 +340,67 @@ def _order() -> list[str]:
     listed = re.search(r"git revert --no-commit ((?:[0-9a-f]{8} ?)+)", para)
     assert listed, "the order names no commits"
     return listed.group(1).split()
+
+
+def _entry(start: str, end: str) -> str:
+    return CLAUDE[CLAUDE.index(start):CLAUDE.index(end, CLAUDE.index(start))]
+
+
+def test_the_rollback_text_said_nothing_of_the_seeded_rows():
+    """RL fix round 1 (N3): each entry's rollback paragraph says that the blue-green candidate seeds the three new rows into the shared settings table, that the old
+    live process then logs a refused-row WARNING for each at every settings load, and that the first boot of the old code purges them (a rollback row too), so a
+    later re-deploy brings both rules back ON. A reader who rolls back and then re-deploys would otherwise think the rollback row still stands."""
+    for start, end in ((A_START, A_END), (B_START, B_END)):
+        flat = " ".join(_entry(start, end).split())
+        for need in ("`long_term_first_entry_min`, `long_term_stop_second_reading` and `long_term_stop_hard_fraction`) into the shared settings table",
+                     "seeds the three new rows (",
+                     "`config row refused (postgres): ... no such setting` WARNING", "first boot of the old code purges the three rows, a rollback row too",
+                     "both rules come back ON, whatever rollback row was set before the revert"):
+            assert need in flat, f"a rollback paragraph left out: {need}"
+
+
+def test_the_first_buy_line_was_described_as_built_from_a_typed_clock():
+    """RL fix round 1 (N5): the entry says the first-buy boot line reads the exchange calendar's open (not a typed 09:30), and that a switched-off process decides
+    as before while its exit snapshot carries two more keys (it does not say byte for byte)."""
+    flat = " ".join(_entry(A_START, A_END).split())
+    assert "calendar" in flat and "typed 09:30" in flat
+    flat_b = " ".join(_entry(B_START, B_END).split())
+    assert "byte for byte with the switch off" not in flat_b and "two more keys" in flat_b
+
+
+def test_the_stop_10_sentence_gave_an_order_that_conflicts():
+    """RL fix round 1 (S1): the STOP-10 amendment says RL's own order comes FIRST (it reverts RL's first two commits last: reverting those two first conflicts
+    in CLAUDE.md), then the item's order; and the anchor is "before the build of the two Monday rules", not a date (the anchor commit is dated 27 Nov)."""
+    flat = _flat(CLAUDE[CLAUDE.index("By commit (newest first; the order is applied at the commit that last edited this entry's test"):])[:3000]
+    assert "before the build of the two Monday rules, which is `a234f9d9`" in flat and "BEFORE 27 Nov 2026" not in flat
+    assert "first RL's own order**" in flat and "reverting those two first conflicts in this file" in flat
+    assert "`git revert --no-commit -m 1 1dccf805`" in flat and "applies only at `a234f9d9`" in flat
+
+
+def _clone_at(tmp: str, commit: str) -> pathlib.Path:
+    clone = pathlib.Path(tmp) / "clone"
+    assert _git(ROOT, "clone", "--shared", "--no-checkout", "--quiet", str(ROOT), str(clone)).returncode == 0
+    assert _git(clone, "checkout", "--quiet", commit).returncode == 0
+    return clone
+
+
+def test_the_stop_10_sentence_order_did_not_apply():
+    """The sentence's own order, in a throwaway shared clone at the commit that last edited this test: RL's order leaves the tree of the base, and then the
+    merge revert of the STOP-10 item applies clean on it. The order the sentence warns against (RL's first two commits first) conflicts."""
+    if not _has_history():
+        pytest.skip("no git history here")
+    last = _git(ROOT, "log", "-1", "--format=%H", "--", THIS).stdout.strip()
+    with tempfile.TemporaryDirectory(prefix="rl-s1w-") as tmp:
+        warned = _git(_clone_at(tmp, last), "revert", "--no-commit", *_order()[-2:])
+        assert warned.returncode != 0, "reverting RL's first two commits first no longer conflicts: the sentence's warning is out of date"
+    with tempfile.TemporaryDirectory(prefix="rl-s1-") as tmp:
+        clone = _clone_at(tmp, last)
+        assert _git(clone, "revert", "--no-commit", last, *_order()).returncode == 0
+        assert _git(clone, "diff", "--cached", "--stat", BASE).stdout.strip() == ""
+        done = _git(clone, "-c", "user.email=rl@example.invalid", "-c", "user.name=RL", "commit", "--quiet", "-m", "after RL's order")
+        assert done.returncode == 0, done.stdout + done.stderr
+        merge = _git(clone, "revert", "--no-commit", "-m", "1", "1dccf805")
+        assert merge.returncode == 0, merge.stdout[-300:] + merge.stderr[-300:]
 
 
 def test_the_stated_order_was_not_newest_first():
