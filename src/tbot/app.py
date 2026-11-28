@@ -197,7 +197,7 @@ from tbot.learning.rule_loop_boot import report_rule_loop_switches
 from tbot.learning.state_archive_boot import report_learning_archive
 from tbot.learning.tier_promotion import STRATEGY_MODE_KEYS, promoted_strategies
 from tbot.market_calendar import ET, session_for
-from tbot.ops.build_id import report_build
+from tbot.ops.build_id import mark_dry_run, report_build
 from tbot.ops.cadence import (
     HOST_CADENCE_SOURCE_NAME,
     CadenceMonitor,
@@ -5162,7 +5162,10 @@ class Application:
                 return
             reason = ladder.describe()
             if previous is None:
-                reason = f"process start; {reason}{getattr(self, 'build_token', '') or ''}"
+                # ``main`` forces a dry run for ``--once`` and ``--dry-run`` AFTER ``build`` reported the build, so the dry-run mark is read from the
+                # configuration as it stands now (W3 fix round 1, S8).
+                token = mark_dry_run(getattr(self, 'build_token', '') or '', config.get("dry_run") is True)
+                reason = f"process start; {reason}{token}"
             if record_capability_event(self.conn, now, key[0], reason):
                 self._capability_key = key
                 log.info("capability: %s %s", key[0], reason)

@@ -4,15 +4,16 @@ THE MISTAKE. A commit ref is not the code a process runs. A forced worktree can 
 uncommitted edit changes the files with no new commit. The boot lines of 27 Nov 2026 name no commit, so a daily comparison of "what changed, and how
 did it respond" could date a change only from a person's memory and from go-live prose. Only the process, at its boot, can say which files it had.
 
-WHAT IT SAYS. ``build: commit 9911e0e6 on base_tsla, code 57811dff10b0 (412 files)``. The commit is read from ``.git`` (HEAD, the loose ref, the
+WHAT IT SAYS. ``build: commit 9911e0e6 on base_tsla, code 57811dff10b0 (<n> files)``. The commit is read from ``.git`` (HEAD, the loose ref, the
 packed refs, a worktree's gitdir and commondir); the CODE FINGERPRINT is the first 12 hex of the SHA-256 of the sorted lines ``path NUL blob-sha`` of
 every file under ``src/tbot``, where the blob SHA-1 is git's own (``blob <size> NUL <bytes>``). Built the same way from ``git ls-tree -r <commit>`` it is
 equal, so an offline script can tell whether the files of a start equal a commit (``fingerprint_of_blobs``). A file that is not tracked, or one that was
 edited, moves the fingerprint and leaves the commit as it is: that is the point.
 
 THE TOKEN. ``build_token`` is appended to the FIRST ``process start`` row of the ladder (``Application._record_capability``): ``; build 9911e0e6
-code 57811dff10b0``, and ``; dry_run`` for a candidate or ``--dry-run`` start, which is not a restart that loaded a change (the reader of the start rows
-ignores it). The prefix ``process start; `` is unchanged: every reader of the start rows reads that prefix.
+code 57811dff10b0``, and ``; dry_run`` for a candidate, a ``--dry-run`` or a ``--once`` start, which is not a restart that loaded a change (the reader of the start rows
+ignores it). ``main`` forces a dry run AFTER ``build`` has reported the build, so the first ladder row marks it from the configuration as it stands when the row
+is written (``mark_dry_run``). The prefix ``process start; `` is unchanged: every reader of the start rows reads that prefix.
 
 Standard library only. Reads files; writes nothing, starts no process, imports no network library and nothing of ``tbot``: this module is read by
 the bot at its boot and must never be able to stop it (every read is guarded and a fault is a stated reason and an empty token). Not locked to paper in
@@ -204,7 +205,16 @@ def build_token(build: Build, *, dry_run: bool = False) -> str:
         return ""
     commit = build.commit[:COMMIT_HEX] if build.commit else "unknown"
     token = f"; build {commit} code {build.fingerprint or 'unknown'}"
-    return token + "; dry_run" if dry_run else token
+    return mark_dry_run(token, dry_run)
+
+
+def mark_dry_run(token: str, dry_run: bool) -> str:
+    """``token`` with ``; dry_run`` at its end when the process is a dry run NOW. ``build`` reports the build before ``main`` forces a dry run for ``--once`` and
+    ``--dry-run``, so the first ladder row marks it from the configuration as it stands when the row is written. An empty token (the build line is off) stays
+    empty, and a token that is already marked is not marked twice."""
+    if not token or not dry_run or token.rstrip().endswith("; dry_run"):
+        return token
+    return token + "; dry_run"
 
 
 def parse_start_reason(reason: str | None) -> StartBuild:
