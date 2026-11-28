@@ -119,10 +119,9 @@ def test_the_stop_memory_of_one_lot_reached_the_next_lot_in_the_shadow_walk():
     later must start with no reading at all. Handed the first lot's memory, its own first reading would have sold it."""
     ended = walk(lot(opened=T, bids=[9.9, 8.95]))
     assert ended.status == "path_ended"
-    later = walk(lot(opened=T + dt.timedelta(minutes=30), bids=[9.9, 8.95, 9.6]))
-    assert later.status == "path_ended", f"the second lot sold on its first reading under the line: {later}"
-    again = walk(lot(opened=T, bids=[9.9, 8.95, 9.6]))
-    assert again.status == "path_ended" and again == walk(lot(opened=T, bids=[9.9, 8.95, 9.6])), "a walk must give the same answer every time"
+    later = walk(lot(opened=T + dt.timedelta(minutes=30), bids=[8.95, 9.6, 9.7]))
+    assert later.status == "path_ended", f"the second lot sold on its first reading under the line, off the first lot's memory: {later}"
+    assert later == walk(lot(opened=T + dt.timedelta(minutes=30), bids=[8.95, 9.6, 9.7])), "a walk must give the same answer every time"
 
 
 def test_the_shadow_walk_applied_the_second_reading_with_the_rule_off_or_on_a_prod_profile():
