@@ -571,6 +571,47 @@ def test_the_grader_second_reading_followed_the_decide_it_walks():
     assert grade.exit_price == pytest.approx(8.7)
 
 
+@pytest.mark.parametrize("stale_age", [30.01, 120.0, None], ids=["just_over_30s", "two_minutes", "age_unknown"])
+def test_a_stale_reading_reset_the_graders_stop_count(stale_age):
+    """RL delta verify 2, note W5 (28 Nov 2026): "a stale cycle neither counts nor resets" (`next_stop_reading`) holds for the grader's walk only if the
+    grader hands the memory step the observation's own age. Handed an age of 0 it read a stale bid as a fresh one: a stale bid ABOVE the line between two
+    fresh readings under it reset the count (the second reading was taken for a first one), moving the grade one reading later than the live bot's.
+    Monday dials row (the rule on): the line is 9.00, the hard line 8.50. Bids 9.5, 8.9 (a first reading), 9.6 STALE, 8.8 (the second reading in a row:
+    it decides, and the sale is at the NEXT observation, 8.7)."""
+    from tbot.research import what_if_ladder as wl
+    from tests.test_what_if_ladder import path, row
+
+    monday = dt.datetime(2026, 11, 30, 10, 0, tzinfo=ET)
+    grade = wl.grade_row(row(at=monday), path(monday, [9.5, 8.9, 9.6, 8.8, 8.7, 8.6, 9.0], ages={3: stale_age}), schedule=[])
+    assert grade.exit_reason == "long_term_stop", grade
+    assert grade.decided_at == (monday + dt.timedelta(minutes=4)).astimezone(dt.UTC), "the second fresh reading (minute 4) decides, the stale bid at minute 3 moved nothing"
+    assert grade.exit_price == pytest.approx(8.7), "the sale is at the observation after the decision"
+
+
+@pytest.mark.parametrize("stale_age", [30.01, 120.0, None], ids=["just_over_30s", "two_minutes", "age_unknown"])
+def test_a_stale_reading_counted_in_the_graders_stop_count(stale_age):
+    """The other way (note W5): a stale bid UNDER the line must not count as a reading. After a fresh bid above the line, a stale 8.9 and a fresh 8.8 are
+    ONE fresh reading under the line, a first one: the lot is held, the bid recovers and the walk ends with the lot open (no grade, not a stop).
+    Handed an age of 0 the stale 8.9 counted and the 8.8 sold it."""
+    from tbot.research import what_if_ladder as wl
+    from tests.test_what_if_ladder import path, row
+
+    monday = dt.datetime(2026, 11, 30, 10, 0, tzinfo=ET)
+    grade = wl.grade_row(row(at=monday), path(monday, [9.5, 9.6, 8.9, 8.8, 9.7, 9.8, 9.9], ages={3: stale_age}), schedule=[])
+    assert grade.exit_reason is None and grade.basis == "unknown", f"a stale reading under the line counted as the first of two: {grade}"
+
+
+def test_a_30_second_old_reading_was_not_stale_in_the_graders_stop_count():
+    """The bound is the exits' own, 30 s: a reading exactly 30 s old is FRESH (`fresh_printed_bid`: stale only above it), so it counts and resets in the grader
+    as in the engine. Pins the two sides of the bound next to the tests above."""
+    from tbot.research import what_if_ladder as wl
+    from tests.test_what_if_ladder import path, row
+
+    monday = dt.datetime(2026, 11, 30, 10, 0, tzinfo=ET)
+    grade = wl.grade_row(row(at=monday), path(monday, [9.5, 8.9, 9.6, 8.8, 8.7, 8.6, 9.0], ages={3: 30.0}), schedule=[])
+    assert grade.decided_at == (monday + dt.timedelta(minutes=5)).astimezone(dt.UTC), "a fresh 9.6 at exactly 30 s resets the count: the second reading is at minute 5"
+
+
 def test_s10_replayed_a_stop_that_is_not_live():
     """The daily review's S10 replays a plain stop as 'now' and one step tighter or looser. With the rule on in the settings it models the live rule in
     both arms: a first reading under the line waits, the second sells, the hard line sells at once."""
