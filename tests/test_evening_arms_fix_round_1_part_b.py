@@ -36,6 +36,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 MODULE = ROOT / "src" / "tbot" / "research" / "evening_arms.py"
 D1 = dt.date(2026, 11, 30)
 PAID = 8.00
+FIRST_TICK = (10, 1, 8.00)
 OVERRIDES = {"long_term_stop_fraction": 0.10, "long_term_profit_floor_level": 0.05}
 EXIT_KEYS = ("long_term_stop_fraction", "long_term_take_profit_fraction", "long_term_stop_second_reading", "long_term_stop_hard_fraction",
              "long_term_profit_floor_enabled", "long_term_profit_floor_arm", "long_term_profit_floor_level", "long_term_same_day_only",
@@ -146,6 +147,9 @@ def _rig_ticks(ticks, *, restart_before=None, stale=()):
     ``(reason, instant)``, or ``None``. A tick in ``stale`` carries a quote 120 s old."""
     rig = Rig(config_extra=dict(OVERRIDES))
     rig.eng.process_started_at = engine_at(9, 0)                      # a process that started before the lot was bought: the memory applies
+    ticks = [FIRST_TICK, *ticks]                                       # the first reading, a minute after the fill (the table's path may start at most START_GAP_S after it)
+    if restart_before is not None:
+        restart_before += 1
     for index, (hour, minute, bid) in enumerate(ticks):
         if restart_before == index:
             rig.restart()                                              # a new process: the engine forgets every lot's reading
@@ -160,7 +164,7 @@ def _table_exit(ticks, *, restarts=(), stale=()):
     """The table's replay (LIVE: no override) of the same path: the fresh ticks only, a restart where the engine restarted. ``(reason, instant)`` of a decision at or
     before the last tick, else ``None``."""
     m = ea()
-    held = tuple(m_point(engine_at(h, mi), bid) for h, mi, bid in ticks if (h, mi) not in stale)
+    held = tuple(m_point(engine_at(h, mi), bid) for h, mi, bid in [FIRST_TICK, *ticks] if (h, mi) not in stale)
     dials = monday_dials()
     lt = lot(day=ENGINE_DAY, opened="10:00", held=held, after=(), closed="15:50", paid=PAID, occ=ENGINE_OCC, dials=dials, restarts=tuple(restarts),
              reason="long_term_stop", decided="10:00")
