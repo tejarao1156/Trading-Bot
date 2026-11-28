@@ -32,7 +32,7 @@ WHATIF = "- **The what-if re-grade: each graded what-if row replayed through the
 NOTE = "*Amended 27 Nov 2026 (W3; the entry \"The evening comparison"
 BASE = "9911e0e6"
 """The live ``base_tsla`` this build was made on (the join of 27 Nov 2026)."""
-CODE_COMMITS: tuple[str, ...] = tuple("499d43d5 b8a81866 92bd4f5d 55659fe8 7cdef822 ac773d57 25171234 0646c0c3 993d89c5 8b735785 6818672a 55b045cf 55d2f982 9f06099d f5ec6860 77aa299b 07d5bce8".split())
+CODE_COMMITS: tuple[str, ...] = tuple(["499d43d5", "b8a81866", "92bd4f5d", "55659fe8", "7cdef822", "ac773d57", "25171234", "0646c0c3", "993d89c5", "8b735785", "6818672a", "55b045cf", "55d2f982", "9f06099d", "f5ec6860", "77aa299b", "07d5bce8"])
 """The commits of this build before the commit that last edited this test, newest first. The commit that last edited this test is reverted first and is not
 named (it cannot name itself)."""
 

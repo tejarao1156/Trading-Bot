@@ -83,14 +83,21 @@ class TargetRecord:
 
 # ------------------------------------------------------------------------------------------------------ the interval
 def _binom_cdf(k: int, n: int, p: float) -> float:
-    """P(X <= k) for X ~ Binomial(n, p), summed in the exact form."""
+    """P(X <= k) for X ~ Binomial(n, p), summed term by term in LOG space: ``math.comb(n, i)`` times a float overflows near n = 1,030 (about 4 years of
+    sessions), where the exact form raised ``OverflowError``."""
     if k < 0:
         return 0.0
     if k >= n:
         return 1.0
+    if p <= 0.0:
+        return 1.0
+    if p >= 1.0:
+        return 0.0
+    log_p, log_q = math.log(p), math.log1p(-p)
+    log_n = math.lgamma(n + 1)
     total = 0.0
     for i in range(k + 1):
-        total += math.comb(n, i) * (p ** i) * ((1.0 - p) ** (n - i))
+        total += math.exp(log_n - math.lgamma(i + 1) - math.lgamma(n - i + 1) + i * log_p + (n - i) * log_q)
     return min(1.0, total)
 
 

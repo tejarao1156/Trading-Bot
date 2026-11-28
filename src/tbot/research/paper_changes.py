@@ -45,13 +45,20 @@ __all__ = [
 
 PAPER_PATH_PREFIXES: tuple[str, ...] = (
     "src/tbot/engine.py",
+    "src/tbot/app.py",
     "src/tbot/paper_trading/",
     "src/tbot/risk/",
     "src/tbot/broker/",
     "src/tbot/data/held_read",
+    "src/tbot/data/webull_held_read.py",
+    "src/tbot/data/webull_quotes.py",
     "src/tbot/config.py",
 )
-"""The files whose change can change a paper decision (the brief's constant list): a changed file here with no listed row is an UNLISTED PAPER CHANGE."""
+"""The files whose change can change a paper decision: a changed file here with no listed row is an UNLISTED PAPER CHANGE. ``app.py`` holds the
+``long_term`` proposer, the entry record and the wiring of the held read and the entry read; ``webull_held_read.py`` and ``webull_quotes.py`` are the readers
+whose answer a stop or a target is judged on (``held_read`` is a PREFIX that matches ``held_read.py`` only). The list is the paper path as the review of 27 Nov
+2026 read it, not every file that can move a number: the option-chain reader and the dashboard are not on it. A change to ``app.py`` that moves no decision
+(a log line, a page route) is listed too, and needs a row that says so: the guard errs towards printing."""
 OLD_VALUE_LOOK_BACK = dt.timedelta(seconds=2)
 """How far before a live instant the dials table is read for the OLD value: a table row carries the boot's second (or its microsecond)."""
 
