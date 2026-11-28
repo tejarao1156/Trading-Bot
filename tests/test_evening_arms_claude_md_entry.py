@@ -42,8 +42,15 @@ FIRST_BASE = "9911e0e6"
 FIX_COMMITS: tuple[str, ...] = (
     "179f642f", "49b3fb3d", "bac2aa0e", "40d426c0", "025a167d", "7ad89c20", "e7203e80", "400fc244", "0518c9cd", "785a2ca9", "8f667408",
 )
-"""The commits AFTER the merge, before the commit that last edited this test, newest first. The commit that last edited this test is reverted first and is
-not named (it cannot name itself)."""
+"""Part (a): the commits AFTER the merge of ``base_tsla`` and before the entry commit of part (a), newest first."""
+ENTRY_A = "a0edc60d"
+"""The entry commit of part (a): it edited this test and the entry, and is an ordinary commit of the history now (part (b) edits both again)."""
+RL_MERGE = "2c1a51ef"
+"""The merge of the sibling build RL (``ll/p27-rules`` at ``RL_HEAD``) into the branch, at part (b). Reverted with ``-m 1`` (the mainline is the first parent: the W3 side)."""
+RL_HEAD = "18bdc9a3"
+PART_B_COMMITS: tuple[str, ...] = ("1b322d2b", "6dea9637", "63953db3", "a1bf9a7c", "1236bf73", "43f6e669", "fa68e2c2")
+"""Part (b): the commits AFTER ``RL_MERGE`` and before the commit that last edited this test, newest first . The commit that last edited
+this test is reverted first and is not named (it cannot name itself)."""
 
 # His words, as the transcript holds them (the whole of each quotation; found there by a string match).
 WORDS = (
@@ -246,9 +253,12 @@ def test_the_entry_stated_a_constant_the_code_does_not_hold():
 
 def test_the_entry_counted_the_change_rows_wrongly():
     pc = _module("tbot.research.paper_changes")
-    assert len(pc.PAPER_CHANGES) == 10 and "ten rows" in _entry()
-    for change_id in pc.PAPER_CHANGES:
-        assert change_id.id.split("+")[0] in _entry(), f"the entry does not name the change {change_id.id}"
+    entry = _entry()
+    assert len(pc.PAPER_CHANGES) == 14 and "fourteen rows" in entry, "the table holds 14 rows after part (b): ten of 18 to 27 Nov, R1 step 1 and three pending"
+    pending = sorted(c.id for c in pc.PAPER_CHANGES if c.pending)
+    assert pending == ["build-id-token", "first-entry-20", "stop-2readings"] and "Three are PENDING" in entry, pending
+    for change in pc.PAPER_CHANGES:
+        assert change.id.split("+")[0] in entry, f"the entry does not name the change {change.id}"
 
 
 def test_the_entry_called_the_change_table_every_paper_change():
@@ -279,14 +289,17 @@ def test_the_entry_claimed_the_old_clean_session_rule():
 
 def test_the_entry_left_out_the_limits_of_the_review():
     """N9 and N10 (E2 hashes the files on disk at the end of ``build()``; a FIFO under ``src/tbot`` would block ``open()``), N6 and N7 (a typed limit and
-    the ranking's CUTOFF row) and S1, S2 and N4 (part (b): RL's stateless ``decide``) are said under Not claimed; N2 and N3 are said in the fix round."""
+    the ranking's CUTOFF row) and the check of the P2 arm against the real engine (part (b): RL's ``decide``, nine paths, no Monday lot yet) are said under Not
+    claimed; N2 and N3 are said in the fix round."""
     entry = _entry()
     claimed = _section(entry, "**Not claimed.**", "**Not locked to paper in code, said plainly.**")
     for needle in ("at the END of `build()`", "a merge during the boot would be named as loaded", "a FIFO there would block `open()`",
-                   "`Limits(max_open=5, capital=2000.0)`", "`totals()` leaves the modelled candidates out", "S1, S2 and N4 of the review", "RL's stateless `decide`"):
+                   "`Limits(max_open=5, capital=2000.0)`", "`totals()` leaves the modelled candidates out",
+                   "the table and the REAL `Engine` give the same exit on nine paths", "the 27 Nov reproduction holds with RL's `decide`",
+                   "no real lot of a Monday has been replayed yet"):
         assert needle in claimed, f"Not claimed does not say {needle!r}"
     fix = _section(entry, "**Fix round 1 (27 Nov 2026", "Files:")
-    for needle in ("N2 (the ancestor check", "N3 (the join adds the rows)", "Part (b) is NOT in this round"):
+    for needle in ("N2 (the ancestor check", "N3 (the join adds the rows)", "Part (b) is NOT in this paragraph"):
         assert needle in fix, f"the fix round does not say {needle!r}"
 
 
@@ -299,13 +312,37 @@ def test_the_entry_had_no_fix_round_paragraph_for_the_review():
                    "**S13**", "**N1**", "**N5**", "**N8**", "`wa-rules-2`", "M06", "M07", "M18", "M26"):
         assert needle in fix, f"the fix round paragraph does not hold {needle!r}"
     ea = _module("tbot.research.evening_arms")
-    assert ea.RULES_TAG == "wa-rules-2"
+    assert ea.RULES_TAG == "wa-rules-3" and "`wa-rules-3`" in fix, "part (b) moved the arms version to wa-rules-3 and the fix round says so"
     names = set(re.findall(r"`(test_\w+)`", fix))
     known: set[str] = set()
     for path in (ROOT / "tests").glob("test_*.py"):
         known |= set(re.findall(r"^def (test_\w+)", path.read_text(), re.M))
     assert len(names) >= 30 and not sorted(names - known), f"the fix round names tests that do not exist: {sorted(names - known)}"
     assert "MERGE AFTER FIXES" not in _section(entry, "**Gates, said plainly.**", "**Rollback.**")
+
+
+def test_the_entry_had_no_part_b_paragraph_for_the_merge_of_rl():
+    """Part (b) has its own paragraph (inside the fix round, before ``Files:``): the step 0 merge with its four conflicts, S1, S2, N4 and E1 with the tests
+    that guard each, the reproduction against the stop tester (hindsight), what the red and the green runs counted, the mutants, and what was not run. It
+    does not claim a verdict nobody gave, and it says the pending rows are pending."""
+    entry = _entry()
+    part = _section(entry, "**Fix round 1, part (b) (27 Nov 2026", "Files:")
+    for needle in ("`2c1a51ef`", "`18bdc9a3`", "`47ec62e3`", "`507332fc`", "`src/tbot/research/what_if_ladder.py` takes RL's version",
+                   "`tests/test_what_if_ladder.py`", "`tests/test_what_if_ladder_claude_md_entry.py`", "`tests/test_long_term_stop_10_claude_md_entry.py`",
+                   "`CLAUDE.md` merged with no conflict", "(S1)", "(S2)", "(N4)", "(E1)", "`wa-rules-3`", "fourteen in all", "PENDING", "`stop-2readings`",
+                   "`first-entry-20`", "`build-id-token`", "`more-warm-batches`", "option A", "T-STAMP", "NOT every paper change", "stop_previous_bid=",
+                   "stop_memory=", "next_stop_reading", "`friday_dials()`", "the reproduction against the stop tester", "0 of 5 lots", "hindsight",
+                   "plain 10% -$95", "+$35", "the builder's own run, not an independent verifier's",
+                   "the second adversarial review of part (b), the independent verifier and the full suite", "a delta verifier of RL's round 2"):
+        assert needle in part or needle.lower() in part.lower(), f"the part (b) paragraph does not say {needle!r}"
+    assert "VERIFIED" not in part and "MERGE AFTER FIXES" not in part, "the part (b) paragraph claims a verdict nobody gave for W3 (RL's own is said in lower case)"
+    names = set(re.findall(r"`(test_\w+)`", part))
+    known: set[str] = set()
+    for path in (ROOT / "tests").glob("test_*.py"):
+        known |= set(re.findall(r"^def (test_\w+)", path.read_text(), re.M))
+    assert len(names) >= 25 and not sorted(names - known), f"part (b) names tests that do not exist: {sorted(names - known)}"
+    for func in re.findall(r"^def (test_\w+)", (ROOT / "tests" / "test_evening_arms_fix_round_1_part_b.py").read_text(), re.M):
+        assert f"`{func}`" in entry, f"{func} of the part (b) file is not named in the entry"
 
 
 def test_the_entry_gave_a_figure_the_fixture_does_not_hold():
@@ -378,14 +415,15 @@ def test_the_entry_missed_a_test_of_the_build():
     """Every test function of the build's own test files is named in the entry."""
     entry = _entry()
     for name in ("test_build_id", "test_paper_changes", "test_evening_arms_replay", "test_evening_before_after", "test_evening_arms_script",
-                 "test_evening_target_record", "test_evening_arms_cannot_reach_the_live_desk", "test_evening_arms_fix_round_1"):
+                 "test_evening_target_record", "test_evening_arms_cannot_reach_the_live_desk", "test_evening_arms_fix_round_1",
+                 "test_evening_arms_fix_round_1_part_b"):
         for func in re.findall(r"^def (test_\w+)", (ROOT / "tests" / f"{name}.py").read_text(), re.M):
             assert f"`{func}`" in entry, f"{name}.py::{func} is not named in the entry"
 
 
 def test_the_entry_left_a_placeholder_or_a_verdict_nobody_gave():
     raw = _raw()
-    for marker in ("{{", "}}", "TODO", "TBD", "XXX"):
+    for marker in ("{{", "}}", "<<", "TODO", "TBD", "XXX"):
         assert marker not in raw, f"the entry holds {marker!r}"
     gates = _section(_entry(), "**Gates, said plainly.**", "**Rollback.**")
     assert "VERIFIED" not in gates and "MERGE AFTER FIXES" not in gates, "the gates paragraph claims a verdict that nobody has given"
@@ -412,46 +450,64 @@ def _git(cwd, *args, timeout=300):
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env, check=False)
 
 
-def _order() -> list[str]:
+def _order() -> dict:
+    """The four steps of the stated order, parsed from the Rollback paragraph: ``part_b`` (the commits after the merge of RL, newest first), ``rl`` (the merge of
+    RL, reverted with ``-m 1``), ``part_a`` (the entry commit of part (a), then its commits after the merge of ``base_tsla``, newest first) and ``merge`` (that
+    merge, reverted with ``-m 2``). The commit that last edited this test is reverted first and is not named."""
     entry = _entry()
     paragraph = _section(entry, "**Rollback.**", "**Deployment.**")
-    found = re.search(r"`git revert --no-commit ((?:[0-9a-f]{8} ?)+)`", paragraph)
-    assert found, "the entry states no `git revert --no-commit ...` order"
-    assert f"`git revert --no-commit -m 2 {MERGE}`" in paragraph, "the entry does not take the merge out with -m 2"
+    plain = re.findall(r"`git revert --no-commit ((?:[0-9a-f]{8} ?)+)`", paragraph)
+    assert len(plain) == 2, f"the entry states {len(plain)} plain `git revert --no-commit ...` lists, not two (part (b) and part (a))"
+    assert f"`git revert --no-commit -m 1 {RL_MERGE}`" in paragraph, "the entry does not take the merge of RL out with -m 1"
+    assert f"`git revert --no-commit -m 2 {MERGE}`" in paragraph, "the entry does not take the merge of base_tsla out with -m 2"
     assert "`git log --oneline -- tests/test_evening_arms_claude_md_entry.py`" in paragraph
-    return found.group(1).split()
+    positions = [paragraph.index(f"`git revert --no-commit {plain[0]}`"), paragraph.index(f"`git revert --no-commit -m 1 {RL_MERGE}`"),
+                 paragraph.index(f"`git revert --no-commit {plain[1]}`"), paragraph.index(f"`git revert --no-commit -m 2 {MERGE}`")]
+    assert positions == sorted(positions), "the four steps are not in the order part (b), RL, part (a), the merge of base_tsla"
+    return {"part_b": plain[0].split(), "rl": RL_MERGE, "part_a": plain[1].split(), "merge": MERGE}
+
+
+def _all_shas(order: dict) -> list[str]:
+    return [*order["part_b"], order["rl"], *order["part_a"], order["merge"]]
 
 
 def test_the_entry_named_a_commit_that_does_not_exist():
-    shas = _order()
-    assert tuple(shas) == FIX_COMMITS, f"the entry's order {shas} is not the commits of the fix round {FIX_COMMITS}"
-    assert len(shas) == len(set(shas)) >= 5
+    order = _order()
+    assert tuple(order["part_b"]) == PART_B_COMMITS, f"the entry's part (b) {order['part_b']} is not the commits of part (b) {PART_B_COMMITS}"
+    assert tuple(order["part_a"]) == (ENTRY_A, *FIX_COMMITS), f"the entry's part (a) {order['part_a']} is not the entry commit and the commits of part (a)"
+    shas = _all_shas(order)
+    assert len(shas) == len(set(shas)) >= 12 and len(PART_B_COMMITS) >= 5
     if not (ROOT / ".git").exists():
         pytest.skip("not a git checkout (no .git)")
-    for sha in (BASE, MERGE, FIRST_BASE, *shas):
+    for sha in (BASE, MERGE, RL_MERGE, RL_HEAD, FIRST_BASE, *shas):
         assert _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0, f"{sha} (named by the entry) is not a commit here"
 
 
 def test_a_commit_of_the_build_was_left_out_of_the_order():
-    """The order names EVERY commit between the merge and the commit that last edited this test, nothing more (the commits before the merge go out with
-    the merge, reverted with ``-m 2``)."""
-    shas = _order()
+    """The order names EVERY commit between the merge of RL and the commit that last edited this test (part (b)), and every commit between the merge of
+    ``base_tsla`` and the entry commit of part (a) (part (a)), nothing more: the commits before each merge go out with the merge, reverted with ``-m``."""
+    order = _order()
     if not (ROOT / ".git").exists():
         pytest.skip("not a git checkout (no .git)")
     last = _git(ROOT, "log", "-1", "--format=%H", "--", ENTRY_TEST).stdout.strip()
     assert last, f"git knows no commit that edited {ENTRY_TEST}"
-    listed = _git(ROOT, "rev-list", "--no-merges", f"{MERGE}..{last}^").stdout.split()
-    assert {s[:8] for s in listed} == set(shas), f"the order and the history of the build differ: {sorted({s[:8] for s in listed} ^ set(shas))}"
+    listed = _git(ROOT, "rev-list", "--no-merges", f"{RL_MERGE}..{last}^").stdout.split()
+    assert {s[:8] for s in listed} == set(order["part_b"]), f"the order and the history of part (b) differ: {sorted({s[:8] for s in listed} ^ set(order['part_b']))}"
+    first = _git(ROOT, "rev-list", "--no-merges", f"{MERGE}..{ENTRY_A}^").stdout.split()
+    assert {s[:8] for s in first} == set(FIX_COMMITS), f"the commits of part (a) differ: {sorted({s[:8] for s in first} ^ set(FIX_COMMITS))}"
+    parents = _git(ROOT, "rev-list", "--parents", "-n", "1", RL_MERGE).stdout.split()
+    assert [p[:8] for p in parents[1:]] == [ENTRY_A, RL_HEAD], "the merge of RL is not (the head of part (a), RL's fix round 2 head)"
 
 
 def test_the_stated_revert_order_did_not_apply(tmp_path):
     """The order is APPLIED, in a throwaway ``git clone --shared`` checked out at the commit that LAST EDITED THIS TEST (not at HEAD: see the module
-    docstring), with that commit reverted first as the entry says. It applies with no conflict and the whole tree is the base's afterwards, with nothing
-    left behind. A sha that is not a commit FAILS here when a ``.git`` exists; with no ``.git`` (an export) the test is skipped."""
-    shas = _order()
+    docstring), in the four steps the entry states: that commit and the commits of part (b); the merge of RL with ``-m 1``; the commits of part (a); the merge
+    of ``base_tsla`` with ``-m 2``. It applies with no conflict and the whole tree is the base's afterwards, with nothing left behind. A sha that is not a
+    commit FAILS here when a ``.git`` exists; with no ``.git`` (an export) the test is skipped."""
+    order = _order()
     if not (ROOT / ".git").exists():
         pytest.skip("not a git checkout (no .git)")
-    for sha in (BASE, MERGE, *shas):
+    for sha in (BASE, *_all_shas(order)):
         assert _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0, f"{sha} is not a commit here"
     last = _git(ROOT, "log", "-1", "--format=%H", "--", ENTRY_TEST)
     assert last.returncode == 0 and last.stdout.strip(), f"git knows no commit that edited {ENTRY_TEST}: commit this test before running it"
@@ -460,10 +516,15 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
     made = _git(tmp_path, "clone", "--shared", "--no-checkout", "-q", str(ROOT), str(clone))
     assert made.returncode == 0, f"git clone --shared failed: {made.stderr.strip()[:200]}"
     assert _git(clone, "checkout", "--detach", "-q", entry_commit).returncode == 0, f"could not check out {entry_commit} in the clone"
-    done = _git(clone, "revert", "--no-commit", entry_commit, *shas)
-    assert done.returncode == 0, f"git revert --no-commit {entry_commit[:8]} {' '.join(shas)} failed: {done.stdout[-300:]} {done.stderr[-300:]}"
-    merged = _git(clone, "revert", "--no-commit", "-m", "2", MERGE)
-    assert merged.returncode == 0, f"git revert --no-commit -m 2 {MERGE} failed: {merged.stdout[-300:]} {merged.stderr[-300:]}"
+    steps = (
+        ("part (b)", ["revert", "--no-commit", entry_commit, *order["part_b"]]),
+        ("the merge of RL", ["revert", "--no-commit", "-m", "1", order["rl"]]),
+        ("part (a)", ["revert", "--no-commit", *order["part_a"]]),
+        ("the merge of base_tsla", ["revert", "--no-commit", "-m", "2", order["merge"]]),
+    )
+    for name, args in steps:
+        done = _git(clone, *args)
+        assert done.returncode == 0, f"git {' '.join(args)} ({name}) failed: {done.stdout[-300:]} {done.stderr[-300:]}"
     assert _git(clone, "diff", "--quiet", BASE).returncode == 0, f"the tree is not the text of {BASE} after the revert order"
     assert _git(clone, "diff", "--cached", "--quiet", BASE).returncode == 0, f"the index is not the text of {BASE}"
     stray = _git(clone, "ls-files", "--others", "--exclude-standard").stdout.split()
@@ -483,10 +544,12 @@ def test_the_order_test_was_tried_at_head_and_not_at_the_commit_that_last_edited
 
 
 def test_the_stated_order_was_not_newest_first():
-    """Each commit in the stated order is an ancestor of the one before it, so a revert in that order never meets a later edit of the same lines first.
+    """Each commit in each stated list is an ancestor of the one before it, so a revert in that order never meets a later edit of the same lines first.
     Held to git (skipped with no ``.git``)."""
-    shas = _order()
+    order = _order()
     if not (ROOT / ".git").exists():
         pytest.skip("not a git checkout (no .git)")
-    for newer, older in itertools.pairwise(shas):
-        assert _git(ROOT, "merge-base", "--is-ancestor", older, newer).returncode == 0, f"{older} is not an ancestor of {newer}: the order is not newest first"
+    for shas in (order["part_b"], order["part_a"]):
+        for newer, older in itertools.pairwise(shas):
+            assert _git(ROOT, "merge-base", "--is-ancestor", older, newer).returncode == 0, f"{older} is not an ancestor of {newer}: the order is not newest first"
+    assert _git(ROOT, "merge-base", "--is-ancestor", ENTRY_A, RL_MERGE).returncode == 0 and _git(ROOT, "merge-base", "--is-ancestor", MERGE, ENTRY_A).returncode == 0
