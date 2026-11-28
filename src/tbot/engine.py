@@ -1673,7 +1673,8 @@ class Engine:
     :func:`tbot.paper_trading.risk.long_term_exits.next_stop_reading`: the last FRESH PRINTED bid seen, off the very quote, sellable and
     age ``decide`` gets. A stale cycle writes nothing (it neither counts nor resets). Only while ``long_term_stop_second_reading`` is
     exactly ``True`` AND the profile is exactly ``paper`` AND the configuration's reader says the rule is on (the hard line above the
-    stop): otherwise nothing is read, kept or written, so a switched-off process is byte for byte the engine that existed before.
+    stop): otherwise nothing is read, kept or written, so a switched-off process DECIDES exactly as the engine that existed before (its exit
+    snapshot carries two more keys, `stop_previous_bid` None and `stop_memory` False).
     *Reader:* the same method's return value, handed to ``decide(stop_previous_bid=..., stop_memory=...)`` and into the lot's exit
     snapshot (the parameter-candidate test); the manual-Sell verdict line reads it and writes nothing. *Across a restart:* gone, and
     NOT re-derived: a lot opened before this process started has no measured reading path, so it gets the PLAIN stop (sold at the first

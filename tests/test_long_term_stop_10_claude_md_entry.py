@@ -26,7 +26,8 @@ BASE = "1590431c"
 """The live ``base_tsla`` this build started from (the P1 fix round 1 head). The order below leaves exactly this tree."""
 THIS = "tests/test_long_term_stop_10_claude_md_entry.py"
 ORDER_AT = "a234f9d9"
-"""The commit the stated order is applied at: the one that last edited this test BEFORE 27 Nov 2026. The build of the two Monday rules (RL) edited this
+"""The commit the stated order is applied at: the one that last edited this test before the build of the two Monday rules (`a234f9d9` is dated 27 Nov 2026,
+00:49 ET, so the date alone does not say it). The build of the two Monday rules (RL) edited this
 test (the grader's row, `09:30:00` to the boot's own process start) and so moved "the commit that last edited this test" past the entry; the order
 leaves BASE only from the entry's own branch tip (the join head holds items beside it), so the anchor is pinned, the pattern of the S1 and C1 entries."""
 
