@@ -22,8 +22,8 @@ Nothing here assigns to an attribute of an imported module or patches a live fun
 
 **Two samples, never added.** (1) The candidate entries (``long_term_prediction`` rows, thinned to one entry a 30 minutes BEFORE grading so no rule chooses its own
 sample): the what-if grader's walk, the sale at the bid of the NEXT observation. (2) The real ``long_term`` lots: the live ``decide`` driven over each lot's own
-recorded bids (``stop_pair.merged_path``: the held path and the book after the sale), the profit floor's memory updated BEFORE the decision, the sale at the bid of
-the SAME point that decided it. A path that starts late or ends with no decision is left out of EVERY rule (paired), never read as the lot's real sale.
+recorded bids (``stop_pair.merged_path``: the held path and the book after the sale), the profit floor's memory updated BEFORE the decision and the stop's second-reading
+memory (a fresh one for each lot, moved on AFTER the decision) as the engine keeps them, the sale at the bid of the SAME point that decided it. A path that starts late or ends with no decision is left out of EVERY rule (paired), never read as the lot's real sale.
 
 **The unit is the session.** ``g`` of a rule on a session is the mean over the thinned rows paired for it of (net under the rule) - (net under the control), after the
 grader's modelled fees. The 90% lower bound is the 5th percentile of 10,000 resamples of the sessions (seed fixed per rule). The sessions of 19 to 25 Nov are in

@@ -8,6 +8,11 @@ session transcript when it is on this machine (the repository's pattern, ``tests
 The revert order is applied at the commit that LAST edited this file (never at HEAD): that commit is the one that holds both entries with their gates
 paragraphs and the order, so editing this file again moves the anchor and the order must be written again (the top paragraph lists every commit before it).
 Written again on 27 Nov 2026 (RL) after the family run found the older entry tests red: the order starts with the commits that fixed them and the commit that first wrote the entries (and again after the second family run: the STOP-COUNT test's anchor).
+
+RL fix round 2 (27 Nov 2026): the branch merged ``base_tsla`` at ``9c22ab19`` (merge ``507332fc``), so the order for a head that holds the build has three
+steps (the commits after the merge, a commit, then ``git revert --no-commit -m 2`` of the merge) and leaves the tree of ``9c22ab19``; the order before the merge
+is kept as the record and is applied at ``47ec62e3`` only. Both are applied here in throwaway shared clones, and the STOP-10 amendment's chain (RL's order, the
+evening join's order, the STOP-10 merge revert) is applied end to end.
 """
 from __future__ import annotations
 
@@ -26,7 +31,13 @@ from tbot.storage import config_table
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
 BASE = "9911e0e6"
-"""The live ``base_tsla`` this build started from (the join of 27 Nov 2026). The order in the top paragraph leaves exactly this tree."""
+"""The live ``base_tsla`` this build started from (the join of 27 Nov 2026). The RECORD order in the top paragraph (the order before the merge) leaves exactly this tree."""
+JOIN_BASE = "9c22ab19"
+"""The live ``base_tsla`` that the branch merged in fix round 2 (the evening join: R1 step 1, option A and T-STAMP). The order for a head that holds the merge leaves exactly this tree."""
+MERGE = "507332fc"
+"""The merge of ``JOIN_BASE`` into this branch (``git merge --no-ff``; its first parent is the head of fix round 1, its second is ``JOIN_BASE``)."""
+PRE_MERGE = "47ec62e3"
+"""The head of fix round 1: the last commit that edited this test before the merge. The record order is applied here, and only here: on a head that holds the merge it conflicts."""
 THIS = "tests/test_monday_rules_claude_md_entry.py"
 
 A_START = "- **No `long_term` buy in the first 20 minutes after the open (R23, LONG-TERM-FIRST-ENTRY, 27 Nov 2026)"
@@ -322,23 +333,38 @@ def _git(cwd: pathlib.Path, *args: str) -> subprocess.CompletedProcess:
 
 
 def _has_history() -> bool:
-    return (ROOT / ".git").exists() and _git(ROOT, "rev-parse", "--verify", BASE + "^{commit}").returncode == 0
+    return (ROOT / ".git").exists() and all(_git(ROOT, "rev-parse", "--verify", c + "^{commit}").returncode == 0 for c in (BASE, JOIN_BASE, MERGE, PRE_MERGE))
+
+
+def _top() -> str:
+    return CLAUDE[CLAUDE.index(TOP_START):CLAUDE.index("\n\n---", CLAUDE.index(TOP_START))]
 
 
 def test_the_top_paragraph_was_missing_or_named_no_order():
-    """The rollback paragraph is at the top of the file, after the 27 Nov sequence paragraph and before the first rule, and names the order."""
+    """The rollback paragraph is at the top of the file, after the 27 Nov sequence paragraphs and before the first rule, and names both orders: the one for a head that
+    holds the merge of ``base_tsla`` (three steps, leaving ``9c22ab19``) and the record of the order before it (leaving ``9911e0e6``)."""
     assert CLAUDE.count(TOP_START) == 1
     top = CLAUDE.index(TOP_START)
     assert CLAUDE.index("**Sequence of 27 Nov 2026 (N1 and decisions 1 and 2 both joined).**") < top < CLAUDE.index("## 1. Time and dates")
-    para = CLAUDE[top:CLAUDE.index("\n\n---", top)]
+    assert CLAUDE.index("**Sequence of 27 Nov 2026, evening (R1 step 1, option A and T-STAMP joined onto the live head `9911e0e6`).**") < top
+    para = _top()
     assert "git revert --no-commit " in para and not re.search(r"@@\w+@@", para), "the order is a placeholder or missing"
-    assert "`9911e0e6`" in para
+    for words in ("`9911e0e6`", "`9c22ab19`", "`507332fc`", "`git revert --no-commit -m 2 507332fc`", "(1) first the commit that last edited the entry test",
+                  "(2) `git commit`", "(3) `git revert --no-commit -m 2 507332fc`", "kept as the record", "applies only at `47ec62e3`"):
+        assert words in para, words
 
 
 def _order() -> list[str]:
-    para = CLAUDE[CLAUDE.index(TOP_START):CLAUDE.index("\n\n---", CLAUDE.index(TOP_START))]
-    listed = re.search(r"git revert --no-commit ((?:[0-9a-f]{8} ?)+)", para)
-    assert listed, "the order names no commits"
+    """The commits after the merge, newest first (step 1 of the order for a head that holds the merge)."""
+    listed = re.search(r"\(1\) first the commit that last edited the entry test.*?then `git revert --no-commit ((?:[0-9a-f]{8} ?)+)`", _top(), re.S)
+    assert listed, "the order names no commits after the merge"
+    return listed.group(1).split()
+
+
+def _record_order() -> list[str]:
+    """The order before the merge, kept as the record (applied at ``47ec62e3``): its commits, newest first."""
+    listed = re.search(r"kept as the record.*?then `git revert --no-commit ((?:[0-9a-f]{8} ?)+)`", _top(), re.S)
+    assert listed, "the record order names no commits"
     return listed.group(1).split()
 
 
@@ -368,13 +394,97 @@ def test_the_first_buy_line_was_described_as_built_from_a_typed_clock():
     assert "byte for byte with the switch off" not in flat_b and "two more keys" in flat_b
 
 
+def test_the_first_buy_text_said_r23_refuses_nothing_at_1_0():
+    """RL fix round 2 (the verifier's note): "at 1.0 R23 refuses nothing" was true of the live proposer only. The entry says exactly what holds, and the code agrees: the
+    proposer's direction window opens at the open plus ``DIRECTION_FIRST_ENTRY_MIN`` (1.0 minute), the instant R23's cut then falls on, while a buy stamped earlier from
+    another source is still refused."""
+    from tbot.config import load_config
+    from tbot.paper_trading.compute import long_term as lt
+    from tests.test_long_term_first_entry import KEY, _candidate, _r23, at
+
+    flat = _flat(_entry(A_START, A_END))
+    assert "At 1.0 R23 refuses nothing (the direction window opens at the same minute)" not in flat
+    for words in ("At 1.0 the live proposer can make no buy that R23 refuses", "`DIRECTION_FIRST_ENTRY_MIN`", "It is not true of every buy that can be BUILT",
+                  "a `long_term` BUY stamped inside the first minute from another source", "three such synthetic buys (stamped 09:30:07 to 09:30:52)",
+                  "The first text said that R23 refuses nothing at 1.0."):
+        assert words in flat, words
+    assert lt.DIRECTION_FIRST_ENTRY_MIN == 1.0
+    assert _r23(_candidate(now=at(9, 30, 30)), at(9, 30, 30), **{KEY: 1.0}).passed is False, "a buy built inside the first minute is refused at 1.0"
+    assert _r23(_candidate(now=at(9, 31)), at(9, 31), **{KEY: 1.0}).passed is True, "and at the open plus 1.0 minute the rule passes it"
+    config = load_config(env={})
+    before = lt.read_direction(None, now=at(9, 30, 59, 999_999), config=config, venue_is_remote=False)
+    after = lt.read_direction(None, now=at(9, 31), config=config, venue_is_remote=False)
+    assert before.direction is None and "direction window" in before.why, before.why
+    assert "direction window" not in after.why, after.why
+
+
+def test_the_stop_entry_left_out_when_the_rule_is_on_and_what_the_record_describes():
+    """RL fix round 2 (the verifier's notes): the entry says the second reading is ON only while the stop row is under the hard line (his row of 0.10), that a boot on
+    the built-in 0.20 reads it OFF with one ERROR and why, and that the entry record's needed and reach figures describe a ONE-reading stop at -10% (record only)."""
+    from tbot.paper_trading.compute.long_term import profile_from_config
+
+    flat = _flat(_entry(B_START, B_END))
+    for words in ("**When the rule is on, and what still describes the plain stop (fix round 2).**",
+                  "The rule is ON only while the stop row is under the hard line, which today is his row of 0.10",
+                  "A boot on the built-in defaults", "the stop at the built-in 0.20", "the rule reads OFF: the plain stop runs, at 20%",
+                  "with one ERROR a boot, naming both values", "the hard line must be the DEEPER of the two", "BEFORE the stop line",
+                  "describe a ONE-reading stop at -10%", "`needed_stop_usd`", "`stop_reach_ratio`", "record only", "the distance to the line where the wait STARTS"):
+        assert words in flat, words
+    base = {**cfg.DEFAULTS, "profile": "paper"}
+    assert cfg.DEFAULTS["long_term_stop_fraction"] == 0.20 and cfg.DEFAULTS["long_term_stop_hard_fraction"] == 0.15
+    assert profile_from_config({**base, "long_term_stop_fraction": 0.10}).stop_second_reading is True
+    assert profile_from_config(base).stop_second_reading is False, "the built-in 0.20 against the hard line 0.15: the rule reads OFF"
+    assert profile_from_config({**base, "long_term_stop_fraction": 0.15}).stop_second_reading is False, "a stop row of 0.15 is not under the hard line either"
+
+
+def test_the_option_a_entry_had_no_note_on_the_stop_memory_and_the_count():
+    """RL fix round 2: the dated note at the end of the entry of option A says its real-lot walk keeps the engine's stop memory, and that the three new keys change the
+    control's dials hash from the Mon 30 Nov boot, so the count restarts there and Fri 27 Nov stays outside the new count. The code agrees: the hash differs between the
+    two rows and the first counted session is Fri 27 Nov."""
+    import datetime as dt
+
+    from tbot.market_calendar import ET
+    from tbot.research import take_profit_shadow as tps
+    from tbot.research import what_if_ladder as wl
+
+    start = CLAUDE.index("- **The offline take-profit shadow: seven take-profit rules")
+    entry = _flat(CLAUDE[start:CLAUDE.index("\n\n\n## 6. Failure and resilience", start)])
+    note = entry[entry.index("*Amended 27 Nov 2026 (RL fix round 2;"):]
+    assert note.endswith("The text above stays as the record of 26 and 27 Nov."), note[-120:]
+    for words in ("**The real-lot walk of this entry drove the live `decide` with no memory of the stop's earlier readings", "a fresh one for each lot and each rule",
+                  "**A break of the count, said plainly.**", "(`_control_hash`) CHANGES", "**the count restarts at the first session on the new hash, and Fri 27 Nov 2026 stays "
+                  "outside the new count**", "`long_term_stop_second_reading` True, `long_term_stop_hard_fraction` 0.15 and `long_term_first_entry_min` 20.0"):
+        assert words in note, words
+    friday = wl.dials_at(wl.LONG_TERM_LADDER, dt.datetime(2026, 11, 27, 10, 0, tzinfo=ET))
+    monday = wl.dials_at(wl.LONG_TERM_LADDER, dt.datetime(2026, 11, 30, 10, 0, tzinfo=ET))
+    assert tps._control_hash(friday) != tps._control_hash(monday), "the Monday row must move the control's dials hash: the note says so"
+    assert tps.COUNTED_FROM.isoformat() == "2026-11-27"
+
+
+def test_the_entries_had_no_fix_round_2_paragraph():
+    """RL fix round 2: both entries carry the paragraph, with the merge, the three conflicts, the T-STAMP failures that clear, the verifier's findings, what ran and the
+    mutants; no placeholder is left in the file."""
+    assert "[[" not in CLAUDE, "a placeholder of the fix round 2 text was left"
+    for entry in (ENTRY_A, ENTRY_B):
+        flat = _flat(entry)
+        assert "**Fix round 2 (27 Nov 2026, after the independent verifier: VERIFIED WITH NOTES).**" in flat
+        for words in ("merge `507332fc`", "`src/tbot/research/what_if_ladder.py` (the grader's `decide_fn` COMBINES both sides", "`KeyError: 'timestamp'`",
+                      "44 of its 44 mutants were killed", "M42", "**What ran for fix round 2**", "**Mutants of this round**", "the full suite on the exact commit"):
+            assert words in flat, words
+    flat_b = _flat(ENTRY_B)
+    for words in ("**(Option A's real-lot control)**", "`_stop_memory_applies`", "**(M42)**", "**(The grader's combination)**"):
+        assert words in flat_b, words
+
+
 def test_the_stop_10_sentence_gave_an_order_that_conflicts():
-    """RL fix round 1 (S1): the STOP-10 amendment says RL's own order comes FIRST (it reverts RL's first two commits last: reverting those two first conflicts
-    in CLAUDE.md), then the item's order; and the anchor is "before the build of the two Monday rules", not a date (the anchor commit is dated 27 Nov)."""
-    flat = _flat(CLAUDE[CLAUDE.index("By commit (newest first; the order is applied at the commit that last edited this entry's test"):])[:3000]
+    """RL fix rounds 1 and 2: the STOP-10 amendment says RL's own order comes FIRST (it leaves ``9c22ab19``), then the evening join's order (it leaves ``9911e0e6``),
+    then the item's order; and the anchor is "before the build of the two Monday rules", not a date (the anchor commit is dated 27 Nov)."""
+    flat = _flat(CLAUDE[CLAUDE.index("By commit (newest first; the order is applied at the commit that last edited this entry's test"):])[:4500]
     assert "before the build of the two Monday rules, which is `a234f9d9`" in flat and "BEFORE 27 Nov 2026" not in flat
-    assert "first RL's own order**" in flat and "reverting those two first conflicts in this file" in flat
+    assert "first RL's own order**" in flat and "it leaves the tree of `9c22ab19`" in flat
+    assert "then the order of the evening join**" in flat and "it leaves the tree of `9911e0e6`" in flat
     assert "`git revert --no-commit -m 1 1dccf805`" in flat and "applies only at `a234f9d9`" in flat
+    assert "reverting those two first conflicts in this file" in flat, "the record of the older order's warning"
 
 
 def _clone_at(tmp: str, commit: str) -> pathlib.Path:
@@ -384,48 +494,103 @@ def _clone_at(tmp: str, commit: str) -> pathlib.Path:
     return clone
 
 
+def _commit(clone: pathlib.Path, message: str) -> subprocess.CompletedProcess:
+    return _git(clone, "-c", "user.email=rl@example.invalid", "-c", "user.name=RL", "commit", "--quiet", "-m", message)
+
+
+def _last() -> str:
+    last = _git(ROOT, "log", "-1", "--no-merges", "--format=%H", "--", THIS).stdout.strip()
+    assert last, "this test has no commit yet"
+    return last
+
+
+def _rl_order(clone: pathlib.Path, last: str) -> None:
+    """The three steps of the order for a head that holds the merge, in a clone checked out at ``last``: the commits, a commit, the merge revert with ``-m 2``."""
+    first = _git(clone, "revert", "--no-commit", last, *_order())
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert _commit(clone, "after RL's commits").returncode == 0
+    merge = _git(clone, "revert", "--no-commit", "-m", "2", MERGE)
+    assert merge.returncode == 0, merge.stdout[-300:] + merge.stderr[-300:]
+
+
 def test_the_stop_10_sentence_order_did_not_apply():
-    """The sentence's own order, in a throwaway shared clone at the commit that last edited this test: RL's order leaves the tree of the base, and then the
-    merge revert of the STOP-10 item applies clean on it. The order the sentence warns against (RL's first two commits first) conflicts."""
+    """The sentence's own chain, in a throwaway shared clone at the commit that last edited this test: RL's order leaves the tree of ``9c22ab19``, the evening join's
+    order (the join-fix commits of its subject, then the five ``-m 1`` reverts its paragraph names) leaves the tree of ``9911e0e6``, and then the merge revert of the
+    STOP-10 item applies clean."""
     if not _has_history():
         pytest.skip("no git history here")
-    last = _git(ROOT, "log", "-1", "--format=%H", "--", THIS).stdout.strip()
-    with tempfile.TemporaryDirectory(prefix="rl-s1w-") as tmp:
-        warned = _git(_clone_at(tmp, last), "revert", "--no-commit", *_order()[-2:])
-        assert warned.returncode != 0, "reverting RL's first two commits first no longer conflicts: the sentence's warning is out of date"
+    last = _last()
     with tempfile.TemporaryDirectory(prefix="rl-s1-") as tmp:
         clone = _clone_at(tmp, last)
-        assert _git(clone, "revert", "--no-commit", last, *_order()).returncode == 0
-        assert _git(clone, "diff", "--cached", "--stat", BASE).stdout.strip() == ""
-        done = _git(clone, "-c", "user.email=rl@example.invalid", "-c", "user.name=RL", "commit", "--quiet", "-m", "after RL's order")
-        assert done.returncode == 0, done.stdout + done.stderr
-        merge = _git(clone, "revert", "--no-commit", "-m", "1", "1dccf805")
-        assert merge.returncode == 0, merge.stdout[-300:] + merge.stderr[-300:]
+        _rl_order(clone, last)
+        assert _git(clone, "diff", "--cached", "--stat", JOIN_BASE).stdout.strip() == ""
+        assert _commit(clone, "after RL's order").returncode == 0
+        fixes = _git(clone, "log", "--format=%h", "--grep=^Join fix (27 Nov evening, CLAUDE.md").stdout.split()
+        assert fixes, "the evening join's text commits are not in the history"
+        evening = _git(clone, "revert", "--no-commit", "-m", "1", *fixes, "9068670f", "4cdf9ebd", "2d0a632c", "5158ece4", "44a44f59")
+        assert evening.returncode == 0, evening.stdout[-300:] + evening.stderr[-300:]
+        assert _git(clone, "diff", "--cached", "--stat", BASE).stdout.strip() == "", "the evening join's order does not leave the tree of 9911e0e6"
+        assert _commit(clone, "after the evening order").returncode == 0
+        stop10 = _git(clone, "revert", "--no-commit", "-m", "1", "1dccf805")
+        assert stop10.returncode == 0, stop10.stdout[-300:] + stop10.stderr[-300:]
+
+
+def test_the_older_order_warning_did_not_hold_at_its_own_head():
+    """The record of the order before the merge: reverting its last two commits (the ones that replaced the grader's provisional row) FIRST conflicts at
+    ``47ec62e3``, which is why the order names them last. The sentence in the STOP-10 amendment says so."""
+    if not _has_history():
+        pytest.skip("no git history here")
+    with tempfile.TemporaryDirectory(prefix="rl-s1w-") as tmp:
+        warned = _git(_clone_at(tmp, PRE_MERGE), "revert", "--no-commit", *_record_order()[-2:])
+        assert warned.returncode != 0, "reverting RL's first two commits first no longer conflicts: the sentence's warning is out of date"
 
 
 def test_the_stated_order_was_not_newest_first():
-    """Every commit the order names is a commit of the repository, in the history of the commit that last edited this test, newest first, and the list is
-    exactly the commits of the build before that one. A missing commit fails the build when there is a history; with no history the test skips."""
+    """Every commit the orders name is a commit of the repository, newest first, and each list is exactly the commits of its range: the commits after the merge up
+    to the one before the commit that last edited this test, and the commits of the branch before the merge up to ``47ec62e3``. A missing commit fails the build
+    when there is a history; with no history the test skips."""
     if not _has_history():
         pytest.skip("no git history here")
-    order = _order()
-    last = _git(ROOT, "log", "-1", "--format=%H", "--", THIS).stdout.strip()
-    assert last, "this test has no commit yet"
-    history = _git(ROOT, "rev-list", "--no-merges", f"{BASE}..{last}^").stdout.split()
-    assert [h[:8] for h in history] == order, f"the order does not list the build's commits newest first: {order} against {[h[:8] for h in history]}"
+    last = _last()
+    assert _git(ROOT, "merge-base", "--is-ancestor", MERGE, last).returncode == 0, "the commit that last edited this test is not after the merge"
+    parents = _git(ROOT, "rev-list", "--parents", "-n", "1", MERGE).stdout.split()
+    assert len(parents) == 3 and parents[1].startswith(PRE_MERGE) and parents[2].startswith(JOIN_BASE), f"the merge is not of {JOIN_BASE} into {PRE_MERGE}: {parents}"
+    assert _git(ROOT, "rev-list", "--merges", f"{MERGE}..{last}").stdout.split() == [], "a merge sits after the merge: -m 1 would be needed for it"
+    after = _git(ROOT, "rev-list", "--no-merges", f"{MERGE}..{last}^").stdout.split()
+    assert [h[:8] for h in after] == _order(), f"the order does not list the commits after the merge newest first: {_order()} against {[h[:8] for h in after]}"
+    before = _git(ROOT, "rev-list", "--no-merges", f"{BASE}..{PRE_MERGE}^").stdout.split()
+    assert [h[:8] for h in before] == _record_order(), f"the record order is not the commits before the merge, newest first: {_record_order()} against {[h[:8] for h in before]}"
 
 
 def test_the_stated_revert_order_did_not_apply():
-    """The order, applied in a throwaway shared clone at the commit that last edited this test (never at HEAD, where a later commit of another branch
-    changes the files), reverts clean and leaves exactly the tree of the base."""
+    """The order for a head that holds the merge, applied in a throwaway shared clone at the commit that last edited this test (never at HEAD, where a later commit of
+    another branch changes the files): the commits, a commit, the merge revert with ``-m 2``; the whole tree, index and files, is then the tree of ``9c22ab19``."""
     if not _has_history():
         pytest.skip("no git history here")
-    last = _git(ROOT, "log", "-1", "--format=%H", "--", THIS).stdout.strip()
+    last = _last()
     with tempfile.TemporaryDirectory(prefix="rl-order-") as tmp:
-        clone = pathlib.Path(tmp) / "clone"
-        assert _git(ROOT, "clone", "--shared", "--no-checkout", "--quiet", str(ROOT), str(clone)).returncode == 0
-        assert _git(clone, "checkout", "--quiet", last).returncode == 0
-        done = _git(clone, "revert", "--no-commit", last, *_order())
+        clone = _clone_at(tmp, last)
+        _rl_order(clone, last)
+        left = _git(clone, "diff", "--cached", "--stat", JOIN_BASE)
+        assert left.stdout.strip() == "", f"the order leaves something of the build behind (the index):\n{left.stdout}"
+        files = _git(clone, "diff", "--stat", JOIN_BASE)
+        assert files.stdout.strip() == "", f"the order leaves something of the build behind (the files):\n{files.stdout}"
+
+
+def test_the_order_before_the_merge_did_not_apply_at_its_own_head():
+    """The record of the order before the merge: at ``47ec62e3`` that commit is reverted first, then its list, and the tree is ``9911e0e6``."""
+    if not _has_history():
+        pytest.skip("no git history here")
+    with tempfile.TemporaryDirectory(prefix="rl-record-") as tmp:
+        clone = _clone_at(tmp, PRE_MERGE)
+        done = _git(clone, "revert", "--no-commit", PRE_MERGE, *_record_order())
         assert done.returncode == 0, done.stdout + done.stderr
         left = _git(clone, "diff", "--cached", "--stat", BASE)
-        assert left.stdout.strip() == "", f"the order leaves something of the build behind:\n{left.stdout}"
+        assert left.stdout.strip() == "", f"the record order leaves something of the build behind:\n{left.stdout}"
+
+
+def test_the_order_test_was_tried_at_head_and_not_at_the_commit_that_last_edited_the_test():
+    """The anchor is the commit that last edited this file, found with ``git log -1 --no-merges -- THIS``; a clone is checked out there, never at HEAD."""
+    text = pathlib.Path(__file__).read_text()
+    assert '"log", "-1", "--no-merges", "--format=%H", "--", THIS' in text
+    assert "_clone_at(tmp, last)" in text and ('checkout", "--quiet", "' + 'HEAD"') not in text, "the clone was checked out at HEAD"
