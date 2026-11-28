@@ -80,6 +80,8 @@ def test_the_live_arm_labelled_a_second_reading_sale_p2_confirm_and_the_session_
     live = row.arms["LIVE"].replay.exit
     assert live.reason == "long_term_stop" and live.decided_at == at("10:03") and live.decided_bid == 7.05
     assert row.model_ok is True, row.left_out_why
+    plain = row.arms["P2"].replay.exit
+    assert row.p2_live and row.arms["P2"].label.startswith("without P2") and plain.decided_at == at("10:02"), "'without P2' is the plain stop: the first reading sells"
 
 
 def test_a_day_the_second_reading_sold_a_lot_was_left_out_of_the_family_read(tmp_path):
