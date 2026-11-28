@@ -44,9 +44,12 @@ def pt(hhmm: str, bid: float, *, age: float = 3.0, carried=None, day: dt.date = 
 
 
 # ------------------------------------------------------------------------------------------ the tester's own figures
+# 27 Nov 2026 (W3 fix round 1, part b): the tester's "his 2 readings" arm is the sibling build's LIVE rule now (``decide`` with the stop's memory): the line 10%, the hard
+# line 15%, the second reading on. The first build carried a soft layer of its own (stop 0.15 and a count of two readings under 10%, labelled ``p2_confirm``).
+P2_ON = {"long_term_stop_fraction": 0.10, "long_term_stop_second_reading": True, "long_term_stop_hard_fraction": 0.15}
 TESTER = {"plain10": ({"long_term_stop_fraction": 0.10}, None), "plain15": ({"long_term_stop_fraction": 0.15}, None),
-          "plain20": ({"long_term_stop_fraction": 0.20}, None), "his_2readings": ({"long_term_stop_fraction": 0.15}, "p2")}
-REASONS = {"target": "long_term_target", "stop": "long_term_stop", "stop_hard": "long_term_stop", "stop_confirm": "p2_confirm",
+          "plain20": ({"long_term_stop_fraction": 0.20}, None), "his_2readings": (P2_ON, None)}
+REASONS = {"target": "long_term_target", "stop": "long_term_stop", "stop_hard": "long_term_stop", "stop_confirm": "long_term_stop",
            "session_end": "long_term_session_end", "floor": "long_term_profit_floor"}
 
 
@@ -57,7 +60,8 @@ def _key(lt) -> str:
 def test_the_table_disagreed_with_the_stop_testers_27_nov_figures():
     """The reproduction fixture: the five real lots of 27 Nov through the new engine, the tester's arms, next fill, before fees. The
     tester's per-lot reason, decision time, deciding bid and fill must come out of ``replay`` (the live ``decide`` plus the tester's fill
-    rule), and its four totals: plain 10% -$95, plain 15% -$10, plain 20% -$45, 2 readings +$35."""
+    rule), and its four totals: plain 10% -$95, plain 15% -$10, plain 20% -$45, 2 readings +$35. The 2-readings arm is the live rule with
+    the engine's memory (part b of fix round 1), not the first build's soft layer: the five lots sell at the same instants and prices."""
     m, data = ea(), fixture()
     lots = fixture_lots()
     assert len(lots) == 5
@@ -334,7 +338,7 @@ def test_an_arm_definition_changed_and_its_count_did_not_restart(monkeypatch):
     m = ea()
     v = m.arms_version()
     assert v.startswith("wa") and v in "\n".join(m.render_lines(m.build_day(MON, [], settings={"long_term_stop_fraction": 0.10})))
-    monkeypatch.setattr(m, "P2_SOFT_LINE", 0.12)
+    monkeypatch.setattr(m, "P2_STOP_FRACTION", 0.12)
     assert m.arms_version() != v
     day = m.build_day(MON, [], settings={"long_term_stop_fraction": 0.10}, previous_version=v)
     assert day.version_changed and "ARMS VERSION CHANGED" in "\n".join(m.render_lines(day))
@@ -346,13 +350,14 @@ def _fall_to(bid_low: float, n: int = 12):
     return minutes("10:01", "10:30", lambda i: 8.0 - (8.0 - bid_low) * min(i, n) / n)
 
 
-def test_p2_sold_at_the_first_reading_under_the_line():
-    """P2 (watch-only): the SECOND fresh reading in a row at or under -10% sells; a recovery above -10% resets the count; -15% sells at once."""
+def test_p2_sold_at_the_second_reading_under_the_line():
+    """P2: the live rule. The SECOND fresh reading in a row at or under -10% sells (reason ``long_term_stop``, the label the bot records); a recovery above -10%
+    resets the count; -15% sells at once. The first build labelled this ``p2_confirm`` and the table then read every such sale as a lot the bot did not sell."""
     m = ea()
     path = (pt("10:01", 7.9), pt("10:02", 7.2), pt("10:03", 7.9), pt("10:04", 7.2), pt("10:05", 7.1), *flat(7.0, "10:06", "15:45"))
-    r = m.replay(lot(held=path[:5], after=path[5:]), overrides={"long_term_stop_fraction": 0.15}, soft="p2")
-    assert r.exit.reason == "p2_confirm" and r.exit.decided_at == at("10:05") and r.exit.decided_bid == 7.1
-    hard = m.replay(lot(held=(pt("10:01", 7.9), pt("10:02", 6.8)), after=flat(6.5, "10:03", "15:45")), overrides={"long_term_stop_fraction": 0.15}, soft="p2")
+    r = m.replay(lot(held=path[:5], after=path[5:]), overrides=dict(m.P2_ON_OVERRIDES))
+    assert r.exit.reason == "long_term_stop" and r.exit.decided_at == at("10:05") and r.exit.decided_bid == 7.1
+    hard = m.replay(lot(held=(pt("10:01", 7.9), pt("10:02", 6.8)), after=flat(6.5, "10:03", "15:45")), overrides=dict(m.P2_ON_OVERRIDES))
     assert hard.exit.reason == "long_term_stop" and hard.exit.decided_at == at("10:02")
 
 

@@ -324,16 +324,16 @@ def test_the_paired_replay_ran_the_plain_stop_where_the_live_rule_was_the_second
     got = m.paired_effect([lt], stop10, "same")                                 # the deciding bid: the plain stop would sell at 7.12, the next reading is back at 8.0
     assert got.replayable and got.lots == 1
     e = ea()
-    overrides, soft, line = e.live_plan(lt.dials)
-    assert soft == "p2" and overrides == {"long_term_stop_fraction": 0.15}
-    sale = e.replay(lt, overrides=overrides, soft=soft, soft_line=line)
+    sale = e.replay(lt)                                                         # the live dials, the engine's memory: no override, no soft layer
     assert sale.exit is not None and sale.exit.reason == "long_term_session_end", "the live rule holds a single reading under the line"
     assert got.total == pytest.approx(0.0), got
 
 
-def test_a_changed_stop_did_not_move_the_soft_line_of_a_live_second_reading():
-    """P2 live, a lot with TWO readings in a row at -11%. The change under test moved the stop from 15% to 10%: the OLD side's soft line is 15% (the previous
-    stop value), so it holds and the NEW side's line is 10%, so it sells at the second reading. The paired effect is that sale minus that hold, not zero."""
+def test_a_changed_stop_did_not_move_the_line_of_a_live_second_reading():
+    """P2 live, a lot with TWO readings in a row at -11%. The change under test moved the stop from 15% to 10%: the OLD side is the plain 15% stop (the live reader
+    switches the rule off when the hard line is not above the stop, so the paired replay says so and the reader writes no ERROR), which holds; the NEW side is the
+    live rule at a 10% line, which sells at the second reading. The paired effect is that sale minus that hold, not zero. (Part b of fix round 1: the first
+    build moved a soft line of its own and a stop of 0.15; the live rule has one line, ``long_term_stop_fraction``.)"""
     from tbot.research.what_if_ladder import LONG_TERM_LADDER, dials_at
 
     m, e = cr(), ea()
@@ -344,9 +344,9 @@ def test_a_changed_stop_did_not_move_the_soft_line_of_a_live_second_reading():
                                              "long_term_stop_fraction": 0.10})
     path = (list(minutes("10:01", "10:04", lambda i: 8.0)) + list(minutes("10:05", "10:07", lambda i: 7.12)) + list(minutes("10:08", "15:45", lambda i: 8.0)))
     lt = lot(held=tuple(path), dials=live, net=0.0, reason="long_term_session_end", closed="15:41")
-    new = e.replay(lt, overrides={"long_term_stop_fraction": 0.15}, soft="p2", soft_line=0.10)
-    old = e.replay(lt, overrides={"long_term_stop_fraction": 0.15}, soft="p2", soft_line=0.15)
-    assert new.exit.reason == "p2_confirm" and old.exit.reason == "long_term_session_end"
+    new = e.replay(lt)
+    old = e.replay(lt, overrides={"long_term_stop_fraction": 0.15, "long_term_stop_second_reading": False})
+    assert new.exit.reason == "long_term_stop" and new.exit.decided_at == at("10:06") and old.exit.reason == "long_term_session_end"
     got = m.paired_effect([lt], stop10, "next")
     assert got.total == pytest.approx(new.dollars(lt, "next") - old.dollars(lt, "next")) and got.total < 0, got
 
@@ -366,7 +366,8 @@ def test_a_p2_change_was_replayed_with_the_second_reading_still_on():
     plain = e.replay(lt, overrides={"long_term_stop_second_reading": False})
     assert plain.exit.reason == "long_term_stop", "without the second reading the single dip sells at the plain 10% stop"
     got = m.paired_effect([lt], change, "same")
-    held = e.replay(lt, overrides={"long_term_stop_fraction": 0.15}, soft="p2", soft_line=0.10)
+    held = e.replay(lt)                                                         # the live rule: one reading under the line does not sell
+    assert held.exit.reason == "long_term_session_end"
     assert got.total == pytest.approx(held.dollars(lt, "same") - plain.dollars(lt, "same")) and got.total > 50, got
 
 
