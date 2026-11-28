@@ -76,6 +76,7 @@ __all__ = [
     "evaluate_lot",
     "holm_reject",
     "judge_family",
+    "live_plan",
     "paired_lots",
     "rank_arms",
     "refused_only_by_the_cutoff",
@@ -129,7 +130,7 @@ SNAPSHOT_LAG_MAX_S = 120.0
 ARM_NAMES = ("LIVE", "REF15", "REF20", "P2", "P4", "CUTOFF")
 FAMILY = ("P2", "CUTOFF", "P4")
 SESSION_END_REASONS = frozenset({"long_term_session_end", "long_term_session_end_stale"})
-RULES_TAG = "wa-rules-1"
+RULES_TAG = "wa-rules-2"
 """Bumped by hand when the walk's own logic changes (the constants above are hashed into the version by themselves)."""
 
 _SIGN = {"next": "next", "same": "same"}
@@ -464,7 +465,7 @@ def _next_event(now: dt.datetime, calendar: list) -> dt.date | None:
 
 
 # ------------------------------------------------------------------------------------------------------ the lot rows
-def _live_plan(dials: Any) -> tuple[dict[str, Any], str | None, float | None]:
+def live_plan(dials: Any) -> tuple[dict[str, Any], str | None, float | None]:
     """``(overrides, soft, soft_line)`` of the LIVE arm: the dials as they were at the entry; with P2 live, the hard line is the hard-fraction dial."""
     if not _p2_live(dials):
         return {}, None, None
@@ -480,7 +481,7 @@ def evaluate_lot(lot: ArmLot, *, has_cutoff_record: bool = False) -> LotRow:
     p2_live, cutoff_live = _p2_live(lot.dials), _cutoff_live(lot.dials)
     if lot.modelled:
         return _modelled_row(lot, p2_live, cutoff_live)
-    live_overrides, live_soft, live_line = _live_plan(lot.dials)
+    live_overrides, live_soft, live_line = live_plan(lot.dials)
     live = replay(lot, overrides=live_overrides, soft=live_soft, soft_line=live_line)
     arms: dict[str, ArmOutcome] = {"LIVE": ArmOutcome("LIVE", "the rules in force at the entry", live)}
     for name, stop in REF_STOPS.items():
@@ -515,7 +516,7 @@ def evaluate_lot(lot: ArmLot, *, has_cutoff_record: bool = False) -> LotRow:
 
 def _modelled_row(lot: ArmLot, p2_live: bool, cutoff_live: bool) -> LotRow:
     """A candidate the bot did not buy: only the CUTOFF arm holds it (the live arm has no such lot), priced on the option book alone."""
-    overrides, soft, line = _live_plan(lot.dials)
+    overrides, soft, line = live_plan(lot.dials)
     rep = replay(lot, overrides=overrides, soft=soft, soft_line=line)
     arms = {name: ArmOutcome(name, "not held by the bot", None, removed=True) for name in ARM_NAMES}
     arms["CUTOFF"] = ArmOutcome("CUTOFF", "modelled (book path only)", rep)
@@ -836,10 +837,11 @@ def _conditions(lots: Sequence[PairedLot], sign: int, holm_ok: bool) -> dict[str
 
 
 def judge_family(lots_by_effect: Mapping[str, Sequence[PairedLot]], *, clean_days: set[dt.date], first_day: dt.date | None = None) -> dict[str, Judgement]:
-    """The pre-registered read of the family. Only lots opened on or after ``first_day`` (Mon 30 Nov 2026) count; days outside ``clean_days`` are
-    excluded and counted. The read is made on the first 30 independent windows (look 1) or the first 60 (look 2), with 15 clean sessions; before that
-    the verdict is "not read yet"."""
-    cutoff = first_day or FIRST_COUNTED_DAY
+    """The pre-registered read of the family. Only lots opened on or after the LATER of ``first_day`` (the first day the current arms version ran) and
+    Mon 30 Nov 2026 count; days outside ``clean_days`` are excluded and counted. The read is made on the first 30 independent windows (look 1) or the
+    first 60 (look 2), and those windows must lie on 15 clean sessions; before that the verdict is "not read yet". Holm runs over the whole family
+    (K = 3): a member that has no p-value is counted at p = 1."""
+    cutoff = max(first_day, FIRST_COUNTED_DAY) if first_day is not None else FIRST_COUNTED_DAY
     prepared: dict[str, tuple[list[PairedLot], int]] = {}
     for name, lots in lots_by_effect.items():
         eligible = [x for x in lots if x.day >= cutoff]
@@ -854,12 +856,15 @@ def judge_family(lots_by_effect: Mapping[str, Sequence[PairedLot]], *, clean_day
         sessions = len({x.day for x in lots})
         read = 2 if windows_n >= LOOKS[1] else 1 if windows_n >= LOOKS[0] else None
         stats[name] = {"windows": windows_n, "sessions": sessions, "read": read}
-        if read is None or sessions < MIN_CLEAN_SESSIONS:
-            stats[name]["read"] = None
+        if read is None:
             continue
         keep = LOOKS[read - 1]
         ordered = sorted(wins, key=lambda g: min(x.opened_at for x in g))[:keep]
         judged = [x for g in ordered for x in g]
+        judged_sessions = len({x.day for x in judged})
+        if judged_sessions < MIN_CLEAN_SESSIONS:
+            stats[name].update(read=None, judged_sessions=judged_sessions, judged_windows=keep)
+            continue
         stats[name]["judged"] = judged
         mean, se, sess = _stats(_window_effects(judged, "next"))
         if mean is not None and se is not None and se > 0 and sess >= 2:
@@ -871,13 +876,19 @@ def judge_family(lots_by_effect: Mapping[str, Sequence[PairedLot]], *, clean_day
                 stats[name].update(p_help=ph, p_hurt=pu)
         elif mean is not None and (se == 0 or se is None):
             stats[name].update(mean=mean)
-    rej_help, rej_hurt = holm_reject(p_help, alpha=ALPHA), holm_reject(p_hurt, alpha=ALPHA)
+    family = set(FAMILY) | set(prepared)
+    rej_help = holm_reject({n: p_help.get(n, 1.0) for n in family}, alpha=ALPHA)
+    rej_hurt = holm_reject({n: p_hurt.get(n, 1.0) for n in family}, alpha=ALPHA)
     out: dict[str, Judgement] = {}
     for name, (_, excluded) in prepared.items():
         s = stats[name]
         if s["read"] is None:
-            out[name] = Judgement(name, "not read yet", s["windows"], s["sessions"], excluded, None, {},
-                                  note=f"{s['windows']} window(s) and {s['sessions']} clean session(s); a read needs {LOOKS[0]} windows and {MIN_CLEAN_SESSIONS} sessions")
+            if "judged_sessions" in s:
+                note = (f"the first {s['judged_windows']} windows lie on only {s['judged_sessions']} clean session(s) ({s['windows']} window(s) and "
+                        f"{s['sessions']} clean session(s) in all); a read needs those windows on {MIN_CLEAN_SESSIONS} sessions")
+            else:
+                note = f"{s['windows']} window(s) and {s['sessions']} clean session(s); a read needs {LOOKS[0]} windows and {MIN_CLEAN_SESSIONS} sessions"
+            out[name] = Judgement(name, "not read yet", s["windows"], s["sessions"], excluded, None, {}, note=note)
             continue
         verdict, conds = "no pass", {}
         for sign, rejected, word in ((1, rej_help, "helps"), (-1, rej_hurt, "hurts")):
@@ -904,7 +915,9 @@ def paired_lots(rows: Sequence[LotRow], arm: str) -> list[PairedLot]:
         if a is None or b is None:
             continue
         if r.lot.modelled:
-            out.append(PairedLot(r.lot.day, r.lot.opened_at, r.lot.closed_at, 0.0, a[1], 0.0, b[1], False))
+            # A candidate the live cutoff refused: ``a`` and ``b`` are ``(without the rule, with it)`` for each fill model (the cutoff is live, so the
+            # sides were swapped by ``_pair``). The first build wrote 0.0 on the without side, so the judging read of the cutoff was always 0.
+            out.append(PairedLot(r.lot.day, r.lot.opened_at, r.lot.closed_at, a[0], a[1], b[0], b[1], False))
             continue
         out.append(PairedLot(r.lot.day, r.lot.opened_at, r.lot.closed_at, a[0], a[1], b[0], b[1], r.lot.hand_sale))
     return out
