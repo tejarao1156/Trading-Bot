@@ -640,8 +640,9 @@ def test_a_family_read_carried_by_his_hand_sells_was_proposed():
 
 
 def _enough(days, diff=40.0, per_day=2):
-    """``per_day`` non-overlapping paired lots a day on each of ``days`` (the effect ``diff`` with a small alternating noise)."""
-    return [_slot_lot(d, k, diff + (-1) ** (i + k) * 3.0) for i, d in enumerate(days) for k in range(per_day)]
+    """``per_day`` non-overlapping paired lots a day on each of ``days`` (the effect ``diff`` with a noise that differs from session to session: a series
+    whose sessions all sum to the same figure has a standard error of 0 and no p-value)."""
+    return [_slot_lot(d, k, diff + ((i * 7 + k * 3) % 11 - 5) * 2.0) for i, d in enumerate(days) for k in range(per_day)]
 
 
 def test_the_cutoff_effect_of_the_refused_candidates_was_zeroed_in_the_judging():

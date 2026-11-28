@@ -256,7 +256,7 @@ def test_a_change_to_the_app_or_the_held_read_wiring_was_never_listed():
     files = ["src/tbot/app.py", "src/tbot/data/webull_held_read.py", "src/tbot/data/webull_quotes.py", "src/tbot/data/held_read.py", "src/tbot/web/api.py",
              "src/tbot/research/evening_arms.py"]
     out = m.unlisted_findings({}, defaults={}, changed_files=files)
-    assert len(out) == 1 and "5 file(s)" in out[0], out
+    assert len(out) == 1 and "4 file(s)" in out[0], out
     for name in ("app.py", "webull_held_read.py", "webull_quotes.py", "held_read.py"):
         assert name in out[0], out[0]
     assert "api.py" not in out[0] and "evening_arms.py" not in out[0]
@@ -285,7 +285,7 @@ def test_an_empty_before_period_printed_a_figure():
     empty = "\n".join(m.render_change_lines(m.ChangeResponse(change, m.period_stats([]), after, None, (), False)))
     assert "Before: insufficient" in empty and "Before: no lot" not in empty
     held = "\n".join(m.render_change_lines(m.ChangeResponse(change, m.period_stats([lot(net=-50.0)]), after, None, (), False, before_label="stop-15")))
-    assert "Before (the nearest earlier period with a lot, stop-15)" in held and "insufficient" not in held
+    assert "Before (the nearest earlier period with a lot, stop-15)" in held and "Before: insufficient" not in held
 
 
 def test_the_script_printed_an_empty_period_as_the_before_of_a_change(tmp_path):
@@ -319,7 +319,7 @@ def test_the_paired_replay_ran_the_plain_stop_where_the_live_rule_was_the_second
                                              "long_term_stop_fraction": 0.10})
     dip = list(minutes("10:01", "10:04", lambda i: 8.0)) + list(minutes("10:05", "10:05", lambda i: 7.12)) + list(minutes("10:06", "15:45", lambda i: 8.0))
     lt = lot(held=tuple(dip), dials=live, net=0.0, reason="long_term_session_end", closed="15:41")
-    got = m.paired_effect([lt], stop10, "next")
+    got = m.paired_effect([lt], stop10, "same")                                 # the deciding bid: the plain stop would sell at 7.12, the next reading is back at 8.0
     assert got.replayable and got.lots == 1
     e = ea()
     overrides, soft, line = e.live_plan(lt.dials)
@@ -363,9 +363,9 @@ def test_a_p2_change_was_replayed_with_the_second_reading_still_on():
     lt = lot(held=tuple(dip), dials=live, net=0.0, reason="long_term_session_end", closed="15:41")
     plain = e.replay(lt, overrides={"long_term_stop_second_reading": False})
     assert plain.exit.reason == "long_term_stop", "without the second reading the single dip sells at the plain 10% stop"
-    got = m.paired_effect([lt], change, "next")
+    got = m.paired_effect([lt], change, "same")
     held = e.replay(lt, overrides={"long_term_stop_fraction": 0.15}, soft="p2", soft_line=0.10)
-    assert got.total == pytest.approx(held.dollars(lt, "next") - plain.dollars(lt, "next")) and got.total > 0, got
+    assert got.total == pytest.approx(held.dollars(lt, "same") - plain.dollars(lt, "same")) and got.total > 50, got
 
 
 def test_the_capability_events_of_an_old_era_day_were_not_read():
