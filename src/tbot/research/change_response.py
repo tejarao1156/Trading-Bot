@@ -23,10 +23,12 @@ from typing import Any
 
 from tbot.research.evening_arms import (
     P2_DIAL_KEYS,
+    P2_HARD_KEY,
+    P2_OFF_OVERRIDES,
+    P2_SECOND_KEY,
     STOP_KEY,
     ArmLot,
     Replay,
-    live_plan,
     replay,
     windows_of,
 )
@@ -173,29 +175,28 @@ class PairedEffect:
 
 
 def _old_side(lot: ArmLot, change: PaperChange) -> Replay:
-    """The lot replayed with the change's dials at their PREVIOUS values, on top of the plan that was live at its entry. A change that switches the second
-    reading itself (a key of ``P2_DIAL_KEYS``) is replayed without the soft layer and without the hard line, as the P2 arm does; a change of the stop
-    moves the soft line of a live second reading (the hard line stays the hard-fraction dial)."""
+    """The lot replayed with the change's dials at their PREVIOUS values, on top of the dials of its entry. A change that switches the second reading itself (a key of
+    ``P2_DIAL_KEYS``) is replayed without it, as the P2 arm does. A change of the stop under a live second reading whose previous stop is not below the hard line is the
+    plain stop at that value (the live reader switches the rule off when the hard line is not above the stop, with an ERROR a boot), so the override says it."""
     previous = dict(change.replay or {})
-    overrides, soft, line = live_plan(lot.dials)
-    if any(key in previous for key in P2_DIAL_KEYS):
-        return replay(lot, overrides=previous)
-    if soft == "p2" and STOP_KEY in previous:
-        line = float(previous[STOP_KEY])
-        previous = {k: v for k, v in previous.items() if k != STOP_KEY}
-    return replay(lot, overrides={**overrides, **previous}, soft=soft, soft_line=line)
+    if not any(key in previous for key in P2_DIAL_KEYS):
+        values = {**dict(getattr(lot.dials, "values", None) or {}), **previous}
+        hard, stop = values.get(P2_HARD_KEY), values.get(STOP_KEY)
+        numbers = all(isinstance(x, int | float) and not isinstance(x, bool) for x in (hard, stop))
+        if values.get(P2_SECOND_KEY) is True and not (numbers and hard > stop):                  # type: ignore[operator]
+            previous = {**previous, **P2_OFF_OVERRIDES}
+    return replay(lot, overrides=previous)
 
 
 def paired_effect(lots: Sequence[ArmLot], change: PaperChange, model: str) -> PairedEffect:
-    """The same lots replayed under the previous value of the change's dial: (new) minus (old), ONE fill model on both sides. BOTH sides run the plan that
-    was live at the lot's entry (a second reading under the line, when it was live), never the plain stop. A build that cannot be replayed has no money
-    effect."""
+    """The same lots replayed under the previous value of the change's dial: (new) minus (old), ONE fill model on both sides. BOTH sides run the dials that
+    were live at the lot's entry (the second reading under the line, when it was live, with the engine's memory of each lot), never the plain stop. A build that
+    cannot be replayed has no money effect."""
     if change.replay is None:
         return PairedEffect(False, None, 0, AIM_ONLY, model)
     total, n, left = 0.0, 0, 0
     for lot in lots:
-        overrides, soft, line = live_plan(lot.dials)
-        new, old = replay(lot, overrides=overrides, soft=soft, soft_line=line), _old_side(lot, change)
+        new, old = replay(lot), _old_side(lot, change)
         a, b = new.dollars(lot, model), old.dollars(lot, model)
         if not (new.complete and old.complete) or a is None or b is None:
             left += 1

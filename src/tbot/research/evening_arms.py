@@ -7,12 +7,15 @@ Each evening he asks "what changed, and how did it respond" and "what would the 
 
 THE ENGINE. :func:`replay` walks a lot's recorded fresh bids (the held path, then the option book after the real exit) and asks the LIVE function
 ``long_term_exits.decide`` at each one, with the profile and the dials of the lot's OWN entry instant (``what_if_ladder.dials_at``): never a copy of the rule.
-Two soft layers sit on top of ``decide`` for the rules that are not live yet (P2, the second reading under the line; P4, the stock-confirmed stop): they act
-only when ``decide`` says HOLD, and they are WATCH-ONLY arms. A fill is priced two ways: the next fresh reading within 130 s of the decision (``next``), and
-the deciding bid itself (``same``); the same-day sale fills at its deciding bid in both. An arm's dollars are after the lot's own recorded fee.
+P2, the second reading under the line, is the sibling build's own rule (LONG-TERM-STOP-2READINGS): the walk keeps the engine's memory of each lot (the previous
+fresh printed bid, ``next_stop_reading``, a fresh one for each lot, forgotten at a ``process start`` inside the hold as the engine forgets it) and hands it to
+``decide`` as ``stop_previous_bid`` with ``stop_memory``: there is no copy of the rule in this file. One soft layer is left on top of ``decide``, for the rule that is not
+built: P4, the stock-confirmed stop; it acts only when ``decide`` says HOLD and it is a WATCH-ONLY arm. A fill is priced two ways: the next fresh reading within 130 s
+of the decision (``next``), and the deciding bid itself (``same``); the same-day sale fills at its deciding bid in both. An arm's dollars are after the lot's own recorded fee.
 
-THE ARMS. LIVE (the rules in force at the entry), REF15 and REF20 (the plain stops, printed for his 4 Dec look and judged by nobody), P2 and P4 (watch-only
-stops) and CUTOFF (no new long_term buy in the first minutes of the session: removes real lots, or, when the rule is live, adds the candidates it refused,
+THE ARMS. LIVE (the rules in force at the entry: no override, the dials of the entry as they are), REF15 and REF20 (the plain stops, second reading off, printed for
+his 4 Dec look and judged by nobody), P2 (the second reading under the line: watch-only before the dials row that makes it live, "without P2" after it) and P4 (a
+watch-only stop) and CUTOFF (no new long_term buy in the first minutes of the session: removes real lots, or, when the rule is live, adds the candidates it refused,
 priced on the option book alone and labelled so). An unread input prints ``not computable`` with the reason, never zero.
 
 THE JUDGING RULE (pre-registered here, before any session it judges): the family is K = 3 (P2, CUTOFF, P4); only same-day-era lots opened from Mon 30 Nov
@@ -76,7 +79,6 @@ __all__ = [
     "evaluate_lot",
     "holm_reject",
     "judge_family",
-    "live_plan",
     "paired_lots",
     "rank_arms",
     "refused_only_by_the_cutoff",
@@ -92,20 +94,20 @@ NEXT_FILL_MAX_GAP_S = 130.0
 """The next reading prices a fill only when it is at most this long after the decision (two cycles and a little): else the deciding bid."""
 HOLE_S = 300.0
 """A hole in the walk longer than this is named, and the day prints a sensitivity total without the lots that have one."""
-P2_SOFT_LINE = 0.10
-"""P2 (watch-only): the SECOND fresh reading in a row at or under this loss sells; a recovery above it resets the count."""
+P2_STOP_FRACTION = 0.10
+"""P2 (the second reading under the line): the line. The live ``decide`` sells at the SECOND fresh printed bid in a row at or under this loss, or at once at the hard line."""
 P2_HARD_FRACTION = 0.15
-"""P2's hard line: a reading at or under this loss sells at once (the live ``decide`` with this stop)."""
-P2_READINGS = 2
+"""P2's hard line: a reading at or under this loss sells at once (``long_term_stop_hard_fraction``)."""
 P4_SOFT_LINE = 0.10
 """P4 (watch-only): the first reading at or under this loss is judged against the stock; the hard line is :data:`P2_HARD_FRACTION`."""
 P4_EXPLAIN_FRACTION = 0.5
 """P4: the drop is explained when the stock move times the entry delta covers at least this share of the drop from the entry bid. Unknown sells."""
-P2_DIAL_KEYS: tuple[str, ...] = ("long_term_stop_second_reading",)
+P2_SECOND_KEY = "long_term_stop_second_reading"
+P2_DIAL_KEYS: tuple[str, ...] = (P2_SECOND_KEY,)
 """The dials keys that say P2 is LIVE at an entry (the sibling build RL pins them in every row: off in the old rows). A key the row lacks reads as not live."""
 P2_HARD_KEY = "long_term_stop_hard_fraction"
-P2_OFF_OVERRIDES: Mapping[str, Any] = {"long_term_stop_second_reading": False}
-"""The dials override that switches P2 off in the replay of a lot that entered with it live."""
+P2_OFF_OVERRIDES: Mapping[str, Any] = {P2_SECOND_KEY: False}
+"""The dials override that switches P2 off in a replay: the plain stop of the dials, and no ERROR from the sibling's reader about a hard line that is not above the stop."""
 CUTOFF_DIAL_KEYS: tuple[str, ...] = ("long_term_first_entry_min",)
 """The dials key whose value above :data:`CUTOFF_OFF_VALUE` says the first-entry cutoff is LIVE at an entry (the rollback value is the off value)."""
 CUTOFF_OFF_VALUE = 1.0
@@ -115,6 +117,8 @@ CUTOFF_MINUTES = 20.0
 """The cutoff the arm tests: no long_term buy decided before the open plus this many minutes."""
 REF_STOPS: Mapping[str, float] = {"REF15": 0.15, "REF20": 0.20}
 STOP_KEY = "long_term_stop_fraction"
+P2_ON_OVERRIDES: Mapping[str, Any] = {STOP_KEY: P2_STOP_FRACTION, P2_SECOND_KEY: True, P2_HARD_KEY: P2_HARD_FRACTION}
+"""The dials that make a lot's replay the live second-reading rule, whatever the stop of its own entry was (the rule's own line and hard line)."""
 LOOKS = (30, 60)
 """The two pre-registered looks, in independent windows."""
 MIN_CLEAN_SESSIONS = 15
@@ -130,7 +134,7 @@ SNAPSHOT_LAG_MAX_S = 120.0
 ARM_NAMES = ("LIVE", "REF15", "REF20", "P2", "P4", "CUTOFF")
 FAMILY = ("P2", "CUTOFF", "P4")
 SESSION_END_REASONS = frozenset({"long_term_session_end", "long_term_session_end_stale"})
-RULES_TAG = "wa-rules-2"
+RULES_TAG = "wa-rules-3"
 """Bumped by hand when the walk's own logic changes (the constants above are hashed into the version by themselves)."""
 
 _SIGN = {"next": "next", "same": "same"}
@@ -380,9 +384,23 @@ def _soft_p4(lot: ArmLot, point: PathPoint) -> str | None:
     return "p4_soft" if explained >= P4_EXPLAIN_FRACTION * drop else None
 
 
+def _stop_memory_applies(values: Mapping[str, Any], profile: Any) -> bool:
+    """The engine's gate for the stop's memory (``Engine._stop_reading``): the switch exactly ``True`` AND the profile exactly ``paper`` AND the reader of the dials says
+    the rule is on (a hard line above the stop line). Anything else is the plain stop, and ``decide`` is then handed no memory. ``long_term_stop_second_reading`` and
+    ``profile`` are pinned in every dials row (``what_if_ladder``), so a row before Mon 30 Nov 2026 is the plain stop."""
+    return values.get(P2_SECOND_KEY) is True and values.get("profile") == "paper" and bool(getattr(profile, "stop_second_reading", False))
+
+
 def replay(lot: ArmLot, *, overrides: Mapping[str, Any] | None = None, soft: str | None = None, soft_line: float | None = None) -> Replay:
-    """Walk the lot's fresh bids through the live ``decide`` with the dials of its entry (plus ``overrides``), and, when ``soft`` is ``p2`` or ``p4``, the
-    watch-only soft layer. The floor's memory and the soft counters reset at each ``process start`` inside the hold (the engine forgets them)."""
+    """Walk the lot's fresh bids through the live ``decide`` with the dials of its entry (plus ``overrides``), and, when ``soft`` is ``p4``, the watch-only soft layer.
+
+    **The stop's second reading is the live rule, not a copy (LONG-TERM-STOP-2READINGS).** The walk keeps the engine's memory of the lot: ``stop_prev`` is the
+    previous fresh printed bid (a fresh memory for each lot and each arm; ``None`` at the fill), handed to ``decide`` as ``stop_previous_bid`` with ``stop_memory`` only
+    where the engine's own gate holds (:func:`_stop_memory_applies`), and moved on AFTER the decision by :func:`long_term_exits.next_stop_reading` with the point's own bid
+    and age: a stale point neither counts nor resets. At a ``process start`` inside the hold the engine forgets the lot's memory and the lot, opened before that process, has
+    no reading path: the plain stop for the rest of its hold (``Engine._stop_reading``), and so has the walk. The floor's memory and P4's zone reset there too."""
+    if soft not in (None, "p4"):
+        raise ValueError(f"soft must be None or 'p4', not {soft!r}: the second reading is the live rule (decide with the stop's memory), not a soft layer")
     if lot.path_why:
         return _incomplete(lot.path_why)
     if lot.dials is None or not getattr(lot.dials, "values", None):
@@ -401,11 +419,12 @@ def replay(lot: ArmLot, *, overrides: Mapping[str, Any] | None = None, soft: str
     if first_gap > START_GAP_S:
         return _incomplete(f"the path starts {first_gap / 60.0:.0f} min after the fill (the first fresh bid is at "
                            f"{path[0].at.astimezone(ET):%H:%M:%S} ET): a stop may have been crossed before it")
-    line = P2_SOFT_LINE if soft_line is None else soft_line
+    line = P4_SOFT_LINE if soft_line is None else soft_line
     restarts = sorted(r for r in lot.restarts if r > lot.opened_at)
     resets = 0
     peak: float | None = None
-    consecutive = 0
+    memory = _stop_memory_applies(values, profile)
+    stop_prev: float | None = None
     in_zone = False
     last_at = lot.opened_at
     largest = 0.0
@@ -417,25 +436,24 @@ def replay(lot: ArmLot, *, overrides: Mapping[str, Any] | None = None, soft: str
         last_at = point.at
         while restarts and restarts[0] <= point.at:
             restarts.pop(0)
-            peak, consecutive, in_zone = None, 0, False
+            peak, in_zone = None, False
+            stop_prev, memory = None, False               # the engine forgot the lot's reading: the plain stop for the rest of the hold
             resets += 1
         bid = float(point.bid or 0.0)
         peak = lte.next_floor_peak(peak, bid, bid, point.age_s)
         decision = lte.decide(
             now=point.at, entry_price=lot.paid, mark=bid, sellable=bid, opened_at=lot.opened_at, expiry=None, config=values,
             next_event_date=_next_event(point.at, calendar), printed_bid=bid, quote_age_s=point.age_s, profile=profile,
-            close_before_end_min=event_aware_rules(point.at, flatten_rules, calendar).close_before_end_min, floor_peak=peak)
+            close_before_end_min=event_aware_rules(point.at, flatten_rules, calendar).close_before_end_min, floor_peak=peak,
+            stop_previous_bid=stop_prev if memory else None, stop_memory=memory)
+        # The stop's memory moves on AFTER the decision, with the very bid and age `decide` read: `decide` is never judged against its own reading.
+        stop_prev = lte.next_stop_reading(stop_prev, bid, bid, point.age_s)
         if not _is_hold(decision.reason):
             decided = (point, _reason_text(decision.reason))
             break
         gain = bid / lot.paid - 1.0
         under = gain <= -line + EDGE_TOLERANCE
-        if soft == "p2":
-            consecutive = consecutive + 1 if under else 0
-            if consecutive >= P2_READINGS:
-                decided = (point, "p2_confirm")
-                break
-        elif soft == "p4":
+        if soft == "p4":
             if under and not in_zone:
                 in_zone = True
                 verdict = _soft_p4(lot, point)
@@ -465,34 +483,23 @@ def _next_event(now: dt.datetime, calendar: list) -> dt.date | None:
 
 
 # ------------------------------------------------------------------------------------------------------ the lot rows
-def live_plan(dials: Any) -> tuple[dict[str, Any], str | None, float | None]:
-    """``(overrides, soft, soft_line)`` of the LIVE arm: the dials as they were at the entry; with P2 live, the hard line is the hard-fraction dial."""
-    if not _p2_live(dials):
-        return {}, None, None
-    values = dials.values
-    hard = _num(values.get(P2_HARD_KEY))
-    if hard is not None:
-        return {STOP_KEY: hard}, "p2", _num(values.get(STOP_KEY))
-    return {}, "p2", None
-
-
 def evaluate_lot(lot: ArmLot, *, has_cutoff_record: bool = False) -> LotRow:
     """Every arm for one lot. A lot whose path cannot be walked (or ends before the same-day sale) is left out of EVERY arm, with the reason."""
     p2_live, cutoff_live = _p2_live(lot.dials), _cutoff_live(lot.dials)
     if lot.modelled:
         return _modelled_row(lot, p2_live, cutoff_live)
-    live_overrides, live_soft, live_line = live_plan(lot.dials)
-    live = replay(lot, overrides=live_overrides, soft=live_soft, soft_line=live_line)
+    # LIVE has no overrides: it is the dials of the entry, the second reading included from the Mon 30 Nov row on, and `decide` is asked with the engine's memory.
+    live = replay(lot)
     arms: dict[str, ArmOutcome] = {"LIVE": ArmOutcome("LIVE", "the rules in force at the entry", live)}
     for name, stop in REF_STOPS.items():
-        arms[name] = ArmOutcome(name, f"a plain {stop:.0%} stop", replay(lot, overrides={STOP_KEY: stop}))
+        # a plain stop: the second reading is switched off explicitly (the sibling's reader would say "the hard line is not above the stop" at 0.15 and 0.20)
+        arms[name] = ArmOutcome(name, f"a plain {stop:.0%} stop", replay(lot, overrides={STOP_KEY: stop, **P2_OFF_OVERRIDES}))
     if p2_live:
         arms["P2"] = ArmOutcome("P2", "without P2 (a plain stop)", replay(lot, overrides=dict(P2_OFF_OVERRIDES)))
     else:
-        arms["P2"] = ArmOutcome("P2", "with P2 (second reading under the line)",
-                                replay(lot, overrides={STOP_KEY: P2_HARD_FRACTION}, soft="p2", soft_line=P2_SOFT_LINE))
+        arms["P2"] = ArmOutcome("P2", "with P2 (the second reading under the line: the live rule)", replay(lot, overrides=dict(P2_ON_OVERRIDES)))
     arms["P4"] = ArmOutcome("P4", "with P4 (stock-confirmed stop, watch-only)",
-                            replay(lot, overrides={STOP_KEY: P2_HARD_FRACTION}, soft="p4", soft_line=P4_SOFT_LINE))
+                            replay(lot, overrides={STOP_KEY: P2_HARD_FRACTION, **P2_OFF_OVERRIDES}, soft="p4", soft_line=P4_SOFT_LINE))
     decided = lot.decided_at or lot.opened_at
     if cutoff_live:
         arms["CUTOFF"] = ArmOutcome(
@@ -516,8 +523,7 @@ def evaluate_lot(lot: ArmLot, *, has_cutoff_record: bool = False) -> LotRow:
 
 def _modelled_row(lot: ArmLot, p2_live: bool, cutoff_live: bool) -> LotRow:
     """A candidate the bot did not buy: only the CUTOFF arm holds it (the live arm has no such lot), priced on the option book alone."""
-    overrides, soft, line = live_plan(lot.dials)
-    rep = replay(lot, overrides=overrides, soft=soft, soft_line=line)
+    rep = replay(lot)
     arms = {name: ArmOutcome(name, "not held by the bot", None, removed=True) for name in ARM_NAMES}
     arms["CUTOFF"] = ArmOutcome("CUTOFF", "modelled (book path only)", rep)
     return LotRow(lot, arms, rep.complete, None if rep.complete else rep.why, None, p2_live, cutoff_live)
@@ -955,7 +961,7 @@ class ArmsDay:
 def arms_version() -> str:
     """``wa`` plus the first 8 hex of a hash of every constant that defines an arm and of the walk's rules tag: a changed definition is a new version."""
     parts = {
-        "tag": RULES_TAG, "p2_soft": P2_SOFT_LINE, "p2_hard": P2_HARD_FRACTION, "p2_readings": P2_READINGS, "p4_soft": P4_SOFT_LINE,
+        "tag": RULES_TAG, "p2_stop": P2_STOP_FRACTION, "p2_hard": P2_HARD_FRACTION, "p2_on": dict(P2_ON_OVERRIDES), "p4_soft": P4_SOFT_LINE,
         "p4_explain": P4_EXPLAIN_FRACTION, "next_gap": NEXT_FILL_MAX_GAP_S, "start_gap": START_GAP_S, "fresh": FRESH_AGE_S, "hole": HOLE_S,
         "cutoff": CUTOFF_MINUTES, "refs": dict(REF_STOPS), "p2_keys": list(P2_DIAL_KEYS), "p2_off": dict(P2_OFF_OVERRIDES),
         "cutoff_keys": list(CUTOFF_DIAL_KEYS), "arms": list(ARM_NAMES), "looks": list(LOOKS), "alpha": ALPHA, "sessions": MIN_CLEAN_SESSIONS,

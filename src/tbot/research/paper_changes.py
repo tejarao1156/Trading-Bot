@@ -16,8 +16,20 @@ AN UNLISTED CHANGE IS PRINTED, NEVER ABSORBED. :func:`unlisted_findings` compare
 lists the files of the paper path that changed since the last listed build; each finding reads ``UNLISTED PAPER CHANGE: ...`` and E4 refuses to credit
 any period it touches.
 
+A ROW CAN BE PENDING. ``pending`` is a text, empty for a change that is on disk and was loaded by a start. A pending row is a change that is BUILT and not yet live
+(Mon 30 Nov 2026: the two rules of the sibling build RL and this build's own build token): it has no go-live record, so :func:`derive_live_from` never makes it live
+(no start row can load what is not on disk), it is in no period, it lists no setting value and no commit, and :func:`pending_lines` prints it with the word PENDING.
+The go-live commit replaces its ``written_at``, ``written_source`` and ``commit`` with the real ones and clears ``pending``; until then the settings and the files it
+touches are an UNLISTED PAPER CHANGE, which is the guard working.
+
+THE TABLE IS NOT EVERY PAPER CHANGE. It holds the changes that moved a paper decision or the data a decision reads, from 18 Nov 2026. It does not hold: the 20 Nov
+join (the fast lane of the Sell button, `engine.py` and `config.py`), the 21 Nov wave-1 join (`engine.py`, `long_term.py`, `cost_gate.py`), D12 (rule R19 removed from
+`rules.py`) and the 26 Nov S1, P1 and N1 builds (the SPY and QQQ lane, the Pyth source, the night quote), and it names no row for option A (the take-profit shadow:
+research code that no paper path imports) and no row for T-STAMP (tests): each of those two touches no file of the paper path, so there is no row and a later reader
+should not add one. On the ledger of 27 Nov no lot falls in the gaps of the missing rows, so no figure moves today; the entry says so.
+
 Pure: no I/O, no clock, no random numbers. Offline research code, not loaded by the bot. Not locked to paper in code: it reads and prints; it places no
-order and writes no setting. The seed rows are the ten changes of 18 to 27 Nov 2026; a new change is a new row in a commit of its own.
+order and writes no setting. The seed rows are the changes of 18 to 27 Nov 2026 and the pending ones; a new change is a new row in a commit of its own.
 """
 from __future__ import annotations
 
@@ -39,6 +51,7 @@ __all__ = [
     "derive_live_from",
     "dials_disagreements",
     "group_periods",
+    "pending_lines",
     "render_change_log",
     "unlisted_findings",
 ]
@@ -88,6 +101,9 @@ class PaperChange:
     """The dials override that replays the PREVIOUS value (``{"long_term_stop_fraction": 0.15}`` for the 10% stop); ``None``: a build that cannot be replayed."""
     kill: str = ""
     his_words: str = ""
+    pending: str = ""
+    """Empty: the change is on disk and a start loaded it. Not empty: the change is BUILT and not live, with the reason (no go-live record exists). A pending row has no
+    ``commit``, is never live, lists no value and is in no period; the go-live commit sets the real ``written_at``, ``written_source`` and ``commit`` and clears this."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,8 +194,41 @@ PAPER_CHANGES: tuple[PaperChange, ...] = (
         written_at=_t(2026, 11, 27, 6, 29, 22), written_source="base_tsla reflog: merge 9911e0e6 (fast-forward); the row was written at 06:29:51 ET",
         keys={"long_term_stop_fraction": (0.15, 0.10)}, aim="smaller loss a stop", measure="stop_share",
         replay={"long_term_stop_fraction": 0.15}),
+    PaperChange(
+        id="more-warm-batches", kind="build",
+        summary="the warm pass asks 9 batches (7 for the affordable window) on a read in which no request failed, and today's 6 and 4 on every other read (R1 step 1)",
+        entry="More of the affordable `long_term` window is read every read (R1 step 1)", commit="9c22ab19", written_at=_t(2026, 11, 27, 18, 59, 27),
+        written_source="base_tsla reflog: merge ll/p27-join (fast-forward), which holds the merge of R1 step 1 (`44a44f59`)",
+        aim="the rows the picker and the entry read are fresher; no trade change is expected", measure="entry_cancel_share",
+        his_words="Yes, build step 1 (Recommended)"),
+    PaperChange(
+        id="stop-2readings", kind="setting+build", pending="PENDING: built on 27 Nov 2026 (branch ll/p27-rules), live only after its gates and the go-live record of Mon 30 Nov 2026; "
+                                                          "the instant below is a placeholder, not a go-live",
+        summary="a long_term stop sells at the second fresh reading in a row at or under -10%, or at once at -15% (LONG-TERM-STOP-2READINGS)",
+        entry="A `long_term` stop sells at the second fresh reading in a row at or under the line, or at once at -15% (LONG-TERM-STOP-2READINGS)", commit=None,
+        written_at=_t(2026, 11, 30, 0, 0, 0), written_source="PENDING: no go-live record yet (placeholder: Mon 30 Nov 2026 00:00 ET)",
+        keys={"long_term_stop_second_reading": (False, True)}, aim="a lot is not sold on one low reading; a smaller loss a stop", measure="stop_share",
+        replay={"long_term_stop_second_reading": False}, his_words="Live from Monday (Recommended)",
+        kill="one row back: long_term_stop_second_reading false, then a restart"),
+    PaperChange(
+        id="first-entry-20", kind="setting+build", pending="PENDING: built on 27 Nov 2026 (branch ll/p27-rules), live only after its gates and the go-live record of Mon 30 Nov 2026; "
+                                                          "the instant below is a placeholder, not a go-live",
+        summary="no long_term buy before the open plus 20 minutes (R23, LONG-TERM-FIRST-ENTRY)",
+        entry="No `long_term` buy in the first 20 minutes after the open (R23, LONG-TERM-FIRST-ENTRY)", commit=None,
+        written_at=_t(2026, 11, 30, 0, 0, 0), written_source="PENDING: no go-live record yet (placeholder: Mon 30 Nov 2026 00:00 ET)",
+        keys={"long_term_first_entry_min": (1.0, 20.0)}, aim="no buy in the first 20 minutes: fewer lots from the opening whipsaw", measure="lots_per_session",
+        his_words="Live from Monday", kill="one row back: long_term_first_entry_min 1.0, then a restart"),
+    PaperChange(
+        id="build-id-token", kind="build", pending="PENDING: built on 27 Nov 2026 (branch ll/p27-w3-evening), live only after its gates and the go-live record of Mon 30 Nov 2026; "
+                                                  "the instant below is a placeholder, not a go-live",
+        summary="the first process-start row of the day names the build (the commit and a fingerprint of the code files) and a dry run (E2)",
+        entry="The evening comparison (W3: E1 to E4, E2, the build in the boot log)", commit=None,
+        written_at=_t(2026, 11, 30, 0, 0, 0), written_source="PENDING: no go-live record yet (placeholder: Mon 30 Nov 2026 00:00 ET)",
+        aim="a record, not a rule: no paper decision changes (the row exists because app.py is on the paper path)", measure="net_per_lot",
+        kill="BUILD_LINE_ENABLED False, then a restart"),
 )
-"""The ten changes of 18 to 27 Nov 2026, oldest first. Every ``written_at`` is the instant the change was on disk; the start that loaded each is DERIVED."""
+"""The changes of 18 to 27 Nov 2026 and the pending ones, oldest first. Every ``written_at`` of a live row is the instant the change was on disk; the start that
+loaded each is DERIVED. A pending row's ``written_at`` is a placeholder and is read by nothing. It is NOT every paper change (the module says which are missing)."""
 
 
 # ------------------------------------------------------------------------------------------------------ live_from
@@ -200,6 +249,8 @@ def derive_live_from(change: PaperChange, starts: Sequence[dt.datetime | StartRo
 
     A change that moves only keys the bot reads every cycle is live from the write. Every other change is live from the first ``process start`` row at
     or after ``written_at`` that is not a dry run (a candidate or ``--dry-run`` start is not a restart that loaded a change)."""
+    if change.pending:
+        return None                                                # built, not on disk as live: no start row can have loaded it
     written = _aware(change.written_at, "written_at")
     if change.live_read_keys and change.keys and set(change.keys) <= set(change.live_read_keys):
         return Live(written, f"the write ({change.written_source}): the bot reads {', '.join(change.live_read_keys)} every cycle, so no restart is needed")
@@ -262,7 +313,7 @@ def dials_disagreements(starts: Sequence[dt.datetime | StartRow], changes: Seque
 
 def _last_listed_values(changes: Sequence[PaperChange]) -> dict[str, Any]:
     last: dict[str, Any] = {}
-    for change in sorted(changes, key=lambda c: c.written_at):
+    for change in sorted((c for c in changes if not c.pending), key=lambda c: c.written_at):      # a pending row lists nothing
         for key, (_old, new) in change.keys.items():
             last[key] = new
     return last
@@ -301,3 +352,13 @@ def render_change_log(periods: Sequence[Period]) -> list[str]:
         for change, source in zip(period.changes, period.sources, strict=True):
             lines.append(f"  - {change.id}: {change.summary}. Aim: {change.aim or 'not stated'}. Live from: {source}.")
     return lines
+
+
+def pending_lines(changes: Sequence[PaperChange] | None = None) -> list[str]:
+    """One line a pending change: built and not live, with the reason. No start is printed for it, because none can have loaded it. Empty: nothing is pending."""
+    out: list[str] = []
+    for change in PAPER_CHANGES if changes is None else changes:
+        if change.pending:
+            out.append(f"- PENDING {change.id}: {change.summary}. {change.pending}. Aim: {change.aim or 'not stated'}. It is in no period and credited with nothing; "
+                       f"until the go-live record exists its settings and files are an UNLISTED PAPER CHANGE.")
+    return out

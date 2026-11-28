@@ -551,6 +551,7 @@ def _arms_report(day: dt.date, *, trips: Sequence | None, lot_paths: dict | None
         lines.append(finding)
     change_lines = ["The dated log of the paper changes the table holds (not every paper change: the 20 and 21 Nov joins, D12 and the 26 Nov builds have no row). `live_from` is read from the bot's own start rows, never typed.", ""]
     change_lines += pcs.render_change_log(periods) if periods else ["- No change is dated: no `process start` row of the bot could be read after any change was written (unknown, not 'no change')."]
+    change_lines += pcs.pending_lines()                                  # built and not live: PENDING, never a period (no go-live record exists)
     for finding in unlisted + [f"TABLE DISAGREES WITH THE GRADER'S DIALS: {x}" for x in disagree]:
         change_lines.append(finding)
     change_lines.append("")
@@ -568,7 +569,7 @@ def _arms_report(day: dt.date, *, trips: Sequence | None, lot_paths: dict | None
             "changes": [{"id": c.id, "kind": c.kind, "summary": c.summary, "entry": c.entry, "commit": c.commit, "written_at": c.written_at.isoformat(),
                          "live_from": (lambda found: None if found is None else {"at": found.at.isoformat(), "source": found.source})(pcs.derive_live_from(c, starts)),
                          "keys": {k: list(v) for k, v in c.keys.items()}, "aim": c.aim, "measure": c.measure,
-                         "replayable": c.replay is not None} for c in pcs.PAPER_CHANGES],
+                         "replayable": c.replay is not None, "pending": bool(c.pending)} for c in pcs.PAPER_CHANGES],
             "periods": [{"ids": list(p.ids), "start": p.start.isoformat(), "end": p.end.isoformat() if p.end else None} for p in periods],
             "unlisted": list(unlisted), "dials_disagreements": list(disagree)},
         "before_after": [{"id": r.change.id, "before": _stats_json(r.before), "after": _stats_json(r.after), "unlisted": r.unlisted,
