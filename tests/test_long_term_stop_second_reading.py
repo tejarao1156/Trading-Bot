@@ -376,6 +376,41 @@ def test_a_stale_cycle_reset_the_count():
     assert not rig.held and rig.look[0] == "long_term_stop", "the blind cycle reset the count: the lot waited for a third reading"
 
 
+def test_a_stale_bid_above_the_line_reset_the_count_through_the_engine():
+    """M42 of the verifier of 27 Nov 2026 (the engine handing age 0 to `next_stop_reading`) lived because the older stale-cycle test sells at the same cycle
+    whether the blind cycle was counted or not. Here it matters: a first reading under the line, a STALE bid above it, a second fresh reading under
+    the line. The stale cycle neither counts nor resets, so the lot is sold at that second fresh reading; a stale bid taken as a fresh one would have
+    reset the count and the lot would have waited for a third."""
+    rig = _rig()
+    rig.tick(11, 0, 7.10)
+    assert rig.held
+    rig.stale_by_s = 120.0
+    rig.tick(11, 1, 7.90)
+    assert rig.held
+    assert next(iter(rig.eng._stop_readings.values()))[0] == pytest.approx(7.10), "a stale bid above the line replaced the stop memory"
+    rig.stale_by_s = 0.0
+    rig.tick(11, 2, 7.05)
+    assert not rig.held and rig.look[0] == "long_term_stop", f"the stale cycle reset the count: {rig.look}"
+    assert "second fresh reading in a row" in rig.look[1] and "$7.10" in rig.look[1], rig.look
+
+
+def test_a_stale_bid_under_the_line_counted_as_a_first_reading_through_the_engine():
+    """The other half of M42: a fresh bid above the line, a STALE bid under it, then a fresh bid under it. The stale bid counted for nothing, so the fresh
+    one is a FIRST reading and holds; the lot is sold at the next fresh one. A stale bid counted as a reading would have sold the lot at the first fresh one."""
+    rig = _rig()
+    rig.tick(11, 0, 7.70)
+    assert rig.held
+    rig.stale_by_s = 120.0
+    rig.tick(11, 1, 7.00)
+    assert rig.held
+    assert next(iter(rig.eng._stop_readings.values()))[0] == pytest.approx(7.70), "a stale bid under the line replaced the stop memory"
+    rig.stale_by_s = 0.0
+    rig.tick(11, 2, 7.05)
+    assert rig.held, "the stale bid counted as a first reading: the lot was sold at its first fresh reading under the line"
+    rig.tick(11, 3, 7.00)
+    assert not rig.held and rig.look[0] == "long_term_stop", rig.look
+
+
 def test_the_hard_line_sold_at_once_through_the_engine():
     rig = _rig()
     rig.tick(11, 0, 6.80)

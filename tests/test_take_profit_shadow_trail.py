@@ -175,6 +175,31 @@ def test_the_extra_rung_was_asked_after_decide_and_never_over_it():
     assert grade2.exit_reason == "long_term_stop" and asked == [], "the stop is decided first, the rung is not asked"
 
 
+def test_the_grader_dropped_the_stop_memory_or_the_extra_rung_when_both_reached_decide():
+    """The join of 27 Nov 2026 combined two edits of one function: the stop's second reading (the previous fresh bid and the memory flag handed to `decide`) and the
+    extra rung. Both must reach it. A first reading under the line is a HOLD, so the rung is asked at it; a second reading closes, so the rung is not asked there."""
+    r = row(when=T)
+    asked = []
+
+    def silent(**kw):
+        asked.append(kw["printed_bid"])
+        return None
+
+    grade = wl.grade_row(r, observations(T, [9.9, 8.95, 8.80, 9.6]), schedule=[], extra_rung=silent)
+    assert grade.exit_reason == "long_term_stop", "the stop memory did not reach decide: the stop sold nowhere or at the first reading"
+    assert asked == [9.9, 8.95], f"the rung is asked at the held readings only (the pending first reading among them): {asked}"
+    assert grade.exit_price == 9.6, "decided at the second reading (8.80), filled at the next observation"
+    sold = []
+
+    def at_first(**kw):
+        sold.append(kw["printed_bid"])
+        return ExitDecision(reason="tp_test", detail="x") if kw["printed_bid"] <= 8.95 else None
+
+    other = wl.grade_row(r, observations(T, [9.9, 8.95, 8.80, 9.6]), schedule=[], extra_rung=at_first)
+    assert other.exit_reason == "tp_test" and sold == [9.9, 8.95], "the extra rung must be asked at the pending first reading and win there"
+    assert wl.grade_row(r, observations(T, [9.9, 8.95, 8.80, 9.6]), schedule=[]).exit_reason == "long_term_stop"
+
+
 def test_the_extra_rung_was_given_the_inputs_the_exit_read():
     seen = {}
 

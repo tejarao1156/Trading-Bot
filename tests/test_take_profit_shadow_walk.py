@@ -78,6 +78,64 @@ def test_the_replay_sold_in_a_stale_quote():
     assert walk(one).status == "path_ended", "merged_path leaves the stale points out; nothing else sells"
 
 
+# ------------------------------------------------------------------------- the stop's second reading (RL fix round 2, 27 Nov 2026)
+def _walk_with(one, **override):
+    """The control's walk with some dials values replaced (the rule loop's own way of switching a rule off in a test)."""
+    base = wl.dials_at(wl.LONG_TERM_LADDER, one.opened_at)
+    dials = tps.rule_dials(dataclasses.replace(base, values={**base.values, **override}), 0.15, "control_15")
+    return tps.walk_lot(one, dials=dials, rule=RULE["control_15"], schedule=[])
+
+
+def test_the_shadow_control_replayed_a_one_reading_stop_after_the_second_reading_went_live():
+    """From Mon 30 Nov the live stop sells at the SECOND fresh reading in a row at or under -10% (LONG-TERM-STOP-2READINGS). The real-lot walk drove the live
+    `decide` with no stop memory, so its control replayed the plain stop while the live bot and `grade_row` ran two readings: the fidelity check would have
+    disagreed on every lot the rule changes. The walk keeps the engine's memory now: a fresh one for each lot, the previous fresh bid handed to `decide`
+    and the new one kept AFTER it."""
+    first, second = 8.95, 8.80                                                     # -10.5% and -12%: both under the line (9.00), neither under the hard line (8.50)
+    res = walk(lot(opened=T, bids=[9.9, first, second, 9.6]))
+    assert (res.status, res.reason, res.price) == ("sold", "long_term_stop", second), "the first reading under the line must hold; the second sells"
+    assert res.at == T + dt.timedelta(minutes=3)
+    old = walk(lot(opened=at(HALF, 10, 0), bids=[9.9, first, second, 9.6]))        # Fri 27 Nov: the dials row of that day has no second reading
+    assert (old.status, old.reason, old.price) == ("sold", "long_term_stop", first), "before the rule the stop sold at the first reading"
+
+
+def test_a_reading_back_above_the_line_did_not_end_the_wait_in_the_shadow_walk():
+    """The engine overwrites the memory with each fresh bid, so a bid above the line is the previous reading of the next one: the count starts again."""
+    res = walk(lot(opened=T, bids=[9.9, 8.95, 9.4, 8.9, 9.5, 9.6]))
+    assert res.status == "path_ended", f"a lone reading under the line, a recovery, another lone reading: no stop (plain would have sold at 8.95): {res}"
+    two = walk(lot(opened=T, bids=[9.9, 8.95, 9.4, 8.9, 8.85, 9.6]))
+    assert (two.reason, two.price) == ("long_term_stop", 8.85), "the second reading in a row after the recovery sells"
+
+
+def test_the_hard_line_was_not_a_wait_in_the_shadow_walk():
+    """At or under -15% the stop sells at the first fresh reading, as the engine's does (an exact -15% bid sells: the exits' own tolerance)."""
+    assert walk(lot(opened=T, bids=[9.9, 8.40, 8.3])).price == 8.40
+    exact = walk(lot(opened=T, bids=[9.9, 8.50, 8.3]))
+    assert (exact.reason, exact.price) == ("long_term_stop", 8.50), "an exact -15% is the hard line"
+
+
+def test_the_stop_memory_of_one_lot_reached_the_next_lot_in_the_shadow_walk():
+    """A fresh memory for each lot: the first lot ends under the line (its memory holds a reading under it); a second lot of the same contract that opens
+    later must start with no reading at all. Handed the first lot's memory, its own first reading would have sold it."""
+    ended = walk(lot(opened=T, bids=[9.9, 8.95]))
+    assert ended.status == "path_ended"
+    later = walk(lot(opened=T + dt.timedelta(minutes=30), bids=[9.9, 8.95, 9.6]))
+    assert later.status == "path_ended", f"the second lot sold on its first reading under the line: {later}"
+    again = walk(lot(opened=T, bids=[9.9, 8.95, 9.6]))
+    assert again.status == "path_ended" and again == walk(lot(opened=T, bids=[9.9, 8.95, 9.6])), "a walk must give the same answer every time"
+
+
+def test_the_shadow_walk_applied_the_second_reading_with_the_rule_off_or_on_a_prod_profile():
+    """The engine's own gate (`_stop_reading`): the key exactly True and the profile exactly paper. Either lock open and the walk is the plain stop."""
+    bids = [9.9, 8.95, 8.80, 9.6]
+    assert _walk_with(lot(opened=T, bids=bids), long_term_stop_second_reading=False).price == 8.95, "the rule off in the dials: the plain stop"
+    assert _walk_with(lot(opened=T, bids=bids), profile="prod").price == 8.95, "a prod profile has no second reading (the pin)"
+    assert _walk_with(lot(opened=T, bids=bids), long_term_stop_second_reading=1).price == 8.95, "only the real boolean True switches the rule on"
+    assert _walk_with(lot(opened=T, bids=bids)).price == 8.80, "and with the dials of the day the rule is on"
+    # a hard line not above the stop switches the rule off (the reader's own rule): the plain stop again
+    assert _walk_with(lot(opened=T, bids=bids), long_term_stop_hard_fraction=0.10).price == 8.95
+
+
 def test_the_flatten_window_of_a_half_day_was_the_normal_twenty_minutes():
     """On a 13:00 close the same-day sale is at 12:40. The window is the calendar's close less the release-aware minutes, never 15:40."""
     opened = at(HALF, 10, 0)
