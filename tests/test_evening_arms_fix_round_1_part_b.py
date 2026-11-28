@@ -224,6 +224,21 @@ def test_the_table_agreed_with_the_engine_on_a_restart_only_because_it_forgot_th
     assert _table_exit(ticks, restarts=()) != engine, "the case does not tell a forgotten lot from a remembered one"
 
 
+def test_a_stale_point_handed_to_the_walk_reset_the_stops_memory(monkeypatch):
+    """``merged_path`` drops stale points, so today the walk meets none and ``next_stop_reading`` returns each point's own bid. If a looser path or a changed bound ever hands
+    the walk a stale point, the memory must stay as it was (a stale cycle neither counts nor resets, as the engine's does): with a plain ``stop_prev = bid`` a stale
+    reading above the line would reset the count and the second fresh reading under the line would not sell."""
+    import tbot.research.stop_pair as sp
+
+    m = ea()
+    items = ((10, 1, 8.00, 3.0), (11, 0, 7.10, 3.0), (11, 1, 7.90, 120.0), (11, 2, 7.05, 3.0))
+    held = tuple(sp.PathPoint(engine_at(h, mi), bid, age, None) for h, mi, bid, age in items)
+    lt = lot(day=ENGINE_DAY, opened="10:00", held=held, after=(), closed="15:50", paid=PAID, occ=ENGINE_OCC, dials=monday_dials(), reason="long_term_stop", decided="10:00")
+    monkeypatch.setattr(m, "_path", lambda one: sorted(one.held, key=lambda point: point.at))
+    got = m.replay(lt)
+    assert got.exit is not None and got.exit.reason == "long_term_stop" and got.exit.decided_at == engine_at(11, 2), got.exit
+
+
 # ============================================================================================ P2 before the dials row
 def test_the_p2_arm_before_the_dials_row_was_the_first_builds_soft_layer():
     """A lot that entered before the Monday row has the second reading off: its P2 arm is the live rule at its own line, ``replay`` under ``P2_ON_OVERRIDES`` (the stop
