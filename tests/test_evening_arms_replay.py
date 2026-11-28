@@ -639,6 +639,82 @@ def test_a_family_read_carried_by_his_hand_sells_was_proposed():
     assert cond["f"][0] is False and "not sold by hand" in cond["f"][1] and j["P2"].verdict == "no pass"
 
 
+def _enough(days, diff=40.0, per_day=2):
+    """``per_day`` non-overlapping paired lots a day on each of ``days`` (the effect ``diff`` with a small alternating noise)."""
+    return [_slot_lot(d, k, diff + (-1) ** (i + k) * 3.0) for i, d in enumerate(days) for k in range(per_day)]
+
+
+def test_the_cutoff_effect_of_the_refused_candidates_was_zeroed_in_the_judging():
+    """Once the cutoff is live, a candidate it refused is a lot the bot never bought: WITHOUT the rule it would have made +$100, WITH it $0, so the
+    rule's effect on it is -$100. ``paired_lots`` wrote both sides as 0 (every real lot reads the same on both sides), so the judging read of the
+    cutoff was always 0, its standard error 0 and it was never judged."""
+    m = ea()
+    _, real = _cutoff_live(lot(held=flat(8.0, "10:11", "15:45"), opened="10:10", decided="10:09:50"))
+    _, cand = _cutoff_live(lot(held=(), after=flat(9.0, "09:52", "15:45"), opened="09:51", decided="09:50:50", occ="TSLA261218P00355000", modelled=True))
+    day = m.build_day(MON, [real], settings={"long_term_stop_fraction": 0.10, "long_term_take_profit_fraction": 0.15}, cutoff_candidates=[cand])
+    eff = m.effect(day.rows, "CUTOFF", "next")
+    assert eff.computable and eff.total is not None and eff.total < -50.0, eff
+    paired = m.paired_lots(day.rows, "CUTOFF")
+    assert sum(x.arm_next - x.live_next for x in paired) == pytest.approx(eff.total, abs=0.01)
+    assert sum(x.arm_same - x.live_same for x in paired) < -50.0
+    modelled = [x for x in paired if x.opened_at == cand.opened_at]
+    assert len(modelled) == 1 and modelled[0].live_next > 50.0 and modelled[0].arm_next == 0.0, modelled
+
+
+def test_a_family_member_with_no_p_value_was_left_out_of_the_holm_count(monkeypatch):
+    """K = 3 is the family: a member that cannot be judged (the cutoff with no record, an arm with no variance) has p = 1 and still counts in the
+    Holm step. P2 at p = 0.012 is rejected at 0.025 alone and NOT at 0.025 / 3."""
+    m = ea()
+    days, _ = _series(16, 0.0)
+    enough = _enough(days)
+    monkeypatch.setattr(m, "_t_sf", lambda t, df: 0.012 if t > 0 else 0.988)
+    j = _family({"P2": enough, "CUTOFF": [], "P4": []}, days)
+    assert j["P2"].read == 1 and j["P2"].holm_help is False and j["P2"].verdict == "no pass", j["P2"]
+    j2 = _family({"P2": enough}, days)                                        # the two other names are not even in the mapping
+    assert j2["P2"].holm_help is False and j2["P2"].verdict == "no pass"
+    monkeypatch.setattr(m, "_t_sf", lambda t, df: 0.001 if t > 0 else 0.999)
+    control = _family({"P2": enough, "CUTOFF": [], "P4": []}, days)
+    assert control["P2"].holm_help is True, control["P2"]
+
+
+def test_the_session_floor_was_counted_on_all_lots_and_not_on_the_judged_windows(monkeypatch):
+    """35 windows on 15 sessions, but the FIRST 30 windows (the look) lie on 10 sessions: the look has 10 sessions, so it is not read."""
+    m = ea()
+    days, _ = _series(15, 0.0)
+    lots = _enough(days[:10], per_day=3) + _enough(days[10:], per_day=1)
+    monkeypatch.setattr(m, "_t_sf", lambda t, df: 0.0005 if t > 0 else 0.9995)
+    j = _family({"P2": lots, "CUTOFF": lots, "P4": lots}, days)
+    assert j["P2"].windows == 35 and j["P2"].sessions == 15
+    assert j["P2"].verdict == "not read yet" and j["P2"].read is None, j["P2"]
+    assert "only 10 clean session" in j["P2"].note, j["P2"].note
+    spread = _enough(days, per_day=2)                                          # 30 windows on 15 sessions: read
+    assert _family({"P2": spread, "CUTOFF": spread, "P4": spread}, days)["P2"].read == 1
+
+
+def test_a_changed_version_did_not_restart_the_count():
+    """``first_day`` is the first day the current arms version ran: a lot before it is not counted, and a start day before Mon 30 Nov never lets an
+    in-sample day in."""
+    m = ea()
+    days, _ = _series(16, 0.0)
+    lots = _enough(days)
+    full = _family({"P2": lots, "CUTOFF": lots, "P4": lots}, days)["P2"]
+    later = days[6]
+    restarted = m.judge_family({"P2": lots, "CUTOFF": lots, "P4": lots}, clean_days=set(days), first_day=later)["P2"]
+    assert full.windows == 32 and restarted.windows == 2 * len([d for d in days if d >= later]) and restarted.sessions == len([d for d in days if d >= later])
+    assert restarted.verdict == "not read yet"
+    early = [_slot_lot(dt.date(2026, 11, 2) + dt.timedelta(days=i), 0, 40.0) for i in range(0, 20)] + lots
+    in_sample = m.judge_family({"P2": early, "CUTOFF": early, "P4": early}, clean_days={x.day for x in early}, first_day=dt.date(2026, 11, 2))["P2"]
+    assert in_sample.windows == 32, "a version start before the first counted day let in-sample days in"
+
+
+def test_a_logic_fix_did_not_move_the_arms_version():
+    """The arms version is a hash of the rules and constants; a fix of the judging logic must change it too (``RULES_TAG``), or the day files of
+    before and after the fix carry one version and the count is not restarted."""
+    m = ea()
+    assert m.RULES_TAG != "wa-rules-1"
+    assert m.arms_version().startswith("wa") and m.arms_version() != "wa70c56511"
+
+
 def test_one_session_carried_the_pass():
     """Nearly all of the effect is one session: left out, the sign does not hold."""
     days, lots = _series(40, 1.0, noise=lambda i: (-1) ** i * 2.0)

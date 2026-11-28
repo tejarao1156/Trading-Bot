@@ -43,7 +43,7 @@ def _trip(day: dt.date, *, opened="10:00:20", closed="10:30:20", reason="long_te
 
 def _inputs(days, *, orders=None, starts=None):
     return SimpleNamespace(entry_orders=orders or {}, chain_rows={d: [] for d in days}, starts=starts, starts_note=None, bars={d: None for d in days},
-                           previous_close={}, slot_refusals={}, entry_stops={}, clock_states={}, degraded=frozenset(), final_bars_note=None)
+                           previous_close={}, slot_refusals={}, entry_stops={}, clock_states={d: "ok" for d in days}, degraded=frozenset(), final_bars_note=None)
 
 
 def _book(day: dt.date, occ: str = OCC):
