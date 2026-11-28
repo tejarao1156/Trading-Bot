@@ -11,8 +11,8 @@ equal, so an offline script can tell whether the files of a start equal a commit
 edited, moves the fingerprint and leaves the commit as it is: that is the point.
 
 THE TOKEN. ``build_token`` is appended to the FIRST ``process start`` row of the ladder (``Application._record_capability``): ``; build 9911e0e6
-code 57811dff10b0``, and ``; dry_run`` for a candidate, a ``--dry-run`` or a ``--once`` start, which is not a restart that loaded a change (the reader of the start rows
-ignores it). ``main`` forces a dry run AFTER ``build`` has reported the build, so the first ladder row marks it from the configuration as it stands when the row
+code 57811dff10b0``, and ``; dry_run`` for a candidate, a ``--dry-run`` or a ``--once`` start, which is not a restart that loaded a change (the readers of the start rows
+that decide from them, ``paper_changes.derive_live_from`` and ``eod_review.load_process_starts``, skip it). ``main`` forces a dry run AFTER ``build`` has reported the build, so the first ladder row marks it from the configuration as it stands when the row
 is written (``mark_dry_run``). The prefix ``process start; `` is unchanged: every reader of the start rows reads that prefix.
 
 Standard library only. Reads files; writes nothing, starts no process, imports no network library and nothing of ``tbot``: this module is read by
