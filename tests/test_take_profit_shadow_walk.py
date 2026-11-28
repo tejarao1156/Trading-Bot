@@ -124,6 +124,22 @@ def test_the_stop_memory_of_one_lot_reached_the_next_lot_in_the_shadow_walk():
     assert later == walk(lot(opened=T + dt.timedelta(minutes=30), bids=[8.95, 9.6, 9.7])), "a walk must give the same answer every time"
 
 
+def test_the_stop_memory_of_one_rule_reached_the_next_rule_of_the_same_lot():
+    """RL delta verify 2, note P2 (28 Nov 2026): the engine's memory is the LOT's, but the shadow walks one lot once for each RULE, and each walk is a separate replay
+    of the same lot. A memory kept for the lot (a dict keyed by the lot, or one list handed to every rule) carried the first rule's last reading into the
+    second rule's first point. The lot's recorded path is 8.95 (a first reading under the line 9.00), 9.6, 8.95: every rule's own walk ends with the memory at 8.95 and
+    the lot open. A rule that starts with the PREVIOUS rule's memory reads its own first point (8.95) as the second in a row and sells at once. Through `build_day`, the
+    one place that walks every rule over a lot: each rule's result must be the one it gives when walked alone, and none may sell."""
+    one = lot(opened=T, bids=[8.95, 9.6, 8.95])
+    day = _day(FULL, [_case(one)])
+    results = day.lots[0].results
+    for rule in tps.RULES:
+        alone = walk(one, rule.id, target=day.lots[0].targets[rule.id])
+        assert alone.status == "path_ended", f"{rule.id}: the lot walked alone ends open (a first reading under the line is a hold): {alone}"
+        assert results[rule.id] == alone, f"{rule.id}: its walk in the day differs from its walk alone (the memory of another rule reached it): {results[rule.id]}"
+    assert [r.status for r in results.values()] == ["path_ended"] * len(tps.RULES), {k: v.status for k, v in results.items()}
+
+
 def test_the_shadow_walk_applied_the_second_reading_with_the_rule_off_or_on_a_prod_profile():
     """The engine's own gate (`_stop_reading`): the key exactly True and the profile exactly paper. Either lock open and the walk is the plain stop."""
     bids = [9.9, 8.95, 8.80, 9.6]
