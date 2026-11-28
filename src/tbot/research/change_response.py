@@ -21,7 +21,15 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from tbot.research.evening_arms import ArmLot, replay, windows_of
+from tbot.research.evening_arms import (
+    P2_DIAL_KEYS,
+    STOP_KEY,
+    ArmLot,
+    Replay,
+    live_plan,
+    replay,
+    windows_of,
+)
 from tbot.research.paper_changes import PaperChange
 
 __all__ = [
@@ -29,6 +37,7 @@ __all__ = [
     "MarketDay",
     "PairedEffect",
     "PeriodStats",
+    "before_period",
     "direction_right",
     "direction_share",
     "market_day",
@@ -163,14 +172,30 @@ class PairedEffect:
     model: str = "next"
 
 
+def _old_side(lot: ArmLot, change: PaperChange) -> Replay:
+    """The lot replayed with the change's dials at their PREVIOUS values, on top of the plan that was live at its entry. A change that switches the second
+    reading itself (a key of ``P2_DIAL_KEYS``) is replayed without the soft layer and without the hard line, as the P2 arm does; a change of the stop
+    moves the soft line of a live second reading (the hard line stays the hard-fraction dial)."""
+    previous = dict(change.replay or {})
+    overrides, soft, line = live_plan(lot.dials)
+    if any(key in previous for key in P2_DIAL_KEYS):
+        return replay(lot, overrides=previous)
+    if soft == "p2" and STOP_KEY in previous:
+        line = float(previous[STOP_KEY])
+        previous = {k: v for k, v in previous.items() if k != STOP_KEY}
+    return replay(lot, overrides={**overrides, **previous}, soft=soft, soft_line=line)
+
+
 def paired_effect(lots: Sequence[ArmLot], change: PaperChange, model: str) -> PairedEffect:
-    """The same lots replayed under the previous value of the change's dial: (new) minus (old), ONE fill model on both sides. A build that cannot be replayed
-    has no money effect."""
+    """The same lots replayed under the previous value of the change's dial: (new) minus (old), ONE fill model on both sides. BOTH sides run the plan that
+    was live at the lot's entry (a second reading under the line, when it was live), never the plain stop. A build that cannot be replayed has no money
+    effect."""
     if change.replay is None:
         return PairedEffect(False, None, 0, AIM_ONLY, model)
     total, n, left = 0.0, 0, 0
     for lot in lots:
-        new, old = replay(lot), replay(lot, overrides=dict(change.replay))
+        overrides, soft, line = live_plan(lot.dials)
+        new, old = replay(lot, overrides=overrides, soft=soft, soft_line=line), _old_side(lot, change)
         a, b = new.dollars(lot, model), old.dollars(lot, model)
         if not (new.complete and old.complete) or a is None or b is None:
             left += 1
@@ -179,6 +204,15 @@ def paired_effect(lots: Sequence[ArmLot], change: PaperChange, model: str) -> Pa
         n += 1
     note = f"{left} lot(s) left out (a path that cannot be walked on both sides)" if left else "every lot has a complete path on both sides"
     return PairedEffect(True, round(total, 2), n, note, model)
+
+
+def before_period(lots_by_period: Sequence[Sequence[ArmLot]], index: int) -> tuple[Sequence[ArmLot], int | None]:
+    """The lots of the nearest EARLIER period that holds any, and its index: the period next door is often empty (a holiday, a weekend, an hour between two
+    restarts). With no earlier period that has a lot there is nothing to compare with: ``((), None)``."""
+    for j in range(index - 1, -1, -1):
+        if lots_by_period[j]:
+            return lots_by_period[j], j
+    return (), None
 
 
 # ------------------------------------------------------------------------------------------------------ text
@@ -191,6 +225,8 @@ class ChangeResponse:
     market_after: Sequence[MarketDay]
     unlisted: bool
     direction: tuple[int, int] | None = None
+    before_label: str | None = None
+    """Which earlier period ``before`` is, when it is not the one next door (the ids of its changes); ``None`` for the period next door."""
 
 
 def _money(value: float | None) -> str:
@@ -218,7 +254,11 @@ def render_change_lines(resp: ChangeResponse) -> list[str]:
         out.append("  - UNLISTED PAPER CHANGE touches this period: the figures are shown and refused, and nothing is credited to this change.")
         out.append("  - " + _stats_text("After", resp.after))
         return out
-    out.append("  - " + _stats_text("Before", resp.before))
+    if resp.before.lots == 0:
+        out.append("  - Before: insufficient (no earlier period holds a lot, so there is nothing to compare with).")
+    else:
+        label = "Before" if not resp.before_label else f"Before (the nearest earlier period with a lot, {resp.before_label})"
+        out.append("  - " + _stats_text(label, resp.before))
     out.append("  - " + _stats_text("After", resp.after))
     if resp.after.lots == 0:
         out.append("  - no lot was opened while this change was the newest loaded (an hour, a weekend or a holiday between two restarts): nothing to compare, and "
