@@ -93,7 +93,9 @@ def test_a_degraded_session_more_than_ten_sessions_back_counted_as_clean():
     """The degraded days were worked out over the 10-session look-back only. Over the whole era a window that covers a whole old session, and a capability
     level of L2 or worse for the whole session, both make that session degraded; a session with neither is not."""
     script = _script()
-    old, cap, quiet = dt.date(2026, 11, 19), dt.date(2026, 11, 20), dt.date(2026, 11, 30)
+    # twelve sessions: the two degraded ones are the FIRST two, so a look-back of the last 10 (mutant 137 kept the slice) cannot reach them
+    days = [dt.date(2026, 11, d) for d in (2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 16, 17)]
+    old, cap = days[0], days[1]
 
     class Window:
         def __init__(self, day):
@@ -104,7 +106,7 @@ def test_a_degraded_session_more_than_ten_sessions_back_counted_as_clean():
 
     s = session_for(cap)
     events = [(s.open - dt.timedelta(hours=1), "L2"), (s.close + dt.timedelta(hours=1), "L4")]
-    got = script._era_degraded_days([old, cap, quiet], [Window(old)], events)
+    got = script._era_degraded_days(days, [Window(old)], events)
     assert got == frozenset({old, cap}), got
 
 
@@ -464,8 +466,10 @@ def test_a_relative_gitdir_in_a_worktree_file_was_resolved_from_the_working_fold
     (wt / "src" / "tbot").mkdir(parents=True)
     (wt / "src" / "tbot" / "a.py").write_text("x = 1\n")
     (wt / ".git").write_text("gitdir: ../main/.git/worktrees/wt\n")
-    elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir()
+    # the process's folder sits two levels down, so "../main/..." read from it names a folder that does not exist (from a sibling of the worktree it
+    # would name the same folder and a gitdir left relative could not be told from one resolved from the worktree: mutant 128 survived that form)
+    elsewhere = tmp_path / "elsewhere" / "deeper"
+    elsewhere.mkdir(parents=True)
     monkeypatch.chdir(elsewhere)
     got = m.read_build(wt)
     assert (got.commit, got.branch) == ("e" * 40, "feature"), (got.commit, got.branch, got.commit_why)
