@@ -480,6 +480,18 @@ def test_the_direction_share_left_a_flat_day_out():
     assert m.direction_share([call, put], {MON: 390.0}) == (0, 2)
 
 
+def test_the_share_of_winning_days_left_out_the_flat_days():
+    """A day that nets exactly zero is a DAY: it is in the denominator of the share and of the interval (1 won of 2 days, one of them flat, is 50%, not
+    100%), and the text says '1 of 2 days'."""
+    t = __import__("tbot.research.target_record", fromlist=["x"])
+    rec = t.target_record([t.RealLot(day=D1, net=10.0, hand_sale=False), t.RealLot(day=D1, net=-10.0, hand_sale=False),
+                           t.RealLot(day=D2, net=5.0, hand_sale=False)])
+    a = rec.account
+    assert (a.days, a.won, a.lost, a.flat) == (2, 1, 0, 1)
+    assert a.share == pytest.approx(0.5) and a.interval == t.clopper_pearson(1, 2)
+    assert "1 of 2 days" in "\n".join(t.render_target_lines(rec))
+
+
 def test_a_dry_run_start_inside_a_lots_hold_was_read_as_a_restart(tmp_path):
     """A start row that the build named ``dry_run`` (a candidate, ``--once``) is not a restart of the live process: it does not reset the floor's
     memory or the soft counters inside a hold."""
