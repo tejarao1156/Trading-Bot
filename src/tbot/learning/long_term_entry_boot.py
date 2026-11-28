@@ -257,6 +257,27 @@ def report_long_term_stop_hold(config: Mapping[str, Any], built_in: Mapping[str,
 FIRST_ENTRY_KEY = "long_term_first_entry_min"
 
 
+def _first_buy_clock(minutes: float) -> str:
+    """The clock the first buy opens at, ``HH:MM`` (and seconds when the minutes are fractional), from the exchange calendar's open of the next trading day
+    plus ``minutes`` (RL fix round 1, 27 Nov 2026): the calendar R23 reads, never a typed 09:30. When the calendar cannot answer the line names no clock, and
+    says what R23 reads instead. Display only; never raises."""
+    try:
+        import datetime as dt
+
+        from tbot.market_calendar import ET, session_for
+
+        day = dt.datetime.now(ET).date()
+        for _ in range(10):
+            session = session_for(day)
+            if session is not None:
+                start = session.open.astimezone(ET) + dt.timedelta(minutes=minutes)
+                return f"{start:%H:%M}" + (f":{start:%S}" if start.second else "")
+            day += dt.timedelta(days=1)
+    except Exception:
+        log.exception("could not read the exchange calendar for the first buy's clock")
+    return f"the exchange calendar's open plus {minutes:g} minutes (the calendar could not be read here)"
+
+
 def report_long_term_first_entry(config: Mapping[str, Any], built_in: Mapping[str, Any],
                                  rows: Mapping[str, Any],
                                  env: Mapping[str, str] | None) -> list[str]:
@@ -271,16 +292,16 @@ def report_long_term_first_entry(config: Mapping[str, Any], built_in: Mapping[st
         if minutes is None:
             minutes = 1.0                       # the key is not in this configuration: R23 is off there, which is the old rule
         source = _source(FIRST_ENTRY_KEY, config, built_in, rows, env)
-        seconds = round((9 * 60 + 30 + minutes) * 60)
-        clock = f"{seconds // 3600:02d}:{seconds % 3600 // 60:02d}" + (f":{seconds % 60:02d}" if seconds % 60 else "")
+        clock = _first_buy_clock(minutes)
         if minutes <= 1.0:
             line = (f"long_term first buy: from 09:31 ET (the old rule: R23 refuses nothing the old rules allowed). "
                     f"{FIRST_ENTRY_KEY}={config.get(FIRST_ENTRY_KEY)!r} [{source}]. Set it to 20 to hold the first buy to the exchange "
                     "calendar's open plus 20 minutes (a paper change that needs the operator's word); the direction is read from 09:31 "
                     "whatever the value.")
         else:
-            line = (f"long_term first buy: from {clock} ET (R23: the exchange calendar's open plus {minutes:g} minutes on the Eastern "
-                    f"date; {clock} on a normal day, the same minutes after a 09:30 open on a half day). {FIRST_ENTRY_KEY}="
+            from_clock = f"{clock} ET" if clock[:1].isdigit() else clock
+            line = (f"long_term first buy: from {from_clock} (R23: the exchange calendar's open plus {minutes:g} minutes on the Eastern "
+                    f"date, the same minutes after the open on a half day). {FIRST_ENTRY_KEY}="
                     f"{config.get(FIRST_ENTRY_KEY)!r} [{source}]. A candidate before that is refused by R23 with the rule's own words "
                     "and leaves its prediction row and its refusal row as every refused candidate does; the direction is read from 09:31 "
                     "and nothing else moves (the target, the stop, the floor, the same-day sale, R6, R14, R15, R20, R21 and R22). It "

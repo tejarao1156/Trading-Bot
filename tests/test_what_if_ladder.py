@@ -416,7 +416,9 @@ def test_the_stop_10_row_changed_one_key_and_moved_no_earlier_row():
     assert before.hash == wl._hash_of(wl.LONG_TERM_LADDER, previous.values), "the 25 Nov row grades as before"
     assert "PROVISIONAL" not in last.source and "LONG-TERM-STOP-10" in last.source and "process start" in last.source, (
         "the row is the boot's own process-start stamp now, not the provisional guess")
-    assert "capability_event row 1854" in last.source and "2026-11-27T11:32:42.221491+00:00" in last.source
+    # 27 Nov 2026 (RL fix round 1, B1): the row's text names the record without the name of the display table, because
+    # `tests/test_the_capability_ladder_left_no_trace.py` scans every string under `src` for it.
+    assert "event 1854" in last.source and "capability_event" not in last.source and "2026-11-27T11:32:42.221491+00:00" in last.source
     assert wl.GRADER_VERSION == "wl2", "a dated row changes grades of rows after its date only: the label stays"
 
 

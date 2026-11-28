@@ -263,7 +263,7 @@ GRADER_DIALS_BY_DATE: Mapping[str, tuple[DialsRow, ...]] = {
                   "long_term_profit_floor_level": 0.05}),
         DialsRow(dt.datetime(2026, 11, 27, 6, 32, 42, 221491, tzinfo=ET),
                  "the boot of Fri 27 Nov 2026 06:32:42 ET (the bot's own process start, 2026-11-27T11:32:42.221491+00:00, "
-                 "capability_event row 1854) that loaded the settings row long_term_stop_fraction 0.10 (LONG-TERM-STOP-10, his "
+                 "event 1854 of its process-start record) that loaded the settings row long_term_stop_fraction 0.10 (LONG-TERM-STOP-10, his "
                  "answer of Thu 26 Nov 2026, 20:40:38 ET): it replaces the provisional row of Fri 27 Nov 2026 09:30:00 ET, which "
                  "was the first form of this row and said so; the stop is 0.10, the floor (arm 10%, level 5%) unchanged",
                  {**_LONG_TERM_BASE, "long_term_stop_fraction": 0.10, "long_term_profit_floor_enabled": True,

@@ -580,6 +580,38 @@ def test_s10_modelled_the_live_rule_in_both_arms(monkeypatch):
     assert calls and all(hard is None for _stop, hard in calls), calls
 
 
+def test_the_app_dropped_the_stop_memory_of_a_lot_from_the_candidate_context(tmp_path):
+    """RL fix round 1 (S2, 27 Nov 2026): `Application._build_long_term_candidate_context` copies the engine's exit snapshot of each lot into the context the
+    candidate step judges a hypothetical stop on. A snapshot that carries the previous fresh bid and the memory flag reaches the context with both, flat and
+    per lot; the flag is the exact `True` (a truthy 1 or a missing key is no memory), so a hypothetical stop is judged on the SAME two readings the live lot had."""
+    from tbot.app import build
+    from tests.test_run_parameter_candidates_long_term_wiring import (
+        NOW,
+        OPEN_RESULT,
+        _near_far_quotes,
+        _snapshot,
+        _up_tape,
+    )
+
+    app = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
+    try:
+        near, far = _near_far_quotes()
+        app.engine.last_snapshot = _snapshot(near, far)
+        app.bar_stage = _up_tape()
+        base = {"occ_symbol": near.occ_symbol, "entry_price": 8.0, "quantity": 1, "mark": 7.0, "sellable": 7.0, "opened_at": NOW,
+                "expiry": near.expiry, "printed_bid": 7.0, "quote_age_s": 4.0, "next_event_date": None, "real_exit_reason": None}
+        snaps = {"a": {**base, "stop_previous_bid": 7.10, "stop_memory": True},
+                 "b": {**base, "occ_symbol": far.occ_symbol, "stop_previous_bid": 6.90, "stop_memory": 1},      # a truthy 1 is no memory
+                 "c": dict(base)}                                                                                  # an older snapshot: neither key
+        app.engine.long_term_exit_snapshots = lambda: snaps
+        ctx = app._build_long_term_candidate_context(NOW, OPEN_RESULT)
+        got = [(lot.occ_symbol, lot.stop_previous_bid, lot.stop_memory) for lot in ctx.lots]
+        assert got == [(near.occ_symbol, 7.10, True), (far.occ_symbol, 6.90, False), (near.occ_symbol, None, False)], got
+        assert (ctx.stop_previous_bid, ctx.stop_memory) == (None, False), "the flat fields are the LAST lot's"
+    finally:
+        app.close()
+
+
 def test_the_daily_review_read_the_hard_line_from_a_stale_place():
     """`evaluate_long_term` models the rule from the settings the bot runs on: switch True and a hard line above the stop; otherwise the plain stop."""
     from tbot.research import practice_splits as ps

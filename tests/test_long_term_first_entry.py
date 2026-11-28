@@ -410,6 +410,32 @@ def test_the_boot_never_said_when_long_term_starts_buying(caplog):
     assert "direction is read from 09:31" in text
 
 
+def test_the_boot_line_built_its_clock_from_a_typed_0930(monkeypatch, caplog):
+    """RL fix round 1 (N5, 27 Nov 2026): the boot line's clock is the exchange calendar's open plus the minutes, as R23 reads it, never a typed
+    09:30. A calendar that says the open is 09:45 gives 10:05 for 20 minutes; a calendar that cannot answer gives no clock at all, and the line says so
+    (display only: R23 itself reads `session_for` at every decision)."""
+    import tbot.market_calendar as mc
+    from tbot.learning.long_term_entry_boot import report_long_term_first_entry
+
+    real = mc.session_for
+
+    def late_open(day):
+        session = real(day)
+        return None if session is None else dataclasses.replace(session, open=session.open.replace(hour=9, minute=45))
+
+    monkeypatch.setattr(mc, "session_for", late_open)
+    with caplog.at_level(logging.INFO):
+        report_long_term_first_entry(load_config(env={}), DEFAULTS, {}, {})
+    text = " ".join(r.getMessage() for r in caplog.records)
+    assert "long_term first buy: from 10:05 ET" in text and "09:50" not in text, text
+    caplog.clear()
+    monkeypatch.setattr(mc, "session_for", lambda day: None)
+    with caplog.at_level(logging.INFO):
+        report_long_term_first_entry(load_config(env={}), DEFAULTS, {}, {})
+    blind = " ".join(r.getMessage() for r in caplog.records)
+    assert "09:50" not in blind and "calendar" in blind and "20 minutes" in blind, blind
+
+
 def test_the_boot_line_said_09_50_for_a_changed_key(caplog):
     from tbot.learning.long_term_entry_boot import report_long_term_first_entry
 
