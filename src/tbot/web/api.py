@@ -6381,11 +6381,11 @@ def _flow_missing_reasons(f) -> tuple[str | None, str | None]:
 
 # ---- blockers: the gate the only strategy that trades faces (P-3, UIS-8, 21 Nov 2026) ----
 
-LONG_TERM_GATE_RULES = ("R6", "R14", "R15", "R20", "R21", "R22")
+LONG_TERM_GATE_RULES = ("R6", "R14", "R15", "R20", "R21", "R22", "R23")
 """The risk rules that refuse a ``long_term`` buy. ``/api/blockers`` multiplies news x flow x chart x data, which
 is the path of an untagged news candidate; ``long_term`` takes its direction from the opening-drive move rule and
-meets these. R6 (the cost gate), R20 (its own daily cap), R21 (its $2,000 capital envelope) and R22 (no opposite-side
-lot while one is held) name long-term in their refusal text; R14 (buying power) and R15 (open positions) refuse every proposer and name none. The reason
+meets these. R6 (the cost gate), R20 (its own daily cap), R21 (its $2,000 capital envelope), R22 (no opposite-side
+lot while one is held) and R23 (no buy in the first 20 minutes after the open, 27 Nov 2026) name long-term in their refusal text; R14 (buying power) and R15 (open positions) refuse every proposer and name none. The reason
 is read from the ledger's refusal table, which is where the engine records it. **Not every rule that can refuse a
 long_term buy**: the live ledger also holds R2, R9, R17 and NO_CANDIDATE refusals of it, which this panel does not
 read; the page's heading says so (W6)."""
@@ -8695,6 +8695,14 @@ _SWITCH_WHAT: dict[str, str] = {
         "the last known bid of today, even if that bid is old. The venue fills at its own bid. It is a must-fill "
         "offer, with twice exit_first_concession_ticks. A prod profile always sets this switch to OFF. To stop it, "
         "set the settings row long_term_session_end_stale_ok to false, and then restart."),
+    "long_term_stop_second_reading": (
+        "Stop for long_term, paper only. On is the paper default. A lot is sold by the stop at the second fresh printed "
+        "bid in a row at or under the stop line (long_term_stop_fraction, 10%), or at once at the hard line "
+        "(long_term_stop_hard_fraction, 15%). The first reading only holds. A reading back above the line ends the wait, "
+        "and a cycle with no fresh bid neither counts nor resets. A lot opened before the last restart gets the plain "
+        "stop. The same-day sale and the profit floor still decide first. The rule switches itself off when the hard "
+        "line is not above the stop. A prod profile always sets this switch to OFF. To stop it, set the settings row "
+        "long_term_stop_second_reading to false, and then restart."),
     "capability_events_enabled": (
         "Capability record. It writes each change of the capability level, and the reason, to "
         "the ledger. Only the --status command and the end-of-day review read it. It only "

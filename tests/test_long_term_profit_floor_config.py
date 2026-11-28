@@ -163,7 +163,10 @@ def test_a_frozen_config_from_before_the_floor_turned_it_on(caplog):
     with caplog.at_level(logging.ERROR):
         assert lt.profit_floor_from_config(frozen) == (False, 0.10, 0.0)
         assert lt.profile_from_config(frozen).profit_floor_enabled is False
-    assert not [r for r in caplog.records if r.levelno >= logging.ERROR], "a missing key is not an error"
+    # 27 Nov 2026 (LONG-TERM-STOP-2READINGS): the shipped stop is 0.20 and the new hard line 0.15, so a frozen configuration of DEFAULTS makes the stop's own
+    # reader say once, at ERROR, that the second reading switches itself off. That line is not about a floor key and is the stop rule's own test's subject.
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR and "long_term_stop_hard_fraction" not in r.getMessage()], \
+        "a missing key is not an error"
 
 
 def test_a_floor_value_that_was_not_a_bool_or_a_number_was_read_as_the_nearest_thing(caplog):

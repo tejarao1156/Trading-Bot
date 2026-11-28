@@ -327,7 +327,9 @@ def render_lines(day: StopPairDay) -> list[str]:
     now = "not read" if day.stop_now is None else f"{day.stop_now:.0%}"
     out.append(f"The arms are the fixed values 15% and 20%: the two alternatives to the live stop (15% was live on 24 and 25 Nov, 10% from 27 Nov), "
                f"with the target at +{day.target:.0%} in both. "
-               f"The settings hold a stop of {now} when this record was written; a stopped lot's own stop is in its row.")
+               f"The settings hold a stop of {now} when this record was written; a stopped lot's own stop is in its row. "
+               "From Mon 30 Nov 2026 the live stop also waits for a second fresh reading at or under its line (at once at -15%); "
+               "both arms here are the plain stop, sold at the first fresh reading at or under their line.")
     out.append("Each arm walks the lot's recorded fresh bids while held and the option book's fresh bids after its real exit, to the first fresh "
                f"bid at or after the same-day sale ({day.flatten_at:%H:%M} ET). A path that ends before that is left out of BOTH arms, never read "
                "as the lot's real sale.")

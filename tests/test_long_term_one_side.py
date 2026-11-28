@@ -62,8 +62,9 @@ def test_r22_is_in_the_live_rule_list_right_after_r21():
     assert "r22_long_term_one_side" in names, "R22 is declared but never evaluated"
     assert names.index("r22_long_term_one_side") == names.index(
         "r21_long_term_capital_envelope") + 1
-    # R19 (the model's lower-only rule) was removed on 25 Nov 2026 (D12); R22 is now the last rule.
-    assert names.index("r22_long_term_one_side") == len(names) - 1
+    # R19 (the model's lower-only rule) was removed on 25 Nov 2026 (D12); R22 was then the last rule. 27 Nov 2026 (LONG-TERM-FIRST-ENTRY):
+    # R23 follows it, so R22 is the one before the last.
+    assert names.index("r22_long_term_one_side") == len(names) - 2 and names[-1] == "r23_long_term_first_entry"
 
 
 @pytest.mark.parametrize("held, cand", [("C", "P"), ("P", "C")])

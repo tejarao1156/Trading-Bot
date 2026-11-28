@@ -25,6 +25,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
 ET = ZoneInfo("America/New_York")
 BASE = "20529576"
+ORDER_AT = "5e4c5bd6"
+"""The commit of this entry's own last edit (LONG-TERM-STOP-COUNT, fix round 3): the revert order is applied there, not at the commit that last edited this file."""
 
 
 def _flat(text: str) -> str:
@@ -33,7 +35,11 @@ def _flat(text: str) -> str:
 
 START = "- **No new `long_term` entry after N stops in a day, and a pause after a stop (LONG-TERM-STOP-COUNT, 24 Nov 2026)"
 END = "- **One give-back record and one trend record for each `long_term` lot"
-RAW = CLAUDE[CLAUDE.index(START):CLAUDE.index(END)]
+# 27 Nov 2026 (RL, the build of the two Monday rules): the entry LONG-TERM-STOP-2READINGS now sits right after this one, before the entry that used to follow it, so the
+# range ends at whichever of the two headings comes first.
+NEXT_ENTRY = "- **A `long_term` stop sells at the second fresh reading in a row"
+_ends = [i for i in (CLAUDE.index(END), CLAUDE.find(NEXT_ENTRY)) if i > 0]
+RAW = CLAUDE[CLAUDE.index(START):min(_ends)]
 ENTRY = _flat(RAW)
 
 # his words, each with the Eastern time of the message that holds it: (words, "YYYY-MM-DD HH:MM:SS")
@@ -290,9 +296,9 @@ def test_the_commits_named_in_the_entry_exist_and_the_revert_applied(tmp_path):
     assert len(commits) == 12, commits
     if not (ROOT / ".git").exists():
         pytest.skip("no git history here (an export): the commits cannot be looked up")
-    log = _git(ROOT, "log", "-1", "--no-merges", "--format=%H", "--", THIS)
-    item_head = log.stdout.strip()
-    assert log.returncode == 0 and item_head, f"this test file has no history in this repository: {log.stderr.strip()[:200]}"
+    # 27 Nov 2026 (RL, the build of the two Monday rules): that build edited this file (the range of the entry), so "the commit that last edited this test" moved
+    # past the entry; the anchor is pinned to the entry's own last commit, the pattern of the S1, C1 and STOP-10 entries.
+    item_head = ORDER_AT
     missing = _not_commits([BASE, *commits])
     assert not missing, f"the entry names {missing}, which are not commits of this repository"
     clone = tmp_path / "clone"

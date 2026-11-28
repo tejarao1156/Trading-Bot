@@ -88,6 +88,7 @@ __all__ = [
     "rank_contracts",
     "read_direction",
     "same_day_only_from_config",
+    "stop_second_reading_from_config",
 ]
 
 LONG_TERM = "long_term"
@@ -214,6 +215,13 @@ class LongTermProfile:
     """An armed lot is sold at the first later fresh printed bid at or below this fraction above the price paid (0.0, the
     built-in level, is the price paid itself; the settings row of 25 Nov 2026 holds 0.05, E2). Below :attr:`profit_floor_arm` by
     construction in :func:`profit_floor_from_config`."""
+    stop_second_reading: bool = False
+    """LONG-TERM-STOP-2READINGS (27 Nov 2026): ``long_term_exits.decide`` sells at the stop only at the SECOND fresh printed bid in a row
+    at or under the line, or at once at :attr:`stop_hard_fraction`. **Defaults to False when a profile is built directly** (a test, a replay's
+    hand-made value: no reading memory exists there, so the plain stop runs); :func:`profile_from_config` reads the configuration
+    (:func:`stop_second_reading_from_config`), which switches itself OFF when the hard line is not above the stop."""
+    stop_hard_fraction: float = 0.15
+    """The hard line: a fresh printed bid at or under this fraction below the price paid sells at once, with no second reading."""
 
 
 _RANGES: dict[str, tuple[float, float]] = {
@@ -231,6 +239,8 @@ _RANGES: dict[str, tuple[float, float]] = {
     "long_term_profit_floor_pause_min": (0.0, 60.0),
     "long_term_max_stops_per_day": (0.0, 10.0),
     "long_term_pause_after_stop_min": (0.0, 60.0),
+    "long_term_first_entry_min": (1.0, 60.0),
+    "long_term_stop_hard_fraction": (0.10, 0.50),
 }
 """The reader's own lock, equal to the settings-row bounds (``config_table.BOUNDS``) and the
 environment's (``config.LONG_TERM_RANGES``): a test holds the three together. A hand-built
@@ -394,10 +404,52 @@ def profit_floor_from_config(config: Mapping) -> tuple[bool, float, float]:
     return True, arm, level
 
 
+_SECOND_KEY = "long_term_stop_second_reading"
+_HARD_KEY = "long_term_stop_hard_fraction"
+
+
+def stop_second_reading_from_config(config: Mapping, stop_fraction: float) -> tuple[bool, float]:
+    """``(on, hard_fraction)`` of the stop's second reading under ``config`` (LONG-TERM-STOP-2READINGS, 27 Nov 2026).
+
+    **Unknown restrains, because the rule DELAYS a sale.** A configuration without the switch (a rule frozen before this key
+    existed, a hand-built mapping) reads OFF: the plain stop. ``in`` is asked first, because a frozen configuration RAISES on a
+    missing key. A switch that is not the exact boolean ``True`` reads OFF with one ERROR (the engine's own lock needs the exact
+    ``True`` on the exact paper profile as well). A hard line that is not a number from 0.10 to 0.50 reads OFF with one ERROR.
+    **A hard line that is not above the stop reads OFF with one ERROR that names both values**, once a boot for each pair: a later
+    settings row for the stop (0.15 or 0.20, after the operator's review of Fri 4 Dec) with the hard line left at 0.15 must not
+    leave a stop that waits at a line no lower than the stop. It is NOT a settings relation: a relation would refuse the row that
+    breaks it, and that row is the operator's own stop row. Never raises."""
+    default_hard = float(DEFAULTS[_HARD_KEY])
+    try:
+        if _SECOND_KEY not in config:
+            return False, default_hard
+        raw = config[_SECOND_KEY]
+        raw_hard = config[_HARD_KEY] if _HARD_KEY in config else default_hard  # noqa: SIM401 -- a frozen configuration's .get raises on a missing key
+    except Exception:
+        return False, default_hard
+    hard = _floor_number(_HARD_KEY, raw_hard)
+    if raw is not True:
+        if raw is not False:
+            _floor_said(_SECOND_KEY, raw, "is not true or false; the long-term stop waits for no second reading (the plain stop runs)")
+        return False, default_hard if hard is None else hard
+    if hard is None:
+        _floor_said(_HARD_KEY, raw_hard, f"is not a number from {_RANGES[_HARD_KEY][0]} to {_RANGES[_HARD_KEY][1]}; the long-term stop "
+                    "waits for no second reading (the plain stop runs)")
+        return False, default_hard
+    if not hard > stop_fraction:
+        _floor_said(f"{_HARD_KEY}/stop", f"{hard!r}/{stop_fraction!r}",
+                    f"({_HARD_KEY}={hard!r}) is not above long_term_stop_fraction={stop_fraction!r}; the long-term stop waits for no "
+                    "second reading (the plain stop runs). Raise the hard line above the stop, or leave the rule off")
+        return False, hard
+    return True, hard
+
+
 def profile_from_config(config: Mapping) -> LongTermProfile:
     """The profile from ``config``. Never raises; a bad dial is the shipped default, a bad fires
     cap is zero entries."""
     floor_enabled, floor_arm, floor_level = profit_floor_from_config(config)
+    stop_fraction = _number(config, "long_term_stop_fraction")
+    second_on, hard_fraction = stop_second_reading_from_config(config, stop_fraction)
     return LongTermProfile(
         capital_dollars=_number(config, "long_term_capital_dollars"),
         max_cost_per_contract=_number(config, "long_term_max_cost_per_contract"),
@@ -405,13 +457,14 @@ def profile_from_config(config: Mapping) -> LongTermProfile:
         target_dte=int(_number(config, "long_term_target_dte")),
         max_dte=int(_number(config, "long_term_max_dte")),
         take_profit_fraction=_take_profit(config),
-        stop_fraction=_number(config, "long_term_stop_fraction"),
+        stop_fraction=stop_fraction,
         max_hold_days=int(_number(config, "long_term_max_hold_days")),
         max_fires_per_day=_fires_cap(config),
         event_flatten_lead_days=int(_number(config, "long_term_event_flatten_lead_days")),
         same_day_only=same_day_only_from_config(config),
         event_flatten_skips_same_day_lots=event_flatten_skips_same_day_lots_from_config(config),
         profit_floor_enabled=floor_enabled, profit_floor_arm=floor_arm, profit_floor_level=floor_level,
+        stop_second_reading=second_on, stop_hard_fraction=hard_fraction,
     )
 
 

@@ -76,6 +76,13 @@ exit stage passes the window: that one case is offered off the last known bid of
 5. stop: the same fresh, printed bid at or below ``stop_fraction`` below the price paid -> sell.
    Both edges fire AT the stated level, to within :data:`EDGE_TOLERANCE` (M-1: a bid at exactly
    +15% or exactly -20% used to miss on floating-point arithmetic).
+   **Amended 27 Nov 2026 (LONG-TERM-STOP-2READINGS):** while ``long_term_stop_second_reading`` is on and the engine
+   hands in its memory (``stop_memory``), the stop sells at the SECOND fresh printed bid in a row at or under the line
+   (``stop_previous_bid`` is the previous fresh reading), or at once at ``stop_hard_fraction`` below the price paid
+   (built-in 15%). A FIRST reading at or under the line is not a sale: the rung does not return, so the same-day sale
+   (item 6) and the profit floor (item 7) still decide first, and a lot that none of them sells is held with a text that
+   says so. A stale cycle neither counts nor resets (:func:`next_stop_reading`). The head of the STOP detail is the old
+   sentence word for word (INV-03 and the F14 table parse it); the clause is appended.
 6. same-day sale (only while ``long_term_same_day_only`` is on): the lot opened on an earlier
    Eastern day, or ``now`` is inside the flatten window -> sell at the fresh printed bid. With no fresh printed
    bid it holds, except in the last :data:`STALE_SALE_LEAD_MIN` minutes before the close when the caller passed
@@ -135,6 +142,7 @@ __all__ = [
     "decide",
     "max_stops_per_day",
     "next_floor_peak",
+    "next_stop_reading",
     "pause_after_stop_min",
     "profit_floor_look_text",
     "profit_floor_pause_min",
@@ -445,6 +453,19 @@ def next_floor_peak(peak: float | None, sellable: float | None, printed_bid: flo
     return float(bid) if prior is None else max(prior, float(bid))
 
 
+def next_stop_reading(previous: float | None, sellable: float | None, printed_bid: float | None,
+                      quote_age_s: float | None) -> float | None:
+    """The stop's memory after this cycle's reading: the last FRESH PRINTED bid seen for the lot (LONG-TERM-STOP-2READINGS).
+
+    The very bid :func:`decide` reads (``fresh_printed_bid``: the lower of the sellable and the printed bid, a fresh quote, a
+    readable price). A stale, modelled or unreadable bid leaves the memory as it was: **a stale cycle neither counts nor resets**
+    (counting it would sell on a price nobody saw fresh; resetting it would let a blind spell lengthen the wait on a falling
+    lot). A memory that is not a real number is unknown, never a ceiling. Pure; the engine keeps the value."""
+    prior = float(previous) if _real_price(previous) else None
+    bid = fresh_printed_bid(sellable, printed_bid, quote_age_s, _STALE_QUOTE)
+    return prior if bid is None else float(bid)
+
+
 def profit_floor_profile(config: object):
     """The ``LongTermProfile`` ``decide`` builds from ``config``, for a caller that may not import the proposer's module (the
     engine takes its long_term pieces from the leaf modules: ``tests/test_long_term_entry_read.py``, the G2 M4 lesson). Imported
@@ -665,7 +686,9 @@ def decide(*, now: dt.datetime, entry_price: float, mark: float | None, sellable
           quote_age_s: float | None = None, profile: object = None,
           close_before_end_min: float | None = None,
           floor_peak: float | None = None,
-          stale_sale_before_end_min: float | None = None) -> ExitDecision:
+          stale_sale_before_end_min: float | None = None,
+          stop_previous_bid: float | None = None,
+          stop_memory: bool = False) -> ExitDecision:
     """The long-term strategy's exit verdict for one held lot, this cycle.
 
     ``config`` is the live configuration (a :class:`tbot.paper_trading.compute.long_term.LongTermProfile` is
@@ -680,7 +703,11 @@ def decide(*, now: dt.datetime, entry_price: float, mark: float | None, sellable
     (LONG-TERM-PROFIT-FLOOR, :func:`next_floor_peak`); ``None`` (the default: every caller that keeps no memory) makes the
     profit-floor rung inert. ``stale_sale_before_end_min`` is the lead in minutes before the close for the close sale off the
     last known bid (LONG-TERM-SESSION-END-STALE, :func:`stale_sale_before_end_min`); ``None`` (the default: every caller but the live
-    exit stage) leaves the due-and-blind HOLD exactly as it was. Never raises outward for a bad ``config`` value (the profile reader
+    exit stage) leaves the due-and-blind HOLD exactly as it was. ``stop_previous_bid`` and ``stop_memory`` are the engine's memory
+    for the stop's second reading (LONG-TERM-STOP-2READINGS, :func:`next_stop_reading`): the previous fresh printed bid of this lot,
+    and whether the engine has a reading path for it (a lot opened since this process started). ``stop_memory`` False (the default:
+    every caller that keeps no memory, and a lot opened before the process) is the plain stop, sold at the first fresh reading at or
+    under the line. Never raises outward for a bad ``config`` value (the profile reader
     falls back to the shipped default and logs once); DOES raise ``ValueError`` on a naive
     timestamp, exactly as ``should_exit`` does -- a naive clock is an error, not a default to
     UTC (CLAUDE.md section 1).
@@ -756,6 +783,7 @@ def decide(*, now: dt.datetime, entry_price: float, mark: float | None, sellable
     # a fresh, printed bid". Both are decided BEFORE the same-day rung below is even read, so a
     # fault in that rung cannot skip them (`test_a_fault_in_the_new_rung_skipped_the_stop`).
     bid = fresh_printed_bid(sellable, printed_bid, quote_age_s, _STALE_QUOTE)
+    pending_stop: str | None = None
     if bid is not None:
         gain_fraction = (bid - entry_price) / entry_price
         if _reached_target(gain_fraction, prof.take_profit_fraction):
@@ -764,10 +792,26 @@ def decide(*, now: dt.datetime, entry_price: float, mark: float | None, sellable
                 f"fresh printed bid ${bid:.2f} is {gain_fraction:+.1%} of the ${entry_price:.2f} "
                 f"paid, at or above the {prof.take_profit_fraction:.0%} target")
         if _reached_stop(gain_fraction, prof.stop_fraction):
-            return ExitDecision(
-                LongTermExitReason.STOP,
-                f"fresh printed bid ${bid:.2f} is {gain_fraction:+.1%} of the ${entry_price:.2f} "
-                f"paid, at or below the -{prof.stop_fraction:.0%} stop", urgency="immediate")
+            head = (f"fresh printed bid ${bid:.2f} is {gain_fraction:+.1%} of the ${entry_price:.2f} "
+                    f"paid, at or below the -{prof.stop_fraction:.0%} stop")
+            # LONG-TERM-STOP-2READINGS (27 Nov 2026): the stop waits for a SECOND fresh reading at or under the line, unless the bid is at
+            # the hard line. The head above is the old sentence word for word (INV-03 `paid_of` and `stop_pair.real_stop` parse it);
+            # a clause is appended. A first reading does NOT return: the same-day sale and the profit floor below still decide.
+            if not (prof.stop_second_reading and stop_memory is True):
+                return ExitDecision(LongTermExitReason.STOP, head, urgency="immediate")
+            if _reached_stop(gain_fraction, prof.stop_hard_fraction):
+                return ExitDecision(
+                    LongTermExitReason.STOP,
+                    head + f"; at or below the -{prof.stop_hard_fraction:.0%} line, sold at once", urgency="immediate")
+            if (_real_price(stop_previous_bid)
+                    and _reached_stop((float(stop_previous_bid) - entry_price) / entry_price, prof.stop_fraction)):
+                return ExitDecision(
+                    LongTermExitReason.STOP,
+                    head + f"; the second fresh reading in a row at or below it (the one before was ${float(stop_previous_bid):.2f})",
+                    urgency="immediate")
+            pending_stop = (f"fresh printed bid ${bid:.2f} is {gain_fraction:+.1%} of the ${entry_price:.2f} paid: the first fresh "
+                            f"reading at or under the -{prof.stop_fraction:.0%} stop line; sold at the next fresh reading at or under "
+                            f"it, or at once at -{prof.stop_hard_fraction:.0%}")
 
     # 7. Same-day sale (LONG-TERM-SAME-DAY): the LAST rung. A reading that raises is a HOLD that
     # says so, never an exception out of this function: the engine's per-position `try` would
@@ -819,6 +863,8 @@ def decide(*, now: dt.datetime, entry_price: float, mark: float | None, sellable
             f"{(float(floor_peak) - entry_price) / entry_price:+.1%} of the ${entry_price:.2f} paid, at or above the "
             f"{prof.profit_floor_arm:.0%} arm; the fresh printed bid ${bid:.2f} is {gain_fraction:+.1%}, at or below "
             f"the {prof.profit_floor_level:+.0%} floor" + unreadable, urgency="immediate")
+    if pending_stop is not None:
+        return ExitDecision(ExitReason.HOLD, pending_stop + unreadable)
     return ExitDecision(
         ExitReason.HOLD,
         f"fresh printed bid ${bid:.2f} is {gain_fraction:+.1%} of the ${entry_price:.2f} paid; "

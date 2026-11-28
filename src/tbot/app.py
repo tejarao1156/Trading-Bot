@@ -177,9 +177,11 @@ from tbot.learning.drive_lock_boot import report_drive_lock
 from tbot.learning.earned import earned_confidence
 from tbot.learning.long_term_entry_boot import (
     report_long_term_entry_read,
+    report_long_term_first_entry,
     report_long_term_gate_first,
     report_long_term_one_side,
     report_long_term_stop_hold,
+    report_long_term_stop_rule,
 )
 from tbot.learning.long_term_entry_readings import entry_record_for
 from tbot.learning.long_term_profit_floor_boot import report_long_term_profit_floor
@@ -4151,7 +4153,11 @@ class Application:
                 real_exit_reason=exit_snapshot.get("real_exit_reason"),
                 # LONG-TERM-PROFIT-FLOOR: the lot's own memory of its highest fresh printed bid, so the hypothetical
                 # decision runs the floor the live lot ran and the pair differs in the proposed key only.
-                floor_peak=exit_snapshot.get("floor_peak"))
+                floor_peak=exit_snapshot.get("floor_peak"),
+                # LONG-TERM-STOP-2READINGS: the previous fresh bid and whether the engine had a reading path for the lot, so a
+                # hypothetical stop fraction is judged on the SAME two readings the live lot had.
+                stop_previous_bid=exit_snapshot.get("stop_previous_bid"),
+                stop_memory=exit_snapshot.get("stop_memory") is True)
 
         if not lot_snapshots:
             return _context_for({})
@@ -13576,6 +13582,10 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # LONG-TERM-STOP-COUNT (24 Nov 2026): the stop gate's two numbers (0 = off), where each came from, and that exits are never held
     # back by it. Never raises, like the reports around it.
     report_long_term_stop_hold(config, _built_in, _settings_rows, _merged_env)
+    # LONG-TERM-FIRST-ENTRY and LONG-TERM-STOP-2READINGS (27 Nov 2026): the two Monday rules, one line each, the value and where it came
+    # from. Never raise (each logs its own failure), like the reports around them.
+    report_long_term_first_entry(config, _built_in, _settings_rows, _merged_env)
+    report_long_term_stop_rule(config, _built_in, _settings_rows, _merged_env)
     _report_shadow_auto_promotion(config, _built_in, _settings_rows, _merged_env)
     # LEARNING-LOOP (17 Nov 2026): the nightly loop's and the Apply gate's switches, each with its
     # value and its source. Never raises (it logs its own failure), like the reports around it.

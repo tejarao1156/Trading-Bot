@@ -22,8 +22,8 @@ Nothing here assigns to an attribute of an imported module or patches a live fun
 
 **Two samples, never added.** (1) The candidate entries (``long_term_prediction`` rows, thinned to one entry a 30 minutes BEFORE grading so no rule chooses its own
 sample): the what-if grader's walk, the sale at the bid of the NEXT observation. (2) The real ``long_term`` lots: the live ``decide`` driven over each lot's own
-recorded bids (``stop_pair.merged_path``: the held path and the book after the sale), the profit floor's memory updated BEFORE the decision, the sale at the bid of
-the SAME point that decided it. A path that starts late or ends with no decision is left out of EVERY rule (paired), never read as the lot's real sale.
+recorded bids (``stop_pair.merged_path``: the held path and the book after the sale), the profit floor's memory updated BEFORE the decision and the stop's second-reading
+memory (a fresh one for each lot, moved on AFTER the decision) as the engine keeps them, the sale at the bid of the SAME point that decided it. A path that starts late or ends with no decision is left out of EVERY rule (paired), never read as the lot's real sale.
 
 **The unit is the session.** ``g`` of a rule on a session is the mean over the thinned rows paired for it of (net under the rule) - (net under the control), after the
 grader's modelled fees. The 90% lower bound is the 5th percentile of 10,000 resamples of the sessions (seed fixed per rule). The sessions of 19 to 25 Nov are in
@@ -446,13 +446,27 @@ class LotResult:
     why: str | None = None
 
 
+def _stop_memory_applies(values: Mapping[str, object], profile: Any) -> bool:
+    """The engine's gate for the stop's memory (``Engine._stop_reading``): the switch exactly ``True`` AND the profile exactly ``paper`` AND the reader of the dials says the
+    rule is on (a hard line above the stop line). Anything else is the plain stop, and ``decide`` is then handed no memory. ``long_term_stop_second_reading`` and
+    ``profile`` are pinned in every dials row (``what_if_ladder``), so a row before Mon 30 Nov 2026 is the plain stop."""
+    return values.get("long_term_stop_second_reading") is True and values.get("profile") == "paper" and bool(getattr(profile, "stop_second_reading", False))
+
+
 def walk_lot(lot: sp.StopPairLot, *, dials: wl.Dials, rule: Rule, schedule: Sequence[object] | None = None) -> LotResult:
     """The LIVE ``long_term_exits.decide`` driven over ``stop_pair.merged_path(lot)`` under ``dials`` (the rule's: the control's with the take-profit replaced).
 
     At each fresh point after the fill: the profit floor's memory is updated BEFORE the decision (as the engine does), ``decide`` is asked with the point's bid as the
     mark, the sellable price and the printed bid, the point's age, the release-aware flatten window of the point's day and the next event date; when it holds and the rule
     is the trail, the trail is asked. The first closing decision sells at the bid of the SAME point. A path whose first fresh point is more than ``START_GAP_S`` after the
-    fill (or that has none) is ``path_started_late``; a path with no closing decision is ``path_ended``: neither is ever read as the lot's real sale."""
+    fill (or that has none) is ``path_started_late``; a path with no closing decision is ``path_ended``: neither is ever read as the lot's real sale.
+
+    **The stop's second reading (LONG-TERM-STOP-2READINGS, 27 Nov 2026).** From Mon 30 Nov the live stop sells at the second fresh printed bid in a row at or under its line (or
+    at once at the hard line), and the engine keeps the previous fresh bid of each lot for it. The walk keeps the same memory, as the engine does: ONE memory for each walk
+    (a fresh one for each lot and each rule, the engine's key being the lot), handed to ``decide`` as ``stop_previous_bid`` with ``stop_memory`` only where the engine's own
+    gate holds (:func:`_stop_memory_applies`), and moved on AFTER the decision by :func:`long_term_exits.next_stop_reading` with the point's own bid and age: a fresh bid
+    above the line is the previous reading of the next one (the count starts again), a stale point neither counts nor resets (``merged_path`` leaves such points out, and
+    the age is still handed on). Without it the real-lot control replayed the plain stop while the live bot and ``grade_row`` ran two readings."""
     rid = rule.id
     if lot.path_why:
         return LotResult(rid, "no_path", why=lot.path_why)
@@ -473,6 +487,8 @@ def walk_lot(lot: sp.StopPairLot, *, dials: wl.Dials, rule: Rule, schedule: Sequ
         calendar = _calendar(schedule)
         trail = TrailRung() if rule.kind == "trail" else None
         peak: float | None = None
+        memory = _stop_memory_applies(dials.values, profile)
+        stop_prev: float | None = None                         # a fresh memory for each lot and each rule: the engine keys it by the lot
         for point in path:
             if point.at <= lot.opened_at:
                 continue
@@ -480,7 +496,10 @@ def walk_lot(lot: sp.StopPairLot, *, dials: wl.Dials, rule: Rule, schedule: Sequ
             decision_ = long_term_exits.decide(
                 now=point.at, entry_price=lot.paid, mark=point.bid, sellable=point.bid, opened_at=lot.opened_at, expiry=expiry,
                 config=dials.values, next_event_date=_next_event_date(point.at, calendar), printed_bid=point.bid, quote_age_s=point.age_s,
-                profile=profile, close_before_end_min=event_aware_rules(point.at, flat, calendar).close_before_end_min, floor_peak=peak)
+                profile=profile, close_before_end_min=event_aware_rules(point.at, flat, calendar).close_before_end_min, floor_peak=peak,
+                stop_previous_bid=stop_prev if memory else None, stop_memory=memory)
+            # The stop's memory moves on AFTER the decision, with the very bid and age `decide` read: `decide` is never judged against its own reading.
+            stop_prev = long_term_exits.next_stop_reading(stop_prev, point.bid, point.bid, point.age_s)
             if not decision_.should_close and trail is not None:
                 extra = trail(now=point.at, entry_price=lot.paid, printed_bid=point.bid, quote_age_s=point.age_s)
                 if extra is not None:

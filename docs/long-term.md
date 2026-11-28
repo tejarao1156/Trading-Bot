@@ -86,9 +86,26 @@ entries elsewhere, CLAUDE.md included, still name the paths they had before.
 | `long_term_profit_floor_level` (24 Nov 2026, section 4c) | `0.0` (the settings row of 25 Nov 2026 holds `0.05`, E2) | moot (off) | 0.0-0.10, and below the arm |
 | `long_term_profit_floor_pause_min` (24 Nov 2026, section 4c) | `15.0` | `0.0` (`LONG_TERM_PROFIT_FLOOR_PAUSE_PINNED`) | 0-60 (0 is off) |
 | `long_term_session_end_stale_ok` (24 Nov 2026, section 4d) | `True` | `False` (`LONG_TERM_SESSION_END_STALE_PINNED`) | bool |
+| `long_term_first_entry_min` (27 Nov 2026, section 4e) | `20.0` (row `1.0`: the old rule; `LONG_TERM_FIRST_ENTRY_ROLLBACK`) | none (moot: `long_term` is off on prod) | 1-60 minutes |
+| `long_term_stop_second_reading` (27 Nov 2026, section 4e) | `True` | `False` (`LONG_TERM_STOP_SECOND_READING_PINNED`) | bool |
+| `long_term_stop_hard_fraction` (27 Nov 2026, section 4e) | `0.15` | moot (off) | 0.10-0.50, and above the stop (else the rule reads itself OFF) |
 
 (The stop and the daily-cap rows above are the 27 Oct build. The shipped defaults are 0.20 and 10; on 24 Nov 2026 a
 settings row held the stop at 0.15 for one week, see CLAUDE.md section 4, LONG-TERM-STOP-15; from the restart for the Fri 27 Nov 2026 open a row holds it at 0.10, his answer of 26 Nov 2026, 20:40:38 ET, see LONG-TERM-STOP-10 in the same entry.)
+
+## 4e. The two Monday rules (LONG-TERM-FIRST-ENTRY and LONG-TERM-STOP-2READINGS, 27 Nov 2026)
+
+Paper account only. Briefs: `docs/audit/research/long-term-first-buy-0950-2026-11-27.md` and
+`docs/audit/research/long-term-stop-2readings-2026-11-27.md`. CLAUDE.md section 4 holds the entries.
+
+* **First buy.** Risk rule R23 (`risk/rules.py`, after R22) refuses a `long_term` BUY before the exchange calendar's open plus
+  `long_term_first_entry_min` minutes on the Eastern date (09:50 ET on a normal day with 20). The direction is read from 09:31; only
+  the buy waits. A refused candidate keeps its prediction row and its refusal row. Row `long_term_first_entry_min` 1.0 is the old rule.
+* **Stop.** `long_term_exits.decide` sells at the stop only at the SECOND fresh printed bid in a row at or under the line (10%), or at
+  once at the hard line (`long_term_stop_hard_fraction`, 15%). A first reading is a HOLD that says so; the same-day sale and the
+  profit floor still decide first; a stale cycle neither counts nor resets; a lot opened before the last restart gets the plain stop.
+  The memory is `Engine._stop_readings` (keyed like the floor's), handed to `decide(stop_previous_bid=..., stop_memory=...)`.
+  Row `long_term_stop_second_reading` false is the old stop.
 
 ## 4c. Profit floor (LONG-TERM-PROFIT-FLOOR, 24 Nov 2026)
 

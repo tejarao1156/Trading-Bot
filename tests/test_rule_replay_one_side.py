@@ -61,6 +61,7 @@ def _envelope_frozen(*, drop: str | None = None, **over) -> FrozenConfig:
     values = {k: v for k, v in DEFAULTS.items() if k not in NEVER_SHARED}
     values["long_term_same_day_only"] = False
     values["long_term_capital_dollars"] = 4000.0
+    values["long_term_first_entry_min"] = 1.0      # 27 Nov 2026 (R23): these buys are at 09:3x ET, before the 09:50 cut; the old rule (1.0) is what they test
     values.update(over)
     if drop is not None:
         values.pop(drop)

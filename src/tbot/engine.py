@@ -1664,6 +1664,25 @@ class Engine:
     time (the key of the loser cut's and the give-back's memories), so a re-opened contract or a lot at another venue never
     inherits a peak. The value is the highest bid, or ``None`` while this process has seen no fresh printed bid for the lot.
     """
+    _stop_readings: dict[tuple[str, str, dt.datetime], tuple[float | None, bool]] = field(
+        default_factory=dict, repr=False)
+    """What this process knows of each held ``long_term`` lot's fresh bids, for the stop's second reading.
+
+    LONG-TERM-STOP-2READINGS (27 Nov 2026); the four things CLAUDE.md asks be named. *Writer:* :meth:`_stop_reading`, once per held
+    ``long_term`` lot per cycle in the exit stage (never for another strategy's lot, never for a lot a manual Sell is selling), through
+    :func:`tbot.paper_trading.risk.long_term_exits.next_stop_reading`: the last FRESH PRINTED bid seen, off the very quote, sellable and
+    age ``decide`` gets. A stale cycle writes nothing (it neither counts nor resets). Only while ``long_term_stop_second_reading`` is
+    exactly ``True`` AND the profile is exactly ``paper`` AND the configuration's reader says the rule is on (the hard line above the
+    stop): otherwise nothing is read, kept or written, so a switched-off process DECIDES exactly as the engine that existed before (its exit
+    snapshot carries two more keys, `stop_previous_bid` None and `stop_memory` False).
+    *Reader:* the same method's return value, handed to ``decide(stop_previous_bid=..., stop_memory=...)`` and into the lot's exit
+    snapshot (the parameter-candidate test); the manual-Sell verdict line reads it and writes nothing. *Across a restart:* gone, and
+    NOT re-derived: a lot opened before this process started has no measured reading path, so it gets the PLAIN stop (sold at the first
+    fresh reading at or under the line: the safe direction for a loss), said once at INFO; nothing is written to the ledger and a guard
+    forbids a decision to read ``position_price_snapshot``. *Which venue:* the key carries the position's own venue, its contract and
+    its fill time (the key of the floor's memory), so a re-opened contract or a lot at another venue never inherits a reading. The
+    value is ``(the previous fresh bid or None, whether the memory applies to this lot)``.
+    """
     _profit_floor_sales: dict[str, dt.datetime] = field(default_factory=dict, repr=False)
     """The contracts this process sold by the profit floor, and when (LONG-TERM-PROFIT-FLOOR, fix round, 24 Nov 2026).
 
@@ -4333,6 +4352,51 @@ class Engine:
                           "other exit rule still runs", getattr(pos, "occ_symbol", "?"))
             return None, None
 
+    def _stop_reading(self, pos, *, sellable: float | None, quote, quote_age_s: float | None,
+                      update: bool = True) -> tuple[float | None, bool]:
+        """``(previous_fresh_bid, memory_applies)`` for a held ``long_term`` lot: the stop's second reading
+        (LONG-TERM-STOP-2READINGS). ``(None, False)`` is the PLAIN stop, and it means it five ways, each said where it happens: the
+        switch is not exactly ``True`` or the profile is not exactly ``paper`` (**nothing is read, kept or written**: the second
+        lock behind the pin), the configuration's reader says the rule is off (a hard line not above the stop), the lot is not a long
+        lot with a known fill time and a price paid, the lot was opened before this process started (no measured reading path: said
+        once at INFO, nothing kept), or the step raised.
+
+        With ``update`` (the live exit stage) the memory is overwritten with THIS cycle's fresh bid and the PREVIOUS value is what is
+        returned, so ``decide`` never judges a reading against itself; the new value is a function of the very quote, sellable and
+        age ``decide`` gets, and a stale cycle leaves the memory as it was. ``update=False`` reads what stands and writes nothing: the
+        line beside a manual Sell asks the strategy's own rules what they would have said and observes nothing. Never raises: a
+        failure here is the plain stop, and the real exit stage runs exactly as it would without the rule."""
+        try:
+            cfg = self.config
+            if not (cfg.get("long_term_stop_second_reading") is True and cfg.get("profile") == PAPER):
+                return None, False
+            if pos.quantity <= 0 or pos.opened_at is None or not (pos.avg_cost > 0.0):
+                return None, False
+            if not long_term_exits.profit_floor_profile(cfg).stop_second_reading:
+                return None, False
+            key = (pos.venue or VENUE_UNKNOWN, pos.occ_symbol, pos.opened_at)
+            known = self._stop_readings.get(key)
+            if known is None:
+                if pos.opened_at < self.process_started_at:
+                    if update:
+                        self._stop_readings[key] = (None, False)
+                        log.info("stop second reading: %s was opened before this process started; its fresh readings so far are "
+                                 "unknown, so the plain stop applies to it (sold at the first fresh reading at or under the line)",
+                                 pos.occ_symbol)
+                    return None, False
+                known = (None, True)
+            if not known[1]:
+                return None, False
+            previous = known[0]
+            if update:
+                self._stop_readings[key] = (long_term_exits.next_stop_reading(
+                    previous, sellable, None if quote is None else getattr(quote, "bid", None), quote_age_s), True)
+            return previous, True
+        except Exception:
+            log.exception("stop second reading: the reading failed for %s; the plain stop applies this cycle and every other exit "
+                          "rule still runs", getattr(pos, "occ_symbol", "?"))
+            return None, False
+
     def _trend_closes(self, now: dt.datetime) -> tuple[list[tuple[dt.datetime, float]], str]:
         """The closed 1-minute closes the chart-reading exit may read, oldest first, and why not.
 
@@ -5328,6 +5392,9 @@ class Engine:
         # The profit floor's memory (LONG-TERM-PROFIT-FLOOR), forgotten the same way and for the same reason.
         for lot_key in [k for k in self._profit_floor_peaks if k not in held_lots]:
             self._profit_floor_peaks.pop(lot_key, None)
+        # The stop's second-reading memory (LONG-TERM-STOP-2READINGS), forgotten the same way and for the same reason.
+        for lot_key in [k for k in self._stop_readings if k not in held_lots]:
+            self._stop_readings.pop(lot_key, None)
         for pos in list(self.portfolio.open_positions):
             if only is not None and pos.occ_symbol not in only:
                 continue                    # N16: not a lot the pass was asked about: untouched
@@ -5558,6 +5625,10 @@ class Engine:
                         # sellable and age `decide` gets below. `(None, None)` while the floor is off or the profile is not paper.
                         floor_peak, floor_look = self._profit_floor_reading(
                             pos, sellable=sellable, quote=quote, quote_age_s=quote_age_s)
+                        # LONG-TERM-STOP-2READINGS: the previous fresh bid of this lot and whether the memory applies to it; the
+                        # memory is overwritten with this cycle's bid in the same call, AFTER the previous value is taken.
+                        stop_previous, stop_applies = self._stop_reading(
+                            pos, sellable=sellable, quote=quote, quote_age_s=quote_age_s)
                         decision = long_term_exits.decide(
                             now=now, entry_price=pos.avg_cost, mark=mark, sellable=sellable,
                             opened_at=pos.opened_at,
@@ -5576,6 +5647,8 @@ class Engine:
                             # bid, or None (off). Only this call passes it: the manual-Sell verdict line, the replays and
                             # the parameter-candidate test keep the fresh-only verdict.
                             stale_sale_before_end_min=self._stale_sale_window_min(),
+                            stop_previous_bid=stop_previous,
+                            stop_memory=stop_applies,
                         )
                         if decision.reason is long_term_exits.LongTermExitReason.SESSION_END_STALE:
                             self._note_stale_close_sale(pos, decision, now)
@@ -5603,6 +5676,8 @@ class Engine:
                             "next_event_date": self._next_tesla_event_date(now),
                             "real_exit_reason": str(decision.reason),
                             "floor_peak": floor_peak,
+                            "stop_previous_bid": stop_previous,
+                            "stop_memory": stop_applies,
                         }
                         # LONG-TERM-GIVEBACK-SHADOW (10 Nov 2026): `giveback_reading` above was
                         # already computed by `_giveback_reading` (it has no strategy check)
@@ -6367,6 +6442,8 @@ class Engine:
             if self._manual_verdict_noted.get(pos.occ_symbol, "unset") == pos.opened_at:
                 return
             self._manual_verdict_noted[pos.occ_symbol] = pos.opened_at
+            stop_previous, stop_applies = self._stop_reading(pos, sellable=sellable, quote=quote,
+                                                             quote_age_s=quote_age_s, update=False)
             would = long_term_exits.decide(
                 now=now, entry_price=pos.avg_cost, mark=mark, sellable=sellable,
                 opened_at=pos.opened_at,
@@ -6375,7 +6452,8 @@ class Engine:
                 printed_bid=(None if quote is None else getattr(quote, "bid", None)),
                 quote_age_s=quote_age_s, close_before_end_min=self.flatten_window_min(now),
                 floor_peak=self._profit_floor_reading(pos, sellable=sellable, quote=quote,
-                                                      quote_age_s=quote_age_s, update=False)[0])
+                                                      quote_age_s=quote_age_s, update=False)[0],
+                stop_previous_bid=stop_previous, stop_memory=stop_applies)
             log.info("manual close rule verdict: %s: the strategy's own rules would say %s (%s). The "
                      "operator's Sell is what runs; this line is a record and nothing was decided "
                      "from it.", pos.occ_symbol, would.reason, " ".join(str(would.detail).split())[:160])

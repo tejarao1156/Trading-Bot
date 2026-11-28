@@ -13,6 +13,7 @@ losing money.
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import math
 import statistics
 from collections.abc import Callable, Sequence
@@ -28,6 +29,8 @@ from tbot.market_calendar import ET, can_submit_order, session_for
 from tbot.risk.cost_gate import LADDER_TARGET_FRACTION, cost_gate
 from tbot.risk.order import UNKNOWN_RIGHT, AccountState, OrderIntent, OrderType, Side
 from tbot.risk.portfolio import per_contract_ceiling
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "LONG_TERM",
@@ -1198,6 +1201,94 @@ def r22_long_term_one_side(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     return Verdict.ok("R22")
 
 
+LONG_TERM_FIRST_ENTRY_KEY = "long_term_first_entry_min"
+"""The settings key of R23's number (LONG-TERM-FIRST-ENTRY, 27 Nov 2026). A plain string literal, not an import of ``tbot.config``, as
+:data:`LONG_TERM` is not an import of the compute package. ``tests/test_long_term_first_entry.py`` holds it equal to the ``DEFAULTS`` key."""
+
+LONG_TERM_FIRST_ENTRY_DEFAULT_MIN = 20.0
+"""What R23 does when its key holds something it cannot use: the SHIPPED 20.0 minutes (the rule only refuses, so unknown restrains). A test holds it
+equal to ``DEFAULTS[LONG_TERM_FIRST_ENTRY_KEY]``."""
+
+_FIRST_ENTRY_RANGE = (1.0, 60.0)
+"""The closed range of the key, held equal to ``config.LONG_TERM_RANGES`` and ``config_table.BOUNDS`` by a test. At 1.0 the rule refuses nothing."""
+
+_FIRST_ENTRY_REPORTED: set[str] = set()
+
+
+def _first_entry_minutes(config) -> float | None:
+    """Minutes after the exchange's open before a ``long_term`` buy may be made, read from ``config``; ``None`` when the key is absent (a rule frozen
+    before it existed, a hand-built mapping: R23 is off there).
+
+    ``in`` is asked FIRST, because the rule loop's ``FrozenConfig`` raises (``MissingConfigKey``, a ``LookupError``) from ``.get`` for a key the
+    freeze did not record. A value that is not a number from 1.0 to 60.0 (a bool, a string, ``None``, NaN, infinity, a sign typo) is the SHIPPED
+    20.0 with one ERROR: the rule only ever refuses a buy, so unknown restrains. Never raises."""
+    try:
+        if LONG_TERM_FIRST_ENTRY_KEY not in config:
+            return None
+        raw = config[LONG_TERM_FIRST_ENTRY_KEY]
+    except Exception:
+        return None
+    low, high = _FIRST_ENTRY_RANGE
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or not low <= raw <= high:
+        if repr(raw) not in _FIRST_ENTRY_REPORTED:
+            _FIRST_ENTRY_REPORTED.add(repr(raw))
+            log.error("%s=%r is not a number from %s to %s; R23 uses the shipped %s minutes instead",
+                      LONG_TERM_FIRST_ENTRY_KEY, raw, low, high, LONG_TERM_FIRST_ENTRY_DEFAULT_MIN)
+        return LONG_TERM_FIRST_ENTRY_DEFAULT_MIN
+    return float(raw)
+
+
+def r23_long_term_first_entry(intent: OrderIntent, ctx: RuleContext) -> Verdict:
+    """No ``long_term`` BUY in the first ``long_term_first_entry_min`` minutes after the exchange's open (LONG-TERM-FIRST-ENTRY, 27 Nov 2026).
+
+    On the six sessions of 19 to 27 Nov 2026 the five buys decided before 09:50 ET (19 Nov 09:32:59, 23 Nov 09:37:55, 24 Nov 09:34:53, 25 Nov
+    09:35:17, 27 Nov 09:33:17) were 4 stops and 1 target: -$560.66 after fees (M, five lots: far under the floor of 30, one regime, and a rule on the
+    clock alone is in the dead family ``time_of_day_alone``). His dialog answer of Fri 27 Nov 2026, 14:27:50 ET, "Live from Monday", is the
+    reason it is built; the 20 minutes was chosen after the data was seen (a forking path), so the key is not tunable.
+
+    **Why a risk rule and not a later direction window or a ``continue`` in the entry loop.** Only a risk refusal leaves the record the evening
+    table needs: the refused candidate stays in ``result.priced_candidates`` with its decision, so the existing writers record its
+    ``long_term_prediction`` row (``risk_allowed`` 0, ``refusing_rule`` holding ``R23``) and a refusal row with these words. A row refused ONLY by
+    R23 is a buy the bot would have made at 09:31.
+
+    **A no-op for every intent that is not ``long_term``'s own BUY** (``meta["strategy"] == LONG_TERM``; at least one BUY leg): the shape of R20,
+    R21 and R22. A SELL is an exit and is never refused here. **Only refuses**, so there is no prod pin: ``long_term`` itself is pinned off on prod.
+
+    The day is the EASTERN date of ``ctx.now`` (the cycle clock the engine stamps before ``evaluate``), never the UTC date; the open is
+    ``session_for(day).open`` (09:30 ET, a 13:00 half day too), never a typed 09:30; the edge is strict (09:49:59.999 is refused, 09:50:00 is
+    allowed). A day with no session passes (R13 refuses outside a session). A calendar that raises, or a clock that is not timezone-aware,
+    REFUSES with words that say so (unknown restrains), and this rule never raises: a raise would end the whole entry loop for the cycle.
+
+    The refusal says "long-term" and names the key: the blockers panel labels a refusal "does not say which strategy" unless it does.
+    """
+    if (intent.meta or {}).get("strategy") != LONG_TERM:
+        return Verdict.ok("R23")
+    buys = [leg for leg in (intent.legs or []) if not leg.is_short]
+    if not buys:
+        return Verdict.ok("R23")
+    minutes = _first_entry_minutes(ctx.config)
+    if minutes is None:
+        return Verdict.ok("R23", f"not enforced: {LONG_TERM_FIRST_ENTRY_KEY} is not in this configuration")
+    try:
+        if ctx.now.tzinfo is None or ctx.now.utcoffset() is None:
+            raise ValueError("the cycle clock is not timezone-aware")
+        session = session_for(ctx.now.astimezone(ET).date())
+        if session is None:
+            return Verdict.ok("R23")
+        start = session.open + dt.timedelta(minutes=minutes)
+        if ctx.now < start:
+            return Verdict.fail(
+                "R23",
+                f"no long-term buy before {start.astimezone(ET):%H:%M} ET: the first {minutes:g} minutes after the open are skipped "
+                f"({LONG_TERM_FIRST_ENTRY_KEY})")
+    except Exception as exc:
+        return Verdict.fail(
+            "R23",
+            f"no long-term buy: the exchange calendar or the clock could not be read ({type(exc).__name__}), so the first minutes after the "
+            f"open cannot be told apart from the rest ({LONG_TERM_FIRST_ENTRY_KEY})")
+    return Verdict.ok("R23")
+
+
 def r15_concurrent_exposure(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     """Cap how many positions may be open, and total exposure across them.
 
@@ -1491,6 +1582,7 @@ RULES: list[RuleFn] = [
     r20_long_term_daily_limits,     # LONG-TERM: a no-op for every other strategy
     r21_long_term_capital_envelope,  # B3: a no-op for every other strategy
     r22_long_term_one_side,         # LONG-TERM-ONE-SIDE: a no-op for every other strategy; only refuses
+    r23_long_term_first_entry,      # LONG-TERM-FIRST-ENTRY: a no-op for every other strategy; only refuses
 ]
 
 

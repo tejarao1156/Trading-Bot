@@ -200,15 +200,20 @@ def test_the_regrade_printed_stale_for_the_floor_level_row_the_bot_runs(data_dir
     boot at level 0.0. With the dated row it says the table is in step."""
     import json
 
+    # 27 Nov 2026 (the build of the two Monday rules, RL): DEFAULTS carry the two Monday rules ON, so a date before Monday is modelled by their
+    # two rollback rows (the way back the entries name): the old rules, which is what the table says before its Monday row.
     (data_dir / "config_cache.json").write_text(json.dumps({"long_term_stop_fraction": 0.15,
-                                                            "long_term_profit_floor_level": 0.05}))
+                                                            "long_term_profit_floor_level": 0.05, **BEFORE_MONDAY}))
     assert _run("--data-dir", str(data_dir), "--from", "2026-11-19", "--to", "2026-11-24", now=AFTER_FLOOR_BOOT) == 0
     out = capsys.readouterr().out
     assert "STALE" not in out, out
     assert "Dials table (long_term): in step with the settings" in out
 
 
-FRIDAY_EVENING = dt.datetime(2026, 11, 27, 20, 30, 0, tzinfo=ET)       # after the provisional 10% row of Fri 27 Nov 09:30 ET and after the 13:00 close
+BEFORE_MONDAY = {"long_term_stop_second_reading": False, "long_term_first_entry_min": 1.0}
+"""The two Monday rules' rollback rows: a settings cache that says the old rules, which is what the grader's table says before its Monday row (30 Nov 2026 09:30 ET)."""
+MONDAY_EVENING = dt.datetime(2026, 11, 30, 20, 30, 0, tzinfo=ET)
+FRIDAY_EVENING = dt.datetime(2026, 11, 27, 20, 30, 0, tzinfo=ET)       # after the 10% row of Fri 27 Nov 06:32:42 ET (the boot's process start) and after the 13:00 close
 
 
 def test_the_regrade_printed_stale_for_the_15_percent_stop_after_the_10_percent_row(data_dir, capsys):
@@ -218,16 +223,31 @@ def test_the_regrade_printed_stale_for_the_15_percent_stop_after_the_10_percent_
     import json
 
     (data_dir / "config_cache.json").write_text(json.dumps({"long_term_stop_fraction": 0.10,
-                                                            "long_term_profit_floor_level": 0.05}))
+                                                            "long_term_profit_floor_level": 0.05, **BEFORE_MONDAY}))
     assert _run("--data-dir", str(data_dir), "--from", "2026-11-19", "--to", "2026-11-24", now=FRIDAY_EVENING) == 0
     out = capsys.readouterr().out
     assert "STALE" not in out, out
     assert "Dials table (long_term): in step with the settings" in out
     (data_dir / "config_cache.json").write_text(json.dumps({"long_term_stop_fraction": 0.15,
-                                                            "long_term_profit_floor_level": 0.05}))
+                                                            "long_term_profit_floor_level": 0.05, **BEFORE_MONDAY}))
     assert _run("--data-dir", str(data_dir), "--from", "2026-11-19", "--to", "2026-11-24", now=FRIDAY_EVENING) == 0
     out = capsys.readouterr().out
     assert "STALE" in out and "long_term_stop_fraction" in out, out
+
+
+def test_the_regrade_printed_stale_for_the_monday_rules_the_table_did_not_know(data_dir, capsys):
+    """RL (27 Nov 2026): from the first session after the restart that loads the two Monday rules the bot runs them and the table's Monday row says so; a
+    cache that holds the two rollback rows (the old rules) after Monday is STALE, and the command names the first-buy key."""
+    import json
+
+    (data_dir / "config_cache.json").write_text(json.dumps({"long_term_stop_fraction": 0.10, "long_term_profit_floor_level": 0.05}))
+    assert _run("--data-dir", str(data_dir), "--from", "2026-11-19", "--to", "2026-11-24", now=MONDAY_EVENING) == 0
+    out = capsys.readouterr().out
+    assert "STALE" not in out and "Dials table (long_term): in step with the settings" in out, out
+    (data_dir / "config_cache.json").write_text(json.dumps({"long_term_stop_fraction": 0.10, "long_term_profit_floor_level": 0.05, **BEFORE_MONDAY}))
+    assert _run("--data-dir", str(data_dir), "--from", "2026-11-19", "--to", "2026-11-24", now=MONDAY_EVENING) == 0
+    out = capsys.readouterr().out
+    assert "STALE" in out and "long_term_first_entry_min" in out, out
 
 
 def test_the_regrade_never_names_a_write_to_the_ledger():
