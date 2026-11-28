@@ -26,7 +26,7 @@ from types import SimpleNamespace
 import pytest
 
 from tbot.market_calendar import ET, session_for
-from tests._evening_arms_support import MON, at, ea, flat, lot, minutes, starts
+from tests._evening_arms_support import MON, at, ea, lot, minutes, starts
 from tests.test_evening_arms_script import SETTINGS, _book, _inputs, _paths, _script, _trip
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -229,8 +229,8 @@ def test_a_once_or_dry_run_start_through_main_was_read_as_a_restart_that_loaded_
     E1 read the start as one that loaded a change. The ledger row of each such start now ends ``; dry_run``; ``--once --live`` is a real start."""
     import tbot.app as app_mod
     from tbot.engine import CycleResult
-    from tbot.ops.health import Level
     from tbot.ops.build_id import parse_start_reason
+    from tbot.ops.health import Level
 
     monkeypatch.setenv("TBOT_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("TBOT_DRY_RUN", "false")
@@ -327,6 +327,63 @@ def test_the_paired_replay_ran_the_plain_stop_where_the_live_rule_was_the_second
     sale = e.replay(lt, overrides=overrides, soft=soft, soft_line=line)
     assert sale.exit is not None and sale.exit.reason == "long_term_session_end", "the live rule holds a single reading under the line"
     assert got.total == pytest.approx(0.0), got
+
+
+def test_a_changed_stop_did_not_move_the_soft_line_of_a_live_second_reading():
+    """P2 live, a lot with TWO readings in a row at -11%. The change under test moved the stop from 15% to 10%: the OLD side's soft line is 15% (the previous
+    stop value), so it holds and the NEW side's line is 10%, so it sells at the second reading. The paired effect is that sale minus that hold, not zero."""
+    from tbot.research.what_if_ladder import LONG_TERM_LADDER, dials_at
+
+    m, e = cr(), ea()
+    pc = __import__("tbot.research.paper_changes", fromlist=["x"])
+    stop10 = next(c for c in pc.PAPER_CHANGES if c.id.startswith("stop-10"))
+    base = dials_at(LONG_TERM_LADDER, at("10:00"))
+    live = dataclasses.replace(base, values={**base.values, "long_term_stop_second_reading": True, "long_term_stop_hard_fraction": 0.15,
+                                             "long_term_stop_fraction": 0.10})
+    path = (list(minutes("10:01", "10:04", lambda i: 8.0)) + list(minutes("10:05", "10:07", lambda i: 7.12)) + list(minutes("10:08", "15:45", lambda i: 8.0)))
+    lt = lot(held=tuple(path), dials=live, net=0.0, reason="long_term_session_end", closed="15:41")
+    new = e.replay(lt, overrides={"long_term_stop_fraction": 0.15}, soft="p2", soft_line=0.10)
+    old = e.replay(lt, overrides={"long_term_stop_fraction": 0.15}, soft="p2", soft_line=0.15)
+    assert new.exit.reason == "p2_confirm" and old.exit.reason == "long_term_session_end"
+    got = m.paired_effect([lt], stop10, "next")
+    assert got.total == pytest.approx(new.dollars(lt, "next") - old.dollars(lt, "next")) and got.total < 0, got
+
+
+def test_a_p2_change_was_replayed_with_the_second_reading_still_on():
+    """A change that switches the second reading itself: its OLD side is the plain stop, with no soft layer and no hard line (as the P2 arm replays 'without P2')."""
+    from tbot.research.what_if_ladder import LONG_TERM_LADDER, dials_at
+
+    m, e = cr(), ea()
+    pc = __import__("tbot.research.paper_changes", fromlist=["x"])
+    change = dataclasses.replace(pc.PAPER_CHANGES[-1], id="p2-test", replay={"long_term_stop_second_reading": False})
+    base = dials_at(LONG_TERM_LADDER, at("10:00"))
+    live = dataclasses.replace(base, values={**base.values, "long_term_stop_second_reading": True, "long_term_stop_hard_fraction": 0.15,
+                                             "long_term_stop_fraction": 0.10})
+    dip = list(minutes("10:01", "10:04", lambda i: 8.0)) + list(minutes("10:05", "10:05", lambda i: 7.12)) + list(minutes("10:06", "15:45", lambda i: 8.0))
+    lt = lot(held=tuple(dip), dials=live, net=0.0, reason="long_term_session_end", closed="15:41")
+    plain = e.replay(lt, overrides={"long_term_stop_second_reading": False})
+    assert plain.exit.reason == "long_term_stop", "without the second reading the single dip sells at the plain 10% stop"
+    got = m.paired_effect([lt], change, "next")
+    held = e.replay(lt, overrides={"long_term_stop_fraction": 0.15}, soft="p2", soft_line=0.10)
+    assert got.total == pytest.approx(held.dollars(lt, "next") - plain.dollars(lt, "next")) and got.total > 0, got
+
+
+def test_the_capability_events_of_an_old_era_day_were_not_read():
+    """The review's loader looks back 25 days from the day it is given. Over an era of more than 25 days the events of the first days are read by asking at
+    steps, so a level of L2 on 19 Nov is still seen when the run is for 30 Dec."""
+    from tbot.storage.db import migrate
+
+    script = _script()
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    migrate(conn)
+    old = dt.datetime(2026, 11, 19, 14, 0, tzinfo=dt.UTC)
+    conn.execute("INSERT INTO capability_event (at, level, reason) VALUES (?, ?, ?)", (old.isoformat(), "L2", "x"))
+    conn.execute("INSERT INTO capability_event (at, level, reason) VALUES (?, ?, ?)", ((old + dt.timedelta(days=40)).isoformat(), "L4", "y"))
+    conn.commit()
+    got = script._era_capability_events(conn, [dt.date(2026, 11, 19), dt.date(2026, 12, 29), dt.date(2026, 12, 30)])
+    assert [str(level) for _, level in got] == ["L2", "L4"], got
+    assert script._era_capability_events(conn, []) == []
 
 
 # ------------------------------------------------------------------------------------------------------------------ S12: the previous close

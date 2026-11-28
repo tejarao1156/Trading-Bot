@@ -677,6 +677,18 @@ def test_a_family_member_with_no_p_value_was_left_out_of_the_holm_count(monkeypa
     assert control["P2"].holm_help is True, control["P2"]
 
 
+def test_a_member_with_no_p_value_was_left_out_of_the_holm_count_for_the_hurts(monkeypatch):
+    """The same K = 3 count on the other side: P2 hurts at p = 0.012 is not rejected at 0.025 / 3, and is at p = 0.001."""
+    m = ea()
+    days, _ = _series(16, 0.0)
+    losing = _enough(days, diff=-40.0)
+    monkeypatch.setattr(m, "_t_sf", lambda t, df: 0.012 if t > 0 else 0.988)
+    j = _family({"P2": losing, "CUTOFF": [], "P4": []}, days)
+    assert j["P2"].read == 1 and j["P2"].holm_hurt is False and j["P2"].verdict == "no pass", j["P2"]
+    monkeypatch.setattr(m, "_t_sf", lambda t, df: 0.001 if t > 0 else 0.999)
+    assert _family({"P2": losing, "CUTOFF": [], "P4": []}, days)["P2"].holm_hurt is True
+
+
 def test_the_session_floor_was_counted_on_all_lots_and_not_on_the_judged_windows(monkeypatch):
     """35 windows on 15 sessions, but the FIRST 30 windows (the look) lie on 10 sessions: the look has 10 sessions, so it is not read."""
     m = ea()
