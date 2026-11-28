@@ -39,7 +39,9 @@ MERGE = "9ece1ad7"
 """The merge of ``BASE`` into the branch. Reverted with ``-m 2`` (the mainline is the second parent, ``BASE``), it takes out everything W3 built before it."""
 FIRST_BASE = "9911e0e6"
 """The ``base_tsla`` the first delivery was built on (the join of 27 Nov)."""
-FIX_COMMITS: tuple[str, ...] = tuple(["@@FIXORDER@@"])
+FIX_COMMITS: tuple[str, ...] = (
+    "179f642f", "49b3fb3d", "bac2aa0e", "40d426c0", "025a167d", "7ad89c20", "e7203e80", "400fc244", "0518c9cd", "785a2ca9", "8f667408",
+)
 """The commits AFTER the merge, before the commit that last edited this test, newest first. The commit that last edited this test is reverted first and is
 not named (it cannot name itself)."""
 
