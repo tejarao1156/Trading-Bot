@@ -33,6 +33,8 @@ from tbot.data.webull_chain import (
     COLD_IV,
     SYMBOLS_PER_REQUEST,
     WARM_PRIORITY_BATCHES,
+    WARM_PRIORITY_FALLBACK,
+    WARM_REQUESTS_FALLBACK,
     WARM_REQUESTS_PER_CYCLE,
     ListingRow,
     SelectionBand,
@@ -192,7 +194,10 @@ def test_the_model_is_the_size_r3_described():
     assert 600 <= len(warm) - len(prio) <= 900
     assert 200 <= len(universe.hot) <= 400
     assert len(prio) > 4 * SYMBOLS_PER_REQUEST * 2
-    assert WARM_PRIORITY_BATCHES == 4 and WARM_REQUESTS_PER_CYCLE == 6
+    # R1 step 1 (26 Nov 2026): 4 and 6 are the FALLBACK pair now (a read that is not known to be clean: every read in this file, which
+    # uses a one-at-a-time fake reader); the clean pair is 7 and 9 (tests/test_webull_chain_more_warm_batches.py).
+    assert WARM_PRIORITY_FALLBACK == 4 and WARM_REQUESTS_FALLBACK == 6
+    assert WARM_PRIORITY_BATCHES == 7 and WARM_REQUESTS_PER_CYCLE == 9
 
 
 # ================================================================== the order of the warm batches
@@ -205,7 +210,7 @@ def test_the_priority_band_was_not_read_first(tmp_path):
     assert w.read() is not None
     prio = _priority_set(w.rows)
     [(to_ask, cap, asked)] = w.warm_calls()
-    assert cap == WARM_REQUESTS_PER_CYCLE and len(to_ask) == 120
+    assert cap == WARM_REQUESTS_FALLBACK and len(to_ask) == 120      # 26 Nov 2026 (R1 step 1): this reader cannot say that no request failed
     assert all(s in prio for s in to_ask[:PRIO_SYMS]), "a symbol outside the window took a reserved slot"
     assert not any(s in prio for s in to_ask[PRIO_SYMS:]), "the rest of the warm tier got no slots"
     assert asked == to_ask
@@ -319,7 +324,7 @@ def test_the_warm_request_count_did_not_change(tmp_path):
     assert counts["new"] == counts["old"], counts
     assert all(c > 0 for c in counts["new"])
     for w in (new, old):
-        assert all(cap == WARM_REQUESTS_PER_CYCLE and len(to) <= 120 for to, cap, _a in w.warm_calls())
+        assert all(cap == WARM_REQUESTS_FALLBACK and len(to) <= 120 for to, cap, _a in w.warm_calls())   # 26 Nov 2026 (R1 step 1)
 
 
 def test_a_partial_priority_window_was_accepted():
@@ -352,7 +357,7 @@ def test_an_inverted_priority_window_failed_the_boot_or_took_a_slot(tmp_path):
         assert inverted.builder.last_cycle_stats["prio_size"] == 0
 
 
-@pytest.mark.parametrize("bad", [-1, 7, 2.5, True, "3"])
+@pytest.mark.parametrize("bad", [-1, 10, 2.5, True, "3"])    # 7 was refused at the cap of 6; 26 Nov 2026 (R1 step 1): the cap is 9, so 10
 def test_a_bad_warm_priority_batch_count_was_accepted(bad, tmp_path):
     with pytest.raises(ValueError):
         WebullChainBuilder(FakeReader(), tmp_path, rate_ledger_dir=tmp_path / "rate",
@@ -638,7 +643,7 @@ def test_the_priority_window_was_not_swept_inside_300s(tmp_path):
     decide and not this test."""
     three, _ = _run_model(tmp_path, "b3", priority=True, batches=3)
     four, size = _run_model(tmp_path, "b4", priority=True, batches=4)
-    assert WARM_PRIORITY_BATCHES == 4, "the shipped split is not 4/2"
+    assert WARM_PRIORITY_FALLBACK == 4, "the split of a read not known to be clean is not 4/2"   # 26 Nov 2026 (R1 step 1): 4 is the fallback
     assert 200 <= size <= 300
     assert _p90(four) <= 300, f"one pass of the window was not swept inside 300 s: {_p90(four)}"
     assert _p90(four) < _p90(three), (_p90(four), _p90(three))

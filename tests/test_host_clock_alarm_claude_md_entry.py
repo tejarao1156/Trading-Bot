@@ -6,7 +6,8 @@ a figure of the real ledger or a rollback to the tree. His one message is compar
 
 **Join-safe by construction (the coordinator's note of 25 Nov 2026).** The entry's range ends at the first following top-level bullet (or the
 next section heading), never at a fixed next entry, because other items' entries land beside this one at the join. The rollback order is applied
-at the commit that last edited THIS test (``git log -1 -- <this file>``), not at HEAD, because other items' commits sit on top of it at the join.
+at the commit that last edited THIS test (``git log -1 -- <this file>``; since the T-STAMP fix of 27 Nov 2026 the pinned ``ORDER_AT``, because ``git log -1`` now names the
+T-STAMP commit), not at HEAD, because other items' commits sit on top of it at the join.
 A commit the entry names that is not in the history FAILS the build when a ``.git`` exists; the tests skip only when there is no git at all
 (an export)."""
 from __future__ import annotations
@@ -21,6 +22,7 @@ import subprocess
 
 import pytest
 from _host_clock_support import DAY_23, DAY_24, FIXTURE
+from _transcript_stamp import eastern_stamp
 
 from tbot.ops import clock_lead as cl
 
@@ -28,6 +30,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
 THIS = "tests/test_host_clock_alarm_claude_md_entry.py"
 LEAD = "- **A host-clock alarm: how far this machine's clock is from the venue's"
+ORDER_AT = "7ff480ba"
+"""T-STAMP (27 Nov 2026): the commit that last edited THIS test before the T-STAMP commit. The rollback order is applied here and no longer at ``git log -1``, which now names the
+T-STAMP commit: a clone checked out there holds the page rewrite of dashboard layout C (a later item), and the revert of the page row (``24416b31``) conflicts in ``index.html``."""
 BASE = "20529576"
 WORDS = (("03:16:22", "I have done it. Okay."),)
 HAS_GIT = (ROOT / ".git").exists()
@@ -72,14 +77,10 @@ def test_a_quotation_of_his_was_edited_into_a_paraphrase():
 def _transcript_scan():
     """One streamed pass over the session transcript (close to a gigabyte): ``(his typed messages found, the bot's sntp runs found)``, each
     as a set of ``HH:MM:SS`` Eastern stamps, or ``None`` when the transcript is not on this machine."""
-    from datetime import datetime
-    from zoneinfo import ZoneInfo
-
     env = os.environ.get("TBOT_TRANSCRIPT")
     found = [pathlib.Path(env)] if env else sorted(pathlib.Path.home().glob(".claude/projects/*/bac5f3c9-f843-4f92-9562-e6d5652e3ae0.jsonl"))
     if not found or not found[0].exists():
         return None
-    et = ZoneInfo("America/New_York")
     hits: set[str] = set()
     runs: set[str] = set()
     with found[0].open(encoding="utf-8", errors="replace") as handle:
@@ -92,18 +93,20 @@ def _transcript_scan():
                 record = json.loads(line)
             except ValueError:
                 continue
-            moment = datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00")).astimezone(et)
+            clock = eastern_stamp(record)
+            if clock is None:
+                continue        # T-STAMP (27 Nov 2026): a record with no usable time (an api-request-blob holds the text of his messages) says nothing about when they were sent
             content = (record.get("message") or {}).get("content")
             if typed and record.get("type") == "user":
                 texts = [content] if isinstance(content, str) else [c.get("text", "") for c in (content or []) if isinstance(c, dict)]
                 for stamp, words in WORDS:
-                    if words in texts and moment.strftime("%Y-%m-%d %H:%M:%S") == f"2026-11-24 {stamp}":
+                    if words in texts and clock == f"2026-11-24 {stamp}":
                         hits.add(stamp)          # his typed message is exactly these words, not a report that quotes them
             if ran and record.get("type") == "assistant":
                 commands = [str((c.get("input") or {}).get("command", "")) for c in (content or [])
                             if isinstance(c, dict) and c.get("type") == "tool_use"]
-                if any("sntp -t 3 time.apple.com" in c for c in commands) and moment.strftime("%Y-%m-%d") == "2026-11-23":
-                    runs.add(moment.strftime("%H:%M:%S"))
+                if any("sntp -t 3 time.apple.com" in c for c in commands) and clock[:10] == "2026-11-23":
+                    runs.add(clock[11:])
     return hits, runs
 
 
@@ -258,8 +261,9 @@ def test_the_rollback_order_conflicted_where_other_items_sit_on_top(tmp_path):
     if not HAS_GIT:
         pytest.skip("no git history here (an export)")
     shas = _named_shas()
-    tip = _git("log", "-1", "--format=%H", "--", THIS).stdout.strip()
-    assert tip, "no commit edited this test: it is not committed"
+    tip = _git("rev-parse", f"{ORDER_AT}^{{commit}}", check=False).stdout.strip()
+    assert tip, f"{ORDER_AT} is not a commit here"
+    assert _git("log", "-1", "--format=%H", tip, "--", THIS).stdout.strip() == tip, f"{ORDER_AT} is not a commit that edited this test"
     clone = tmp_path / "clone"
     _git("clone", "--shared", "--quiet", "--no-checkout", str(ROOT), str(clone), cwd=tmp_path)
     _git("checkout", "--quiet", "--detach", tip, cwd=clone)

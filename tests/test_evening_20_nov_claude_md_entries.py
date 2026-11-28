@@ -558,7 +558,9 @@ def test_the_chain_constants_were_not_the_ones_the_entry_names():
     from tbot.storage.option_book import SCHEMA
 
     source = _source("src/tbot/data/webull_chain.py")
-    for line in ("WARM_PRIORITY_BATCHES = 4", "CHAIN_CONCURRENCY = 6", "WARM_MAX_AGE_S = 900.0"):
+    # 26 Nov 2026 (R1 step 1): the 4/2 split of N5 is `WARM_PRIORITY_FALLBACK = 4` now (a read not known to be clean); a clean read
+    # reserves 7 of 9 (`WARM_PRIORITY_BATCHES = 7`).
+    for line in ("WARM_PRIORITY_FALLBACK = 4", "WARM_PRIORITY_BATCHES = 7", "CHAIN_CONCURRENCY = 6", "WARM_MAX_AGE_S = 900.0"):
         assert re.search(rf"^{re.escape(line)}$", source, re.M), line
     # N22 (a) added `fetched_at` and `carried` as the last two columns of the option-book schema. Wave 2 of the
     # 21 Nov 2026 build (W2-SCHEMA: DATA-2 `session_phase`, `book_scope`; DATA-8 `delta_known`, `gamma_known`,
