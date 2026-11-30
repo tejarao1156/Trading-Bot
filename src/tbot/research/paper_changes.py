@@ -202,28 +202,25 @@ PAPER_CHANGES: tuple[PaperChange, ...] = (
         aim="the rows the picker and the entry read are fresher; no trade change is expected", measure="entry_cancel_share",
         his_words="Yes, build step 1 (Recommended)"),
     PaperChange(
-        id="stop-2readings", kind="setting+build", pending="PENDING: built on 27 Nov 2026 (branch ll/p27-rules), live only after its gates and the go-live record of Mon 30 Nov 2026; "
-                                                          "the instant below is a placeholder, not a go-live",
+        id="stop-2readings", kind="setting+build",
         summary="a long_term stop sells at the second fresh reading in a row at or under -10%, or at once at -15% (LONG-TERM-STOP-2READINGS)",
-        entry="A `long_term` stop sells at the second fresh reading in a row at or under the line, or at once at -15% (LONG-TERM-STOP-2READINGS)", commit=None,
-        written_at=_t(2026, 11, 30, 0, 0, 0), written_source="PENDING: no go-live record yet (placeholder: Mon 30 Nov 2026 00:00 ET)",
+        entry="A `long_term` stop sells at the second fresh reading in a row at or under the line, or at once at -15% (LONG-TERM-STOP-2READINGS)", commit="c0865b7b",
+        written_at=_t(2026, 11, 29, 21, 30, 0), written_source="the J28 go-live commit on ll/p28-join (the lean join: the two Monday rules and the evening comparison, no new dashboard); set before the fast-forward of base_tsla and the restart that loads it",
         keys={"long_term_stop_second_reading": (False, True)}, aim="a lot is not sold on one low reading; a smaller loss a stop", measure="stop_share",
         replay={"long_term_stop_second_reading": False}, his_words="Live from Monday (Recommended)",
         kill="one row back: long_term_stop_second_reading false, then a restart"),
     PaperChange(
-        id="first-entry-20", kind="setting+build", pending="PENDING: built on 27 Nov 2026 (branch ll/p27-rules), live only after its gates and the go-live record of Mon 30 Nov 2026; "
-                                                          "the instant below is a placeholder, not a go-live",
+        id="first-entry-20", kind="setting+build",
         summary="no long_term buy before the open plus 20 minutes (R23, LONG-TERM-FIRST-ENTRY)",
-        entry="No `long_term` buy in the first 20 minutes after the open (R23, LONG-TERM-FIRST-ENTRY)", commit=None,
-        written_at=_t(2026, 11, 30, 0, 0, 0), written_source="PENDING: no go-live record yet (placeholder: Mon 30 Nov 2026 00:00 ET)",
+        entry="No `long_term` buy in the first 20 minutes after the open (R23, LONG-TERM-FIRST-ENTRY)", commit="c0865b7b",
+        written_at=_t(2026, 11, 29, 21, 30, 0), written_source="the J28 go-live commit on ll/p28-join (the lean join: the two Monday rules and the evening comparison, no new dashboard); set before the fast-forward of base_tsla and the restart that loads it",
         keys={"long_term_first_entry_min": (1.0, 20.0)}, aim="no buy in the first 20 minutes: fewer lots from the opening whipsaw", measure="lots_per_session",
         his_words="Live from Monday", kill="one row back: long_term_first_entry_min 1.0, then a restart"),
     PaperChange(
-        id="build-id-token", kind="build", pending="PENDING: built on 27 Nov 2026 (branch ll/p27-w3-evening), live only after its gates and the go-live record of Mon 30 Nov 2026; "
-                                                  "the instant below is a placeholder, not a go-live",
+        id="build-id-token", kind="build",
         summary="the first process-start row of the day names the build (the commit and a fingerprint of the code files) and a dry run (E2)",
-        entry="The evening comparison (W3: E1 to E4, E2, the build in the boot log)", commit=None,
-        written_at=_t(2026, 11, 30, 0, 0, 0), written_source="PENDING: no go-live record yet (placeholder: Mon 30 Nov 2026 00:00 ET)",
+        entry="The evening comparison (W3: E1 to E4, E2, the build in the boot log)", commit="c0865b7b",
+        written_at=_t(2026, 11, 29, 21, 30, 0), written_source="the J28 go-live commit on ll/p28-join (the lean join: the two Monday rules and the evening comparison, no new dashboard); set before the fast-forward of base_tsla and the restart that loads it",
         aim="a record, not a rule: no paper decision changes (the row exists because app.py is on the paper path)", measure="net_per_lot",
         kill="BUILD_LINE_ENABLED False, then a restart"),
 )
