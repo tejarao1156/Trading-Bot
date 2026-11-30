@@ -256,7 +256,8 @@ def test_the_entry_counted_the_change_rows_wrongly():
     entry = _entry()
     assert len(pc.PAPER_CHANGES) == 14 and "fourteen rows" in entry, "the table holds 14 rows after part (b): ten of 18 to 27 Nov, R1 step 1 and three pending"
     pending = sorted(c.id for c in pc.PAPER_CHANGES if c.pending)
-    assert pending == ["build-id-token", "first-entry-20", "stop-2readings"] and "Three are PENDING" in entry, pending
+    assert pending == [] and "Three are PENDING" in entry, pending   # the J28 go-live commit (29 Nov 2026) cleared the flag; the entry keeps the record and says so below
+    assert "Amended 29 Nov 2026 (J28 go-live commit" in entry and "no longer PENDING" in entry
     for change in pc.PAPER_CHANGES:
         assert change.id.split("+")[0] in entry, f"the entry does not name the change {change.id}"
 

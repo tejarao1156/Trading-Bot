@@ -336,6 +336,17 @@ def _pc():
 
 
 PENDING_IDS = ("stop-2readings", "first-entry-20", "build-id-token")
+GO_LIVE_COMMIT = "c0865b7b"   # the join head before the J28 go-live commit: the commit the three rows now carry
+
+
+def _pending_table(pc):
+    """The real table with the three rows turned back into PENDING rows (no commit, the placeholder instant): the pending machinery stays tested after the go-live
+    commit (29 Nov 2026) cleared the flag on the real rows."""
+    placeholder = dt.datetime(2026, 11, 30, 0, 0, 0, tzinfo=ET)
+    return tuple(
+        dataclasses.replace(c, pending="PENDING: built, live only after its gates and the go-live record", commit=None, written_at=placeholder,
+                            written_source="PENDING: no go-live record yet (placeholder)")
+        if c.id in PENDING_IDS else c for c in pc.PAPER_CHANGES)
 
 
 def test_the_two_monday_rules_had_no_row_in_the_change_table():
@@ -344,9 +355,11 @@ def test_the_two_monday_rules_had_no_row_in_the_change_table():
     rows = {c.id: c for c in pc.PAPER_CHANGES}
     for name in (*PENDING_IDS, "more-warm-batches"):
         assert name in rows, f"no row {name}"
-    for name in PENDING_IDS:
-        assert rows[name].pending, f"{name} is not marked pending"
+    for name in PENDING_IDS:   # after the J28 go-live commit (29 Nov 2026) none is pending: each carries the join head and an instant after the last real start
+        assert not rows[name].pending and rows[name].commit == GO_LIVE_COMMIT, f"{name} is still pending or has no commit"
+        assert dt.datetime(2026, 11, 29, 7, 5, 4, tzinfo=ET) < rows[name].written_at < dt.datetime(2026, 11, 30, 9, 30, 0, tzinfo=ET), name
     assert not rows["more-warm-batches"].pending and rows["more-warm-batches"].commit == "9c22ab19"
+    assert all(c.pending for c in _pending_table(pc) if c.id in PENDING_IDS)
     assert rows["stop-2readings"].keys == {"long_term_stop_second_reading": (False, True)}
     assert rows["stop-2readings"].replay == {"long_term_stop_second_reading": False}
     assert rows["first-entry-20"].keys == {"long_term_first_entry_min": (1.0, 20.0)}
@@ -358,10 +371,12 @@ def test_a_pending_change_was_called_live_by_a_start_row():
     """A start row after a pending row's placeholder instant does not make it live: the table has no go-live record for it, and it is in no period."""
     pc = _pc()
     starts = [dt.datetime(2026, 12, 1, 6, 0, 0, tzinfo=ET)]
-    for change in pc.PAPER_CHANGES:
-        if change.pending:
-            assert pc.derive_live_from(change, starts) is None, change.id
-    periods = pc.group_periods(pc.PAPER_CHANGES, starts)
+    table = _pending_table(pc)
+    pending = [c for c in table if c.pending]
+    assert {c.id for c in pending} == set(PENDING_IDS)
+    for change in pending:
+        assert pc.derive_live_from(change, starts) is None, change.id
+    periods = pc.group_periods(table, starts)
     assert not [p for p in periods for c in p.changes if c.pending]
     assert any("more-warm-batches" in p.ids for p in periods), "R1 step 1 was loaded by the first start after it was on disk"
 
@@ -370,11 +385,13 @@ def test_a_setting_of_a_pending_rule_was_called_listed():
     """While the rows are pending, a setting at the new value is an UNLISTED PAPER CHANGE: the table has not said that the value is meant. The check reads the last
     LISTED value of each key, and a pending row lists nothing."""
     pc = _pc()
-    found = pc.unlisted_findings({"long_term_first_entry_min": 20.0, "long_term_stop_second_reading": True},
-                                 defaults={"long_term_first_entry_min": 1.0, "long_term_stop_second_reading": False}, changed_files=[])
+    values = {"long_term_first_entry_min": 20.0, "long_term_stop_second_reading": True}
+    defaults = {"long_term_first_entry_min": 1.0, "long_term_stop_second_reading": False}
+    assert not pc.unlisted_findings(values, defaults=defaults, changed_files=[]), "after the go-live commit the new values are LISTED"
+    found = pc.unlisted_findings(values, defaults=defaults, changed_files=[], changes=_pending_table(pc))
     assert any("long_term_first_entry_min" in line for line in found) and any("long_term_stop_second_reading" in line for line in found), found
-    live = dataclasses.replace(next(c for c in pc.PAPER_CHANGES if c.id == "first-entry-20"), pending="")
-    rest = [c for c in pc.PAPER_CHANGES if c.id != "first-entry-20"]
+    live = dataclasses.replace(next(c for c in _pending_table(pc) if c.id == "first-entry-20"), pending="", commit=GO_LIVE_COMMIT)
+    rest = [c for c in _pending_table(pc) if c.id != "first-entry-20"]
     assert not any("long_term_first_entry_min" in line for line in pc.unlisted_findings(
         {"long_term_first_entry_min": 20.0}, defaults={"long_term_first_entry_min": 1.0}, changed_files=[], changes=[*rest, live]))
 
@@ -383,23 +400,27 @@ def test_a_pending_row_took_the_last_listed_commit():
     """The guard compares the build with the last LISTED commit: a pending row carries none, so the files of RL and of E2 are an UNLISTED PAPER CHANGE until the go-live
     commit gives the rows their commit and clears the flag."""
     pc = _pc()
-    last = next(c.commit for c in reversed(pc.PAPER_CHANGES) if c.commit)
+    table = _pending_table(pc)
+    last = next(c.commit for c in reversed(table) if c.commit)
     assert last == "9c22ab19", last
-    assert all(c.commit is None for c in pc.PAPER_CHANGES if c.pending)
+    assert all(c.commit is None for c in table if c.pending)
+    assert next(c.commit for c in reversed(pc.PAPER_CHANGES) if c.commit) == GO_LIVE_COMMIT   # the real table after the go-live commit
 
 
 def test_a_pending_row_was_printed_as_a_period():
     """The log prints the pending rows apart, with the word PENDING and the reason, and prints no start for them."""
     pc = _pc()
-    text = "\n".join(pc.pending_lines())
+    assert not pc.pending_lines(), "after the go-live commit no row of the real table is pending"
+    text = "\n".join(pc.pending_lines(_pending_table(pc)))
     assert text.count("PENDING") >= 3 and "stop-2readings" in text and "first-entry-20" in text and "build-id-token" in text
     assert "go-live" in text.lower()
-    assert not pc.pending_lines([c for c in pc.PAPER_CHANGES if not c.pending])
+    assert not pc.pending_lines([c for c in _pending_table(pc) if not c.pending])
 
 
-def test_the_pending_rows_reached_the_day_file(tmp_path):
+def test_the_pending_rows_reached_the_day_file(tmp_path, monkeypatch):
     """The day file's change section says which changes are pending, and the JSON marks them."""
     script = _script()
+    monkeypatch.setattr(_pc(), "PAPER_CHANGES", _pending_table(_pc()))   # the real rows are no longer pending (29 Nov 2026): the day file's pending path is run on the pending table
     trip = _trip(D1, reason="long_term_stop")
     report = script._arms_report(D1, trips=[trip], lot_paths=_paths(trip), settings=SETTINGS, data_dir=tmp_path, out_dir=tmp_path / "rd",
                                  book_for=lambda day, occs: (_book(day), None), inputs=_inputs([D1]))
