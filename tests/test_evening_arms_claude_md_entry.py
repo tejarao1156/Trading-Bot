@@ -48,7 +48,7 @@ ENTRY_A = "a0edc60d"
 RL_MERGE = "2c1a51ef"
 """The merge of the sibling build RL (``ll/p27-rules`` at ``RL_HEAD``) into the branch, at part (b). Reverted with ``-m 1`` (the mainline is the first parent: the W3 side)."""
 RL_HEAD = "18bdc9a3"
-PART_B_COMMITS: tuple[str, ...] = ("1b322d2b", "6dea9637", "63953db3", "a1bf9a7c", "1236bf73", "43f6e669", "fa68e2c2")
+PART_B_COMMITS: tuple[str, ...] = ("cca9020e", "a24f7f2a", "c0865b7b", "11a141c9", "2ac9c27b", "660915ca", "dd96d41d", "35de0afc", "74d50bc5", "1b322d2b", "6dea9637", "63953db3", "a1bf9a7c", "1236bf73", "43f6e669", "fa68e2c2")
 """Part (b): the commits AFTER ``RL_MERGE`` and before the commit that last edited this test, newest first . The commit that last edited
 this test is reverted first and is not named (it cannot name itself)."""
 
