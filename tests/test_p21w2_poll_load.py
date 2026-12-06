@@ -31,22 +31,16 @@ from tests.page_harness import js, run_page
 STATUS = {"live": True, "run_state": "live", "level": "L4", "market_open": True, "dry_run": False,
           "heartbeat_age_s": 3}
 PAGE = Path(__file__).resolve().parents[1] / "src" / "tbot" / "web" / "static" / "index.html"
-SHADOW_ONLY = ("/api/shadow_learning/lab", "/api/shadow_learning/drive_earn_back", "/api/shadow_learning/shadow_pnl",
-               "/api/shadow_learning/shadow_auto_promotions",
-               "/api/shadow_learning/watch_macd_rsi", "/api/shadow_learning/signals", "/api/shadow_learning/shadow",
-               "/api/shadow_learning/exit_arms", "/api/data/premarket", "/api/data/strategy_status")
+# 5 Dec 2026 (removal, group G1): the Lab, the drive's readiness, the shadow routes, the exit arms and the premarket call went
+# with their panels. The one route still read once a minute while its section is shut is the strategy catalogue.
+SHADOW_ONLY = ("/api/data/strategy_status",)
 ALWAYS = ("/api/data/status", "/api/data/account", "/api/data/positions", "/api/data/market",
           "/api/data/parameter_proposals", "/api/shadow_learning/strategy_boxes", "/api/data/learning")
 
 
-SLOW_SECTION = {                                   # the section each slow route is drawn in (the page's `getOn` calls)
-    "/api/shadow_learning/lab": "sec-learning", "/api/shadow_learning/drive_earn_back": "sec-learning",
-    "/api/shadow_learning/shadow_auto_promotions": "sec-learning", "/api/shadow_learning/shadow": "sec-learning",
-    "/api/shadow_learning/exit_arms": "sec-learning", "/api/data/premarket": "sec-learning",
-    "/api/shadow_learning/shadow_pnl": "sec-strategies", "/api/shadow_learning/watch_macd_rsi": "sec-strategies",
-    "/api/shadow_learning/signals": "sec-strategies", "/api/data/strategy_status": "sec-switches"}
+SLOW_SECTION = {"/api/data/strategy_status": "sec-switches"}   # the section each slow route is drawn in (the page's `getOn` calls)
 assert set(SLOW_SECTION) == set(SHADOW_ONLY)
-SECTIONS_WITH_SLOW_READS = ("sec-learning", "sec-strategies", "sec-switches")
+SECTIONS_WITH_SLOW_READS = ("sec-switches",)
 
 
 def _counts_after(tmp_path, sections: list[str] | None, refreshes: int, paths, *, age_between_ms: float = 0.0) -> dict[str, int]:
@@ -108,9 +102,9 @@ __responses={{'/api/status':{js(STATUS)}}};
 document.querySelectorAll=()=>[];
 await refresh();
 paint(lastD);
-const opened=__els['lab'].innerHTML;
-renderLab(null,null);
-__out={{opened, direct:__els['lab'].innerHTML, kept:SLOW_READS.get("lab").value}};""", tmp_path=tmp_path)
+const opened=__els['stratfeatures'].innerHTML;
+renderStrategyStatus(null);
+__out={{opened, direct:__els['stratfeatures'].innerHTML, kept:SLOW_READS.get("strategy_status").value}};""", tmp_path=tmp_path)
     assert out["kept"] is None, "the failed read was kept as something else"
     assert out["opened"] == out["direct"], out
 
@@ -125,11 +119,11 @@ await refresh();
 for(const c of SLOW_READS.values()) c.readAt-=40000;       // read 40 s ago
 await refresh();                                       // a poll that did not read the section again
 paint(lastD);
-const shown={{text:__els['sec-age-learning'].textContent, hidden:__els['sec-age-learning'].hidden}};
-__els['sec-learning'].open=true;
+const shown={{text:__els['sec-age-switches'].textContent, hidden:__els['sec-age-switches'].hidden}};
+__els['sec-switches'].open=true;
 await refresh();                                       // the open section is read again by the next poll
 paint(lastD);
-__out={{shown, after:{{hidden:__els['sec-age-learning'].hidden}}, age:lastD.secAgeMs['sec-learning']}};""", tmp_path=tmp_path)
+__out={{shown, after:{{hidden:__els['sec-age-switches'].hidden}}, age:lastD.secAgeMs['sec-switches']}};""", tmp_path=tmp_path)
     shown = out["shown"]
     assert shown["hidden"] is False and "read 4" in shown["text"] and "ago" in shown["text"], shown
     assert out["after"]["hidden"] is True, "the line stayed after the section was read again"
