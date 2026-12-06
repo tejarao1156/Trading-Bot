@@ -393,43 +393,6 @@ def test_potential_buy_condition_no_longer_claims_an_unenforced_rule(snapshot):
     assert "not the live buying gate" in condition.lower()
 
 
-# --------------------------------------------------------------------------
-# api-2#3 (survivors[76]): CycleView carries neither `reading` nor
-# `best_confidence`; both getattrs always fell through to their default, so
-# `_binding_factor_note` always returned "" and /api/signals' "a view was
-# formed" branch was dead code -- `had_reading` was always False.
-# --------------------------------------------------------------------------
-def test_api_signals_had_reading_was_always_false_with_no_candidates(snapshot):
-    """No candidates were proposed: the "no strategy formed a view" branch."""
-    st = DashboardState(
-        config={"symbol": "TSLA", "capital": 5000.0, "dry_run": True},
-        portfolio=Portfolio(starting_cash=5000.0))
-    st.publish_cycle(_cycle(candidates=0), marks={}, snapshot=snapshot, clusters=[])
-    body = TestClient(create_app(st)).get("/api/signals").json()
-    assert body["available"] is False
-    assert body["had_reading"] is False
-    assert "formed a view" in body["note"]
-    assert "survived the affordability" not in body["note"]
-
-
-def test_api_signals_reports_a_view_was_formed_when_candidates_existed(snapshot):
-    """Candidates WERE proposed but none survived to become a ranked signal:
-    the "a view was formed" branch must fire, not the dead-code default.
-    """
-    st = DashboardState(
-        config={"symbol": "TSLA", "capital": 5000.0, "dry_run": True},
-        portfolio=Portfolio(starting_cash=5000.0))
-    st.publish_cycle(_cycle(candidates=7), marks={}, snapshot=snapshot, clusters=[])
-    body = TestClient(create_app(st)).get("/api/signals").json()
-    assert body["available"] is False
-    assert body["had_reading"] is True, (
-        "candidates > 0 must be read as evidence a view was formed, not "
-        "silently dropped by an always-absent `reading` attribute"
-    )
-    assert "a view was formed" in body["note"]
-    assert "survived the affordability" in body["note"]
-
-
 def test_binding_factor_note_reads_the_cycles_own_top_confidence(snapshot):
     """``_binding_factor_note`` must produce real text, not always "" --
     the defect that made /api/signals' blocker suffix permanently empty.

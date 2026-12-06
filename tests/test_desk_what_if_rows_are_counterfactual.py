@@ -9,8 +9,6 @@ from __future__ import annotations
 
 import datetime as dt
 
-from fastapi.testclient import TestClient
-
 from tbot.compute.timeto import market_date
 from tbot.learning import tier_promotion
 from tbot.market_calendar import ET
@@ -18,7 +16,7 @@ from tbot.shadow_learning.compute.signal_desk import LIVE_SIGNALS
 from tbot.storage import shadow as shadow_db
 from tbot.storage.db import connect, migrate
 from tbot.web import api as api_module
-from tbot.web.api import DashboardState, create_app
+from tbot.web.api import DashboardState
 
 REAL_AT = dt.datetime(2026, 11, 18, 9, 50, tzinfo=ET)
 WHAT_IF_AT = dt.datetime(2026, 11, 18, 10, 30, tzinfo=ET)
@@ -99,6 +97,3 @@ def test_a_desk_what_if_row_made_the_shadow_page_look_fresh(tmp_path):
     assert ok
     assert facts["newest"] == REAL_AT
     assert facts["refused"] == 0
-    body = TestClient(create_app(state)).get("/api/shadow").json()
-    assert [s["signal"] for s in body["by_signal"]] == ["opening_drive"]
-    assert dt.datetime.fromisoformat(body["last_recorded_at"]) == REAL_AT

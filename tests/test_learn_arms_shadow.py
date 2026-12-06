@@ -26,7 +26,6 @@ import pathlib
 import random
 
 import pytest
-from fastapi.testclient import TestClient
 
 import tbot.app as app_module
 import tbot.compute.contract_selection as selection_module
@@ -53,13 +52,11 @@ from tbot.shadow_learning.compute.opening_drive import (
 from tbot.storage import shadow as shadow_db
 from tbot.storage.db import connect, migrate
 from tbot.storage.option_book import OptionBookRecorder
-from tbot.web import api as api_module
-from tbot.web.api import DashboardState, create_app
+from tbot.web.api import DashboardState
 from tests._recorded_drive_chains import BASE, recorded_chains
 from tests.legacy_chart_gate import LEGACY_NO_CHART_GATE
 from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
 from tests.legacy_friday import LEGACY_FRIDAY
-from tests.page_harness import js, run_page
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "tbot"
@@ -817,31 +814,7 @@ def test_an_arm_row_leaked_into_the_opening_drive_statistics(tmp_path):
     assert [r.signal for r in shadow_db.graded_by_signal(both).by_signal] == [
         "opening_drive", *sorted(ARMS)]
 
-    # 2. the dashboard's facts
-    state = DashboardState(config={"symbol": "TSLA", "capital": 1000.0}, conn=both)
-    ok, facts = api_module._ro_read(state, api_module._read_shadow_facts)
-    assert ok
-    assert facts["refused"] == 1, "an arm row was counted as refused by a risk rule"
-    assert facts["newest"] == (BASE_AT + dt.timedelta(hours=4)).astimezone(dt.UTC), (
-        "the age of the newest REAL candidate moved for a counterfactual")
-    assert set(facts["arms_newest"]) == set(ARMS)
-    assert all(v > facts["newest"] for v in facts["arms_newest"].values())
-    assert all(sum(facts["arms_by_date"][s].values()) == 4 for s in ARMS)
-
-    # 3. /api/shadow
-    body = TestClient(create_app(state)).get("/api/shadow").json()
-    assert body["available"] is True, body
-    assert [s["signal"] for s in body["by_signal"]] == ["opening_drive"]
-    assert body["refused_by_risk"] == 1
-    arms = body["arms"]
-    assert arms["unit"] == "sessions" and arms["floor"] == 30
-    assert [a["signal"] for a in arms["arms"]] == list(ARMS)
-    for a in arms["arms"]:
-        res = a["result"]
-        assert a["rows"] == 4 and a["market_dates"] == 4
-        assert res["sessions"] == 4 and res["verdict"] == "insufficient"
-        assert res["win_rate"] is None and res["interval"] is None
-        assert res["independent_wins"] is None, "a win/loss split was served below the floor"
+    # (2 and 3, the dashboard's facts and /api/shadow, went with the route in the removal of 5 Dec 2026, G1)
 
     # 4. the report
     spec = importlib.util.spec_from_file_location("shadow_report_arms",
@@ -864,47 +837,6 @@ def test_an_arm_row_leaked_into_the_opening_drive_statistics(tmp_path):
     both.close()
 
 
-def test_an_arm_read_as_measured_before_thirty_sessions(tmp_path):
-    """The floor is sessions: 29 sessions are insufficient, 30 are measured. Rows are not
-    sessions (a day has an up and a down fire), and the verdict reads the smaller of sessions
-    and non-overlapping windows."""
-    c = connect(tmp_path / "f.sqlite3")
-    migrate(c)
-    state = DashboardState(config={"symbol": "TSLA", "capital": 1000.0}, conn=c)
-    client = TestClient(create_app(state))
-    sig = ARMS[1]
-
-    def one_session(d):
-        day = BASE_AT + dt.timedelta(days=d)
-        for right, off in (("C", dt.timedelta(microseconds=1)),
-                           ("P", dt.timedelta(hours=3, microseconds=2))):
-            _predict(c, at=day + off, occ=f"TSLA261030{right}00400000",
-                     signal=sig, resolution="WIN", pnl=10.0, risk_allowed=False, rule="NONE",
-                     right=right,
-                     arm_context={"arm": "L1", "cycle_at": day, "abs_delta": 0.1,
-                                  "cost": 90.0, "spread_dollars": 4.0,
-                                  "spread_fraction": 0.03, "friction": 4.0,
-                                  "rich_premium": None, "rich_band": 0.09,
-                                  "stages_failed": "NONE", "same_as": None,
-                                  "fire_move": 0.003, "limit_basis": "recorded"})
-
-    for d in range(29):
-        one_session(d)
-    res = next(a for a in client.get("/api/shadow").json()["arms"]["arms"]
-               if a["signal"] == sig)
-    assert res["rows"] == 58 and res["market_dates"] == 29
-    # 58 non-overlapping windows but 29 sessions: the unit is the session
-    assert res["result"]["effective_n"] == 58 and res["result"]["sessions"] == 29
-    assert res["result"]["verdict"] == "insufficient"
-    assert res["result"]["win_rate"] is None and res["result"]["interval"] is None
-    one_session(29)
-    res = next(a for a in client.get("/api/shadow").json()["arms"]["arms"]
-               if a["signal"] == sig)
-    assert res["result"]["sessions"] == 30
-    assert res["result"]["verdict"] == "measured" and res["result"]["interval"] is not None
-    c.close()
-
-
 def test_an_unreadable_arm_measurement_was_stored_as_zero(conn):
     """Unknown is not zero: a premium the surface did not give, and a spread nobody could read,
     are NULL in the session row."""
@@ -923,39 +855,6 @@ def test_an_unreadable_arm_measurement_was_stored_as_zero(conn):
 
 
 # ===================================== the page
-def test_the_arms_block_had_no_reader_in_the_page(tmp_path):
-    """The endpoint serves ``arms`` and the Top picks panel draws one line per arm, below the
-    floor 'not enough yet' with no split, with the recorder's counters as this process's own."""
-    arm = lambda sig, label, rows: {                              # noqa: E731
-        "arm": sig[-2:], "signal": sig, "label": label, "rows": rows, "market_dates": 2,
-        "rows_by_market_date": {"2026-10-14": 1, "2026-10-15": 1}, "last_recorded_at": None,
-        "last_recorded_age_s": None,
-        "result": {"verdict": "insufficient", "effective_n": 2, "sessions": 2,
-                   "independent_wins": None, "interval": None}}
-    body = {
-        "available": True, "note": None, "hold_hours": 1.0, "flatten_at": "15:40 ET",
-        "provenance": "modelled", "definition": "d", "floor": 30, "computed_at": None,
-        "computed_age_s": None, "last_recorded_at": None, "last_recorded_age_s": None,
-        "waiting": 0, "due": 0, "overdue": 0, "undatable": 0, "grace_hours": 4.0,
-        "refused_by_risk": 0, "excluded_rows": 0, "excluded_windows": 0, "searched_for": "x",
-        "by_signal": [],
-        "arms": {
-            "enabled": True, "definition": "The arms: counterfactuals.", "floor": 30,
-            "unit": "sessions", "per_day_ceiling": 6,
-            "arms": [arm("opening_drive_arm_N0", "Arm N0: nearest (what-if)", 2),
-                     arm("opening_drive_arm_L1", "Arm L1: 5-9 DTE (what-if)", 2)],
-            "recorder": {"rows_written": 4, "sessions_staged": 2, "rows_duplicate": 1,
-                         "rows_collided": 0, "rows_over_ceiling": 0, "unpriced": 3,
-                         "arms_missing": 2, "failures": 0, "last_failure": None},
-        },
-    }
-    out = run_page(f"renderShadow({js(body)}); __out=__els['shadowstatus'].innerHTML;",
-                   tmp_path=tmp_path)
-    assert "Arm N0: nearest (what-if)" in out and "Arm L1: 5-9 DTE (what-if)" in out
-    assert "2 row(s) over 2 session(s)" in out
-    assert "not enough yet: 2 of 30 sessions graded" in out
-    assert "Arm recorder since this process started" in out
-    assert "4 written on 2 first fires" in out and "2 arms with no priceable contract" in out
 
 
 # ===================================== the kept stages the first verifier found unguarded

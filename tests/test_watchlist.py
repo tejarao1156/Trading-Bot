@@ -492,23 +492,21 @@ def test_a_feature_with_no_call_site_is_not_reported_live(snapshot):
     had passing tests. Built is not live.
 
     (D12, 25 Nov 2026: the "LLM rotation" row this test first used went with the model
-    layer. The strategy lab is the same kind of row: derived from the running process.)"""
-    import types
-
+    layer. The strategy lab, its next stand-in, went with the removal of 5 Dec 2026, group G1. The
+    Postgres storage row is the same kind of row: derived from the running process.)"""
     st = dashboard(snapshot)
 
-    # No board attached: not switched on. It must not read LIVE.
-    st.lab = None
+    # No mirror status published: nothing is established. It must not read LIVE.
+    st.mirror_status = None
     off = TestClient(create_app(st)).get("/api/features").json()
-    assert {r["name"]: r for r in off["features"]}["strategy lab"]["state"] != "LIVE"
+    assert {r["name"]: r for r in off["features"]}["Postgres storage"]["state"] != "LIVE"
 
-    # A board present: the row is DERIVED from the running process, so it must
-    # follow reality rather than a hand-written constant. This is what the
-    # registry got wrong -- it reported the strategy lab as PLANNED while
-    # /api/lab served twelve live books.
-    st.lab = types.SimpleNamespace(books=[object()], cycles_run=3)
+    # A mirror that is enabled and connected: the row is DERIVED from the running process, so it
+    # must follow reality rather than a hand-written constant.
+    st.mirror_status = {"enabled": True, "connected": True, "tables": ["fill"], "behind_rows": 0,
+                        "stalled": {}, "last_write_age_s": 5.0, "last_statement_ok": True}
     on = TestClient(create_app(st)).get("/api/features").json()
-    assert {r["name"]: r for r in on["features"]}["strategy lab"]["state"] == "LIVE"
+    assert {r["name"]: r for r in on["features"]}["Postgres storage"]["state"] == "LIVE"
 
 
 def test_flow_is_measured_against_the_contracts_own_tenor():

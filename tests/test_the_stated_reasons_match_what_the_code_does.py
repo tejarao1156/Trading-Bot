@@ -109,14 +109,15 @@ def test_the_tier_split_says_which_way_it_moved_the_headline(tmp_path):
     so a panel that says only "tiers are never blended" would be read as
     claiming a tightening it does not deliver.
     """
-    from tbot.storage.db import connect, migrate
-    from tbot.web.api import _readiness_view
     from tests.test_readiness_reads_the_ledger import (
         OCC,
         _fill,
         _reflection,
         _state,
     )
+
+    from tbot.storage.db import connect, migrate
+    from tbot.web.api import _readiness_view
 
     conn = connect(tmp_path / "tbot.sqlite3")
     migrate(conn)

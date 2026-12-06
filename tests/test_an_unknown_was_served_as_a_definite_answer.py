@@ -76,7 +76,7 @@ def test_a_venue_nobody_checked_was_served_as_measured_disconnected():
 
 # ------------------------------------------------------------------ 66
 @pytest.mark.parametrize("path", ["/api/cycles", "/api/trades",
-                                  "/api/webull", "/api/signals", "/api/potential",
+                                  "/api/webull", "/api/potential",
                                   "/api/refusals", "/api/news_to_trade"])
 def test_a_zero_or_negative_limit_returned_everything_or_a_surprising_slice(path):
     c = _client()
@@ -221,21 +221,6 @@ def _publish(st, *, propose: bool):
     st.publish_cycle(_cycle(), marks={}, snapshot=st.snapshot, clusters=[])
 
 
-def test_last_cycles_signals_were_served_as_this_cycles():
-    """``state.signals`` is written only when ``propose`` reaches the ranker;
-    every early return and every engine halt left the previous list standing,
-    and ``/api/signals`` served it as this cycle's."""
-    st = DashboardState(config=dict(CFG), snapshot=_snap())
-    _publish(st, propose=True)
-    c = TestClient(create_app(st))
-    assert c.get("/api/signals").json()["actionable"] == 1
-    _publish(st, propose=False)
-    body = c.get("/api/signals").json()
-    assert body["signals"] == [], "a ranking from an earlier cycle served as this one's"
-    assert "earlier cycle" in body["note"]
-    assert body["last_ranked_at"] is not None
-
-
 def test_a_stale_signal_does_not_paint_a_contract_buying():
     from tbot.config import DEFAULTS
 
@@ -250,63 +235,3 @@ def test_a_stale_signal_does_not_paint_a_contract_buying():
     stale = c.get("/api/contracts").json()["week"]
     assert all(r["buy"].get("confidence") is None for r in stale), \
         "a signal from an earlier cycle still scored a row"
-
-
-def test_the_proposer_clear_and_the_publish_witness_disagreed_about_a_quiet_cycle():
-    """Two fixes for one symptom, merged separately, driven together.
-
-    The real ``app._make_proposer`` clears ``state.signals`` on entry (so an
-    early return inside ``propose`` publishes nothing, stamped with its cycle),
-    and ``publish_cycle`` withholds a list that ``propose`` never rebound (a
-    cycle that never called it). Composed, they must give three answers:
-
-    1. a ranking cycle serves its ranking;
-    2. a cycle that never proposed withholds the previous ranking and says so;
-    3. a cycle whose ``propose`` returned early is a quiet cycle of its own --
-       NOT "an earlier cycle's ranking withheld", and stamped with this cycle.
-
-    Either fix alone gets one of 2 and 3 wrong: without the witness, step 2
-    serves cycle 1's rows as current; without the clear, step 3 reports the
-    engine as never having proposed, which it did.
-    """
-    from tbot.app import _make_proposer
-    from tbot.config import load_config
-    from tests.test_entry_selection import DAY, SPOT, _book, _cluster, _quote
-    from tests.test_entry_selection import TS as ETS
-
-    front, back = DAY + dt.timedelta(days=8), DAY + dt.timedelta(days=15)
-    cfg = load_config(env={}) | {"signal_desk_enabled": False}
-    st = DashboardState(config=cfg)
-    proposer = _make_proposer(cfg, st)
-    client = TestClient(create_app(st))
-
-    def cycle(at, quotes, *, propose):
-        snap = ChainSnapshot(source="cboe_delayed", snapshot_ts=at, ingest_ts=at,
-                             spot=SPOT, quotes=quotes, publisher_stamped=True)
-        result = CycleResult(at=at, level=Level.L4_FULL, market_open=True)
-        if propose:
-            proposer(snap, [_cluster()], result)
-        st.publish_cycle(result, marks={}, snapshot=snap, clusters=[])
-        return client.get("/api/signals").json()
-
-    tradeable = _book((front, 0.45), (back, 0.45),
-                      buy=[_quote(390.0, "P", front, bid=1.49, ask=1.51,
-                                  delta=-0.22, theta=-0.10),
-                           _quote(385.0, "P", back, bid=1.49, ask=1.51,
-                                  delta=-0.25, theta=-0.08)])
-    first = cycle(ETS, tradeable, propose=True)
-    assert first["signals"], "the fixture ranked nothing; this proves nothing"
-
-    halted = cycle(ETS + dt.timedelta(minutes=5), tradeable, propose=False)
-    assert halted["signals"] == [], "a ranking from an earlier cycle served as this one's"
-    assert "earlier cycle" in halted["note"]
-
-    quiet_at = ETS + dt.timedelta(minutes=10)
-    anchors_only = _book((front, 0.45), (back, 0.45), buy=[])
-    quiet = cycle(quiet_at, anchors_only, propose=True)
-    assert quiet["signals"] == []
-    assert "earlier cycle" not in quiet["note"], (
-        "a cycle whose propose ran and ranked nothing was reported as one that "
-        "never proposed")
-    assert quiet["last_ranked_at"] == quiet_at.isoformat(), (
-        "the quiet cycle's empty ranking is not stamped with its own cycle")

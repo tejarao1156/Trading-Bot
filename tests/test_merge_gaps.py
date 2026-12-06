@@ -129,38 +129,6 @@ def test_the_opening_drive_reading_has_a_reader():
     assert "opening_drive_log" in names
 
 
-def test_the_opening_drive_route_answers_before_and_after_a_reading():
-    from fastapi.testclient import TestClient
-
-    from tbot.web.api import DashboardState, create_app
-
-    state = DashboardState()
-    client = TestClient(create_app(state))
-
-    empty = client.get("/api/opening_drive")
-    assert empty.status_code == 200
-    assert empty.json()["available"] is False
-
-    class Reading:
-        at = dt.datetime(2026, 9, 9, 13, 46, tzinfo=dt.UTC)
-        fires = True
-        in_window = True
-        direction = "up"
-        move = 0.0121
-        session_open = 368.08
-        last = 372.53
-        bar_age_s = 396.0
-        why = "+1.21% from the 368.08 open clears +/-0.30%"
-
-    state.opening_drive = Reading()
-    body = client.get("/api/opening_drive").json()
-    assert body["available"] is True
-    assert body["fires"] is True
-    assert body["direction"] == "up"
-    assert body["move"] == pytest.approx(0.0121)
-    assert "1.21%" in body["why"]
-
-
 def test_the_opening_drive_route_is_read_only():
     """The dashboard must never be a second path to trading."""
     from fastapi.testclient import TestClient

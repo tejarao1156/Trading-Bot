@@ -46,59 +46,6 @@ def _six_old_lots(ledger):
     return lots
 
 
-# ------------------------------------------------------------------------- F5
-def test_a_new_arm_inherited_the_old_arms_sample_count(ledger):
-    """The reproduction: six lots of history from the old arms, and TP8 -- which has written
-    nothing -- read six lots, six windows and a mean of exactly zero."""
-    _six_old_lots(ledger)
-    _body, arms = _served(ledger)
-    assert arms["HOLD60"]["lots"] == 6 and arms["HOLD60"]["independent_windows"] == 6
-    tp8 = arms["TP8"]
-    assert tp8["verdict"] == "NO_DATA", tp8
-    assert tp8["lots"] == 0 and tp8["independent_windows"] == 0 and tp8["trading_days"] == 0
-    assert tp8["mean_diff_s1"] is None and tp8["mean_diff_s0"] is None
-    assert tp8["since"] is None
-    assert (tp8["better_s1"], tp8["worse_s1"], tp8["same_s1"]) == (0, 0, 0)
-
-
-def test_an_arm_was_graded_from_a_lot_before_its_own_first_row(ledger):
-    """The counter-case: once TP8 writes its first row it IS graded -- from that lot on, and
-    never from the earlier ones. On the lot after it, where it wrote nothing, it is a
-    zero (it was running and did not fire)."""
-    lots = _six_old_lots(ledger)
-    fire(ledger, lots[2], et(9, 47, 23), "TP8", signal=et(10, 30, 23), bid=1.09,
-         nxt_at=et(10, 31, 23), nxt_bid=1.10, sold=et(11, 47, 23))
-    fire(ledger, lots[5], et(9, 47, 28), "TP8", signal=et(10, 30, 28), bid=1.09,
-         nxt_at=et(10, 31, 28), nxt_bid=1.10, sold=et(11, 47, 28))
-    _body, arms = _served(ledger)
-    tp8 = arms["TP8"]
-    # Lots 2 and 5 (its rows) and lots 3 and 4 (opened after its FIRST row, no row: it was
-    # running and did not fire, so a zero). Lots 0 and 1 are not graded for it, however many
-    # lots the old arms have.
-    assert tp8["lots"] == 4, tp8
-    assert tp8["fired"] == 2
-    assert tp8["independent_windows"] == 4 and tp8["trading_days"] == 4
-    assert tp8["since"].startswith("2026-09-23T10:30")
-    assert tp8["verdict"] == "INSUFFICIENT"
-    assert arms["HOLD60"]["lots"] == 6, "an arm's own history was changed by another arm"
-
-
-def test_the_page_drew_a_sample_of_zeros_for_an_arm_with_no_row(tmp_path, ledger):
-    """The page says NO DATA YET for the arm and the first-row date under one that has one."""
-    from tests.page_harness import js, run_page
-
-    lots = _six_old_lots(ledger)
-    fire(ledger, lots[5], et(9, 47, 28), "TP8", signal=et(10, 30, 28), bid=1.09,
-         nxt_at=et(10, 31, 28), nxt_bid=1.10, sold=et(11, 47, 28))
-    body, _arms = _served(ledger)
-    out = run_page(f"""
-      renderExitArms({js(body)});
-      __out={{rows:__els['exitarms'].innerHTML}};
-    """, tmp_path=tmp_path)
-    assert "NO DATA YET" in out["rows"], "an arm with no row was drawn as a sample"
-    assert "graded from" in out["rows"], "the arm's own first row was not shown"
-
-
 # ------------------------------------------------------------------------- F6
 def test_an_arm_the_live_exit_always_preempted_read_as_no_difference():
     """Registry level. With the shipped tier on, the live ladder sells a lot at +$12. An arm in
@@ -117,25 +64,6 @@ def test_an_arm_the_live_exit_always_preempted_read_as_no_difference():
             f"{name} could fire in the live shadow; it does not belong offline")
     assert not set(ARMS) & set(OFFLINE_ARMS)
     assert set(ALL_ARMS) == set(ARMS) | set(OFFLINE_ARMS)
-
-
-def test_an_unobservable_arm_was_written_and_served_by_the_live_shadow(tmp_path, ledger):
-    """Behavioural, through the engine's real writer and the reader: a lot whose bid walks to
-    +$30 -- past every offline arm's trigger -- writes rows for the live arms only, and the
-    panel lists the live arms only."""
-    from tests.test_exit_arms_engine import D0, Rig, _at
-
-    rig = Rig(tmp_path)
-    rig.buy(1.00, D0, "lot")
-    for minute, bid in enumerate([1.03, 1.09, 1.17, 1.28, 1.31, 1.20], start=1):
-        rig.cycle(_at(minute), bid)
-    written = {r.rule for r in rig.verdicts()}
-    assert written <= set(ARMS), sorted(written - set(ARMS))
-    assert "TP8" in written
-    assert not written & set(OFFLINE_ARMS)
-
-    _body, arms = _served(ledger)
-    assert set(arms) == set(ARMS)
 
 
 def test_the_offline_arms_were_lost_to_the_replay_that_exists_to_study_them():

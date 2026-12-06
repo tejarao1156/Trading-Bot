@@ -13,7 +13,7 @@ import re
 
 import pytest
 
-from tbot.web.api_namespace import API_NAMESPACE, namespaced_path
+from tbot.web.api_namespace import API_NAMESPACE
 from tests.page_harness import js, run_page
 from tests.test_dashboard_render import INDEX, script_source, strip_comments
 from tests.test_the_tabbed_page_in_a_real_browser import open_page, routes_for_the_tabs

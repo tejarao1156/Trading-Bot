@@ -24,7 +24,6 @@ import re
 
 import pytest
 
-from tbot.config import load_config
 from tbot.research import event_calendar as cal
 from tbot.research import event_study as es
 from tbot.web import api as api_mod
