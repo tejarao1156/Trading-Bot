@@ -25,6 +25,7 @@ import subprocess
 
 import pytest
 
+from tests._paper_change_support import SEED_IDS
 from tests._transcript_stamp import eastern_stamp
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -257,11 +258,14 @@ def test_the_entry_stated_a_constant_the_code_does_not_hold():
 def test_the_entry_counted_the_change_rows_wrongly():
     pc = _module("tbot.research.paper_changes")
     entry = _entry()
-    assert len(pc.PAPER_CHANGES) == 14 and "fourteen rows" in entry, "the table holds 14 rows after part (b): ten of 18 to 27 Nov, R1 step 1 and three pending"
-    pending = sorted(c.id for c in pc.PAPER_CHANGES if c.pending)
+    # Limited to the 14 seed rows (G0 of the 5 Dec 2026 removal, plan X12): the removal adds rows of its own, pending and then stamped; the exact id set of the whole
+    # table is held by tests/test_paper_change_rows.py.
+    seed = [c for c in pc.PAPER_CHANGES if c.id in SEED_IDS]
+    assert [c.id for c in seed] == list(SEED_IDS) and "fourteen rows" in entry, "the 14 seed rows are present after part (b): ten of 18 to 27 Nov, R1 step 1 and three pending"
+    pending = sorted(c.id for c in seed if c.pending)
     assert pending == [] and "Three are PENDING" in entry, pending   # the J28 go-live commit (29 Nov 2026) cleared the flag; the entry keeps the record and says so below
     assert "Amended 29 Nov 2026 (J28 go-live commit" in entry and "no longer PENDING" in entry
-    for change in pc.PAPER_CHANGES:
+    for change in seed:
         assert change.id.split("+")[0] in entry, f"the entry does not name the change {change.id}"
 
 

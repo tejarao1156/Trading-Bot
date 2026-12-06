@@ -8,6 +8,7 @@ He gave no words about this fix; the entry says so and quotes only the delegatio
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -31,7 +32,10 @@ ORDER_AT = "643c8f53"
 """The commit the stated revert order is applied at: this test's own last edit before the 5 Dec 2026 removal (plan X13). It is pinned and not found
 with ``git log -1``, because the removal edits this file and a found anchor would move with every edit (``tests/test_the_entry_tests_pin_their_revert_anchors.py``)."""
 QUOTE = "i am sleeping auto intelligently approve items and complete by tmw mng"
-TRANSCRIPT = pathlib.Path.home() / ".claude/projects/-Users-tejaraognadra-Documents-GitHub-https--github-com-tejarao1156-Trading-Bot-git/bac5f3c9-f843-4f92-9562-e6d5652e3ae0.jsonl"
+TRANSCRIPT = pathlib.Path(os.environ.get("TBOT_TRANSCRIPT") or (
+    pathlib.Path.home() / ".claude/projects/-Users-tejaraognadra-Documents-GitHub-https--github-com-tejarao1156-Trading-Bot-git/bac5f3c9-f843-4f92-9562-e6d5652e3ae0.jsonl"))
+"""The session transcript: ``TBOT_TRANSCRIPT`` when set (the guarded runner points HOME at a scratch folder, so the home default is not found there and
+the quotation test skipped; plan X20 runs it with the variable set), else the home default."""
 
 
 def _flat(text: str) -> str:
