@@ -1,6 +1,7 @@
 test file	kept file it reads
 tests/_model_layer_removed.py	tests/fixtures/removed_with_*.json (the removed-names lists)
 tests/conftest.py	tests/test_pyth_is_gone.py
+tests/removal_review_gate/compare_reviews.py	src/tbot/research/paper_changes.py
 tests/test_bad_settings_copy_claude_md_entry.py	CLAUDE.md
 tests/test_bad_settings_copy_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
 tests/test_bad_settings_copy_claude_md_entry.py	tests/test_cache_boot_warning_claude_md_entry.py (a pinned test)
@@ -120,6 +121,7 @@ tests/test_replay_r7_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
 tests/test_replay_r7_claude_md_entry.py	tests/_model_layer_removed.py (the removed-names helper)
 tests/test_replay_r7_claude_md_entry.py	tests/test_replay_r7_claude_md_entry.py (a pinned test)
 tests/test_replay_r7_claude_md_entry.py	tests/test_the_entry_tests_pin_their_revert_anchors.py
+tests/test_review_compare_script.py	src/tbot/research/paper_changes.py
 tests/test_review_learns_claude_md_entry.py	CLAUDE.md
 tests/test_review_learns_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
 tests/test_review_learns_claude_md_entry.py	tests/_model_layer_removed.py (the removed-names helper)
@@ -138,6 +140,7 @@ tests/test_take_profit_shadow_claude_md_entry.py	CLAUDE.md
 tests/test_take_profit_shadow_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
 tests/test_take_profit_shadow_claude_md_entry.py	tests/test_take_profit_shadow_claude_md_entry.py (a pinned test)
 tests/test_take_profit_shadow_claude_md_entry.py	tests/test_the_entry_tests_pin_their_revert_anchors.py
+tests/test_the_two_settings_copies_are_equal.py	docs/rules-snapshot/
 tests/test_ui_layout_c_group1_claude_md_entry.py	CLAUDE.md
 tests/test_ui_layout_c_group1_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
 tests/test_ui_layout_c_group1_claude_md_entry.py	tests/test_the_entry_tests_pin_their_revert_anchors.py

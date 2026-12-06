@@ -1,6 +1,6 @@
 # R-F: the checklist of kept tests whose pins move from group to group
 
-Built by G0a on 6 Dec 2026 (plan R-F (5)). The search is `build_checklists.py` (a syntax-tree and text search over every test file of the tree, 1,488 files); its
+Built by G0a on 6 Dec 2026 (plan R-F (5)). The search is `build_checklists.py` (a syntax-tree and text search over every test file of the tree; re-run on the merged head `294b32ed`: 2,188 hits in 437 files, 44 of them also read a kept file); its
 output is `R-F-search-results.tsv` (every hit: category, file, line, group, text) and `R-F-files-by-group.tsv` (one row for each file with a hit; the last column says
 whether the file also reads a kept file). The plan says plainly that the lists it names are what review found and are not complete: this is the full search, and R-G
 (the two-tree check) finds what the search misses.
@@ -43,8 +43,8 @@ pass on the rollback tree too. The search cannot tell the two apart for a file t
 | the 5 hits of "collected test items" and the 67 "count compared with a text, a list or another file" in `R-F-search-results.tsv` (category D) | most are `len(names) >= N` floors on names an entry lists, which accept growth but not loss | the group that deletes a test an entry names (it is then on the removed-names list) | the floors read `removed_test`; see the E rows for the named-test checks |
 | the 29 hits of "named test function required" (category E) | `def {name}(` must be in a corpus | a group that deletes a test | each already accepts `removed_test` in the 11 files G0a edited; the rest (`test_bad_settings_copy`, `test_cache_boot_warning`, `test_capability_level`, `test_close_sale_holds`, `test_daily_invariants`, `test_daily_review_money`, `test_evening_20_nov`, `test_host_clock_alarm`, `test_long_term_stop*`, `test_money_figures`, `test_more_tesla`, `test_night_quote`, `test_opening_drive_arms`, `test_remove_pyth`, `test_stall_tracer`, `test_take_profit_shadow`, `test_what_if_ladder`) are edited by the group that deletes a test they name; each names tests of KEPT files today |
 
-Category C (path of a removed file in a string, 77 hits), B (imports of a removed module or a test helper that goes, 1,892 hits in 442 files) and F (a document or rule file of a
-removed feature, 98 hits) are in the `.tsv`. The kept files among them (the `claude_md` tests and the review, rule-loop and state-archive tests that read removed paths) are
+Category C (path of a removed file in a string, 77 hits), B (imports of a removed module or a test helper that goes, 1,892 hits) and F (a document or rule file of a
+removed feature, 107 hits) are in the `.tsv`. The kept files among them (the `claude_md` tests and the review, rule-loop and state-archive tests that read removed paths) are
 R-F (2) work for the group named in column 4 of the `.tsv`; G0a did the ones the plan named and the ones in the table above.
 
 ## Note 2: what a lazy read does to the other checks of the same test (said plainly, per file)

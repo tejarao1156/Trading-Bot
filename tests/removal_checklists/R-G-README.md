@@ -1,6 +1,6 @@
 # R-G: the tests that read a kept file
 
-`R-G-tests-that-read-a-kept-file.txt` lists, one path a line, the 53 test files that read or import a kept file of `keep-list.md`. The two-tree check
+`R-G-tests-that-read-a-kept-file.txt` lists, one path a line, the 56 test files that read or import a kept file of `keep-list.md`. The two-tree check
 (plan R-G) runs these on an export of `34d2eecf` overlaid with the keep list (a `git clone --shared` of the removal branch, so the 15 pinned anchors are
 in its history and the git parts run: X20), after each group's build and after its fix round. `R-G-tests-that-read-a-kept-file.tsv` says which kept file each
 test reads. The search (`build_checklists.py`) matches:
