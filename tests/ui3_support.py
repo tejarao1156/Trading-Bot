@@ -227,6 +227,11 @@ def routes(**over) -> dict:
         "/api/market": market(chain_age_s=5.0),
         # LEARNING-LOOP T3.5: a quiet session has a fresh, complete loop report and no pause.
         "/api/rule_loop": quiet_rule_loop(),
+        # 5 Dec 2026 (removal, group G1): with the market open the page says when long_term cannot read a direction
+        # (the Webull bar feed off, in shadow, or not healthy), and says "unknown" when it was not told. A quiet
+        # session tells it: the bar feed is on and healthy.
+        "/api/switches": {"available": True, "rows": [{"env": "TBOT_WEBULL_BARS", "state": "ON", "detail": "on"}]},
+        "/api/health": [{"source": "webull_bars", "status": "healthy"}],
     }
     r.update(over)
     return r

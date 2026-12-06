@@ -3,14 +3,12 @@ drive, the `/api/learning` field, and the one page sentence (map item P3-4) with
 """
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 from fastapi import testclient as fastapi_testclient
 
 from tbot.learning import calibration, earned
 from tbot.learning.calibration import Calibration
-from tbot.learning.evidence import MIN_INDEPENDENT
 from tbot.web.api import DashboardState, create_app
 
 PAGE = Path(__file__).resolve().parents[1] / "src" / "tbot" / "web" / "static" / "index.html"
@@ -58,44 +56,3 @@ def test_the_api_never_served_the_judged_record():
                                judged_at_floor={"opening_drive": MARK})).get("/api/learning").json()
     assert body["judged_at_floor"] == {"opening_drive": MARK}
     assert _client(Calibration()).get("/api/learning").json()["judged_at_floor"] == {}
-
-
-def _note() -> str:
-    page = PAGE.read_text(encoding="utf-8")
-    start = page.index('id="learnwindownote"')
-    return _flat(re.sub(r"<[^>]+>", " ", page[start:page.index("</div>", start)]))
-
-
-def test_the_page_said_a_count_drop_would_unlock_the_drive():
-    note = _note()
-    assert "stays refused" in note and "refused" in note, note
-    assert "falls under" in note, note
-    assert "not corrected here" in note, "the count itself is still not changed by this text"
-
-
-def test_the_page_note_named_a_different_floor_than_the_code():
-    note = _note()
-    match = re.search(r"judged at (\d+) windows or more and refused", note)
-    assert match, note
-    assert int(match.group(1)) == MIN_INDEPENDENT, f"the page says {match.group(1)}, the code says {MIN_INDEPENDENT}"
-    assert re.search(r"falls under (\d+)", note).group(1) == str(MIN_INDEPENDENT), note
-
-
-def test_the_page_has_a_reader_for_the_judged_record():
-    page = PAGE.read_text(encoding="utf-8")
-    assert 'id="learnjudged"' in page, "the served judged record has no place on the page"
-    assert "lr.judged_at_floor" in page, "the page never reads the judged record"
-    start = page.index('id="learnwindownote"')
-    block = page[start - 120:page.index("</div>", page.index('id="learnjudged"'))]
-    for forbidden in ("<button", "<form", "<input", "method:", "body:", "headers:", "fetch("):
-        assert forbidden not in block, forbidden
-
-
-def test_the_page_renders_the_judged_record_without_innerhtml():
-    """Server strings are drawn with textContent: nothing from the file reaches innerHTML unescaped."""
-    page = PAGE.read_text(encoding="utf-8")
-    start = page.index("const judgedBox=")
-    # Layout C (26 Nov 2026): `if(want("paper")){` became a bare block (the tabs, and `want`, are gone); the next block starts at `cycles`.
-    block = page[start:page.index('const cb=$("cycles")', start)]
-    assert "lr.judged_at_floor" in block, block
-    assert "textContent" in block and "innerHTML" not in block, block

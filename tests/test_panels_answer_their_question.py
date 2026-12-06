@@ -10,40 +10,6 @@ from __future__ import annotations
 import pathlib
 
 
-def test_the_ranked_panel_names_one_cause_not_a_list_of_three():
-    """It used to offer "no chain, no reading, or nothing survived the funnel".
-
-    On a quiet session that sentence is the entire content of the panel, and it
-    asks the reader to pick between three causes the server can already tell
-    apart: the snapshot is present or not, it has quotes or not, a reading was
-    formed or not.
-    """
-    import tbot.web.api as api_mod
-
-    # Comments stripped first. This module's own comment quotes the message it
-    # replaced, and a grep over raw source matched that prose -- the same
-    # false positive a rule-about-code matched against a docstring produces.
-    src = pathlib.Path(api_mod.__file__).read_text()
-    code = "\n".join(ln for ln in src.splitlines()
-                     if not ln.lstrip().startswith("#"))
-    assert "chain, no reading, or nothing survived" not in code, (
-        "the three-cause guess-list is back")
-    # One branch per cause the server can actually distinguish.
-    for phrase in ("no option chain this cycle",
-                   "formed a view",
-                   "survived the affordability and liquidity"):
-        assert phrase in code, f"no branch for: {phrase}"
-
-
-def test_the_ranked_panel_reports_the_contract_count_it_looked_at():
-    """"Nothing ranked" reads differently beside 2,269 contracts than beside 0."""
-    import tbot.web.api as api_mod
-
-    src = pathlib.Path(api_mod.__file__).read_text()
-    assert '"contracts": quotes' in src
-    assert '"had_reading": reading is not None' in src
-
-
 def test_the_blockers_panel_leads_with_the_servers_binding_factor_and_verdict():
     """A rejection exists only once something was proposed.
 

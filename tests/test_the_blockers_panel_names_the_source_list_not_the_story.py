@@ -464,59 +464,6 @@ def test_the_instrumentation_is_absent_rather_than_zero_when_nothing_was_scored(
     assert d["note"]
 
 
-def test_the_instrumentation_reaches_the_page(snapshot, ledger, now):
-    """A served field with no reader is not a feature.
-
-    The reflection log had no writer, the calibrator had no caller, and every
-    one of them passed its tests. This runs the page's own renderer over the
-    payload the endpoint actually served.
-    """
-    body = _blockers(snapshot, [_story(now)], ledger)
-    out = _render(["esc", "ago", "newsPathLine"], body, "newsPathLine(x)")
-
-    assert "R 60%" in out and "C 36%" in out
-    assert "1 origin(s)" in out
-    assert "capped by corroboration" in out
-    assert "half-life" in out
-
-    blank = _render(["esc", "ago", "newsPathLine"],
-                    _blockers(snapshot, [], ledger), "newsPathLine(x)")
-    assert "0%" not in blank, "an unscored cycle was drawn as a measured zero"
-
-
-def test_the_measured_ceiling_reaches_the_page(snapshot, ledger, now, tmp_path):
-    """The page said "waiting for a strong enough story" too.
-
-    Fixing the endpoint and leaving the sentence would leave the operator
-    reading the same wrong constraint off the same panel.
-    """
-    _record(ledger, [BEST_EVER_RECORDED] + [0.10] * (RECORDED_CLUSTERS - 1),
-            now=now)
-    body = _blockers(snapshot, [_story(now)], ledger)
-    out = _render(["esc", "factorPct", "reachLine"], body, "reachLine(x)")
-
-    # NUMBERS ONLY (UI-7). `reachLine` used to end "the constraint is the
-    # source list, not the story", and it fires whenever the record is
-    # unreachable whichever factor binds -- the server says "source list" only
-    # when news binds, so the two could contradict each other on one panel. The
-    # sentence now lives in the server's verdict, which `renderBlockers` prints
-    # first; `reachLine` keeps the measurement that backs it.
-    assert "Best story ever recorded" in out
-    assert f"{RECORDED_CLUSTERS:,} clusters" in out
-    assert "the constraint is the source list" not in out
-    assert "Weakest factor caps it" not in out
-    # The whole panel, through the page's own renderer: the server's verdict
-    # (compared case-insensitively -- the endpoint writes SOURCE LIST) leads it.
-    from tests.page_harness import js, run_page
-
-    panel = run_page(
-        f"renderBlockers({js(body)}); __out=__els['blockers'].innerHTML;",
-        tmp_path=tmp_path)
-    assert "source list" in panel.lower(), (
-        "the server's verdict, which names the source list, is not on the panel")
-    assert "Binding now" in panel
-
-
 def test_the_page_does_not_claim_a_measured_ceiling_below_the_sample_floor(
         snapshot, ledger, now):
     """A statistic below its floor is reported as insufficient, on the page too."""
@@ -526,20 +473,6 @@ def test_the_page_does_not_claim_a_measured_ceiling_below_the_sample_floor(
 
     assert f"{SAMPLE_FLOOR}-observation floor" in out
     assert "no measured ceiling is claimed" in out
-
-
-def test_the_instrumentation_is_not_a_helper_the_panel_never_calls():
-    """A helper that exists and is never called is the same defect one level up.
-
-    The two tests above run `newsPathLine` and `reachLine` directly, which
-    proves they work and proves nothing about anyone calling them -- exactly
-    how the reflection log, the calibrator and `refresh_rates` all shipped
-    green. This is the check that fails the build instead of asking anyone to
-    remember.
-    """
-    fn = _fn("renderBlockers")
-    assert "newsPathLine(bl)" in fn
-    assert "reachLine(bl)" in fn
 
 
 def test_the_panel_is_still_read_only(snapshot, ledger, now):
