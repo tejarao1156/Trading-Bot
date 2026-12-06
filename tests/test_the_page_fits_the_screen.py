@@ -148,23 +148,21 @@ def test_the_page_fits_the_screen(browser, width, height):
     assert re.fullmatch(r"\d+px", m["pairTopVar"]), m["pairTopVar"]
 
 
-TABS = ("paper", "shadow")   # UI-8 step 1 (2026-11-05): twelve tabs down to two
+TABS = ("paper", "shadow")   # UI-8 step 1 (2026-11-05): twelve tabs down to two (layout C, 26 Nov 2026: no tabs; see `_every_tab`)
 
 
 def _every_tab(page):
-    """(text, h2 headings) of every pane, opened one after another (UI-3).
+    """(text, h2 headings) of the whole page with every section open (layout C, group 1, 26 Nov 2026: the tabs are gone).
 
-    ``innerText`` leaves out a ``display:none`` pane, so the whole page's words are
-    the union of what each tab shows when it is open."""
-    texts, heads = [], []
-    for tab in TABS:
-        page.evaluate("(t) => { window.location.hash = t; }", tab)
-        page.wait_for_timeout(250)
-        texts.append(page.evaluate("() => document.body.innerText"))
-        heads += page.evaluate(
-            "() => [...document.querySelectorAll('.pane h2')].filter(h => h.offsetParent !== null)"
-            ".map(h => h.firstChild.textContent.trim().toLowerCase())")
-    return "\n".join(texts).lower(), heads
+    ``innerText`` leaves out the body of a shut ``<details>``, so the page's words are what the always-visible block and the nine
+    sections say when they are all open; the headings are the ``h2`` of the sections, the always-visible block and the panels in them."""
+    page.evaluate("() => { for (const d of document.querySelectorAll('details.sec')) d.open = true; }")
+    page.wait_for_timeout(250)
+    text = page.evaluate("() => document.body.innerText")
+    heads = page.evaluate(
+        "() => [...document.querySelectorAll('details.sec h2, #attention h2')].filter(h => h.offsetParent !== null)"
+        ".map(h => h.firstChild.textContent.trim().toLowerCase())")
+    return text.lower(), heads
 
 
 def test_the_page_says_what_it_should_in_a_real_browser(browser):

@@ -1146,11 +1146,12 @@ def test_the_live_route_table_is_read_not_the_decorators_when_the_app_builds():
     assert "no websocket" in detail
 
 
-def test_the_real_tree_has_exactly_the_three_pinned_write_routes():
-    """LLM-CONSOLE Features 7 and 7b (14 Nov 2026): the dashboard's first-ever
-    deliberate, operator-authorized write routes. Pinned by exact name here too, so a
-    FOURTH write route anywhere in the real app -- or either of these two moved to a
-    different path or method -- still fails the build (see the next two tests)."""
+def test_the_real_tree_has_exactly_the_one_pinned_write_route():
+    """LLM-CONSOLE Features 7 and 7b (14 Nov 2026) plus RUN-NOW-TRIGGER (15 Nov 2026): the
+    dashboard's deliberate, operator-authorized write routes. Pinned by exact name here too,
+    so a second write route anywhere in the real app -- or Sell moved to a different path or
+    method -- still fails the build. (D12, 25 Nov 2026: Apply, Reject and Run Council Now were removed; the
+    other three of the four routes this docstring first counted are gone.) See the next two tests."""
     graph = validator.CallGraph.build(validator.SRC, validator.PACKAGE)
     routes = validator.live_routes(validator.API)
     assert routes is not None
@@ -1163,23 +1164,23 @@ def test_the_real_tree_has_exactly_the_three_pinned_write_routes():
 def test_a_fourth_write_route_in_the_real_app_would_still_fail(tmp_path):
     """The exception is scoped to the real `tbot.web.api` module by (method, path) --
     never a bare allowlist a synthetic module could also claim. Proven here by reusing
-    one of the three REAL pinned strings inside a fake module and confirming the check
-    still refuses it, because the module name does not match."""
+    the REAL pinned string (Sell, the one write route left since D12, 25 Nov 2026) inside a
+    fake module and confirming the check still refuses it, because the module name does not match."""
     graph = graph_for(tmp_path, {
         "api.py": """
             def create_app():
                 app = Router()
 
-                @app.post("/api/long_term/council_proposals/{key}/apply")
-                def apply(key):
-                    return bot.apply_tuned_row(key)
+                @app.post("/api/manual_close/{occ_symbol}/request")
+                def sell(occ_symbol):
+                    return bot.close(occ_symbol)
 
                 return app
             """,
     })
     ok, detail = validator.read_only(graph, "demo.api")
     assert ok is False
-    assert "/api/long_term/council_proposals/{key}/apply" in detail
+    assert "/api/manual_close/{occ_symbol}/request" in detail
 
 
 def test_a_router_included_wholesale_is_not_waved_through(tmp_path):

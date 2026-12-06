@@ -73,10 +73,36 @@ def test_every_zero_cost_default_is_refused_rather_than_assumed():
     below)."""
     zero_defaults = {k for k, v in DEFAULTS.items()
                      if isinstance(v, float) and v == 0.0}
-    allowed = NAN_REFUSED_DOWNSTREAM | ZERO_MEANS_TSLA_DIAL
+    allowed = NAN_REFUSED_DOWNSTREAM | ZERO_MEANS_TSLA_DIAL | ZERO_IS_A_PRICE_LEVEL_NOT_A_COST
     assert zero_defaults <= allowed, (
         f"NaN in {sorted(zero_defaults - allowed)} would fall "
         "back to a default of zero")
+
+
+ZERO_IS_A_PRICE_LEVEL_NOT_A_COST = frozenset({"long_term_profit_floor_level", "long_term_pause_after_stop_min"})
+"""Float keys whose 0.0 default is a price level the operator chose, or a restraint that is not applied, and not a cost.
+
+``long_term_profit_floor_level`` (wave 5, 24 Nov 2026): 0.0 is break-even: an armed lot is sold at its price paid. It prices no fee, so a
+fallback to it assumes nothing free, and a NaN never reaches the floor: the range check refuses it with an ERROR and keeps the shipped
+0.0 (the test below proves both).
+
+``long_term_pause_after_stop_min`` (LONG-TERM-STOP-COUNT, 24 Nov 2026): 0.0 is OFF, a pause after a stop that is not applied. It prices
+no fee, no fee module reads it, and a NaN in the environment falls back to the shipped OFF at ERROR (the same fall-back every float key
+has; ``tests/test_long_term_stop_gate_config.py::test_a_nan_pause_line_was_read_as_a_free_cost`` proves both)."""
+
+
+def test_a_nan_floor_level_was_read_as_a_free_cost(caplog):
+    """A NaN level in the environment is refused by its range check, said at ERROR, and the floor runs at the shipped break-even;
+    the key is read by no fee module."""
+    from tbot.paper_trading.compute.long_term import profit_floor_from_config
+
+    with caplog.at_level(logging.ERROR, logger="tbot.config"):
+        cfg = load_config({"TBOT_LONG_TERM_PROFIT_FLOOR_LEVEL": "nan"})
+    assert cfg["long_term_profit_floor_level"] == 0.0
+    assert "TBOT_LONG_TERM_PROFIT_FLOOR_LEVEL" in caplog.text
+    assert profit_floor_from_config(cfg) == (True, 0.10, 0.0)
+    with open(fees.__file__, encoding="utf-8") as source:
+        assert "long_term_profit_floor_level" not in source.read()
 
 
 def _without_symbol(profile) -> dict:

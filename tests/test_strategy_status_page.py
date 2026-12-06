@@ -5,7 +5,7 @@ a hand-written list.
 Distinct from ``/api/features`` (infrastructure: the reflection log, the
 Postgres mirror, the strategy lab); this one catalogues the strategies and
 exit rules CLAUDE.md section 4 names -- opening_drive, macd_rsi, long_term,
-the SPY/QQQ MACD/RSI watch, giveback_exit, the MACD/RSI chart gate, and so on.
+the TSLA MACD/RSI watch, giveback_exit, the MACD/RSI chart gate, and so on.
 """
 from fastapi.testclient import TestClient
 
@@ -19,7 +19,7 @@ from tbot.web.api import (
 )
 
 EXAMPLE_NAMES = {
-    "opening_drive", "macd_rsi", "long_term", "macd_rsi_watch_spy_qqq",
+    "opening_drive", "macd_rsi", "long_term", "macd_rsi_watch",
     "giveback_exit", "chart_gate_macd_rsi",
 }
 
@@ -173,13 +173,13 @@ def test_long_term_disabled_is_not_live_even_with_a_log_attached():
 
 
 # ------------------------------------------------- architecturally bounded
-def test_the_spy_qqq_watch_never_reads_live_regardless_of_its_own_flag():
-    """SPY/QQQ real trading does not exist anywhere in this codebase: the
-    watcher places no order at any setting of ``macd_rsi_watch_enabled``, so
-    flipping that one flag must never promote this row to live -- it can only
-    change what the evidence text says about why."""
-    on = _by_name(_rows({"macd_rsi_watch_enabled": True}))["macd_rsi_watch_spy_qqq"]
-    off = _by_name(_rows({"macd_rsi_watch_enabled": False}))["macd_rsi_watch_spy_qqq"]
+def test_the_macd_rsi_watch_never_reads_live_regardless_of_its_own_flag():
+    """The watcher places no order at any setting of ``macd_rsi_watch_enabled``
+    (N13, 20 Nov 2026: it watches TSLA alone, record-only; SPY and QQQ were
+    removed), so flipping that one flag must never promote this row to live --
+    it can only change what the evidence text says about why."""
+    on = _by_name(_rows({"macd_rsi_watch_enabled": True}))["macd_rsi_watch"]
+    off = _by_name(_rows({"macd_rsi_watch_enabled": False}))["macd_rsi_watch"]
     assert on["status"] == STRATEGY_BUILT_OFF
     assert off["status"] == STRATEGY_BUILT_OFF
     assert on["evidence"] != off["evidence"], (

@@ -37,9 +37,9 @@ from tbot.market_calendar import ET, is_trading_day, session_for
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "MACRO_FAMILIES",
     "MACRO_NOTE",
     "MACRO_SCHEDULE",
-    "SAME_DAY_AUTHORISED_THROUGH",
     "SAME_DAY_ENTRY_CUTOFF",
     "SCHEDULED_CLASSES",
     "TSLA_SCHEDULE",
@@ -52,6 +52,7 @@ __all__ = [
     "earnings_blackout_mode",
     "earnings_coverage",
     "is_in_event_window",
+    "macro_family",
     "macro_schedule_coverage",
     "next_scheduled",
     "same_day_cutoff",
@@ -276,16 +277,26 @@ _FORWARD_LOOKING = re.compile(
 #     quarter**, pre-open -- the two 2026 wires carry a 13:04-13:05 UTC
 #     timestamp, which is 09:04-09:05 ET.
 #   * `Q4 2026 deliveries` is stamped 2027-01-02, which is a **Saturday**, with
-#     2027-01-01 a market holiday. A release cannot land there, and the four
-#     verified releases above all fell on a weekday, so the real date is almost
-#     certainly Monday 2027-01-04. The entry is left alone and flagged rather
-#     than moved, for two reasons: moving it would be inventing a second date to
-#     cover the first, and it would *loosen* as much as it tightens -- the
-#     current window blacks out the 2026-12-31 session, and a window around
-#     2027-01-04 would not. What is recorded instead is the consequence, so the
-#     operator fixes it against Tesla's announcement: as it stands this entry
-#     blacks out no session at all near the release it names, because
-#     2027-01-01 is a holiday and 2027-01-02 and -03 are the weekend.
+#     2027-01-01 a market holiday. The day Tesla will use for this release is
+#     UNKNOWN: Saturday 2 Jan or Monday 4 Jan 2027. An earlier version of this
+#     note called a Saturday release impossible and said the real date was
+#     near-certain to be the Monday. That was wrong. Tesla's own record has
+#     weekend releases on Sat 2 Jan 2021, Sat 2 Oct 2021, Sun 2 Jan 2022, Sat 2
+#     Apr 2022, Sat 2 Jul 2022, Sun 2 Oct 2022, Sun 2 Apr 2023 and Sun 2 Jul 2023
+#     (docs/audit/research/event-calendar-tesla.csv, built 3 Oct 2026 from the
+#     data.sec.gov submissions and the ir.tesla.com sitemap). Every release since
+#     Q3 2023 fell on a weekday, but the second day of a quarter (2 Jan, 2 Apr,
+#     2 Jul, 2 Oct) has not fallen on a weekend since 2 Jul 2023, so no weekend
+#     case has been seen since. (The second of an ordinary month did: 2 Mar 2024
+#     was a Saturday, 2 Jun 2024 a Sunday.) The entry
+#     is left alone and flagged rather than moved: moving it would be inventing a
+#     second date to cover the first, and the person who reads Tesla's January
+#     release replaces it in place (see the docstring after `TSLA_SCHEDULE`). What
+#     the entry does as it stands: a Saturday release refuses no session
+#     (2027-01-01 is a holiday and 2027-01-02 and -03 are the weekend); a Monday
+#     release refuses 09:01 to 09:31 on 4 Jan 2027. Separately, the deliveries
+#     calendar goes blind at 09:01 on the 2nd, because the row is an unconfirmed
+#     guess that has passed, and says so as an alarm line, not as a refusal.
 #
 # Re-checked 2026-09-27 (CAL-1): still no primary confirmation. A web search
 # turned up the same aggregator figure as before, 2026-10-28, from TipRanks,
@@ -333,6 +344,26 @@ _FOMC_SOURCE = (
     "the second day. The 14:00 ET release time is the Fed's long-standing "
     "practice, not a figure on that page, which is why `confirmed` is True for "
     "the DATE and this note carries the caveat on the MINUTE")
+# The 2027 rows were read on 2026-11-20 at 23:58 ET from the same Fed page, after it was
+# last updated on 2026-11-18. The page ends with "Each meeting date is tentative until
+# confirmed at the meeting immediately preceding it", so a 2027 date can still move: read
+# the page again after each meeting. The `confirmed` flag follows the 2026 rows (the DATE
+# was read off the Fed's own calendar) and the caveat on tentativeness lives here.
+_FOMC_SOURCE_2027 = (
+    "federalreserve.gov/monetarypolicy/fomccalendars.htm, read 2026-11-20 (page last "
+    "updated 2026-11-18): the 2027 calendar lists eight two-day meetings with the "
+    "statement released on the second day. The Fed calls each date tentative until "
+    "confirmed at the meeting before it. The 14:00 ET release time is the Fed's "
+    "long-standing practice, not a figure on that page, which is why `confirmed` is "
+    "True for the DATE and this note carries the caveat on the MINUTE")
+_FOMC_SOURCES = {2026: _FOMC_SOURCE, 2027: _FOMC_SOURCE_2027}
+# What the page says about one meeting beyond its date. Keyed by (year, month, day).
+_FOMC_CAVEATS = {
+    (2027, 10, 27): (
+        "; the Fed's page labels the 26-27 Oct 2027 meeting a \"Monetary Policy Strategy "
+        "Meeting\" and does not say whether an ordinary 14:00 statement follows, so it is "
+        "treated as an ordinary statement day: read the page again after the Sep meeting"),
+}
 _BLS_CPI_SOURCE = (
     "bls.gov/schedule/news_release/cpi.htm, read 2026-09-15: every 2026 CPI "
     "release is published for 08:30 ET")
@@ -369,14 +400,22 @@ not about a rate decision. Applying the day-granularity blackout to these
 calendars would block 41% of the trading year.
 """
 
-def _fomc(month: int, day: int) -> ScheduledEvent:
-    """One FOMC statement. 14:00 ET, the second day of a two-day meeting."""
+def _fomc(month: int, day: int, year: int = 2026) -> ScheduledEvent:
+    """One FOMC statement. 14:00 ET, the second day of a two-day meeting.
+
+    The 2026 names carry no year ("FOMC statement Oct 28"): tests and the page read them
+    by name. Every other year's carry it ("FOMC statement Oct 27 2027"), so a later year
+    never repeats an earlier name. A year with no source in `_FOMC_SOURCES` raises at
+    import: a row must say which page it was read from.
+    """
+    date = dt.date(year, month, day)
     return ScheduledEvent(
-        f"FOMC statement {dt.date(2026, month, day):%b %-d}",
-        dt.datetime(2026, month, day, 14, 0, tzinfo=ET),
-        "macro", source=_FOMC_SOURCE, confirmed=True,
+        f"FOMC statement {date:%b %-d}" + ("" if year == 2026 else f" {year}"),
+        dt.datetime(year, month, day, 14, 0, tzinfo=ET),
+        "macro", source=_FOMC_SOURCES[year], confirmed=True,
         blackout_before=_FOMC_BEFORE, blackout_after=_FOMC_AFTER,
-        note="statement 14:00 ET, press conference 14:30; no new entries inside")
+        note=("statement 14:00 ET, press conference 14:30; no new entries inside"
+              + _FOMC_CAVEATS.get((year, month, day), "")))
 
 
 def _bls(name: str, month: int, day: int, source: str) -> ScheduledEvent:
@@ -392,6 +431,16 @@ MACRO_SCHEDULE: list[ScheduledEvent] = [
     # Statement released on the second day of each two-day meeting.
     *(_fomc(m, d) for m, d in
       ((1, 28), (3, 18), (4, 29), (6, 17), (7, 29), (9, 16), (10, 28), (12, 9))),
+    # 2027: read from the Fed's page on 2026-11-20 (`_FOMC_SOURCE_2027`). There is no
+    # December 2027 meeting on it; the next one after 17 Nov 2027 is 25-26 Jan 2028.
+    *(_fomc(m, d, 2027) for m, d in
+      ((1, 27), (3, 17), (4, 28), (6, 9), (7, 28), (9, 15), (10, 27), (11, 17))),
+    # CPI and the jobs report: 2026 only, on purpose. bls.gov refused automated retrieval
+    # on 2026-11-20 (HTTP 403, robots.txt included) and no 2027 date has been read, so
+    # none is written. Unknown is not a date. The per-family alarm
+    # (`macro_schedule_coverage`) names the jobs calendar from 2026-12-04 08:30 ET and the
+    # CPI calendar from 2026-12-10 08:30 ET until a person reads the two BLS pages in a
+    # browser and adds the rows, each sourced with the day it was read.
     *(_bls(f"CPI {dt.date(2026, m, d):%b}", m, d, _BLS_CPI_SOURCE) for m, d in
       ((1, 13), (2, 13), (3, 11), (4, 10), (5, 12), (6, 10),
        (7, 14), (8, 12), (9, 11), (10, 14), (11, 10), (12, 10))),
@@ -518,6 +567,37 @@ _EARNINGS_Q3_2026_SOURCE = (
     "last eight quarters. The aggregators' 2026-10-28 is contradicted by Tesla's "
     "own text")
 
+# W3-CAL C3-1 (21 Nov 2026). The Q4 2026 deliveries row keeps its guessed date and now says the
+# day is unknown. Every source below is written with dates as "2 Jan 2027" and not in ISO form,
+# for the reason given at `_EARNINGS_Q3_2026_SOURCE`.
+_DELIVERIES_Q4_2026_SOURCE = (
+    _DELIVERIES_CADENCE + "; 2 Jan 2027 is a Saturday, so the day Tesla will use for this "
+    "release is UNKNOWN (Saturday 2 Jan or Monday 4 Jan 2027): Tesla released on weekend dates "
+    "from 2021 to Sun 2 Jul 2023 (Sat 2 Jan 2021, Sat 2 Oct 2021, Sun 2 Jan 2022, Sat 2 Apr "
+    "2022, Sat 2 Jul 2022, Sun 2 Oct 2022, Sun 2 Apr 2023, Sun 2 Jul 2023) and on weekdays "
+    "since Q3 2023, and the second day of a quarter (2 Jan, 2 Apr, 2 Jul, 2 Oct) has not "
+    "fallen on a weekend since 2 Jul 2023 (a Sunday)")
+# The Q1 2027 rows are ESTIMATES. Nobody has read either date off a Tesla release; they exist so
+# that the January edit is one in-place edit of the Q4 row and the list cannot run out behind it.
+# They do NOT remove the 27 Jan 2027 cliff (see the docstring after `TSLA_SCHEDULE`).
+_EARNINGS_Q1_2027_SOURCE = (
+    "an ESTIMATE extrapolated from Tesla's first-quarter pattern, not a Tesla announcement, "
+    "written on 21 Nov 2026: Tesla's first-quarter "
+    "results fell on 19 to 23 April in each of the last five years (20 Apr 2022, 19 Apr 2023, "
+    "23 Apr 2024, 22 Apr 2025, 22 Apr 2026, read from Tesla's SEC filing record at data.sec.gov "
+    "and the ir.tesla.com sitemap on 3 Oct 2026), and Wed 21 Apr 2027 is the only Wednesday in "
+    "that range; 19 of the 24 reports from Jan 2021 to Oct 2026 were on a Wednesday (3 on a "
+    "Tuesday, 2 on a Monday), so Tue 20 Apr or Thu 22 Apr 2027 cannot be ruled out. "
+    "Unconfirmed by Tesla: nothing was announced as of 21 Nov 2026, and Tesla names the date "
+    "in its production-and-deliveries release, expected on 2 Apr 2027")
+_DELIVERIES_Q1_2027_SOURCE = (
+    "an ESTIMATE, not a Tesla announcement, written on 21 Nov 2026: extrapolated from Tesla's "
+    "production-and-deliveries cadence, which lands on the second day of the new quarter, "
+    "pre-open (Q1 2026 04-02, Q2 2026 07-02, Q3 2026 10-02, each read off the 8-K Tesla filed "
+    "that day). Fri 2 Apr 2027 is a session on the exchange calendar (Good Friday, Fri 26 Mar "
+    "2027, is the closed day near it). Unconfirmed by Tesla: nothing was announced as of 21 Nov "
+    "2026")
+
 TSLA_SCHEDULE: list[ScheduledEvent] = [
     ScheduledEvent("Q3 2026 deliveries", dt.datetime(2026, 10, 2, 9, 1, tzinfo=ET),
                    "deliveries", source=_DELIVERIES_Q3_2026_SOURCE,
@@ -533,12 +613,71 @@ TSLA_SCHEDULE: list[ScheduledEvent] = [
                    "deliveries",
                    blackout_before=_DELIVERIES_BEFORE,
                    blackout_after=_DELIVERIES_AFTER,
-                   source=_DELIVERIES_CADENCE + "; 2027-01-02 is a Saturday, so "
-                                                "this one cannot be right"),
+                   source=_DELIVERIES_Q4_2026_SOURCE,
+                   note="a Saturday: the real day is unknown (Sat 2 Jan or Mon 4 Jan)"),
     ScheduledEvent("Q4 2026 earnings", dt.datetime(2027, 1, 27, 16, 5, tzinfo=ET),
                    "earnings", source=_EARNINGS_CADENCE, blackout_days_before=3,
                    note="after the close"),
+    ScheduledEvent("Q1 2027 deliveries", dt.datetime(2027, 4, 2, 9, 1, tzinfo=ET),
+                   "deliveries",
+                   blackout_before=_DELIVERIES_BEFORE,
+                   blackout_after=_DELIVERIES_AFTER,
+                   source=_DELIVERIES_Q1_2027_SOURCE,
+                   note="an estimate; pre-open release"),
+    ScheduledEvent("Q1 2027 earnings", dt.datetime(2027, 4, 21, 16, 5, tzinfo=ET),
+                   "earnings", source=_EARNINGS_Q1_2027_SOURCE, blackout_days_before=3,
+                   note="an estimate; after the close"),
 ]
+"""How a person keeps this list covering the present (W3-CAL C3-1, 21 Nov 2026).
+
+Nothing in it is read from Tesla by the bot: ir.tesla.com answers a script with HTTP 403 and there
+is no feed, so every row after ``Q3 2026`` is an estimate until a person replaces it.
+
+**The cliff.** ``Q4 2026 earnings`` (Wed 27 Jan 2027 16:05 ET) is unconfirmed, and
+``_schedule_coverage`` will not step over an unconfirmed row that has passed. From that minute the
+earnings calendar cannot answer, and R17 refuses every new position from Thu 28 Jan 2027 16:06 ET,
+with or without a row after it. The Q1 2027 rows do not remove that cliff. They exist so that the
+edit below is ONE edit and the list cannot run out behind it. Adding a later row beside a stale one
+does not clear it, and confirming the Q4 row with no row after it leaves the calendar blind at the
+same minute. Letting the walk step over a passed guess would remove the cliff without a date; it
+loosens R17 (a report that slips past the guess would be traded into), needs the operator's word,
+and is not built.
+
+**The January procedure, and every quarter after it.**
+
+1. On 2 to 4 Jan 2027 a person reads Tesla's Q4 2026 production-and-deliveries release (on
+   ir.tesla.com, or a wire copy of it) for the results date. The bot cannot read it. Tesla names
+   the results date there, 19 to 27 days ahead.
+2. Replace ``Q4 2026 earnings`` IN PLACE: the date and minute Tesla names, ``confirmed=True``, and
+   a source that says whether it was read at a primary source or at a secondary copy, with the word
+   "read" and the date, written "4 Jan 2027" and not in ISO form.
+   ``test_a_confirmed_entry_whose_source_never_names_what_was_read_is_refused`` and
+   ``test_no_scheduled_events_source_cites_another_events_dates`` fail the build otherwise.
+3. Replace ``Q4 2026 deliveries`` in place the same way, with the day Tesla used.
+4. Leave ``Q1 2027 earnings`` and ``Q1 2027 deliveries`` unconfirmed (move them if Tesla names
+   other dates), and add the rows after them, unconfirmed, each with its own source.
+5. Repeat each quarter on the 2nd to 4th: replace the next row in place, add the row after it.
+   Then update this docstring and the tests that pin the old list. The January edit turns these
+   seven red, because each pins a Q4 row as a guess, and
+   ``test_the_tests_the_january_edit_turns_red_are_the_ones_the_procedure_names`` checks this list:
+   ``test_a_blind_calendar_refused_nothing_in_same_day_mode`` (tests/test_r17_same_day.py),
+   ``test_the_deliveries_window_after_confirmation_is_unchanged`` and
+   ``test_the_real_calendar_still_alarms_when_the_next_deliveries_date_passes_unconfirmed``
+   (tests/test_the_deliveries_calendar_confirmation.py),
+   ``test_the_calendar_alarms_for_deliveries_are_unchanged``
+   (tests/test_the_deliveries_window_blocked_three_sessions.py),
+   ``test_the_boot_line_named_an_event_when_the_calendar_was_blind``
+   (tests/test_r17_same_day_config.py) and
+   ``test_a_blind_calendar_was_told_the_report_is_not_after_the_close`` and
+   ``test_the_r17_text_named_the_wrong_reason_for_the_full_blackout``
+   (tests/test_the_r17_text_named_the_wrong_reason_for_the_full_blackout.py). The first six go red
+   on the minimal edit (Q4 earnings confirmed at the same date); the seventh asserts the next
+   report is exactly 27 Jan 16:05, so it goes red only if the date moves. The tests of
+   tests/test_the_tesla_calendar_past_28_jan_2027.py are written to survive the edit
+   (``test_the_january_edit_turned_a_test_of_this_file_red`` plants it and runs them), but its
+   Q1 pins (dates, ``confirmed`` false, the 8 Apr warning, the five April flatten days) move with
+   the Q1 rows at the April edit.
+"""
 
 
 def _legacy_deliveries(schedule: list[ScheduledEvent],
@@ -713,10 +852,19 @@ def _trading_days_until(now: dt.datetime, when: dt.datetime) -> int | None:
     return count
 
 
+def _source_head(source: str) -> str:
+    """The page and the read date of a source string, without the sentence after it: the
+    text up to the first colon, and without a parenthesis. ``bls.gov/schedule/news_release/
+    cpi.htm, read 2026-09-15: every 2026 CPI release ...`` becomes ``bls.gov/schedule/
+    news_release/cpi.htm, read 2026-09-15``."""
+    return source.partition(":")[0].partition(" (")[0].strip()
+
+
 def _schedule_coverage(now: dt.datetime, kind: str,
                        schedule: list[ScheduledEvent],
                        refresh_hint: str, *,
-                       quiet: bool = False) -> EarningsCoverage:
+                       quiet: bool = False,
+                       terse: bool = False) -> EarningsCoverage:
     """Shared by :func:`earnings_coverage`, :func:`deliveries_coverage` and
     :func:`macro_schedule_coverage`. Same three-way question -- is there an
     entry of this ``kind`` ahead of ``now``, has the list run out, or has an
@@ -739,6 +887,12 @@ def _schedule_coverage(now: dt.datetime, kind: str,
     on the web thread could log the day's WARNING line and take the loop's
     once-a-day slot for it: a GET that changes state the loop reads. Every
     existing caller leaves it at its default and is unchanged.
+
+    ``terse`` is for a caller that joins several of these gaps into one sentence
+    (:func:`macro_schedule_coverage`): the ``gap`` is then only the clause that names the
+    entry and its date, with the page it was read from in brief, and carries neither the
+    ``CALENDAR_STALE`` prefix, the full source nor the refresh hint; the caller says those
+    once. Every other caller leaves it False and gets the full sentence, unchanged.
     """
     events = sorted((e for e in schedule if e.kind == kind), key=lambda e: e.when)
     if not events:
@@ -779,6 +933,11 @@ def _schedule_coverage(now: dt.datetime, kind: str,
             # refusal the operator sees -- and without it the operator is
             # told the calendar has stopped working but not which of several
             # look-alike lines to replace.
+            if terse:
+                return EarningsCoverage(None, (
+                    f"{event.name} was pencilled in for {event.when.astimezone(ET):%Y-%m-%d} "
+                    f"and never confirmed, and that date has passed "
+                    f"({_source_head(event.source)})"))
             return EarningsCoverage(None, (
                 f"{_CALENDAR_STALE_PREFIX}{event.name} was pencilled in for "
                 f"{event.when.astimezone(ET):%Y-%m-%d} and never confirmed, and "
@@ -787,6 +946,10 @@ def _schedule_coverage(now: dt.datetime, kind: str,
                 f"{refresh_hint}"))
 
     last = events[-1]
+    if terse:
+        return EarningsCoverage(None, (
+            f"ends at {last.name} on {last.when.astimezone(ET):%Y-%m-%d} "
+            f"({_source_head(last.source)})"))
     return EarningsCoverage(None, (
         f"{_CALENDAR_STALE_PREFIX}the calendar ends at {last.name} on "
         f"{last.when.astimezone(ET):%Y-%m-%d} and has not been refreshed since. "
@@ -850,31 +1013,107 @@ _MACRO_REFRESH = (
     "MACRO_SCHEDULE is built one calendar year at a time from the Fed and BLS "
     "release calendars (see its own comment); extend it with the next year's "
     "dates")
+# What clears a family, said once in the alarm for however many ran out. The BLS pages
+# refuse automated requests (HTTP 403, 2026-11-20), so a person reads them in a browser and
+# writes the day they were read into each row's source.
+_MACRO_REFRESH_WHAT = {"FOMC": "FOMC statements", "CPI": "CPI releases",
+                       "jobs report": "jobs reports"}
+_MACRO_REFRESH_WHERE = {
+    "FOMC": "federalreserve.gov/monetarypolicy/fomccalendars.htm",
+    "CPI": "bls.gov (it refuses automated requests; read it in a browser)",
+    "jobs report": "bls.gov (it refuses automated requests; read it in a browser)",
+}
+
+
+def _and_join(parts: list[str]) -> str:
+    return parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
+
+
+def _macro_refresh_hint(families: list[str]) -> str:
+    """One sentence for the families named, each publisher said once."""
+    what = [_MACRO_REFRESH_WHAT.get(f, "rows") for f in families]
+    where = list(dict.fromkeys(
+        _MACRO_REFRESH_WHERE.get(f, "the release calendar they came from") for f in families))
+    return (f"To clear it, extend MACRO_SCHEDULE with next year's {_and_join(what)} "
+            f"from {_and_join(where)}")
+
+
+MACRO_FAMILIES: tuple[str, ...] = ("FOMC", "CPI", "jobs report")
+"""The three release calendars inside ``MACRO_SCHEDULE``, named by the start of an entry's
+name (``FOMC statement Oct 28``, ``CPI Oct``, ``jobs report Oct``): the same three prefixes
+`tbot.research.event_study.existing_windows` reads."""
+
+_OTHER_MACRO = "other macro"
+
+
+def macro_family(event: ScheduledEvent) -> str:
+    """Which release calendar a macro entry belongs to. A name that starts with none of
+    `MACRO_FAMILIES` is ``"other macro"``: still judged, on its own, never skipped."""
+    for family in MACRO_FAMILIES:
+        if event.name.startswith(family):
+            return family
+    return _OTHER_MACRO
 
 
 def macro_schedule_coverage(now: dt.datetime,
                             schedule: list[ScheduledEvent] | None = None, *,
                             quiet: bool = False) -> EarningsCoverage:
-    """Whether ``MACRO_SCHEDULE`` still has an FOMC/CPI/jobs entry ahead of
-    ``now``.
+    """Whether every release calendar in ``MACRO_SCHEDULE`` still has an entry ahead of
+    ``now``: the FOMC statements, the CPI releases and the jobs reports, each judged on
+    its own (`MACRO_FAMILIES`, `macro_family`).
 
-    ``MACRO_SCHEDULE`` is 2026 only (see its own definition): eight FOMC
-    statements and twenty-four BLS releases, and nothing beyond
-    2026-12-10. Once ``now`` passes that last entry, ``is_in_event_window``
-    and ``classify_timing``'s macro branch both quietly stop finding any
-    release -- which reads exactly like a quiet macro calendar rather than an
-    unrefreshed one, the same silent failure earnings had before
-    ``earnings_coverage`` existed. This does not gate R17: the macro window is
-    deliberately narrow rather than a full halt (a day-granularity blackout
-    applied to FOMC/CPI/jobs blocks 41% of the trading year, see
-    ``MACRO_NOTE``), so running this calendar dry must not, and does not,
-    refuse a single order by itself. It exists to be checked, the same way the
-    earnings alarm is: see
-    ``test_the_macro_calendar_goes_red_before_it_runs_out``.
+    ``MACRO_SCHEDULE`` is built one calendar year at a time, and the three families do
+    not run out together: the FOMC rows can go on into a second year while the BLS rows
+    have not been read yet. This asked "is there ANY macro entry ahead" of all three at
+    once, so the eight 2027 FOMC statements, added alone, made the whole calendar read
+    as covered to November 2027 and the alarm for the CPI and jobs calendars, which end
+    in December 2026, never fired. Now one family at a time: the calendar is covered
+    only while every family present in it has an entry ahead, the gap names each family
+    that has run out and the entry it ended at, and the covered answer is the earliest
+    release ahead, as before.
+
+    A family is judged when it is IN the schedule handed in; the real calendar holds all
+    three, and `test_every_family_of_the_real_calendar_is_one_the_alarm_names` fails the
+    build if one is deleted. An entry whose name starts with none of the three is judged
+    as ``"other macro"``, never skipped.
+
+    Once ``now`` passes a family's last entry, ``is_in_event_window`` and
+    ``classify_timing``'s macro branch both quietly stop finding that family's releases
+    -- which reads exactly like a quiet macro calendar rather than an unrefreshed one,
+    the same silent failure earnings had before ``earnings_coverage`` existed. This does
+    not gate R17: the macro window is deliberately narrow rather than a full halt (a
+    day-granularity blackout applied to FOMC/CPI/jobs blocks 41% of the trading year,
+    see ``MACRO_NOTE``), so running this calendar dry must not, and does not, refuse a
+    single order by itself. It exists to be checked, the same way the earnings alarm is:
+    see ``test_the_macro_calendar_goes_red_before_it_runs_out``.
     """
     schedule = MACRO_SCHEDULE if schedule is None else schedule
-    return _schedule_coverage(now, "macro", schedule, _MACRO_REFRESH,
-                              quiet=quiet)
+    families: dict[str, list[ScheduledEvent]] = {}
+    for e in schedule:
+        if e.kind == "macro":
+            families.setdefault(macro_family(e), []).append(e)
+    if not families:
+        # Nothing to split: the shared check says "holds no macro announcement at all".
+        return _schedule_coverage(now, "macro", schedule, _MACRO_REFRESH, quiet=quiet)
+    results = [
+        (family, _schedule_coverage(
+            now, "macro", families[family], _macro_refresh_hint([family]),
+            quiet=quiet, terse=True))
+        for family in (*MACRO_FAMILIES, _OTHER_MACRO) if family in families]
+    stale = [(family, c) for family, c in results if not c.covered]
+    if stale:
+        # One CALENDAR_STALE prefix and one how-to-clear hint however many families ran out:
+        # the refusal log files the line by the prefix (`app._refusal_code`), and the row is
+        # the engine's `macro calendar: ...` line cut to a fixed length, so every family's
+        # name and end date come first and the hint last.
+        return EarningsCoverage(None, (
+            _CALENDAR_STALE_PREFIX
+            + "; ".join(f"[{family}] {c.gap}" for family, c in stale)
+            + ". " + _macro_refresh_hint([family for family, _ in stale])))
+    return EarningsCoverage(
+        min((c.event for _, c in results), key=lambda e: e.when),
+        lead_time_warning=" ".join(
+            c.lead_time_warning for _, c in results if c.lead_time_warning))
 
 
 SAME_DAY_ENTRY_CUTOFF = dt.time(14, 0)
@@ -882,20 +1121,19 @@ SAME_DAY_ENTRY_CUTOFF = dt.time(14, 0)
 report, no new position is opened (the operator, 19 Oct 2026: "Tue and Wed until 14:00").
 
 It is a margin, not the guard: the guard is the session-end flatten, which closes every lot the
-same day (15:40, and 15:30 on the two calendar days before a release). The cut-off leaves that
-flatten at least an hour and a half of cycles to complete before the bell, on the one evening
-where a lot carried past the bell would be held through the report. Not a dial: one more key is
-one more door that has to be pinned on a prod profile."""
+same day (15:40, and 15:30 on the two calendar days before a release and on the day of an
+after-the-close release). The cut-off leaves that flatten at least an hour and a half of cycles
+to complete before the bell, on the one evening where a lot carried past the bell would be held
+through the report. Not a dial: one more key is one more door that has to be pinned on a prod
+profile.
 
-SAME_DAY_AUTHORISED_THROUGH = dt.date(2026, 10, 22)
-"""The last Eastern date of the one report the same-day allowance was approved for.
-
-The operator approved it for Tesla's Q3 2026 report (Wed 21 Oct 2026) on 19 Oct 2026: "New
-trades allowed Tue and Wed until 14:00 and Thu". An earnings report dated after this day gets no
-cut-off from :func:`same_day_cutoff`, so the FULL blackout applies to it, on paper too, until the
-operator renews the allowance (move this date, with his words, through the usual pipeline). The
-independent verifier found the allowance had no end date: on paper it also opened the next
-report's window (Tue 26 Jan 2027 10:00 passed)."""
+**There is no end date (R17-EVERY-REPORT, 21 Nov 2026).** Until then ``SAME_DAY_AUTHORISED_THROUGH``
+(22 Oct 2026) ended the allowance after the one report it was approved for (Tesla's Q3 2026 report
+of 21 Oct), and a later report got the full blackout until the operator renewed it. He renewed it
+for every report: "anyway we look at all the values right it shouldnt stop trading it have to
+trade whateevr it is" (21 Nov 2026, 19:47:11 ET; a reading, in CLAUDE.md section 4). The constant
+and its test are gone. The lever that remains is the key ``earnings_blackout_mode``: ``full`` is
+the rollback, and a prod profile is pinned to it."""
 
 
 def earnings_blackout_mode(config: Mapping[str, Any] | None) -> str:
@@ -932,13 +1170,13 @@ def same_day_cutoff(event: ScheduledEvent) -> dt.datetime | None:
     in the morning, and no cut-off at 14:00 describes it; so it gets none and the window stays
     shut. A report on a day with no session (a weekend) lands after the last flatten there is,
     so it has a cut-off like any other. Eastern throughout, and the close is the exchange
-    calendar's, never a literal 16:00.
+    calendar's, never a literal 16:00. Every earnings report that lands after the close has one,
+    whatever its date and whether or not Tesla has confirmed it: the lot is flat by 15:30 or 15:40
+    on any date, so the date of the report decides only where the cut-off falls.
     """
     if event.kind != "earnings":
         return None
     local = event.when.astimezone(ET)
-    if local.date() > SAME_DAY_AUTHORISED_THROUGH:
-        return None                                  # not approved for this report: full blackout
     session = session_for(local.date())
     if session is not None and event.when < session.close:
         return None

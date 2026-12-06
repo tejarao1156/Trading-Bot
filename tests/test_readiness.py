@@ -523,9 +523,12 @@ def test_the_desk_is_not_deflated_by_the_labs_search():
     refl, entries = _sixty_sessions()
     v = _readiness_view(_desk(refl, entries, capital=5000.0, n_trials=81))
 
-    assert v["n_trials"] == 1, (
+    # P-10 (LEARN-10, 21 Nov 2026): the desk is no longer judged at ONE trial (the rules have changed more than six
+    # times since 5 Oct); it is judged at the paths the promotion gate counts. The lab's 81 is still not the desk's.
+    from tbot.learning.promotion import ALL_PATHS
+    assert v["n_trials"] == len(ALL_PATHS) != 81, (
         "the desk's record was deflated by the lab's 81 configurations")
-    assert any("not selected" in n for n in v.get("notes", [])), v.get("notes")
+    assert any("not corrected for the rule changes" in n for n in v.get("notes", [])), v.get("notes")
 
 
 def test_the_readiness_gate_cannot_inherit_a_capital_figure_from_a_previous_era():

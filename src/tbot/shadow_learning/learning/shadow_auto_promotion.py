@@ -183,13 +183,14 @@ behaviour that is the operator's decision, not part of a decoupling fix. Keeping
 is the conservative state; nothing about `long_term` depends on it any more."""
 
 SHADOW_STRATEGIES: frozenset[str] = frozenset(tier_promotion.TUNABLE_KEYS) - {"long_term"}
-"""Every strategy this mechanism may ever touch: `opening_drive`, `macd_rsi` -- every
-`tier_promotion.TUNABLE_KEYS` strategy EXCEPT `long_term`, which places real paper orders
-and whose own promotion is a separate, not-yet-built, human-
-approved mechanism. The literal string `"long_term"`, never an import from
-`tbot.paper_trading.compute.long_term` -- see the module docstring's "long_term exclusion" section for why
-an import of that module anywhere in this file is exactly the property this module must not
-have."""
+"""Every strategy this mechanism may ever touch -- currently `opening_drive`, `macd_rsi`,
+`signal_desk` (confirmed live, 15 Nov 2026: this is `tier_promotion.TUNABLE_KEYS` minus
+`long_term`, computed fresh, never a hand-maintained list that can drift as `TUNABLE_KEYS`
+itself changes). EXCEPT `long_term`, which places real paper orders and whose own promotion
+is a separate, not-yet-built, human-approved mechanism. The literal string `"long_term"`,
+never an import from `tbot.paper_trading.compute.long_term` -- see the module docstring's
+"long_term exclusion" section for why an import of that module anywhere in this file is
+exactly the property this module must not have."""
 
 MIN_INDEPENDENT_TRADES = 5
 """The operator's own chosen floor (9 Nov 2026), far noisier than the 20 used to *propose* a
@@ -200,14 +201,11 @@ NIGHTLY_STATE_FILENAME = "shadow_auto_promotion_nightly.json"
 """Lives beside `parameter_tuner_nightly.json` in `config['data_dir']` -- same directory,
 same one-file-per-feature convention. A third copy of the exact atomic-write once-a-day
 gate idiom `tbot.learning.parameter_tuner.NIGHTLY_STATE_FILENAME`/`last_nightly_run_date`
-already uses (itself mirrored a second time by `tbot.llm.shadow`'s own `_ask_council` gate,
-`COUNCIL_STATE_FILENAME`, for the identical reason: that module's own docstring explains it
-could not import `parameter_tuner`'s file at the time it was written, since the two modules
-landed through separate merges). A fourth copy here, rather than an import of either
-existing one, for the SAME reason `parameter_candidates` is not imported for its grading
-pipeline: `tbot.llm.shadow` is not reachable from this module's own import list today, but
-guaranteeing it NEVER becomes reachable is not this module's job to take on, and
-`parameter_tuner`'s own state-file helpers are private (`_mark_nightly_run`,
+already uses. (Until D12, 25 Nov 2026, the model sidecar's own once-a-day council gate,
+`tbot.llm.shadow`'s `_ask_council`, was a second copy of it, for the identical reason: it could
+not import `parameter_tuner`'s file. The sidecar was removed with the model layer.) A copy
+here, rather than an import, for the SAME reason `parameter_candidates` is not imported for its
+grading pipeline: `parameter_tuner`'s own state-file helpers are private (`_mark_nightly_run`,
 `_nightly_state_path`) -- reaching into another module's private names to save twenty lines
 is a worse coupling than one more copy of an already-proven, already-tested pattern."""
 
@@ -216,6 +214,30 @@ is a worse coupling than one more copy of an already-proven, already-tested patt
 
 def _nightly_state_path(data_dir: str | Path) -> Path:
     return Path(data_dir) / NIGHTLY_STATE_FILENAME
+
+
+_NO_DATA_DIR_SAID: set[str] = set()
+"""Modules that have already said, in this process, that the configuration has no ``data_dir``. The gate is called every
+cycle and a standing fault must not write a line a minute. Tests replace it with a fresh set."""
+
+
+def _configured_data_dir(config: dict[str, Any]) -> str | os.PathLike[str] | None:
+    """The configured data folder, or ``None`` when the configuration has none (DATA-DIR, 21 Nov 2026).
+
+    There is NO fallback to a default folder. ``config.get("data_dir") or Path.home() / ".trading-bot"`` stood here, and a
+    configuration with no ``data_dir`` (a test, a probe) wrote the once-a-day marker into the LIVE data folder (join note
+    N5 of W2-RECORDS: a file appeared in ``~/.trading-bot/`` at 14:29 ET on 21 Nov). With none, the pass is not run, nothing
+    is read or written, and ONE error per process says so. A built bot always has the key: ``load_config`` derives its ledger
+    path from it.
+    """
+    data_dir = config.get("data_dir")
+    if isinstance(data_dir, (str, os.PathLike)) and str(data_dir):
+        return data_dir
+    if "shadow_auto_promotion" not in _NO_DATA_DIR_SAID:
+        _NO_DATA_DIR_SAID.add("shadow_auto_promotion")
+        log.error("shadow_auto_promotion: the configuration has no data_dir; the nightly pass is not run and nothing is written "
+                  "(there is no fallback to a default folder: the marker follows the configured data directory only)")
+    return None
 
 
 def last_nightly_run_date(data_dir: str | Path) -> dt.date | None:
@@ -235,7 +257,10 @@ def last_nightly_run_date(data_dir: str | Path) -> dt.date | None:
         return None
     try:
         raw = json.loads(path.read_text())
-        return dt.date.fromisoformat(raw["last_run_date"])
+        stamped = raw["last_run_date"]
+        if stamped is None:
+            return None             # written on purpose: no pass has stamped a day (G11)
+        return dt.date.fromisoformat(stamped)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         log.warning("shadow-auto-promotion nightly state at %s unreadable (%s); "
                    "treating as not yet run today", path, exc)
@@ -244,7 +269,12 @@ def last_nightly_run_date(data_dir: str | Path) -> dt.date | None:
 
 def _mark_nightly_run(data_dir: str | Path, day: dt.date) -> None:
     """Atomic write: a temp file in the same directory, then a rename -- the same durability
-    `opening_drive.FiredLog.save` and `parameter_tuner._mark_nightly_run` both use."""
+    `opening_drive.FiredLog.save` and `parameter_tuner._mark_nightly_run` both use.
+
+    D12 (25 Nov 2026): the on-demand trigger's consumed-id cursor is gone, so the file holds
+    the day and nothing else; a ``last_run_now_request_id`` an earlier write left is read by
+    nothing and the next write drops it.
+    """
     path = _nightly_state_path(data_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
@@ -461,14 +491,14 @@ def evaluate_candidates(conn: sqlite3.Connection, config: Mapping[str, Any], *,
             proposals_by_key[(row["strategy"], row["key"])] = row
 
     outcomes: list[Applied | NotApplied] = []
-    for strategy in sorted(SHADOW_STRATEGIES):
-        for key in sorted(tier_promotion.TUNABLE_KEYS.get(strategy, ())):
-            row = proposals_by_key.get((strategy, key))
+    for strategy_name in sorted(SHADOW_STRATEGIES):
+        for key in sorted(tier_promotion.TUNABLE_KEYS.get(strategy_name, ())):
+            row = proposals_by_key.get((strategy_name, key))
             if row is None:
                 continue
             if key in CROSS_STRATEGY_READ_KEYS:
                 outcomes.append(NotApplied(
-                    strategy, key, int(row["independent_n"] or 0),
+                    strategy_name, key, int(row["independent_n"] or 0),
                     f"{key!r} is also read by long_term's own real-order decision path "
                     f"(CROSS_STRATEGY_READ_KEYS); auto-applying it would change what "
                     f"long_term buys with no human approval, so it is never auto-applied "
@@ -485,7 +515,7 @@ def evaluate_candidates(conn: sqlite3.Connection, config: Mapping[str, Any], *,
                 live_value = float(live_raw)
             except (TypeError, ValueError):
                 outcomes.append(NotApplied(
-                    strategy, key, 0,
+                    strategy_name, key, 0,
                     f"the live configuration value {live_raw!r} for {key!r} is not a "
                     f"number; not auto-applying"))
                 continue
@@ -494,7 +524,7 @@ def evaluate_candidates(conn: sqlite3.Connection, config: Mapping[str, Any], *,
                     and not math.isclose(live_value, proposal_current_value,
                                         rel_tol=1e-9, abs_tol=1e-9)):
                 outcomes.append(NotApplied(
-                    strategy, key, 0,
+                    strategy_name, key, 0,
                     f"the live value ({live_value}) has moved since this proposal was "
                     f"computed against {proposal_current_value}; something else has already "
                     f"changed this key, so it is left alone rather than overwritten"))
@@ -502,58 +532,58 @@ def evaluate_candidates(conn: sqlite3.Connection, config: Mapping[str, Any], *,
 
             if math.isclose(live_value, proposed_value, rel_tol=1e-9, abs_tol=1e-9):
                 outcomes.append(NotApplied(
-                    strategy, key, 0,
+                    strategy_name, key, 0,
                     "the live value already equals the proposed value; nothing to apply"))
                 continue
 
-            if _already_applied(conn, strategy, key, proposed_value):
+            if _already_applied(conn, strategy_name, key, proposed_value):
                 outcomes.append(NotApplied(
-                    strategy, key, 0,
+                    strategy_name, key, 0,
                     f"{proposed_value} was already auto-applied for this key before; "
                     f"not applying it again"))
                 continue
 
             verdict, reasons, n = candidate_auto_promotion_verdict(
-                conn, strategy, key, proposed_value, min_sample=MIN_INDEPENDENT_TRADES)
+                conn, strategy_name, key, proposed_value, min_sample=MIN_INDEPENDENT_TRADES)
             if verdict is not Verdict.KEEP:
                 outcomes.append(NotApplied(
-                    strategy, key, n,
+                    strategy_name, key, n,
                     f"candidate verdict is {verdict.value}, not keep "
                     f"({'; '.join(reasons) if reasons else 'insufficient sample'})"))
                 continue
 
             # Defence in depth, belt and braces over `SHADOW_STRATEGIES` itself: this must
             # never fire for `long_term`, by construction AND by assertion (module docstring,
-            # "the long_term exclusion"). `strategy` can only be a `SHADOW_STRATEGIES` member
-            # at this point -- the outer loop already guarantees it -- so this can only ever
-            # trip if a future edit widens that loop by mistake.
-            if strategy == "long_term":
+            # "the long_term exclusion"). `strategy_name` can only be a `SHADOW_STRATEGIES`
+            # member at this point -- the outer loop already guarantees it -- so this can only
+            # ever trip if a future edit widens the loop by mistake.
+            if strategy_name == "long_term":
                 raise AssertionError(
                     "SHADOW-AUTO-PROMOTE must never apply to long_term; this strategy places "
                     "real paper orders and its own promotion is a separate, human-approved "
                     "mechanism")
 
-            note = (f"shadow-auto-promote: {strategy}.{key} {live_value!r} -> "
+            note = (f"shadow-auto-promote: {strategy_name}.{key} {live_value!r} -> "
                    f"{proposed_value!r}, n={n} independent trades, "
                    f"{now.astimezone(ET).date().isoformat()}")
             applied_row = apply_row(key, proposed_value, note)
             if not getattr(applied_row, "written", False):
                 problems = list(getattr(applied_row, "problems", ()) or ())
                 outcomes.append(NotApplied(
-                    strategy, key, n,
+                    strategy_name, key, n,
                     f"the settings write was refused: {'; '.join(problems) or 'unknown reason'}"
                     "; will be reconsidered on the next scheduled pass"))
                 log.warning(
                     "shadow-auto-promote: could not write %s=%s for %s (%s); will "
-                    "retry on the next scheduled pass", key, proposed_value, strategy,
+                    "retry on the next scheduled pass", key, proposed_value, strategy_name,
                     "; ".join(problems) or "unknown reason")
                 continue
 
             version = tier_promotion.bump_parameter_version(
-                conn, strategy, now=now,
+                conn, strategy_name, now=now,
                 reason=f"shadow-auto-promote: {key} {live_value!r} -> {proposed_value!r}, "
                        f"n={n} independent trades")
-            applied = Applied(strategy=strategy, key=key, old_value=live_value,
+            applied = Applied(strategy=strategy_name, key=key, old_value=live_value,
                               new_value=proposed_value, independent_n=n,
                               reasons=tuple(reasons), applied_at=now)
             _record_auto_promotion(conn, applied, note=note, now=now)
@@ -562,7 +592,7 @@ def evaluate_candidates(conn: sqlite3.Connection, config: Mapping[str, Any], *,
                 "%d independent shadow trades (parameter version now %d). No human approved "
                 "this write; see CLAUDE.md section 5 (SHADOW-AUTO-PROMOTE, 9 Nov 2026). "
                 "Rollback: set shadow_auto_promotion_enabled false, then restart.",
-                strategy, key, live_value, proposed_value, n, version)
+                strategy_name, key, live_value, proposed_value, n, version)
             outcomes.append(applied)
     return outcomes
 
@@ -576,18 +606,23 @@ def maybe_run_nightly(conn: sqlite3.Connection, config: Mapping[str, Any], *,
     pins this false on a prod profile or any real-money venue's credentials;
     `SHADOW_AUTO_PROMOTION_PINNED`).
 
-    Mirrors `tbot.learning.parameter_tuner.maybe_run_nightly`'s own gate exactly -- the
-    same pattern `tbot.llm.shadow`'s `_ask_council` once-a-day gate uses too (module
-    docstring; `_ask_council` itself lacked the actual non-trading-day check until the
-    WEEKEND-GATE fix, 14 Nov 2026 -- this function's own check was correct from the
-    start). Returns the outcomes on a run, `None` otherwise, including on a non-trading
-    day or before today's close, which are not failures, just not yet time.
+    Mirrors `tbot.learning.parameter_tuner.maybe_run_nightly`'s own gate exactly. (The model
+    sidecar's `_ask_council` once-a-day gate, removed with the model layer on 25 Nov 2026,
+    used the same pattern and lacked the non-trading-day check until the WEEKEND-GATE fix,
+    14 Nov 2026 -- this function's own check was correct from the start.) Returns the
+    outcomes on a run, `None` otherwise, including on a non-trading day or before today's
+    close, which are not failures, just not yet time.
 
     Called from `tbot.app.Application._run_shadow_auto_promotion`, right after
     `_run_parameter_tuner_nightly` in the SAME cycle -- so by construction this pass always
     sees today's freshly-computed proposals before they are a day old, satisfying "after the
     shadow/learning pipeline's own nightly pass has run" procedurally rather than through a
     second, separate scheduler this bot would need to keep alive across a restart.
+
+    D12 (25 Nov 2026): the on-demand "Run Council Now" bypass this gate once had (RUN-NOW-TRIGGER,
+    15 Nov 2026) is gone with the model layer; the pass runs once a day after the close, as it
+    did before that trigger existed, and this module's "end-of-day cadence (never real-time, never
+    per-trade)" scope commitment stands again.
     """
     if now.tzinfo is None:
         raise ValueError("maybe_run_nightly: now must be tz-aware")
@@ -595,9 +630,13 @@ def maybe_run_nightly(conn: sqlite3.Connection, config: Mapping[str, Any], *,
         return None
     local = now.astimezone(ET)
     session = session_for(local.date())
-    if session is None or now < session.close:
+    if session is None:
         return None
-    data_dir = config.get("data_dir") or str(Path.home() / ".trading-bot")
+    data_dir = _configured_data_dir(config)
+    if data_dir is None:
+        return None
+    if now < session.close:
+        return None
     if last_nightly_run_date(data_dir) == local.date():
         return None
     outcomes = evaluate_candidates(conn, config, now=now, apply_row=apply_row)

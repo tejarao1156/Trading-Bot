@@ -89,8 +89,8 @@ __all__ = [
 _ITEM_SQL = """
 INSERT INTO news_item
     (news_id, source, origin_domain, url, title, published_ts, ts_kind,
-     ts_precision, title_hash, recorded_at)
-VALUES (?,?,?,?,?,?,?,?,?,?)
+     ts_precision, title_hash, recorded_at, first_title, first_published_ts)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(news_id) DO UPDATE SET
     source        = excluded.source,
     origin_domain = excluded.origin_domain,
@@ -101,10 +101,33 @@ ON CONFLICT(news_id) DO UPDATE SET
                         THEN excluded.ts_kind ELSE news_item.ts_kind END,
     ts_precision  = CASE WHEN excluded.published_ts IS NOT NULL
                         THEN excluded.ts_precision ELSE news_item.ts_precision END,
-    title_hash    = excluded.title_hash
+    title_hash    = excluded.title_hash,
+    title_changed_at = COALESCE(
+        news_item.title_changed_at,
+        CASE WHEN excluded.title IS NOT news_item.title
+                  OR (excluded.published_ts IS NOT NULL
+                      AND news_item.published_ts IS NOT NULL
+                      AND excluded.published_ts IS NOT news_item.published_ts)
+             THEN excluded.recorded_at END)
 """
 # `recorded_at` is absent from the DO UPDATE on purpose: see the module
 # docstring and the column's own comment in schema.sql. It is first-seen.
+#
+# DATA-3 (21 Nov 2026): the same is now true of what the item FIRST said.
+# `first_title` and `first_published_ts` are written by the INSERT only and are
+# absent from the DO UPDATE, so `title` and `published_ts` (the latest, which
+# `llm/jev_inputs.py` reads and drops after its `as_of`) can be rewritten by a
+# re-stamped item (cnbc: 1,090 of 2,520 rows since 1 Oct) without the first
+# headline being lost. `title_changed_at` is the first time a re-read changed
+# the title or moved a stamp the item already had (`excluded.recorded_at` is
+# this sighting's time); it is kept once set. **Read it as "the item was re-sent
+# changed", not "the headline changed"**: a stamp-only move sets it too (the
+# 1,090 cnbc rows are re-stamps). A headline change is `first_title IS NOT NULL
+# AND first_title != title`. A stamp that ARRIVES for an item
+# first seen without one is not a change of an instant, and a re-read with no
+# stamp changes nothing. A row written before v23 has NULL `first_*`: it never
+# knew them and is not handed the current title as if it were its first (unknown
+# is not zero).
 #
 # `published_ts`/`ts_kind`/`ts_precision` move together and only when the new
 # sighting actually HAS an instant. Unknown is not zero, and it is not a
@@ -235,17 +258,20 @@ def _item_row(item: NewsItem, now_iso: str) -> tuple:
     item of unknown age look like breaking news -- which is the one mistake
     that matters most to the hypothesis this table exists to test.
     """
+    published = _utc_iso(item.published_ts, what=f"item {item.news_id}")
     return (
         str(item.news_id),
         str(item.source),
         item.origin_domain,
         item.url,
         str(item.title),
-        _utc_iso(item.published_ts, what=f"item {item.news_id}"),
+        published,
         str(item.ts_kind),
         str(item.ts_precision),
         item.title_hash,
         now_iso,
+        str(item.title),
+        published,
     )
 
 

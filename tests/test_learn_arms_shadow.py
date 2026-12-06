@@ -701,8 +701,9 @@ def test_the_arms_are_called_from_the_cycle_not_merely_built():
     rec = next(n for n in cls.body if isinstance(n, ast.FunctionDef)
                and n.name == "_record_shadow_loop")
     c = calls(rec)
+    # N3a (20 Nov 2026): the grading call is `_resolve_shadow_due` (its own method since then)
     assert c["record_forward_cycle"] < c["record_rich_lifted"] < c["record_arm_batch"] \
-        < c["resolve_due"], c
+        < c["_resolve_shadow_due"], c
     forbidden = {"OrderIntent", "Leg", "Side", "submit", "place_order", "Broker"}
     stage = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
                  and n.name == "_stage_arms")

@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "vocabulary": 1,
+  "rule_id": "long_term@dte21",
+  "version": 1,
+  "parent": null,
+  "origin": "claude",
+  "hypothesis": "The live long_term entries restricted to expiries of 14 to 21 days (the hot band, quotes fresh) do better than the live 14-90 band, because fewer entry orders are cancelled.",
+  "stated_reason": "An expiry-window test, not a direction claim. The format has no target-days field, so this is a 14-21 day window, not 'target 21': the picker takes the expiry nearest the frozen target of 28 inside the window, so the longest. Seen data: replays of target 21, target 14 and max DTE 21 were negative on all three days (-$456, -$553, -$563). The replay assumes immediate fills, so it cannot credit the stated benefit. Observed: it waits for a free forward slot (S3); its S5 and S6 clock starts with the session after it fills one. Kill rule (S5, gates.py): retired when its mean session net is at or below zero at 50 exposure sessions, when the confidence sequence's upper bound is under zero from the 30th, or when fewer than 15 of 60 judged sessions carry a lot; at S6 it is retired at look 1 if its t is under 1.28, at look 2 if not passed, and at once on a list C fail.",
+  "status_wanted": "observed",
+  "operator_words": null,
+  "paper_setting": null,
+  "entry": {
+    "base": "long_term",
+    "direction": "base",
+    "window": null,
+    "conditions": []
+  },
+  "instrument": {
+    "side": "follow",
+    "dte_min": 14,
+    "dte_max": 21,
+    "delta_min": 0.08,
+    "delta_max": 0.65,
+    "cost_cap": 1000.0,
+    "max_spread_share": 0.05
+  },
+  "exit": {
+    "stop_fraction": 0.1,
+    "max_hold_minutes": 370,
+    "overnight": false,
+    "rungs": [
+      {
+        "kind": "target",
+        "fraction": "base"
+      }
+    ],
+    "agree": 1,
+    "on_target": "sell"
+  },
+  "risk": {
+    "max_open_lots": 5,
+    "entries_per_day": 10,
+    "cooloff_minutes": 0
+  }
+}

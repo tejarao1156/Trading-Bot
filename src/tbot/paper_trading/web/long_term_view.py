@@ -49,6 +49,11 @@ def payload(config: dict | None, log: Any, portfolio: Any, now: dt.datetime) -> 
     base: dict[str, Any] = {
         "paper_experiment": PAPER_EXPERIMENT_LINE,
         "enabled": bool((config or {}).get("long_term_enabled")),
+        # UI-N7 (20 Nov 2026): whether a lot is sold the day it is bought. The caption above is the
+        # 27 Oct text and says "multi-week"; the page reads this to say what the hold is TODAY.
+        # `None` when the key is not in the configuration: unknown is not "off".
+        "same_day_only": (lambda v: v if isinstance(v, bool) else None)(
+            (config or {}).get("long_term_same_day_only")),
     }
     try:
         open_positions: list[dict[str, Any]] = []

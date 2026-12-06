@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The rule loop's nightly runner (LEARNING-LOOP T3.4). A TEMPLATE: it is not installed and not loaded
+  by anything in this repository. The operator installs it with the two commands in README.md.
+  The three placeholders, __REPO__, __PYTHON__ and __LOGS__, are filled in by the first command.
+
+  It starts at 16:25 local time (the market's clock on this host is Eastern). It replays only a FINAL
+  session: one that is past 06:15 Eastern of the next trading day and after a bot restart that
+  follows its close (the modified time of tbot.lock). The bot's recorder compacts a session's
+  snapshots into one book file at its next restart (each snapshot is on disk at its own cycle).
+  If the lock is missing it waits and writes nothing. The runner refuses
+  to work outside 16:20 to 05:30 Eastern and always from 05:45 to 06:15, stops by 09:00, and stops
+  when free swap is under 1 GB, so a late start or a missed night costs nothing. launchd cannot cap
+  a run's length; the runner keeps its own 45-minute budget (the budget-minutes option) and checks it
+  between sessions.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>ai.wybe.tbot.rule-loop-nightly</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__PYTHON__</string>
+    <string>__REPO__/scripts/rule_loop.py</string>
+    <string>nightly</string>
+    <string>--budget-minutes</string>
+    <string>45</string>
+  </array>
+  <key>WorkingDirectory</key><string>__REPO__</string>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key><integer>16</integer>
+    <key>Minute</key><integer>25</integer>
+  </dict>
+  <key>RunAtLoad</key><false/>
+  <key>Nice</key><integer>19</integer>
+  <key>LowPriorityIO</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardOutPath</key><string>__LOGS__/rule-loop-nightly.log</string>
+  <key>StandardErrorPath</key><string>__LOGS__/rule-loop-nightly.log</string>
+</dict>
+</plist>

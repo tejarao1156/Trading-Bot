@@ -135,7 +135,7 @@ def test_the_environment_switches_were_not_visible_without_scrolling(browser, tm
     # UI-8 step 1 (2026-11-05): the Switches table now sits inside the trust strip's
     # collapsed-by-default <details>; open it to measure it, same as a reader would who
     # clicked to see it.
-    page.evaluate("() => { document.getElementById('trust-detail').open = true; }")
+    page.evaluate("() => { document.getElementById('sec-switches').open = true; }")      # layout C (26 Nov 2026): the section Switches and settings
     # SEGREGATION step 4 (11 Nov 2026): one table for each strategy inside #switches; the
     # environment-only rows lead the SHARED table, so that table's own box is the one measured.
     m = page.evaluate("""(names) => {
@@ -289,11 +289,15 @@ def features_row(config):
     return next(r for r in body["features"] if r["name"] == "opening drive")
 
 
-def test_the_drive_window_was_typed_into_the_feature_registry():
+def test_the_drive_window_was_typed_into_the_feature_registry(monkeypatch):
     """The registry said "fires 09:46-09:58 ET" -- stale on paper since the window ran to 15:30
     and wrong a second way once the drive began at 09:31. The window is read from the
     configuration the process runs with, so changing the config changes the text, and an
-    unreadable configuration says so instead of guessing a start."""
+    unreadable configuration says so instead of guessing a start.
+
+    Pinned to a full 16:00 session (Wed 25 Nov 2026): the label now ends at the minute the engine stops opening
+    (D2 of the half-day rehearsal), so on a 13:00 close it reads 12:39, and this test must not depend on the day it is run."""
+    monkeypatch.setattr(api_mod, "market_date", lambda _now=None: dt.date(2026, 11, 25))
     default = features_row(load_config({}))["evidence"]
     assert "09:31-15:30 ET" in default, default
     rolled_back = features_row({**load_config({}), "opening_drive_first_entry_min": 16.0,
@@ -309,9 +313,11 @@ def test_the_drive_window_was_typed_into_the_feature_registry():
     assert "half the per-contract budget" not in default, "the stale budget claim is back"
 
 
-def test_the_drive_window_was_typed_into_the_opening_drive_route():
+def test_the_drive_window_was_typed_into_the_opening_drive_route(monkeypatch):
     """``/api/opening_drive`` carries the window it reads from the same configuration, with or
-    without a reading, and its docstring and the page's comment type no start time."""
+    without a reading, and its docstring and the page's comment type no start time. Pinned to a full 16:00 session
+    (Wed 25 Nov 2026) for the reason the test above gives."""
+    monkeypatch.setattr(api_mod, "market_date", lambda _now=None: dt.date(2026, 11, 25))
     client = TestClient(create_app(DashboardState(config=load_config({}))))
     body = client.get("/api/opening_drive").json()
     assert body["window"]["label"] == "09:31-15:30 ET", body

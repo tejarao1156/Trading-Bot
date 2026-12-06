@@ -47,6 +47,14 @@ a position that really has collapsed is closed on its stop, which realises the
 loss, which arms the halt. The halt is at most one exit behind the truth, and
 the marked figure is reported beside it so the gap is visible rather than
 implied.
+
+Off on paper (PAPER-LOSS-HALTS-OFF, 18 Nov 2026)
+------------------------------------------------
+On a PAPER profile whose ``paper_loss_halts_enabled`` is False (the shipped
+default), ``Engine._drawdown_gate`` takes :func:`float_state` as a reading, logs it,
+and does not arm, write or obey this latch; ``expire_acknowledgement`` keeps running. A
+prod profile, or any real-money venue's credentials, is pinned True and keeps everything this
+docstring says. This module changed only this note and no behaviour.
 """
 
 from __future__ import annotations

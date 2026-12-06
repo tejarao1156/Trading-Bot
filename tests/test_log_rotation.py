@@ -1,10 +1,10 @@
 """CONSOLE-RELIABILITY (13 Nov 2026): ``configure_logging`` gains an optional
 ``log_path`` -- when given, a ``RotatingFileHandler`` is added ALONGSIDE the existing
-console ``StreamHandler``, never in place of it (``tests/test_llm_gate_secrets.py``'s
-own subprocess assertion depends on console output surviving this change). Bare calls
+console ``StreamHandler``, never in place of it. Bare calls
 (``configure_logging()``, no ``log_path``) are byte-for-byte unaffected -- this is the
-explicit, safe answer the two existing bare call sites (``test_can_still_trade.py``, the
-subprocess in ``test_llm_gate_secrets.py``) needed before this landed.
+explicit, safe answer the existing bare call site (``test_can_still_trade.py``) needed before
+this landed. (D12, 25 Nov 2026: the model sidecar's own copy of this function, and the two tests
+of it, went with the model layer.)
 
 This is the fix for ``logs/tbot.err.log`` -- "the only durable, append-only, multi-
 outage liveness record this system has" (``app.py``'s own docstring) -- growing
@@ -18,7 +18,6 @@ import logging.handlers
 
 import tbot.app as app_mod
 from tbot.app import build, configure_logging
-from tbot.llm.shadow import configure_sidecar_logging
 
 ROOT = logging.getLogger()
 
@@ -101,22 +100,3 @@ def test_build_with_a_rotation_dir_set_wires_the_real_path_through(tmp_path, mon
         assert captured.get("log_path") == log_dir / "tbot.err.log"
     finally:
         a.close()
-
-
-def test_sidecar_logging_with_no_path_adds_no_file_handler():
-    """The sidecar's own equivalent -- deliberately NOT a cross-import of
-    ``tbot.app.configure_logging``, matching this codebase's own established
-    precedent of duplicating a little rather than coupling the LLM layer to the main
-    app module (the sidecar is explicitly a separate process throughout this plan)."""
-    configure_sidecar_logging()
-    assert _file_handlers() == []
-    assert any(type(h) is logging.StreamHandler for h in ROOT.handlers)
-
-
-def test_sidecar_logging_with_a_path_adds_a_rotating_handler_too(tmp_path):
-    log_path = tmp_path / "llm_sidecar.out.log"
-    configure_sidecar_logging(log_path=log_path)
-    handlers = _file_handlers()
-    assert len(handlers) == 1
-    assert handlers[0].baseFilename == str(log_path)
-    assert any(type(h) is logging.StreamHandler for h in ROOT.handlers)

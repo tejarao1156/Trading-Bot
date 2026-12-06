@@ -588,11 +588,13 @@ def test_the_premarket_panel_is_drawn_from_the_page_refresh():
     assert 'get("/api/data/premarket")' in refresh
     # SHADOW-PNL (6 Nov 2026) appended `spnl` right after `evs,pm` in each of
     # these three spots, so the once-trailing `evs,pm` is no longer last.
-    assert re.search(r"evs,pm,spnl\]=await Promise\.all", refresh)
-    assert "evs,pm,spnl,at:Date.now()" in refresh
+    # LAYOUT C, group 1, step 8 (26 Nov 2026): `evs` went with its read (nothing drew the event study), so the pair is `pm,spnl`; and
+    # `dr("shadow", ...)` is `draw(...)` (no tabs).
+    assert re.search(r"pm,spnl\]=await Promise\.all", refresh)
+    assert "pm,spnl,at:Date.now()" in refresh
     paint = code.split("function paint(")[1]
-    assert "evs,pm,spnl}=D" in paint
-    assert re.search(r'dr\("shadow","premarket",\(\)=>renderPremarket\(pm\)\)', paint)
+    assert "pm,spnl}=D" in paint
+    assert re.search(r'draw\("premarket",\(\)=>renderPremarket\(pm\)\)', paint)
     html = (re.search(r'<section class="s12" id="premarket-sec">.*?</section>',
                       open_index(), re.S))
     assert html, "the panel's section is not on the page"
@@ -607,9 +609,10 @@ def open_index() -> str:
 
 
 def test_the_premarket_panel_sat_inside_the_shadow_learning_tab():
+    """Layout C (26 Nov 2026): the Shadow/Learning tab is the section `sec-learning` ("Learning and research")."""
     index = open_index()
-    shadow = index.split('id="pane-shadow"')[1].split("</main>")[0]
-    assert 'id="premarket-sec"' in shadow
+    learning = index.split('id="sec-learning"')[1].split('id="sec-switches"')[0]
+    assert 'id="premarket-sec"' in learning
 
 
 def test_a_session_date_helper_drifted_from_the_calendar():

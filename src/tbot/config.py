@@ -49,24 +49,55 @@ __all__ = [
     "EXIT_FILL_RANGES",
     "EXIT_FILL_ROLLBACK",
     "GIVEBACK_RANGES",
+    "HELD_READ_KEEP_TRYING_PINNED",
+    "HELD_READ_KEEP_TRYING_ROLLBACK",
+    "HELD_READ_MODES",
+    "HELD_READ_PINNED",
+    "HELD_READ_ROLLBACK",
     "HELD_WATCH_ACT_REFUSAL",
     "HELD_WATCH_MODES",
     "HELD_WATCH_RANGES",
     "HELD_WATCH_ROLLBACK",
+    "LEARNING_ARCHIVE_ROLLBACK",
+    "LONG_TERM_ENTRY_READ_MODES",
+    "LONG_TERM_ENTRY_READ_PINNED",
+    "LONG_TERM_ENTRY_READ_ROLLBACK",
+    "LONG_TERM_ENTRY_RECORD_ROLLBACK",
+    "LONG_TERM_FIRST_ENTRY_ROLLBACK",
+    "LONG_TERM_GATE_FIRST_PINNED",
+    "LONG_TERM_GATE_FIRST_ROLLBACK",
+    "LONG_TERM_ONE_SIDE_PINNED",
+    "LONG_TERM_ONE_SIDE_ROLLBACK",
     "LONG_TERM_PINNED",
+    "LONG_TERM_PROFIT_FLOOR_PAUSE_PINNED",
+    "LONG_TERM_PROFIT_FLOOR_PAUSE_ROLLBACK",
+    "LONG_TERM_PROFIT_FLOOR_PINNED",
+    "LONG_TERM_PROFIT_FLOOR_ROLLBACK",
     "LONG_TERM_RANGES",
     "LONG_TERM_ROLLBACK",
+    "LONG_TERM_SAME_DAY_PINNED",
+    "LONG_TERM_SAME_DAY_ROLLBACK",
+    "LONG_TERM_SESSION_END_STALE_PINNED",
+    "LONG_TERM_SESSION_END_STALE_ROLLBACK",
+    "LONG_TERM_STOP_SECOND_READING_PINNED",
+    "LONG_TERM_STOP_SECOND_READING_ROLLBACK",
     "MACD_RSI_PINNED",
     "MACD_RSI_RANGES",
     "MACD_RSI_ROLLBACK",
     "MACD_RSI_WATCH_PINNED",
     "MACD_RSI_WATCH_RANGES",
     "MACD_RSI_WATCH_ROLLBACK",
+    "MANUAL_CLOSE_FAST_LANE_PINNED",
+    "MANUAL_CLOSE_FAST_LANE_ROLLBACK",
     "MANUAL_CLOSE_PINNED",
     "MANUAL_CLOSE_ROLLBACK",
     "NAN_REFUSED_DOWNSTREAM",
     "OPENING_DRIVE_EARN_BACK_PINNED",
     "PAPER",
+    "PAPER_FRICTION_BUDGET_PINNED",
+    "PAPER_FRICTION_BUDGET_ROLLBACK",
+    "PAPER_LOSS_HALTS_PINNED",
+    "PAPER_LOSS_HALTS_ROLLBACK",
     "PREVIOUS_CAPS",
     "PROD",
     "PROD_CEILINGS",
@@ -80,8 +111,18 @@ __all__ = [
     "R17_PINNED",
     "R17_ROLLBACK",
     "REAL_MONEY_VENUES",
+    "RETIRED_MARKET_KEYS",
+    "RETIRED_MODEL_KEYS",
+    "RULE_LOOP_PINNED",
+    "RULE_LOOP_ROLLBACK",
+    "RULE_LOOP_SWITCHES",
+    "RULE_PROMOTION_GATE_PINNED",
+    "RULE_PROMOTION_GATE_ROLLBACK",
+    "SHADOW_ARMS_ROLLBACK",
     "SHADOW_AUTO_PROMOTION_PINNED",
     "SHADOW_AUTO_PROMOTION_ROLLBACK",
+    "SIGNAL_DESK_SHADOW_BAR_PINNED",
+    "SIGNAL_DESK_SHADOW_BAR_ROLLBACK",
     "TREND_MODES",
     "TREND_ROLLBACK",
     "ZERO_MEANS_TSLA_DIAL",
@@ -91,8 +132,11 @@ __all__ = [
     "auto_promoted_rows",
     "enforce_profile",
     "env_set_keys",
+    "held_keep_trying_on",
     "load_config",
     "local_database_path",
+    "paper_loss_halts_off",
+    "paper_r7_off",
     "real_money_venues",
     "standing_rollback_rows",
 ]
@@ -813,6 +857,53 @@ DEFAULTS: dict[str, Any] = {
     "held_watch_seconds": 5.0,
     "held_watch_max_requests_per_60s": 12,
     "held_watch_suspend_warm": True,
+    # --- the held-contract read at the exit stage (HELD-WATCH-ACT, 17 Nov 2026) ---
+    #
+    # The chat message he answered (17 Nov 2026, 22:49 ET) listed rows L1 to L10; its row L2 read
+    # "Stop and target act on the watcher's prices | The next night after R4, with your yes (my
+    # advice: yes)". (The wording "Change B: ... (D3)" is the plan file's.) His answer, at 22:51 ET,
+    # was "yes to all": one answer to a whole table, READ as yes to L2 (CLAUDE.md section 4,
+    # HELD-WATCH-ACT, has the whole quotation and the reading). `act` is the shipped paper default
+    # on that reading; the research brief advised one session in shadow first, which is not
+    # followed: set `held_read_mode` to `shadow` for one session of logging first.
+    # On 17 Nov a `long_term` lot could neither stop out nor
+    # take profit for 69 cycles in a row, because the chain scan was refused and `long_term_exits.
+    # decide` sells only off a fresh PRINTED bid. This is the engine's own, in-cycle answer: when a
+    # held `long_term` lot has no fresh chain quote, ONE batched read of the held contracts is sent
+    # just before the exit stage and the lot is priced off it, through the SAME exit decision and
+    # the SAME order path as every other exit (`docs/audit/research/held-watch-act-2026-11-17.md`,
+    # option 2). It does not read the watch's last tick (a tick is 8 to 190 s old at the exit stage
+    # and the watch is silent exactly when the scan is failing), and it is not a second way to send
+    # an order.
+    #
+    #   held_read_mode   "act": the read prices the lot's exit. "shadow": the read is sent and
+    #       logged and decides nothing. "off": the exit stage is exactly what it was. A NEW key on
+    #       purpose, beside `held_watch_mode`: a row seeded at that key's old default `publish`
+    #       outranks a changed default, and a key nobody has seen has no stale row to hold it
+    #       off. Rows and TBOT_HELD_READ_MODE accept these three only; an unreadable one reads
+    #       `off`, never the nearest mode. Rollback is ONE row to SET (not to clear: the default
+    #       is `act`), then a restart -- `config_sync` keeps it (`HELD_READ_ROLLBACK`). A prod
+    #       profile, or any real-money venue's credentials, runs `off` whatever a row or a line
+    #       says (`HELD_READ_PINNED`).
+    "held_read_mode": "act",
+    # --- the held read that keeps trying (HELD-READ-EVERY-5S, 22 Nov 2026, paper account only) ---
+    # The operator, Sun 22 Nov 2026, 13:37:36 ET: "it have to keep on trying never stop trying it have to try
+    # every 5 sec for holding items"; and 13:39:22 ET, to a short wait after "too many requests", "yes and
+    # next item" (a reading, not his word about this key: CLAUDE.md section 4, HELD-READ-EVERY-5S). With this ON
+    # the held read -- the idle-gap watch and the engine's in-cycle read -- stops for only two things: a rate limit
+    # (HTTP 429: 60 s, then 120, 300, 900 s when repeated with no answer between, from the instant the 429 was
+    # recorded) and a refusal of access (HTTP 401 or 403: 60 s). A timeout, a connection error or a server error
+    # holds nothing: the next read is the next step (5 s in the idle gap). The shared pause and the held path's own
+    # ladder do not hold it; the chain scan, the listing, the stock print and the entry read keep every pause. The
+    # in-cycle read asks ONCE more after a failed request. No order site is added: the exit decision is still
+    # `long_term_exits.decide`, once per lot per cycle. NOT claimed: every 5 s for the whole minute (one thread: about
+    # 5 to 6 reads a minute), any edge, or that the vendor allows this rate. A new key, so no stale row can outrank it.
+    #
+    # **Paper only, and enforced:** a prod profile, or any real-money venue's credentials, runs `False` whatever a row
+    # or a line says (`HELD_READ_KEEP_TRYING_PINNED`), and `tbot.ops.held_keep_trying` checks the exact profile again.
+    # Rollback is one row to **set**, not clear: `held_read_keep_trying` False (or
+    # `TBOT_HELD_READ_KEEP_TRYING=false`), then a restart (`HELD_READ_KEEP_TRYING_ROLLBACK`).
+    "held_read_keep_trying": True,
     "chain_poll_seconds": 120,
     "news_poll_seconds": 60,
     # How many news feeds may be in flight at once, and the wall clock for the
@@ -840,12 +931,14 @@ DEFAULTS: dict[str, Any] = {
     # tbot.data.sources.NewsPoller, which app.py hands to the engine.
     "news_max_concurrency": 8,
     "news_stage_deadline_s": 5.0,
-    # The floor on how often any ONE real-time spot source is asked. The
-    # rotation already asks a single source per cycle, so with Pyth the only
-    # keyed source a 60-second loop asks it about 390 times across a 6.5-hour
-    # session. The operator states Pyth's bandwidth is limited and asked for the
-    # interval to be doubled so the quota lasts the day: 120 seconds is about
-    # 195 asks a session.
+    # The floor on how often any ONE real-time spot source is asked. It was
+    # the operator's bandwidth decision for Pyth, the one keyed source (a
+    # 60-second loop would have asked it about 390 times across a 6.5-hour
+    # session; at 120 seconds, about 195). That source was removed on 26 Nov
+    # 2026 (P1): no source is polled now, so nothing is asked at this interval.
+    # The key stays, with its value, because eight registered rules froze it
+    # and the rule loop's FrozenConfig raises for a stored key that DEFAULTS
+    # lacks; a source added later would use it again.
     #
     # It is honoured by *skipping* a source that is not yet due and trying the
     # next in rotation, never by sleeping. Read by tbot.data.spot.RotatingSpot,
@@ -1212,6 +1305,37 @@ DEFAULTS: dict[str, Any] = {
     # It fires at n=2 by design -- see the module docstring on why the sample
     # floor does not apply to a risk control.
     "consecutive_loss_days": 2,
+    # --- PAPER-LOSS-HALTS-OFF (18 Nov 2026), paper account only --- plan
+    # docs/PLAN-2026-11-18-EVENING-BUILD.md section 6.5. Two switches, both False on paper: the
+    # operator, about 10:33 and 12:00 ET on 18 Nov 2026, asked that paper trading not stop (his
+    # words are copied in the CLAUDE.md entry the integrator writes).
+    #
+    # `paper_loss_halts_enabled` False: the three loss-triggered rules that stop trading
+    # altogether -- the daily kill switch (`kill_switch_daily_loss_fraction`), the cumulative
+    # drawdown halt (`drawdown_halt_fraction`) and the consecutive-losing-days halt -- compute their
+    # readings and show them in the log, the API and the page, and halt nothing: no refusal row, no
+    # latch armed or written, a latch file already armed is ignored (and obeyed again when the
+    # switch is True). A settings row cannot do this: `config_table.BOUNDS` put zero outside the
+    # allowed range for all four fractions, so it is code. R20, R21, R14, R16, the capability
+    # ladder and the flatten window still stop trading on paper.
+    #
+    # `paper_friction_budget_enabled` False: R7 (the day's bid-ask budget) is not enforced for a
+    # real-tier `long_term` BUY on a paper profile, and for nothing else -- a promoted
+    # `opening_drive` or `macd_rsi`, the untagged news path, a shadow-tier candidate, the Strategy
+    # Lab and the older exit replay keep R7 (`RuleContext.r7_enforced`, set by `Engine._rule_context`
+    # and, since REPLAY-R7 of 24 Nov 2026, by the nightly rule loop's replay for a `long_term` rule
+    # from the rule's own frozen config: `replay._r7_is_off_for`, a copy of the engine's predicate).
+    #
+    # **Paper only, and enforced**: `PAPER_LOSS_HALTS_PINNED` and `PAPER_FRICTION_BUDGET_PINNED`
+    # hold a prod profile (or any real-money venue's credentials) at True, judged with `is not
+    # True`; the readers `paper_loss_halts_off` / `paper_r7_off` are a second lock (off only when
+    # the value `is False` AND the profile is paper). Rollback needs no deploy and is one row each
+    # to SET, not clear: `paper_loss_halts_enabled` true, `paper_friction_budget_enabled` true
+    # (`PAPER_LOSS_HALTS_ROLLBACK`, `PAPER_FRICTION_BUDGET_ROLLBACK`; `standing_rollback_rows`
+    # keeps them), then a restart. Both keys are NEW: no stale row can outrank them. **Not claimed:
+    # any edge; what this costs is stated in the plan section 6.5 and the CLAUDE.md entry.**
+    "paper_loss_halts_enabled": False,
+    "paper_friction_budget_enabled": False,
     # --- the opening drive (F23), a lab strategy ---
     # Every number here is a policy, not a measurement, and the module docstring
     # in shadow_learning/compute/opening_drive.py says what the measurements actually were: an
@@ -1245,7 +1369,8 @@ DEFAULTS: dict[str, Any] = {
     # "same_day" (the paper default): inside the earnings window (three days before the report
     # to one day after) R17 allows a new position EXCEPT on the report's own Eastern trading day
     # from 14:00 ET until the report time; and because the session-end flatten closes every lot
-    # the same day (15:40, 15:30 on the two days before a release), the "contract lives through
+    # the same day (15:40; 15:30 on the two days before a release and on the day of an
+    # after-the-close release), the "contract lives through
     # the report" half of R17 is lifted for those entries too. "full": today's R17 -- every new
     # position inside the window refused, and the spanning half applies. Deliveries and macro
     # windows are untouched by either. The operator, 19 Oct 2026: "Open R17 on paper, same-day
@@ -1594,7 +1719,7 @@ DEFAULTS: dict[str, Any] = {
     # buys a CALL on RSI(14) at or under `macd_rsi_rsi_low` with the MACD histogram under zero
     # and just turned up, a PUT on the mirror at `macd_rsi_rsi_high`, and ignores the reading
     # (recorded `flat-ignored`) when ADX(14) is under `macd_rsi_adx_flat`. Every order still
-    # goes through `risk.rules.evaluate` (R1-R19, R17 and R18 included).
+    # goes through `risk.rules.evaluate` (every rule in `risk.rules.RULES`, R17 and R18 included).
     #
     # **NOT A MEASURED EDGE, and nothing here claims one.** The repository's own study
     # (`docs/audit/research/entry-timing.md`, 2,014 sessions of 1-minute TSLA bars, run 5 Oct
@@ -1708,7 +1833,10 @@ DEFAULTS: dict[str, Any] = {
     # and is four rows to SET, not clear: `long_term_enabled` false, `long_term_capital_dollars`
     # 0, `long_term_max_cost_per_contract` 10 and `long_term_max_fires_per_day` 1
     # (`LONG_TERM_ROLLBACK`); `standing_rollback_rows` keeps them from a bare
-    # `config_sync --apply`, because the shipped defaults ARE the decision.
+    # `config_sync --apply`, because the shipped defaults ARE the decision. **Of the four rows,
+    # only `long_term_enabled` false is an off switch** (then a restart; `long_term_mode` not `act`,
+    # the tier switch, also stops new entries, and is not one of the four): R21 reads a capital of 0
+    # as NO envelope, so that row alone REMOVES the cap, it does not stop an entry (PAPER-6).
     "long_term_enabled": True,
     # The strategy's overall capital envelope, in dollars (the operator's "$2,000 dollars at
     # place"): a DECLARED sizing ceiling for the picker, not a reservation of money -- the
@@ -1751,6 +1879,143 @@ DEFAULTS: dict[str, Any] = {
     # flattens, WITHOUT the same-day-close exemption R17-SAME-DAY gives other proposers: a
     # multi-week hold cannot promise to be flat the same day a risk is identified. Bounds 1-10.
     "long_term_event_flatten_lead_days": 3,
+    # LONG-TERM-SAME-DAY (18 Nov 2026, paper account only; plan docs/PLAN-2026-11-18-EVENING-BUILD.md
+    # section 6.4, brief docs/audit/research/long-term-same-day-and-rules-2026-11-18.md). True: a
+    # `long_term` lot is sold the day it is bought -- `long_term_exits.decide`'s last rung
+    # (`LongTermExitReason.SESSION_END`) sells it inside the session-end flatten window (20 minutes
+    # before the close, 30 before a release, from the exchange calendar), and a lot that opened on
+    # an EARLIER Eastern day is sold at the first fresh printed bid. The target and the -20% stop
+    # keep their own labels (the rung is last). No new `long_term` entry is opened in the last 10
+    # minutes before the flatten (`LONG_TERM_LAST_ENTRY_BUFFER_MIN`). False is the old rule: a lot
+    # is carried overnight, to its target, its stop, the 45-day ceiling or the event flatten.
+    # **Not a measured edge**: this is the operator's risk rule; the replay on 20 days has no stable
+    # sign (brief section 2). **Paper only, and enforced**: `LONG_TERM_SAME_DAY_PINNED` holds a
+    # prod profile (or any real-money venue's credentials) at True -- the safer value, because the
+    # rule only adds a sale and removes overnight gap risk (moot while `long_term_enabled` is
+    # pinned off there). Rollback is one row to SET, not clear: `long_term_same_day_only` false
+    # (`LONG_TERM_SAME_DAY_ROLLBACK`; `standing_rollback_rows` keeps it), then a restart. The key
+    # is NEW: no stale settings row can outrank it.
+    "long_term_same_day_only": True,
+    # --- LONG-TERM-ONE-SIDE (wave 3, plan row 18; R22) --- no opposite-side `long_term` lot while one is
+    # held: `tbot.risk.rules.r22_long_term_one_side` refuses a `long_term` call while a `long_term` put lot
+    # is open and the reverse (a second lot on the same side stays allowed). It only refuses, so it holds on
+    # EVERY profile: `LONG_TERM_ONE_SIDE_PINNED` holds a prod profile (or any real-money venue's credentials)
+    # at True (moot while `long_term_enabled` is pinned off there). Not paper-only. Rollback is one row to SET,
+    # not clear: `long_term_one_side_only` false (`LONG_TERM_ONE_SIDE_ROLLBACK`; `standing_rollback_rows`
+    # keeps it), then a restart (the configuration is read once at boot). The key is NEW: no stale settings
+    # row can outrank it.
+    "long_term_one_side_only": True,
+    # --- LONG-TERM-GATE-FIRST-SHADOW (wave 3, plan row 17) --- the record of what a gate-first picker would
+    # have picked (the first contract in the live picker's own rank order that passes every risk rule). One row
+    # on each cycle with a priced `long_term` pick; the walk runs only where the live pick was refused (an
+    # allowed pick is a row with `walk_end` skipped). RECORD ONLY: it places no order, changes no pick and
+    # writes no learner's input; the live picker is unchanged. Ships ON for paper. **Paper only, and
+    # enforced**: `LONG_TERM_GATE_FIRST_PINNED` holds a prod profile (or any real-money venue's credentials)
+    # at False. Rollback is one row to SET, not clear: `long_term_gate_first_shadow_enabled` false
+    # (`LONG_TERM_GATE_FIRST_ROLLBACK`; `standing_rollback_rows` keeps it), then a restart. The key is NEW.
+    "long_term_gate_first_shadow_enabled": True,
+    # --- LONG-TERM-ENTRY-RECORD (24 Nov 2026) --- one dict, `meta["long_term"]["entry_record"]`, on the order of a
+    # `long_term` buy: the gap, the climb and the distance from the day's high and low, the move the target and the
+    # stop need, how far TSLA usually moves before the same-day sale (the `reach` group, option B), the ATM IV and its rank among earlier sessions, the call and put IV of a fixed window, and a COPY of
+    # what the drive's chart, MACD/RSI and the chart regime said. RECORD ONLY: no order, limit, size, rule or setting
+    # reads it (`tests/test_the_entry_record_reached_a_decision.py`). Ships ON. Not locked to paper in code: it has no
+    # pin of its own, and `long_term` is held off on a prod profile by `LONG_TERM_PINNED`. Rollback is one row to SET,
+    # not clear: `long_term_entry_record_enabled` false (`LONG_TERM_ENTRY_RECORD_ROLLBACK`; `standing_rollback_rows`
+    # keeps it), then a restart. The key is NEW: no stale settings row can outrank it. Orders already written keep
+    # their record.
+    "long_term_entry_record_enabled": True,
+    # --- LONG-TERM-PROFIT-FLOOR (24 Nov 2026, paper account only; brief docs/audit/research/long-term-profit-floor-
+    # 2026-11-24.md) --- a lot is ARMED once a fresh printed bid has been at or above +`long_term_profit_floor_arm` of the
+    # price paid (default +10%); an armed lot is sold at the first later fresh printed bid at or below +`long_term_profit_
+    # floor_level` of the price paid (built-in 0.0: the price paid itself; the settings row of 25 Nov 2026 holds 0.05, E2:
+    # `OPERATOR_SET_ROWS`). It is NOT a give-back from the peak. One rung in
+    # `long_term_exits.decide` (7a: after the same-day sale, before the final hold), so it only turns a HOLD into a sale; the
+    # target, the stop, the event flatten, the max hold and the same-day sale keep their labels, prices and timing. Its reason
+    # is `long_term_profit_floor`, not a must-fill reason and not a profit sale. The engine remembers each lot's highest fresh
+    # printed bid; a restart forgets it and does NOT re-derive it (a lot is armed again by the next fresh printed bid at the
+    # arm level). **Not a measured edge**: hindsight on 19 lots, 2 of them changed, one window. **Paper only, and enforced**:
+    # `LONG_TERM_PROFIT_FLOOR_PINNED` holds a prod profile (or any real-money venue's credentials) at False. Rollback is one
+    # row to SET, not clear: `long_term_profit_floor_enabled` false (`LONG_TERM_PROFIT_FLOOR_ROLLBACK`;
+    # `standing_rollback_rows` keeps it), then a restart. All three keys are NEW: no stale settings row can outrank them.
+    # The numbers are read once at boot like the stop: a row needs a restart. Bounds: `LONG_TERM_RANGES`, and the level must
+    # stay below the arm (`config_table.RELATIONS`).
+    "long_term_profit_floor_enabled": True,
+    "long_term_profit_floor_arm": 0.10,
+    "long_term_profit_floor_level": 0.0,
+    # --- the floor's pause (fix round, 24 Nov 2026; review finding 1): after a floor sale NO new `long_term` entry (any contract,
+    # any side) for this many TRADING minutes (the PROFIT-TURN re-buy hold's length), refused in the engine's candidate loop beside
+    # the last-entry buffer of the same-day sale, said as a routine note, and remembered across a restart from the ledger's floor
+    # sales of the day. Without it every floor sale was followed, in its own cycle, by an entry in the neighbouring strike (5
+    # entries and 3 floor sales against 2 entries and none with the floor off, in a 24-minute oscillation of 15%). Active only while
+    # `long_term_profit_floor_enabled` is True (and the profile is paper). 0 is off (`LONG_TERM_PROFIT_FLOOR_PAUSE_ROLLBACK`; kept by
+    # `standing_rollback_rows`). Bounds 0 to 60 (`LONG_TERM_RANGES`). A prod profile runs 0 (`LONG_TERM_PROFIT_FLOOR_PAUSE_PINNED`:
+    # moot, `long_term` is off there). The sold CONTRACT has its own re-buy hold, `reentry_after_profit_cooloff_minutes`, whatever this says.
+    "long_term_profit_floor_pause_min": 15.0,
+    # --- LONG-TERM-SESSION-END-STALE (24 Nov 2026, paper account only; brief docs/audit/research/long-term-session-end-stale-bid-
+    # 2026-11-24.md) --- a `long_term` lot that is DUE for the same-day sale and has had no fresh printed bid is, in the last
+    # `long_term_exits.STALE_SALE_LEAD_MIN` (10) minutes before the calendar's close (15:50 on a full day, 12:50 on a 13:00 close),
+    # offered for sale off the LAST KNOWN printed bid of today's session instead of being carried overnight against the operator's
+    # same-day rule. **A stated exception to "long_term sells only off a fresh printed bid":** a LIMIT is struck from an old print
+    # (the venue fills at its own bid; the print never is the fill). Reason `long_term_session_end_stale`, a must-fill reason (the
+    # first offer is twice `exit_first_concession_ticks` under the print). One rung inside the due branch of `long_term_exits.decide`,
+    # reached only through a keyword that the live exit stage alone passes; no new order site. Since 26 Nov 2026 it also covers the
+    # event-flatten and max-hold holds of a lot that is due for the same-day sale. **Paper only, and enforced**: `LONG_TERM_SESSION_END_STALE_PINNED` holds a prod profile (or any real-money
+    # venue's credentials) at False. Rollback is one row to SET, not clear: `long_term_session_end_stale_ok` false
+    # (`LONG_TERM_SESSION_END_STALE_ROLLBACK`; `standing_rollback_rows` keeps it), then a restart. The key is NEW: no stale settings
+    # row can outrank it. The defaults of this entry are the coordinator's; the operator has said nothing about this rung.
+    "long_term_session_end_stale_ok": True,
+    # --- LONG-TERM-STOP-COUNT (24 Nov 2026; brief docs/audit/research/long-term-stop-count-and-pause-2026-11-24.md) --- two numbers,
+    # BOTH OFF (0) as shipped, on every profile: nothing changes until a settings row is set (needs the operator's word, one setting at
+    # a time; he has written no word about either, and his 18 Nov words about paper trading point the other way). A "stop" is exactly
+    # the exit reason `long_term_stop` (never a manual Sell, the same-day sale, the profit floor, the target, the max hold or the event
+    # flatten), counted once per lot, only when the lot is flat after the sale, on the Eastern date of the sale.
+    # `long_term_max_stops_per_day`: no new `long_term` entry once this many stops have closed lots on the Eastern day (0 off; 0 to 10,
+    # R20's cap is 10). `long_term_pause_after_stop_min`: no new `long_term` entry (any contract, any side) for this many TRADING
+    # minutes after the latest stop, same session only (0 off; 0 to 60). Both only REFUSE an entry: exits are never held back. The
+    # engine's candidate loop refuses (beside the floor's pause), so a refused candidate leaves no `long_term_prediction` row; a routine
+    # note says why. Read once at boot: a row needs a restart. Rollback: both rows back to 0 (or cleared), then a restart: the default
+    # IS the rollback, so `standing_rollback_rows` needs no entry. Not locked to paper in code: `long_term` is pinned off on prod
+    # (`LONG_TERM_PINNED`), so the gate is unreachable there. A float 0.0 default is a restraint that is not applied, not a cost.
+    "long_term_max_stops_per_day": 0,
+    "long_term_pause_after_stop_min": 0.0,
+    # --- LONG-TERM-FIRST-ENTRY (27 Nov 2026, paper account only; brief docs/audit/research/long-term-first-buy-0950-2026-11-27.md) --- R23
+    # (`tbot.risk.rules.r23_long_term_first_entry`, the last of `RULES`): no `long_term` BUY before the exchange calendar's open plus this many
+    # minutes on the Eastern date (09:50 ET on every session, a 13:00 half day too). A risk refusal, so a refused candidate keeps its
+    # `long_term_prediction` row (`risk_allowed` 0, `refusing_rule` R23) and a refusal row: the evening table's 09:31 arm reads the rows refused
+    # ONLY by R23. The direction is still read from 09:31 (`DIRECTION_FIRST_ENTRY_MIN` is untouched). Decided by his dialog answer "Live from
+    # Monday" of Fri 27 Nov 2026, 14:27:50 ET (the bot's recommended "Watch-only first" was not the option he chose); the 20 minutes was picked
+    # after the data was seen (a forking path), so the key is NOT tunable and no review may step it. Bounds 1.0 to 60.0 (`LONG_TERM_RANGES`);
+    # at 1.0 the rule refuses nothing (the direction window opens at the same minute). Not locked to paper in code: the rule only refuses and
+    # `long_term` is pinned off on a prod profile (`LONG_TERM_PINNED`), so there is no pin. Rollback is one row to SET, not clear:
+    # `long_term_first_entry_min` 1.0 (`LONG_TERM_FIRST_ENTRY_ROLLBACK`; `standing_rollback_rows` keeps it), then a restart (read once at boot).
+    # The key is NEW: no stale settings row can outrank it.
+    "long_term_first_entry_min": 20.0,
+    # --- LONG-TERM-STOP-2READINGS (27 Nov 2026, paper account only; brief docs/audit/research/long-term-stop-2readings-2026-11-27.md) --- the
+    # `long_term` stop sells at the SECOND fresh printed bid in a row at or under -`long_term_stop_fraction`, or at once at or under
+    # -`long_term_stop_hard_fraction`. The engine keeps each lot's previous fresh printed bid (a stale cycle neither counts nor resets; a lot
+    # opened before this process started gets the plain stop) and hands it to `long_term_exits.decide`. Decided by his dialog answer "Live from
+    # Monday (Recommended)" of Fri 27 Nov 2026, 14:27:50 ET. **Not a measured edge**: a stop change is in the dead family
+    # `exit_tuning_on_current_entries`; the replay's gain rests on 2 or 3 lots. **Paper only, and enforced**:
+    # `LONG_TERM_STOP_SECOND_READING_PINNED` holds a prod profile (or any real-money venue's credentials) at False at every door. Rollback is one
+    # row to SET, not clear: `long_term_stop_second_reading` false (`LONG_TERM_STOP_SECOND_READING_ROLLBACK`; `standing_rollback_rows` keeps it),
+    # then a restart. The hard line must be ABOVE the stop: with the hard line at or under the stop (a later stop row of 0.15 or 0.20) the rule
+    # reads itself OFF (the plain stop) and says so once at ERROR; it is deliberately not a `config_table.RELATIONS` entry, which would REFUSE his
+    # stop row. Both keys are NEW: no stale settings row can outrank them; neither is tuned (no parameter version bump).
+    "long_term_stop_second_reading": True,
+    "long_term_stop_hard_fraction": 0.15,
+    # --- LONG-TERM-ENTRY-READ (wave 3, plan row 16; L-C1 and L-C2) --- the price a `long_term` entry
+    # is struck at. `off`: the chain row's ask, as before this feature. `shadow`: the contract is read
+    # once before an entry and the fresh price is RECORDED (`meta.long_term.entry_read`), nothing is
+    # decided on it. `read`: the entry limit is the ask of a fresh read of the contract and every risk
+    # rule judges that price again. `read_resend` (the paper default): the same, and a CONFIRMED
+    # zero-fill cancel is sent once more, at a new fresh price, when the cycle and the venue's
+    # order-detail window leave room. Paper only, and enforced: `LONG_TERM_ENTRY_READ_PINNED` holds a
+    # prod profile (or any real-money venue's credentials) at `off`. The way BACK is `off`
+    # (`LONG_TERM_ENTRY_READ_ROLLBACK`; `read` switches the re-send off alone and is a step down, not the
+    # way back); one row to SET, not clear, then a restart: the mode is read once at boot. A row at any
+    # value but the default is kept by `standing_rollback_rows`, because deleting it re-seeds the
+    # default. An unreadable value reads `off`, never the nearest mode. The key is NEW.
+    "long_term_entry_read_mode": "read_resend",
     # --- TIER-PROMOTION (5 Nov 2026) --- docs/audit/research/dashboard-and-shadow-learning-
     # redesign-2026-11-05.md section 6. The operator: "right now one thing is working good
     # [long_term], so you'll be having that in the ... paper money, apart from it, everything
@@ -1788,16 +2053,22 @@ DEFAULTS: dict[str, Any] = {
     "macd_rsi_mode": "shadow",
     "signal_desk_mode": "shadow",
     "long_term_mode": "act",
-    # --- the MACD/RSI pages and the SPY/QQQ watcher (19 Oct 2026) --- docs/macd-rsi-pages.md.
+    # --- the MACD/RSI pages and the watcher (19 Oct 2026) --- docs/macd-rsi-pages.md.
+    # **TSLA only since N13 (20 Nov 2026).** The watcher no longer reads SPY or QQQ: its symbols
+    # are `WATCHED_SYMBOLS` = ("TSLA",), it records no shadow trade for them and sends no bars
+    # request for them in session, and the twelve `macd_rsi_spy_*` / `macd_rsi_qqq_*` dials
+    # below are INERT (no live cycle reads them; they stay because removing them is a reviewed change
+    # plus a by-name clear of any seeded settings row). The paragraph that follows is the record
+    # of what was built on 19 Oct, when it read SPY and QQQ.
     # The operator, 19 Oct 2026: "for each Tesla uh, QQQ and that, just create a page with these
     # things. And what all trades they are doing, just like the Tesla doing"; "just have a basic
     # ... main logic and use it for all the different things ... tweak it for each stock"; "In a
     # market opens, start from the pre-market, do an analysis on MACD, RSI, and what need to be
-    # buying"; "Things should be real-time data." What is built: a RECORD-ONLY watcher that reads
+    # buying"; "Things should be real-time data." What was built: a RECORD-ONLY watcher that read
     # SPY and QQQ one-minute bars through the Webull bars path (its own breaker and files, gated
-    # on the shared request window), asks the core's rule about each closed five-minute bar,
-    # records a SHADOW trade (no order exists) graded on the underlying in basis points, and
-    # records every symbol's pre-market look from 08:00 ET. **NOT A MEASURED EDGE**: the 18 Oct
+    # on the shared request window), asked the core's rule about each closed five-minute bar,
+    # recorded a SHADOW trade (no order exists) graded on the underlying in basis points, and
+    # recorded every symbol's pre-market look from 08:00 ET. **NOT A MEASURED EDGE**: the 18 Oct
     # study found none on TSLA and the 19 Oct note found none on SPY or QQQ; it runs because the
     # operator decided to run it. Paper only and enforced (`MACD_RSI_WATCH_PINNED`); rollback is
     # ONE row to SET: `macd_rsi_watch_enabled` false, then a restart. All keys are NEW.
@@ -1808,6 +2079,7 @@ DEFAULTS: dict[str, Any] = {
     "macd_rsi_watch_target_bp": 15.0,
     "macd_rsi_watch_stop_bp": 15.0,
     "macd_rsi_watch_cooloff_min": 15.0,
+    # INERT since N13 (20 Nov 2026): the watcher is TSLA only and no live cycle reads these twelve.
     # Per-symbol dials for the six numbers a profile may differ in. 0.0 means "the same as TSLA's
     # `macd_rsi_<dial>`" -- the default, because the 19 Oct SPY/QQQ research note found no
     # per-symbol profile with evidence. A value other than 0.0 must lie inside the TSLA dial's own
@@ -2023,6 +2295,32 @@ DEFAULTS: dict[str, Any] = {
     # session), so this keeps a sample of the day, well under one row a minute; the day's row
     # count is a LOWER bound on how often the gate refused, never the count itself.
     "shadow_confidence_refusal_max_rows_per_day": 100,
+    # DESK-SHADOW-BAR (18 Nov 2026): the signal desk is a SHADOW strategy and, at the shared acting
+    # bar (`learning_act_threshold`, 0.33), it can never act: on 18 Nov 0 of 164 desk rows reached a
+    # contract (the reading is cut by the chart cap, then the contract score is about half of the
+    # reading). So it produced no shadow trades. With this on, a desk view whose actable reading is
+    # at or over `signal_desk_shadow_act_threshold` and under the shared bar is recorded as a
+    # WHAT-IF row (signal `<tag>_below_bar`, refusing_rule BELOW_SHADOW_BAR) and graded after the
+    # hold, so the operator can see in shadow which desk views would have won. RECORD-ONLY and ON
+    # on paper (record-only features ship ON): no order, no decision moves (the desk prices the pick
+    # with an in-memory intent it then DROPS), the shared
+    # bar and the chart cap are untouched, and the rows are outside the desk's own record by name.
+    # **Paper only, and enforced**: `SIGNAL_DESK_SHADOW_BAR_PINNED` holds a prod profile (or any
+    # real-money venue's credentials) at false. Rollback is this set to false (a row to KEEP, see
+    # `SIGNAL_DESK_SHADOW_BAR_ROLLBACK`), then a restart; rows already written stay and are graded.
+    # All three keys are NEW, so no stale settings row can outrank them.
+    "signal_desk_shadow_bar_enabled": True,
+    # The bar is on the CONTRACT SCORE (conviction x flow x data quality x ...), not on the
+    # reading: a reading of 0.26 becomes about 0.12 after flow (0.55 to 0.85) and data quality
+    # (0.88), and on 18 Nov the best contract score of any desk view was 0.198 (median 0.122). 0.08
+    # lets about 58 of 82 views reach a contract on that day's book. Range 0.05 to 0.33
+    # (`SIGNAL_DESK_RANGES`); a value at or above the shared bar stages nothing. Not in
+    # `TUNABLE_KEYS`: changing it must not reset signal_desk's parameter version or learning window.
+    "signal_desk_shadow_act_threshold": 0.08,
+    # A ceiling on NEW desk what-if rows per Eastern market date, one count across the ten
+    # `<tag>_below_bar` signals, read from the table so a restart does not reset it. About one row
+    # a cycle (390 a session).
+    "shadow_signal_desk_max_rows_per_day": 400,
     # --- the trade post-mortem (tbot.storage.postmortem, PM-2) ---
     # Why each closed round trip won or lost, split into the move, volatility,
     # time decay, spread and fees, from the option book already on disk. On by
@@ -2100,10 +2398,31 @@ DEFAULTS: dict[str, Any] = {
     # `TBOT_MANUAL_CLOSE_ENABLED=false`), then a restart; the key is NEW, so no stale row
     # from an old default can outrank it.
     "manual_close_enabled": True,
+    # --- the Sell button acts at once (N16, 20 Nov 2026, paper account only) ---
+    # The operator, 19 Nov 2026 12:01:30 ET: "cell is taking around 1 minute to sell ... It has to
+    # be instant". Three real sales that day waited 25, 34 and 47 s for the next cycle and then 12 to
+    # 17 s inside it. With this switch on, while a lot is held the loop reads the request table once
+    # a second inside its idle wait, and a pending request runs an exit-only pass
+    # (`Engine.run_requested_exits`): NOT a cycle (no chain, no news, no entries), priced by ONE
+    # forced held-contract read, sent through the SAME `_run_exits` and the SAME `broker.submit` as
+    # every other exit. No fresh read means no order from the pass: the next cycle sells as before.
+    # The switch also covers the engine's top-of-exit-stage refresh of the request set (T0) and the
+    # in-cycle held read of a Sell lot of any strategy (`Engine._held_read_picks`).
+    #
+    # **Paper only, and enforced:** a prod profile, or any real-money venue's credentials, runs this
+    # `False` whatever a row or a line says (`MANUAL_CLOSE_FAST_LANE_PINNED`), applied in
+    # `enforce_profile` like `MANUAL_CLOSE_PINNED` beside it, and checked again where the engine and
+    # the loop read it. It needs `manual_close_enabled` true and `held_read_mode` act as well.
+    #
+    # Rollback is one row to **set**, not clear: `manual_close_fast_lane` False (or
+    # `TBOT_MANUAL_CLOSE_FAST_LANE=false`), then a restart; the key is NEW, so no stale row from an
+    # old default can outrank it. A Sell then waits for the next cycle, exactly as it did.
+    "manual_close_fast_lane": True,
     # --- the watch-only pre-market call (tbot.learning.premarket, PM-A; wired by PM-C) ---
     # Records one morning call (UP / DOWN / NO CALL) in the five minutes before the open
     # and grades it against the first 15 minutes, from inputs the loop already holds:
-    # the stockanalysis quote it fetches every cycle, the in-memory news clusters, the
+    # the stockanalysis quote it fetches every cycle inside the extended session (the call
+    # window, 09:25-09:30 ET, is inside it; N1, 26 Nov 2026), the in-memory news clusters, the
     # feed registry, `gex_levels`, the event calendar and the Webull bar book. It adds no
     # request, no source, no credential and no schema change, and it never places, sizes
     # or blocks anything: the bot decides byte for byte as it did with this off
@@ -2207,21 +2526,18 @@ DEFAULTS: dict[str, Any] = {
     "source_alpaca_enabled": True,
     "source_x_syndication_enabled": True,
     "source_google_news_enabled": False,  # off by default: robots.txt disallows
-    # --- models ---
+    # --- models: RETIRED (D12, 25 Nov 2026) ---
+    # The model layer (the in-bot agent panel, the sidecar, rule R19, the LLM Council tab) was removed
+    # on 25 Nov 2026. These five keys stay, at their old values, and NOTHING reads them: all eight
+    # registered rule files froze them (with `run_now_trigger_enabled` below) and `FrozenConfig`
+    # raises for a stored key `DEFAULTS` no longer has, so deleting them would make every registered
+    # rule unreadable and move the freeze hash behind the registration pins. The other twenty `llm_*`
+    # keys (all in `NEVER_SHARED`, so never frozen) are gone. `tests/test_the_model_layer_is_gone.py`
+    # pins that exactly these six keys are left and that no module reads one.
     "llm_enabled": True,
     "llm_daily_call_cap": 45,
     "llm_spend_ceiling_usd": 5.0,
-    # Ten seconds, measured rather than chosen. Against OpenRouter's whole free
-    # roster on 2026-09-08, the four models that returned a usable verdict
-    # answered in 1.9s, 3.5s, 5.6s and 6.7s. The two that answered outside that
-    # window took 60s and 167s -- inside a loop with a 60-second budget and a
-    # 30-second cycle deadline, so waiting longer does not buy an answer, it
-    # buys a missed cycle. The previous 25 could put four attempts at 100s
-    # inside that 60s loop.
     "llm_timeout_s": 10,
-    # The wall clock for all model work in one cycle, across every attempt. A
-    # per-request timeout bounds one request; this bounds the stage, which is
-    # the thing the trading loop actually has to fit inside.
     "llm_cycle_budget_s": 15.0,
     # --- host sleep (OPS-D1) ---
     # How many seconds of wall clock the monotonic clock may fail to see inside
@@ -2250,59 +2566,6 @@ DEFAULTS: dict[str, Any] = {
     "cadence_late_factor": 1.5,
     "cadence_act_factor": 2.0,
     "cadence_asleep_s": 180.0,
-    # --- the gated shadow model layer ---
-    # Every key below is read by `tbot.llm.budget.LlmSettings.from_config` and by
-    # nothing else, is a HOST decision (all are in `NEVER_SHARED`: a settings row
-    # can never arm or raise model spend), and has a NEW name on purpose.
-    # `llm_enabled` above is True in the live cache and keeps its meaning for the
-    # old in-bot layer only; a feature gated on it would have switched on at merge.
-    #
-    # The layer RECORDS and GRADES a model's reading beside the bot. It never
-    # changes what the bot buys, sells or sizes, and a failure of it can never stop
-    # a cycle, so it ships ON. It is inert until the sidecar's own key exists and
-    # its job is installed. One-line rollback: TBOT_LLM_SHADOW_ENABLED=false, or
-    # `touch ~/.trading-bot/llm.off` (stops the next call with no restart).
-    #
-    # There is NO key for the hours rule: a switch that disables the operator's
-    # constraint is a hole. Relaxing it is a code change through the gate.
-    "llm_shadow_enabled": True,
-    "llm_window_start_et": "04:00",
-    "llm_preopen_enabled": True,
-    "llm_mimo_enabled": True,
-    "llm_jev_enabled": True,
-    # The decision hook (rule R19), both HOST-ONLY (`NEVER_SHARED`) and both off.
-    # `lower`: a fresh Jev answer about the fire, from the board file the sidecar
-    # writes, may REFUSE one opening-drive entry; it can never make one, and it
-    # never waits. Arming is `TBOT_LLM_JEV_LOWER_ENABLED=true` in `.env`, then a
-    # restart while flat; rollback is the line removed. `raise` is NOT IMPLEMENTED:
-    # nothing reads it, `tbot.risk.jev_hook.jev_raise` raises NotImplementedError, and
-    # a model may make the bot do less, never more.
-    "llm_jev_lower_enabled": False,
-    "llm_jev_raise_enabled": False,
-    # How old a board entry may be, in minutes, and still count. Older is "no view"
-    # and a MISSED row, never a refusal. 1..120; anything else reads as 20.
-    "llm_jev_board_max_age_min": 20.0,
-    # Which OpenRouter path the decision model uses. The alpha path was never
-    # called and is never a fallback; it is selectable here and nowhere else.
-    "llm_decision_path": "v1_systemone",
-    # Ceilings. Calls and tokens apply PER MODEL; dollars are COMBINED across both,
-    # so asking both models the same subject never trips a ceiling sized for one.
-    # 0 means OFF ("budget 0"), never "no limit"; a negative refuses everything.
-    "llm_day_ceiling_usd": 0.10,
-    "llm_day_ceiling_tokens": 60000,
-    "llm_day_ceiling_calls": 40,
-    "llm_month_ceiling_usd": 2.50,
-    # Per-use caps per model, before scaling by the session's use window.
-    "llm_cap_news": 24,
-    "llm_cap_drive": 8,
-    "llm_cap_canary": 2,
-    "llm_news_per_hour_cap": 6,
-    # How long before the close the news and drive windows end. Must stay at or
-    # above the flatten (close_before_end_min + pre_release_extra_flatten_min).
-    "llm_window_end_margin_min": 30.0,
-    "llm_call_timeout_s": 30.0,
-    # An outer bound on a chat reply. Each use also carries its own, smaller cap.
-    "llm_max_completion_tokens": 64,
     # --- shadow auto-promotion (SHADOW-AUTO-PROMOTE, 9 Nov 2026) --- CLAUDE.md section 5.
     # The operator, asked whether shadow auto-promotion should wait for the originally-
     # designed 20-trade floor or react faster: "we can do the end of the day for shadow for
@@ -2330,6 +2593,46 @@ DEFAULTS: dict[str, Any] = {
     # no deploy and is one row to SET, not clear: `shadow_auto_promotion_enabled` false, then
     # a restart.
     "shadow_auto_promotion_enabled": True,
+    # --- RETIRED (D12, 25 Nov 2026): the on-demand run-now trigger (RUN-NOW-TRIGGER, 15 Nov 2026) is gone. ---
+    # The key stays, at its old value, and NOTHING reads it: all eight registered rule files froze it
+    # (with the five retired `llm_*` keys above) and `FrozenConfig` raises for a stored key that
+    # `DEFAULTS` no longer has. `tests/test_the_model_layer_is_gone.py` pins both halves.
+    "run_now_trigger_enabled": True,
+    # --- the learning archive (LEARNING-ARCHIVE, 22 Nov 2026) --- CLAUDE.md section 6. A folder inside the data folder with a
+    # NEW locked version of `lessons.json` at every save and of the other state files every cycle (`tbot.ops.state_archive`).
+    # It places no order and reads no setting; it runs on every profile (no pin). Rollback needs no deploy and is one row to
+    # SET, not clear: `learning_archive_enabled` false, then a restart (the archive folder and its flags stay as they are).
+    "learning_archive_enabled": True,
+    # --- the market lane (F16, 24 Nov 2026), RETIRED on 25 Nov 2026 (S1) --- CLAUDE.md section 2 (the N13 entry, the F16 entry and the S1
+    # entry). The lane asked SPY and QQQ one-minute bars, ONE batched `US_ETF` request a cycle in session. The operator removed it ("delete we
+    # dont need any of those"): the module, the venue reader's lane methods, the loop's step, the prod pin and the rollback row are gone, and
+    # NOTHING reads this key. It stays, at FALSE, retired, for one reason: a key that leaves `DEFAULTS` is DELETED from the shared settings
+    # table by `ConfigTable.purge_excluded` at the first boot of the code that drops it (the blue-green check included), and the operator
+    # did not say to delete his row `market_reading_enabled` (false since the evening of 25 Nov 2026). The default is false so that the row
+    # equals the default: no drift warning, nothing for a bare `config_sync --apply` to clear, and the rule loop's freeze reads false whether
+    # the row exists or not. It has no `TBOT_*` name (:data:`RETIRED_MARKET_KEYS`), no prod pin and no rollback row.
+    "market_reading_enabled": False,
+    # --- the nightly learning loop and the Apply gate (LEARNING-LOOP, 17 Nov 2026) ---
+    # CLAUDE.md section 5 (LEARNING-LOOP) and section 7 (the dashboard's write controls). Two
+    # switches, each with its own pin and rollback row below.
+    #
+    # `rule_loop_enabled`: the nightly loop (T3.4, `scripts/rule_loop.py nightly`) replays the
+    # registered rules and controls on the day's recorded data after the close and writes only
+    # its own files under the data directory. It places no order and
+    # writes no setting. The operator chose "Accept all recommended" for the loop's plan on 17
+    # Nov 2026 (about 00:24 ET: decisions P1-P3, P5-P12, P14-P15, P19-P23, among them P10, the
+    # nightly runner). **Paper only, and enforced**: `RULE_LOOP_PINNED` holds a prod profile (or
+    # any real-money venue's credentials) at OFF, whatever a row or a line says. The key is NEW,
+    # so no stale settings row can outrank it. Rollback needs no deploy and is one row to SET,
+    # not clear: `rule_loop_enabled` false, then the next evening's run does nothing.
+    # **Not claimed: any edge.**
+    "rule_loop_enabled": True,
+    # `rule_promotion_gate_enabled`: RETIRED on 25 Nov 2026 (D12). It gated the dashboard's Apply of a
+    # `long_term` proposal (T3.6, decision P5), and the Apply and Reject buttons were removed with the
+    # model layer, so NOTHING reads it. The key stays, at its old value, because all eight registered rule
+    # files froze it (`FrozenConfig` raises for a stored key `DEFAULTS` no longer has); its prod pin and
+    # rollback row stay with it, inert. The history is in CLAUDE.md section 5 (LEARNING-LOOP) and section 7.
+    "rule_promotion_gate_enabled": True,
     # --- opening_drive earn-back (DRIVE-EARN-BACK, 11 Nov 2026) --- CLAUDE.md section 5.
     # `opening_drive` has been locked out of real trading since 29 Oct 2026 (32% win rate).
     # `tbot.shadow_learning.learning.drive_earn_back` makes its readiness visible every night (reusing
@@ -2349,10 +2652,38 @@ DEFAULTS: dict[str, Any] = {
     "opening_drive_earn_back_override": False,
 }
 
+RETIRED_MODEL_KEYS: frozenset[str] = frozenset({
+    "llm_enabled",
+    "llm_daily_call_cap",
+    "llm_spend_ceiling_usd",
+    "llm_timeout_s",
+    "llm_cycle_budget_s",
+    "run_now_trigger_enabled",
+})
+"""The six settings of the removed model layer (D12, 25 Nov 2026) that stay in :data:`DEFAULTS`, read by nothing.
+
+All eight registered rule files froze them, and ``FrozenConfig`` raises for a stored key that ``DEFAULTS`` no longer has, so the keys
+cannot be deleted. They get no ``TBOT_*`` name (:data:`ENV_OVERRIDES` leaves them out): a host variable set for a layer that is gone
+must not pin a settings row, write a WARNING at every settings read, or reach a rule's freeze. A settings row for one of them is
+accepted and read by nothing. ``tests/test_the_model_layer_is_gone.py`` pins that nothing reads them and
+``tests/test_retired_model_keys_ignore_the_environment.py`` pins the environment half."""
+
+RETIRED_MARKET_KEYS: frozenset[str] = frozenset({
+    "market_reading_enabled",
+})
+"""The one setting of the removed market lane (S1, 25 Nov 2026) that stays in :data:`DEFAULTS`, at false, read by nothing.
+
+Path A of the research brief: deleting the key would delete the operator's shared settings row at the first boot of the new code
+(``ConfigTable.purge_excluded`` removes every row whose key is not in ``DEFAULTS``), and would move the rule loop's freeze, so the key is
+kept, retired. Like :data:`RETIRED_MODEL_KEYS` it gets no ``TBOT_*`` name (:data:`ENV_OVERRIDES` leaves it out): a host variable set for a lane
+that is gone must not pin a settings row, write a WARNING at every settings read, or reach a rule's freeze. A settings row for it is accepted and
+read by nothing. ``tests/test_spy_and_qqq_are_gone.py`` pins that nothing reads it and that no environment name reaches it."""
+
 # Environment variable -> config key. Adding a row is the only step needed to
-# expose a new key for override.
+# expose a new key for override. A retired key (above) is left out on purpose.
 ENV_OVERRIDES: dict[str, str] = {
     f"TBOT_{key.upper()}": key for key in DEFAULTS
+    if key not in RETIRED_MODEL_KEYS and key not in RETIRED_MARKET_KEYS
 }
 
 PREVIOUS_CAPS: dict[str, Any] = {
@@ -2458,6 +2789,69 @@ A row to **keep**, not to clear, for the reason :data:`QUICK_PROFIT_ROLLBACK`'s 
 default is ``publish``, so deleting the ``off`` row re-seeds it and silently undoes the rollback.
 :func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync` leaves it.
 """
+
+HELD_READ_MODES: tuple[str, ...] = ("off", "shadow", "act")
+"""The values ``held_read_mode`` may hold, from ANY source (HELD-WATCH-ACT, 17 Nov 2026).
+
+Declared once and read by every door: ``config_table.FORMATS`` (a shared settings row), the
+environment door (``TBOT_HELD_READ_MODE``), the prod pin and the engine. ``off`` reads nothing;
+``shadow`` sends the in-cycle read and logs what it said, and decides nothing; ``act`` prices a
+``long_term`` lot's exit off it. A word that is none of the three is NEVER read as the nearest one:
+it reads ``off``, the reading that can only sell less
+(``test_an_unreadable_held_read_mode_was_read_as_the_nearest_mode``).
+"""
+
+HELD_READ_PINNED: dict[str, Any] = {"held_read_mode": "off"}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (HELD-WATCH-ACT).
+
+The read makes a held lot sellable on a price the chain scan did not produce, which is the paper
+account's own decision (the operator's, 17 Nov 2026) and rests on no measured edge. A prod profile,
+or any real-money venue's credentials, runs it OFF at every door (a ``TBOT_*`` line, a settings row
+and the boot's own path). A separate dict from :data:`PROD_PINNED` on purpose, as
+:data:`LONG_TERM_PINNED` is: that one is held to an exact equality by
+``test_the_prod_pins_and_floors_come_from_the_documented_rollback``. :func:`enforce_profile` applies
+it after the environment AND after the settings table, judged by exact string equality so a
+``True``, a number or ``Act`` does not slip by.
+"""
+
+HELD_READ_ROLLBACK: dict[str, Any] = {"held_read_mode": "off"}
+"""The one row that puts the exit stage back exactly as it was (HELD-WATCH-ACT).
+
+A row to **keep**, not to clear: the built-in default is ``act``, so deleting the ``off`` row
+re-seeds it and silently undoes the rollback. The key is NEW, so no old default can have seeded a
+stale ``off`` and a row at this value is always the operator going back.
+:func:`standing_rollback_rows` names it (and a ``shadow`` row) so :mod:`tbot.storage.config_sync`
+leaves it through a bare ``--apply``. Then a restart.
+"""
+
+HELD_READ_KEEP_TRYING_PINNED: dict[str, Any] = {"held_read_keep_trying": False}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (HELD-READ-EVERY-5S, 22 Nov 2026).
+
+A held read that keeps trying sends a request to the venue's market-data host at every step through a slow host and
+waits only a minute after a rate limit. It is the paper account's own decision (the operator's, 22 Nov 2026) and rests
+on no measured edge, so a prod profile, or any real-money venue's credentials, runs it OFF at every door (a ``TBOT_*``
+line, a settings row and the boot's own path), judged with ``is not`` so a ``1``, a string or ``None`` is replaced by
+the real boolean. A separate dict from :data:`PROD_PINNED`, as :data:`HELD_READ_PINNED` is. :func:`enforce_profile`
+applies it after the environment AND after the settings table."""
+
+HELD_READ_KEEP_TRYING_ROLLBACK: dict[str, Any] = {"held_read_keep_trying": False}
+"""The one row that puts the held read back exactly as row 19 left it (HELD-READ-EVERY-5S): the key false, then a restart.
+
+A row to **keep**, not to clear: the built-in default is ``True``, so deleting the ``False`` row re-seeds it and
+silently undoes the rollback. The key is NEW, so no old default can have seeded a stale ``False``.
+:func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync` leaves it through a bare ``--apply``."""
+
+
+def held_keep_trying_on(config: Mapping[str, Any]) -> bool:
+    """Whether the held read keeps trying for this configuration (HELD-READ-EVERY-5S).
+
+    Fail-closed, and the one reader the boot wiring and its line share: ON only when ``held_read_keep_trying`` **is**
+    ``True`` (a ``1``, a string or a missing key is not) AND the profile **is** ``paper`` (a missing, misspelt or
+    ``prod`` profile reads as not paper). A second lock behind :data:`HELD_READ_KEEP_TRYING_PINNED`, as
+    ``Engine._held_read_mode`` is behind ``HELD_READ_PINNED``."""
+    return (config.get("held_read_keep_trying") is True
+            and config.get("profile") == PAPER)
+
 
 PROD_HELD_WATCH: dict[str, Any] = {
     "mode_ceiling": "publish",
@@ -2826,6 +3220,7 @@ SIGNAL_DESK_RANGES: dict[str, tuple[float, float]] = {
     "signal_desk_mean_reversion_rsi_low": (10.0, 45.0),
     "signal_desk_mean_reversion_rsi_high": (55.0, 90.0),
     "signal_desk_macd_cross_floor": (0.0, 0.70),
+    "signal_desk_shadow_act_threshold": (0.05, 0.33),
 }
 """CONSOLE-RELIABILITY (13 Nov 2026): signal_desk's first 2 real tunable signals
 (`mean_reversion`, `macd_cross`) -- deliberately NOT `momentum`/`negative_gamma`/
@@ -2939,6 +3334,21 @@ MANUAL_CLOSE_ROLLBACK: dict[str, Any] = {"manual_close_enabled": False}
 (:func:`standing_rollback_rows`). The key is NEW, so a row at this value is always the operator
 going back. Then restart."""
 
+MANUAL_CLOSE_FAST_LANE_PINNED: dict[str, Any] = {"manual_close_fast_lane": False}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (N16, 20 Nov 2026).
+
+The fast lane sends a real order within seconds of a click, from a pass that is not a cycle. It is
+the paper account's own convenience and rests on no measurement, so a prod profile (or any
+real-money venue's credentials) runs it OFF at every door: the environment, the settings table and
+:func:`enforce_profile` called again. Judged with ``is not``, so a ``1``, a string or ``None`` is
+replaced by the real boolean, exactly as :data:`MANUAL_CLOSE_PINNED` is."""
+
+MANUAL_CLOSE_FAST_LANE_ROLLBACK: dict[str, Any] = {"manual_close_fast_lane": False}
+"""The row that stops the fast lane: a row to **keep**, not to clear, because the shipped default
+(ON, paper only) is the decision and deleting a ``False`` row would re-seed it
+(:func:`standing_rollback_rows`). The key is NEW, so a row at this value is always the operator
+going back. Then restart."""
+
 LONG_TERM_RANGES: dict[str, tuple[float, float]] = {
     "long_term_capital_dollars": (0.0, 5000.0),
     "long_term_max_cost_per_contract": (10.0, 5000.0),
@@ -2949,6 +3359,13 @@ LONG_TERM_RANGES: dict[str, tuple[float, float]] = {
     "long_term_stop_fraction": (0.10, 0.50),
     "long_term_max_hold_days": (14.0, 90.0),
     "long_term_event_flatten_lead_days": (1.0, 10.0),
+    "long_term_profit_floor_arm": (0.03, 0.30),
+    "long_term_profit_floor_level": (0.0, 0.10),
+    "long_term_profit_floor_pause_min": (0.0, 60.0),
+    "long_term_max_stops_per_day": (0.0, 10.0),
+    "long_term_pause_after_stop_min": (0.0, 60.0),
+    "long_term_first_entry_min": (1.0, 60.0),
+    "long_term_stop_hard_fraction": (0.10, 0.50),
 }
 """The closed range each long-term dial may take, from ANY source (LONG-TERM, 27 Oct 2026).
 
@@ -2981,16 +3398,251 @@ LONG_TERM_ROLLBACK: dict[str, Any] = {
     "long_term_max_cost_per_contract": 10.0,
     "long_term_max_fires_per_day": 1,
 }
-"""The rows that put the bot back as it was (LONG-TERM): the entry off, its capital at zero, its
+"""The rows that put the bot back as it was (LONG-TERM): the entry off, its capital row at 0, its
 per-contract cap at the floor (moot once disabled) and its daily cap at the floor.
 
+**Of the four rows, only ``long_term_enabled`` false is an off switch** (then a restart); it is
+the one of them that stops a new entry. (``long_term_mode`` not ``act``, the tier switch, also
+stops new entries, and is not one of the four rows.) The capital row is NOT a stop: R21
+(:func:`tbot.risk.rules.r21_long_term_capital_envelope`) reads a zero or a missing
+``long_term_capital_dollars`` as no envelope, so that row set to 0 on its own REMOVES the
+$2,000 cap instead of ending the strategy (PAPER-6, gap hunt of 20 Nov 2026). The per-contract
+cap at 10 refuses almost every contract by cost and the daily cap at 1 allows one entry a day;
+neither is the off switch either, and the four rows go together.
+
 Rows to **keep**, not to clear, for the reason :data:`MACD_RSI_ROLLBACK`'s are: the built-in
-defaults (ON, $2,000, $1,000, 2) ARE the paper decision, so deleting a row re-seeds it and
+defaults (ON, $2,000, $1,000, 10) ARE the paper decision, so deleting a row re-seeds it and
 silently undoes the rollback. All four keys are NEW, so no old default can have seeded a stale
 copy and a row at this value is always the operator going back. :func:`standing_rollback_rows`
-names them so :mod:`tbot.storage.config_sync` leaves them. The one row that stops a new entry is
-``long_term_enabled`` false, then a restart.
+names them so :mod:`tbot.storage.config_sync` leaves them.
 """
+
+LONG_TERM_SAME_DAY_PINNED: dict[str, Any] = {"long_term_same_day_only": True}
+"""Keys a PROD profile runs at exactly this value, whatever any source says
+(LONG-TERM-SAME-DAY, 18 Nov 2026).
+
+Unlike :data:`LONG_TERM_PINNED`, which holds a switch OFF, this one holds the rule ON: the
+same-day sale only adds a sale and removes overnight gap risk, so ``True`` is the safer value for
+any real money. It is moot today (``long_term_enabled`` is already pinned OFF on prod); it is
+defence in depth, so that enabling the strategy on a real-money venue later cannot carry a lot
+overnight through a settings row or a ``TBOT_*`` line. A separate dict from :data:`PROD_PINNED` for
+the reason :data:`LONG_TERM_PINNED` is. :func:`enforce_profile` applies it after the environment
+AND after the settings table, judged with ``is not`` so a ``0``, a string or ``None`` is replaced
+by the real boolean.
+"""
+
+LONG_TERM_SAME_DAY_ROLLBACK: dict[str, Any] = {"long_term_same_day_only": False}
+"""The one row that puts ``long_term`` back to carrying a lot overnight (LONG-TERM-SAME-DAY).
+
+A row to **keep**, not to clear: the built-in default (``True``) IS the paper decision, so
+deleting the ``False`` row re-seeds ``True`` and silently undoes the rollback. The key is NEW, so
+no old default can have seeded a stale ``False`` and a row at this value is always the operator
+going back. :func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync` leaves it.
+Only a paper profile can hold it (see :data:`LONG_TERM_SAME_DAY_PINNED`). Then a restart.
+"""
+
+LONG_TERM_ONE_SIDE_PINNED: dict[str, Any] = {"long_term_one_side_only": True}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (LONG-TERM-ONE-SIDE, wave 3).
+
+Like :data:`LONG_TERM_SAME_DAY_PINNED`, this holds the rule ON: R22 (``tbot.risk.rules.r22_long_term_one_side``)
+only refuses an entry, never adds one, so ``True`` is the safe value for any real money, and R22 is NOT a paper-only
+rule. It is moot today (``long_term_enabled`` is already pinned OFF on prod); it is defence in depth, so that enabling
+the strategy on a real-money venue later cannot buy both sides through a settings row or a ``TBOT_*`` line. A separate
+dict from :data:`PROD_PINNED` for the reason :data:`LONG_TERM_PINNED` is. :func:`enforce_profile` applies it after the
+environment AND after the settings table, judged with ``is not`` so a ``0``, a string or ``None`` is replaced by the
+real boolean.
+"""
+
+LONG_TERM_ONE_SIDE_ROLLBACK: dict[str, Any] = {"long_term_one_side_only": False}
+"""The one row that lets ``long_term`` hold both sides again (LONG-TERM-ONE-SIDE).
+
+A row to **keep**, not to clear: the built-in default (``True``) IS the paper decision, so deleting the ``False`` row
+re-seeds ``True`` and silently undoes the rollback. The key is NEW, so no old default can have seeded a stale ``False``.
+:func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync` leaves it. Only a paper profile can hold it
+(see :data:`LONG_TERM_ONE_SIDE_PINNED`). Then a restart: the configuration is read once at boot.
+"""
+
+LONG_TERM_GATE_FIRST_PINNED: dict[str, Any] = {"long_term_gate_first_shadow_enabled": False}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (LONG-TERM-GATE-FIRST-SHADOW, wave 3).
+
+The record evaluates every risk rule on up to 40 more contracts a cycle and writes a local table. It is the paper
+account's measurement, and ``long_term`` is off on prod anyway, so a prod profile (or any real-money venue's
+credentials) holds it OFF at every door. Judged with ``is not`` so a ``1``, a string or ``None`` is replaced by the
+real boolean. A separate dict from :data:`PROD_PINNED`.
+"""
+
+LONG_TERM_GATE_FIRST_ROLLBACK: dict[str, Any] = {"long_term_gate_first_shadow_enabled": False}
+"""The one row that stops the gate-first record (LONG-TERM-GATE-FIRST-SHADOW). Rows already written stay.
+
+A row to **keep**, not to clear: the built-in default (``True``) is the paper decision, so deleting the ``False`` row
+re-seeds ``True``. The key is NEW. :func:`standing_rollback_rows` names it. Then a restart.
+"""
+
+LONG_TERM_ENTRY_RECORD_ROLLBACK: dict[str, Any] = {"long_term_entry_record_enabled": False}
+"""The one row that stops the entry record of a ``long_term`` buy (LONG-TERM-ENTRY-RECORD, 24 Nov 2026). Orders already
+written keep their record, and every reader reads named keys only.
+
+A row to **keep**, not to clear: the built-in default (``True``) is the decision, so deleting the ``False`` row
+re-seeds ``True`` and silently undoes the rollback. The key is NEW, so no old default can have seeded a stale ``False``.
+:func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync` leaves it. There is no pin: the record only
+describes, and ``long_term`` is off on a prod profile (``LONG_TERM_PINNED``). Then a restart: the configuration is read
+once at boot.
+"""
+
+LONG_TERM_PROFIT_FLOOR_PINNED: dict[str, Any] = {"long_term_profit_floor_enabled": False}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (LONG-TERM-PROFIT-FLOOR, 24 Nov 2026).
+
+The profit floor sells a ``long_term`` lot that was up and fell back to its floor level (a share of its price paid: 0.0, the price
+paid itself, as built in; the settings row of 25 Nov 2026 holds 0.05). It is the paper account's own
+decision and rests on no measured edge (the replay is hindsight on 19 lots, one window), and ``long_term`` is off on prod
+anyway, so a prod profile (or any real-money venue's credentials) holds it OFF at every door: the environment, the
+settings table and ``enforce_profile`` called again after it. Judged with ``is not`` so a ``1``, a string or ``None`` is
+replaced by the real boolean. A separate dict from :data:`PROD_PINNED` (held to an exact equality by its own test).
+"""
+
+LONG_TERM_PROFIT_FLOOR_ROLLBACK: dict[str, Any] = {"long_term_profit_floor_enabled": False}
+"""The one row that stops the profit floor (LONG-TERM-PROFIT-FLOOR). Then a restart: the configuration is read once at boot.
+
+A row to **keep**, not to clear: the built-in default (``True``) is the paper decision, so deleting the ``False`` row would
+re-seed ``True`` under the rollback. The key is NEW, so no old default can have seeded a stale ``False``.
+:func:`standing_rollback_rows` names it. The code stays inert (the rung reads the switch). Only a paper profile can hold it.
+"""
+
+LONG_TERM_PROFIT_FLOOR_PAUSE_PINNED: dict[str, Any] = {"long_term_profit_floor_pause_min": 0.0}
+"""The pause a PROD profile runs at (fix round, 24 Nov 2026): 0, whatever any source says. Moot today (``long_term`` and the floor are
+off on prod), and the pattern of every ``long_term`` switch: a real-money venue's credentials must not inherit a paper dial. Judged by
+exact value and type (a ``1``, a string, a bool or ``None`` is replaced by the real number), at the environment, the settings table and
+``enforce_profile`` called again after it."""
+
+LONG_TERM_PROFIT_FLOOR_PAUSE_ROLLBACK: dict[str, Any] = {"long_term_profit_floor_pause_min": 0.0}
+"""The one row that switches the floor's pause off and nothing else (the floor, and its sold-contract re-buy hold, stay). Then a restart.
+
+A row to **keep**, not to clear: the built-in default (15) is the decision, so deleting the 0 row would re-seed it under the rollback
+(:func:`standing_rollback_rows`). The key is NEW, so no old default can have seeded a stale 0. Only a paper profile can hold it."""
+
+LONG_TERM_SESSION_END_STALE_PINNED: dict[str, Any] = {"long_term_session_end_stale_ok": False}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (LONG-TERM-SESSION-END-STALE, 24 Nov 2026).
+
+The close sale off an old print prices an order from a bid that is NOT fresh. That is the paper account's own decision, taken so that
+a lot is not carried overnight against the operator's same-day rule; on real money the conservative reading is OFF. Moot today
+(``long_term`` is off on prod: ``LONG_TERM_PINNED``), held anyway at every door: the environment, the settings table and
+``enforce_profile`` called again after it. Judged with ``is not`` so a ``1``, a string or ``None`` is replaced by the real boolean. A
+separate dict from :data:`PROD_PINNED` (held to an exact equality by its own test).
+"""
+
+LONG_TERM_SESSION_END_STALE_ROLLBACK: dict[str, Any] = {"long_term_session_end_stale_ok": False}
+"""The one row that stops the close sale off an old print (LONG-TERM-SESSION-END-STALE). Then a restart: the configuration is read
+once at boot.
+
+A row to **keep**, not to clear: the built-in default (``True``) is the paper decision, so deleting the ``False`` row would re-seed
+``True`` under the rollback. The key is NEW, so no old default can have seeded a stale ``False``. A lot due for the same-day sale
+with no fresh printed bid is then held and asked again every cycle, as before.
+"""
+
+LONG_TERM_FIRST_ENTRY_ROLLBACK: dict[str, Any] = {"long_term_first_entry_min": 1.0}
+"""The one row that puts the first buy back at 09:31 (LONG-TERM-FIRST-ENTRY, 27 Nov 2026): at 1.0 R23 refuses nothing, because the direction window
+opens at the same minute (`DIRECTION_FIRST_ENTRY_MIN`). Then a restart: the configuration is read once at boot.
+
+A row to **keep**, not to clear: the built-in default (20.0) is the decision, so deleting the 1.0 row would re-seed 20.0 under the rollback
+(:func:`standing_rollback_rows`; an exact real number, never a bool: `True == 1.0`). The key is NEW, so no old default can have seeded a stale
+1.0. There is NO pin for this key (R23 only refuses, and ``long_term`` is off on a prod profile by ``LONG_TERM_PINNED``): not locked to paper in code.
+"""
+
+LONG_TERM_STOP_SECOND_READING_PINNED: dict[str, Any] = {"long_term_stop_second_reading": False}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (LONG-TERM-STOP-2READINGS, 27 Nov 2026).
+
+Selling a falling lot one reading later is the paper account's own decision (his dialog answer of 27 Nov 2026, 14:27:50 ET) and rests on no measured
+edge (the replay's gain sits on 2 or 3 lots): on real money the conservative reading is the plain stop, the first fresh reading. Moot today
+(``long_term`` is off on prod: ``LONG_TERM_PINNED``), held anyway at every door: the environment, the settings table and ``enforce_profile`` called
+again after it. Judged with ``is not`` so a ``1``, a string or ``None`` is replaced by the real boolean. A separate dict from :data:`PROD_PINNED`.
+"""
+
+LONG_TERM_STOP_SECOND_READING_ROLLBACK: dict[str, Any] = {"long_term_stop_second_reading": False}
+"""The one row that puts the plain stop back (LONG-TERM-STOP-2READINGS): sold at the first fresh printed bid at or under the line. Then a restart.
+
+A row to **keep**, not to clear: the built-in default (``True``) is the paper decision, so deleting the ``False`` row would re-seed ``True`` under
+the rollback (:func:`standing_rollback_rows`). The key is NEW, so no old default can have seeded a stale ``False``. Only a paper profile can hold it.
+"""
+
+LONG_TERM_ENTRY_READ_MODES: tuple[str, ...] = ("off", "shadow", "read", "read_resend")
+"""The values ``long_term_entry_read_mode`` may hold, from ANY source (LONG-TERM-ENTRY-READ, wave 3, plan row 16).
+
+Declared once and read by every door: ``config_table.FORMATS`` (a settings row), the environment door
+(``TBOT_LONG_TERM_ENTRY_READ_MODE``), the prod pin, the engine and the Switches page (``web.api._mode_legal``).
+``off`` first, always (the page's own test uses the first value as its "wrong spelling" probe). A word that is
+none of the four is NEVER read as the nearest one: it reads ``off``, the reading that changes nothing.
+"""
+
+LONG_TERM_ENTRY_READ_PINNED: dict[str, Any] = {"long_term_entry_read_mode": "off"}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (LONG-TERM-ENTRY-READ, wave 3).
+
+Pricing an entry off a fresh read, and sending it once more after a cancel, is the paper account's own
+decision and rests on no measured edge. A prod profile (or any real-money venue's credentials) runs it OFF at
+every door (a ``TBOT_*`` line, a settings row and the boot's own path), judged by exact string equality so a
+``True``, a number or ``Read_Resend`` does not slip by. A separate dict from :data:`PROD_PINNED`, as
+:data:`HELD_READ_PINNED` is. :func:`enforce_profile` applies it after the environment AND after the settings
+table.
+"""
+
+LONG_TERM_ENTRY_READ_ROLLBACK: dict[str, Any] = {"long_term_entry_read_mode": "off"}
+"""The one row that puts the entry back exactly as it was (LONG-TERM-ENTRY-READ): ``off``, then a restart.
+
+A row to **keep**, not to clear: the built-in default is ``read_resend``, so deleting the ``off`` row re-seeds
+it and silently undoes the rollback. The key is NEW, so no old default can have seeded a stale ``off``. ``read``
+(the re-send off alone) and ``shadow`` (record only) are step-downs, not the way back, and are kept the same way
+by :func:`standing_rollback_rows`.
+"""
+
+PAPER_LOSS_HALTS_PINNED: dict[str, Any] = {"paper_loss_halts_enabled": True}
+"""Keys a PROD profile runs at exactly this value, whatever any source says
+(PAPER-LOSS-HALTS-OFF, 18 Nov 2026).
+
+The kill switch, the cumulative drawdown halt and the consecutive-losing-days halt are the three
+controls that stop trading altogether after a loss. The operator took them off on the PAPER
+account only; a prod profile, or any real-money venue's credentials, keeps them ON at every door
+(a ``TBOT_*`` line, a settings row and the boot's own path), judged with ``is not`` so a ``0``, a
+string or ``None`` is replaced by the real boolean. A separate dict from :data:`PROD_PINNED` for
+the reason :data:`LONG_TERM_PINNED` is. The engine, the API and the boot line read the switch
+through :func:`paper_loss_halts_off`, which is a second lock behind this one.
+"""
+
+PAPER_FRICTION_BUDGET_PINNED: dict[str, Any] = {"paper_friction_budget_enabled": True}
+"""The same pin for R7, the day's bid-ask budget, kept apart so R7 can come back on its own
+(PAPER-LOSS-HALTS-OFF, 18 Nov 2026). Judged with ``is not``; read through :func:`paper_r7_off`."""
+
+PAPER_LOSS_HALTS_ROLLBACK: dict[str, Any] = {"paper_loss_halts_enabled": True}
+"""The one row that brings the three halts back on paper: the switch true, then a restart.
+
+A row to **keep**, not to clear: the key is NEW, so no old default can have seeded a stale
+``True``, and a row at this value is always the operator going back; a bare ``config_sync
+--apply`` would delete it and re-seed the paper default (False) under the rollback.
+:func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync` leaves it. The halt
+settings themselves are untouched, so the switch restores them as they were."""
+
+PAPER_FRICTION_BUDGET_ROLLBACK: dict[str, Any] = {"paper_friction_budget_enabled": True}
+"""The one row that brings R7 back for ``long_term`` on paper: the switch true, then a restart.
+Kept through a bare ``config_sync --apply`` for the reason :data:`PAPER_LOSS_HALTS_ROLLBACK`'s is."""
+
+
+def paper_loss_halts_off(config: Mapping[str, Any]) -> bool:
+    """Whether the three loss-triggered halts are OFF for this configuration.
+
+    Fail-closed, and the one reader the engine, ``api.py`` and the boot line share: off only when
+    ``paper_loss_halts_enabled`` **is** ``False`` (a ``0``, an empty string, ``None`` or a missing
+    key is not) AND the profile **is** ``paper`` (a missing, misspelt or ``prod`` profile reads as
+    not paper). Anything else reads as ON, which is the state every real-money venue keeps. A
+    second lock behind :data:`PAPER_LOSS_HALTS_PINNED`, as ``Engine._held_read_mode`` is behind
+    ``HELD_READ_PINNED``."""
+    return (config.get("paper_loss_halts_enabled") is False
+            and config.get("profile") == PAPER)
+
+
+def paper_r7_off(config: Mapping[str, Any]) -> bool:
+    """Whether R7 (the day's friction budget) is OFF for real-tier ``long_term`` buys: the same
+    fail-closed reading as :func:`paper_loss_halts_off`, for ``paper_friction_budget_enabled``."""
+    return (config.get("paper_friction_budget_enabled") is False
+            and config.get("profile") == PAPER)
+
 
 PROPOSER_TIER_MODES: tuple[str, ...] = ("act", "shadow")
 """What ``opening_drive_mode``, ``macd_rsi_mode``, ``signal_desk_mode`` and ``long_term_mode``
@@ -3183,6 +3835,110 @@ the same pattern :data:`SHADOW_AUTO_PROMOTION_PINNED` already uses. A separate d
 ``test_the_prod_pins_and_floors_come_from_the_documented_rollback``. :func:`enforce_profile`
 applies it after the environment AND after the settings table, judged with ``is not`` so a
 ``0`` or a string does not slip by.
+"""
+
+LEARNING_ARCHIVE_ROLLBACK: dict[str, Any] = {"learning_archive_enabled": False}
+"""The one row that turns the learning archive off (LEARNING-ARCHIVE, 22 Nov 2026): the switch false.
+
+A row to **keep**, not to clear, for the reason :data:`SHADOW_AUTO_PROMOTION_ROLLBACK`'s is: the built-in default (``True``) IS the
+decision, so deleting the ``False`` row re-seeds ``True`` and silently undoes the rollback. The key is NEW, so no old default can
+have seeded a stale ``False``. :func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync` leaves it. The switch
+stops FUTURE captures and restores only: the archive folder, its versions and their flags stay as they are (clear the flags
+with ``python -m tbot.ops.state_archive unlock --apply`` before deleting them). There is no pin: the archive has no profile
+logic and runs on every profile.
+"""
+
+RULE_LOOP_PINNED: dict[str, Any] = {"rule_loop_enabled": False}
+"""Keys a PROD profile runs at exactly this value, whatever any source says
+(LEARNING-LOOP T3.4, 17 Nov 2026).
+
+The nightly learning loop replays custom rules on recorded paper data. It is the paper
+account's own research tool: a prod profile, or any real-money venue's credentials, runs it OFF
+at every door, the same pattern :data:`SHADOW_AUTO_PROMOTION_PINNED` already uses. A separate
+dict from :data:`PROD_PINNED` for the same reason that one is. :func:`enforce_profile` applies it
+after the environment AND after the settings table, judged with ``is not`` so a ``0`` or a string
+does not slip by.
+"""
+
+RULE_LOOP_ROLLBACK: dict[str, Any] = {"rule_loop_enabled": False}
+"""The one row that turns the nightly loop back off (LEARNING-LOOP T3.4): the switch false.
+
+A row to **keep**, not to clear, for the reason :data:`SHADOW_AUTO_PROMOTION_ROLLBACK`'s is: the
+built-in default (``True``) IS the paper decision, so deleting the ``False`` row re-seeds
+``True`` and silently undoes the rollback. The key is NEW, so no old default can have seeded a
+stale ``False``. :func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync`
+leaves it. The switch stops FUTURE nightly runs only: the loop's database and report stay on
+disk as they are.
+"""
+
+RULE_PROMOTION_GATE_PINNED: dict[str, Any] = {"rule_promotion_gate_enabled": True}
+"""Keys a PROD profile runs at exactly this value, whatever any source says
+(LEARNING-LOOP T3.6, 17 Nov 2026).
+
+RETIRED on 25 Nov 2026 (D12): the Apply gate and the dashboard's Apply and Reject buttons were
+removed with the model layer, so nothing reads this switch. The pin stays, inert, so a prod host
+holds the same value the eight registered rules froze. What follows is the record of what it was.
+
+The Apply gate was a restriction: it makes ``long_term``'s Apply refuse without an approved loop
+promotion. It is ON for every profile. Paper may lift it (off only removes a restriction); a prod
+profile, or any real-money venue's credentials, is held ON at every door. Unlike the paper-only
+pins above it, this one holds a switch ON and not OFF, because the safe state here is the
+restricted one. Prod refuses Apply anyway (``tbot.web.api._resolve_long_term_proposal`` re-checks
+the profile), so the pin is defence in depth, not the only door. :func:`enforce_profile` applies
+it after the environment AND after the settings table, judged with ``is not`` so a ``1``, a string
+or ``None`` is replaced by the real boolean.
+"""
+
+RULE_PROMOTION_GATE_ROLLBACK: dict[str, Any] = {"rule_promotion_gate_enabled": False}
+"""The one row that lifted the Apply gate (LEARNING-LOOP T3.6): the switch false, which put
+Apply back to what it was before 17 Nov 2026 (a human click alone). RETIRED on 25 Nov 2026
+(D12): the gate and the Apply button are gone and nothing reads the switch; the row, if one
+exists, changes nothing, and a bare ``config_sync --apply`` still leaves it.
+
+A row to **keep**, not to clear: the built-in default (``True``) is the restricted state, so
+deleting the ``False`` row re-seeds ``True`` and silently undoes the rollback. The key is NEW,
+so no old default can have seeded a stale ``False``. :func:`standing_rollback_rows` names it so
+:mod:`tbot.storage.config_sync` leaves it. Only a paper profile can hold it (see
+:data:`RULE_PROMOTION_GATE_PINNED`).
+"""
+
+RULE_LOOP_SWITCHES: tuple[str, ...] = ("rule_loop_enabled", "rule_promotion_gate_enabled")
+"""Both learning-loop switches, in the order the boot line shows them
+(``tbot.learning.rule_loop_boot.report_rule_loop_switches``). One list, kept here so the boot
+line and the tests name the keys without spelling them a second time."""
+
+SIGNAL_DESK_SHADOW_BAR_PINNED: dict[str, Any] = {"signal_desk_shadow_bar_enabled": False}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (DESK-SHADOW-BAR,
+18 Nov 2026).
+
+The desk's what-if rows are the paper account's own research record. A prod profile, or any
+real-money venue's credentials, runs the switch OFF at every door, the same pattern
+:data:`RULE_LOOP_PINNED` uses. A separate dict from :data:`PROD_PINNED` for the same reason that
+one is. :func:`enforce_profile` applies it after the environment AND after the settings table,
+judged with ``is not`` so a ``1`` or a string does not slip by. ``tbot.learning.shadow.
+desk_shadow_bar`` and ``record_desk_shadow`` read a second lock of their own: anything that is not
+provably the paper profile reads as off.
+"""
+
+SIGNAL_DESK_SHADOW_BAR_ROLLBACK: dict[str, Any] = {"signal_desk_shadow_bar_enabled": False}
+"""The one row that turns the desk what-if rows off (DESK-SHADOW-BAR): the switch false.
+
+A row to **keep**, not to clear, for the reason :data:`RULE_LOOP_ROLLBACK`'s is: the built-in
+default (``True``) IS the paper decision, so deleting the ``False`` row re-seeds ``True`` and
+silently undoes the rollback. The key is NEW, so no old default can have seeded a stale
+``False``. :func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync` leaves it.
+Rows already written stay on disk and are graded.
+"""
+
+SHADOW_ARMS_ROLLBACK: dict[str, Any] = {"shadow_arms_enabled": False}
+"""The one row that turns the opening drive's arms (N0, L1, L2) off (LEARN-RICH-SHADOW 2, and
+ARMS-WHILE-REFUSED, 24 Nov 2026): the switch false, which stops them both while the drive
+acts and while the confidence gate refuses it.
+
+A row to **keep**, not to clear, for the reason :data:`SIGNAL_DESK_SHADOW_BAR_ROLLBACK`'s is: the
+built-in default (``True``) IS the paper decision, so deleting the ``False`` row re-seeds ``True``
+and silently undoes the rollback. :func:`standing_rollback_rows` names it so
+:mod:`tbot.storage.config_sync` leaves it. Rows already written stay on disk and are graded.
 """
 
 SHADOW_AUTO_PROMOTION_ROLLBACK: dict[str, Any] = {"shadow_auto_promotion_enabled": False}
@@ -3502,15 +4258,6 @@ _CEILINGS = frozenset({
     "option_book_max_dte",
     "llm_spend_ceiling_usd",
     "llm_daily_call_cap",
-    "llm_day_ceiling_usd",
-    "llm_day_ceiling_tokens",
-    "llm_day_ceiling_calls",
-    "llm_month_ceiling_usd",
-    "llm_cap_news",
-    "llm_cap_drive",
-    "llm_cap_canary",
-    "llm_news_per_hour_cap",
-    "llm_max_completion_tokens",
     "databento_budget_usd",
 })
 """Limits where a larger number is looser, and a negative one refuses everything.
@@ -3537,10 +4284,10 @@ as $100). Each reader traced the same way: ``compute.contracts.week_table`` and
 the candidate scan at ``app.py`` read ``0 <= dte <= max_dte``, always False for
 a negative ceiling; R4 reads ``single_leg_delta_max`` as the top of
 ``lo <= abs(delta) <= hi``, and every delta is ``>= 0``; ``storage.option_book``
-reads ``option_book_max_dte`` the same way as ``max_dte``; ``llm.router``
-refuses a paid model at ``spend_today >= spend_ceiling_usd``, true at once for
-any non-positive ceiling; ``agents.panel`` allows a call at
-``calls_today < max_calls_per_day``, false at once if that is not positive;
+reads ``option_book_max_dte`` the same way as ``max_dte``; the model layer's router
+once refused a paid model at ``spend_today >= spend_ceiling_usd`` and its panel
+allowed a call at ``calls_today < max_calls_per_day`` (that layer was removed on
+25 Nov 2026, D12; the two keys stay in this list, inert);
 ``data.databento`` refuses a request at ``already + reserved > budget_usd``,
 true for any request once the budget itself is negative.
 
@@ -3658,6 +4405,24 @@ def _refuse_meaningless(env_name: str, key: str, value: Any) -> Any:
             return normal
         why = f"is not one of {list(CHART_GATE_MODES)}"
         replacement = DEFAULTS["chart_gate_mode"]
+    elif key == "held_read_mode":
+        # HELD-WATCH-ACT: an unreadable mode is NEVER read as the nearest real one. It is refused
+        # at ERROR and the read is OFF -- the exit stage as it was, the reading that can only sell
+        # less -- not `act` (the shipped default) and not `shadow`.
+        normal = str(value).strip().lower()
+        if normal in HELD_READ_MODES:
+            return normal
+        why = f"is not one of {list(HELD_READ_MODES)}"
+        replacement = "off"
+    elif key == "long_term_entry_read_mode":
+        # LONG-TERM-ENTRY-READ: an unreadable mode is NEVER read as the nearest real one. It is refused
+        # at ERROR and the entry is priced as it was before the feature (`off`), not `read_resend` (the
+        # shipped default) and not `read`.
+        normal = str(value).strip().lower()
+        if normal in LONG_TERM_ENTRY_READ_MODES:
+            return normal
+        why = f"is not one of {list(LONG_TERM_ENTRY_READ_MODES)}"
+        replacement = "off"
     elif key == "held_watch_mode":
         # Two spellings are real and `act` is not one of them (HELD-WATCH-A). An unreadable mode
         # is read as OFF -- the loop as it was -- never as `publish`: a value the operator typed
@@ -3675,6 +4440,212 @@ def _refuse_meaningless(env_name: str, key: str, value: Any) -> Any:
     log.error("%s=%r %s; using %r. Repair the environment -- this value was "
               "not obeyed as written", env_name, value, why, replacement)
     return replacement
+
+
+_DECIDED_18_NOV_1419 = (
+    "set by hand on 18 Nov 2026 at 14:19 ET, the operator's words of 14:18 ET: \"try making the "
+    "rules more lenient so that it trades ... It should trade all day, with whatever data\" "
+    "(CLAUDE.md DESK-SHADOW-BAR and SHADOW-DAILY-TUNING); acknowledged only while the "
+    "strategy's mode is shadow")
+
+_DECIDED_21_NOV_1900 = (
+    "moved from 45 to 44.3 by the operator's words of 21 Nov 2026 at 19:00:26 ET: \"Okay, I approve 1. For "
+    "the second question, I didn't understand it. and 12. Okay, you can do it.\" (his line 12 of the "
+    "night's list: `macd_rsi_rsi_low` 45 to 44.3; the 45 was the 18 Nov 14:19 ET row of "
+    "`_DECIDED_18_NOV_1419`); the row is set with `config_sync --set macd_rsi_rsi_low 44.3` at the wave-2 "
+    "go-live; acknowledged only while the strategy's mode is shadow")
+
+ACKNOWLEDGED_SHADOW_ROWS: dict[str, tuple[Any, str]] = {
+    "macd_rsi_rsi_low": (44.3, _DECIDED_21_NOV_1900),
+    "macd_rsi_rsi_high": (55.0, _DECIDED_18_NOV_1419),
+    "macd_rsi_adx_flat": (5.0, _DECIDED_18_NOV_1419),
+    "macd_rsi_cooloff_min": (0.0, _DECIDED_18_NOV_1419),
+    "macd_rsi_last_signal_min": (385.0, _DECIDED_18_NOV_1419),
+    "macd_rsi_max_fires_per_day": (15, _DECIDED_18_NOV_1419),
+    "signal_desk_mean_reversion_rsi_low": (45.0, _DECIDED_18_NOV_1419),
+    "signal_desk_mean_reversion_rsi_high": (55.0, _DECIDED_18_NOV_1419),
+    "shadow_confidence_refusal_max_rows_per_day": (
+        400, "item 19 H2, 18 Nov 2026: the opening drive's what-if record runs all day; the way "
+             "back is the same command with 100 (CLAUDE.md DESK-SHADOW-BAR)"),
+    "news_cluster_enabled": (
+        False, "2 Nov 2026, the operator: \"we can ignore news for now\" "
+               "(SENSITIVITY-1102-NEWS); paper only, a prod profile pins it True"),
+}
+"""Settings rows that differ from the built-in default ON PURPOSE, each at exactly the value the
+operator chose, with the reason (S-C11, gap hunt of 20 Nov 2026; GA-B2 of 19 Nov).
+
+Before this list the boot-time overlay and the per-cycle refresh warned about every one of these
+ten rows as stale ("Clear it with ...") on every cycle: about 305 WARNING lines a day each, 53% of
+all WARNING lines, so a real warning was lost in them, and an agent or a person who followed the
+advice would have cleared a deliberate row. A row is acknowledged only while it holds THIS value:
+the same key at another value is a new decision nobody has acknowledged, and is warned about as
+before. :func:`standing_rollback_rows` includes them, so :mod:`tbot.storage.config_sync` says each is
+kept on purpose (INFO, nothing to clear) and a bare ``--apply`` leaves it.
+
+Not a rollback and not a pin: it changes no value and no default, and it gates nothing. **Every
+``--set`` of one of these keys needs this list edited in the same change** (the operator reverts the
+row, or a shadow tuning step moves it): nothing enforces that, so an entry that no longer matches
+is named once at INFO (:func:`acknowledgement_notes`, logged by ``config_sync.apply_overlay``) and
+its row is warned about as stale again. Every key must be a real setting whose default differs
+(``tests/test_ten_shadow_rows_were_named_every_boot.py``).
+
+**Two conditions beyond the value.** (1) A dial of ``macd_rsi`` or ``signal_desk`` is acknowledged
+only while that strategy's mode is ``shadow`` (``_ACKNOWLEDGED_WHILE_SHADOW``), in the row, the
+environment and the built-in default alike: set to ``act`` the lenient dials drive real paper
+orders, and the row must come back into view, so it is no longer called deliberate. (2) The
+acknowledgement is **profile-blind**, like every other kept row (:func:`standing_rollback_rows`): on
+a prod profile the same ten rows are said to be deliberate and a bare ``--apply`` leaves them, so a
+prod-host command cannot delete the paper host's rows from the shared table. It changes no value:
+``news_cluster_enabled`` is still forced to True by ``PROD_PINNED``; ``macd_rsi_enabled`` is pinned
+off and the desk refuses prod, so the dials are inert there; ``macd_rsi_max_fires_per_day`` 15 is
+above prod's default of 10 and not in ``PROD_CEILINGS``, inert only because the strategy is off."""
+
+_ACKNOWLEDGED_WHILE_SHADOW: dict[str, str] = {
+    "macd_rsi_rsi_low": "macd_rsi_mode",
+    "macd_rsi_rsi_high": "macd_rsi_mode",
+    "macd_rsi_adx_flat": "macd_rsi_mode",
+    "macd_rsi_cooloff_min": "macd_rsi_mode",
+    "macd_rsi_last_signal_min": "macd_rsi_mode",
+    "macd_rsi_max_fires_per_day": "macd_rsi_mode",
+    "signal_desk_mean_reversion_rsi_low": "signal_desk_mode",
+    "signal_desk_mean_reversion_rsi_high": "signal_desk_mode",
+}
+"""Acknowledged key to the mode key whose value must be ``shadow`` for the acknowledgement to
+stand (L5 of the G4 review, 20 Nov 2026). The two others (the what-if record cap and the news
+switch) place no order whatever any mode is, and have no entry."""
+
+
+def _strategy_is_shadow(mode_key: str, config: Mapping[str, Any] | None,
+                        rows: Mapping[str, Any]) -> bool:
+    """``True`` only when every source that speaks to ``mode_key`` says exactly ``shadow``: the
+    configuration (built-in default and environment), and a settings row if there is one. Any
+    other word, in any source, withdraws the acknowledgement (the environment and a row can each
+    win, and this does not need to know which)."""
+    seen = [(config or {}).get(mode_key, DEFAULTS.get(mode_key))]
+    if mode_key in rows:
+        seen.append(rows[mode_key])
+    return all(type(v) is str and v == "shadow" for v in seen)
+
+
+def acknowledged_shadow_rows(rows: Mapping[str, Any],
+                             config: Mapping[str, Any] | None = None) -> dict[str, str]:
+    """``{key: reason}`` of the rows in ``rows`` that hold exactly the acknowledged value
+    (:data:`ACKNOWLEDGED_SHADOW_ROWS`) and, for a dial of a strategy, while that strategy is in
+    ``shadow`` mode. Same type and equal: a ``1`` is not an acknowledged ``True`` and a ``45`` is
+    not an acknowledged ``45.0``. ``config`` is the built-in configuration with the environment
+    applied (what :func:`standing_rollback_rows` is given); ``None`` means the shipped defaults."""
+    out: dict[str, str] = {}
+    for key, (value, reason) in ACKNOWLEDGED_SHADOW_ROWS.items():
+        if key not in rows or type(rows[key]) is not type(value) or rows[key] != value:
+            continue
+        mode_key = _ACKNOWLEDGED_WHILE_SHADOW.get(key)
+        if mode_key is not None and not _strategy_is_shadow(mode_key, config, rows):
+            continue
+        out[key] = reason
+    return out
+
+
+def acknowledgement_notes(rows: Mapping[str, Any],
+                          config: Mapping[str, Any] | None = None) -> dict[str, str]:
+    """``{key: sentence}`` for every acknowledged key that has a row and is NOT acknowledged:
+    the row no longer holds the acknowledged value, or its strategy is no longer in shadow mode.
+    For one INFO line per boot, so a list that went stale is visible and the operator is not told
+    to clear a tuned row without a word (L4 of the G4 review, 20 Nov 2026)."""
+    standing = acknowledged_shadow_rows(rows, config)
+    notes: dict[str, str] = {}
+    for key, (value, _reason) in ACKNOWLEDGED_SHADOW_ROWS.items():
+        if key not in rows or key in standing:
+            continue
+        mode_key = _ACKNOWLEDGED_WHILE_SHADOW.get(key)
+        if type(rows[key]) is type(value) and rows[key] == value and mode_key is not None:
+            notes[key] = (f"acknowledged row {key} = {value!r} is no longer acknowledged: "
+                          f"{mode_key} is not `shadow`, so it is warned about as stale again "
+                          f"(ACKNOWLEDGED_SHADOW_ROWS in tbot.config)")
+        else:
+            notes[key] = (f"acknowledged row {key} is now {rows[key]!r}, not the acknowledged "
+                          f"{value!r}: update ACKNOWLEDGED_SHADOW_ROWS in tbot.config in the same "
+                          f"change that set it, or clear the row")
+    return notes
+
+
+_DECIDED_26_NOV_2040 = (
+    "set by the operator's answer of Thu 26 Nov 2026, 20:40:38 ET: \"10%\" (to the bot's question of 20:37:11 ET whether to move the stop "
+    "to 10% now or keep 15% until the close of Fri 27 Nov 2026), and by his last explicit choice, the option Go to 10% at 23:56:17 ET, "
+    "made after a dialog had shown him the replay figures (the same money as 15%, a smaller worst lot and worst day, more losing lots) "
+    "and had said that it goes live before 09:30 ET on Fri 27 Nov only if every check passes, else 15% stays (a reading, not his "
+    "sentence about the key: his answers name no key); his rule of 23:57:17 ET (watch from -10%, sell at -15%) is research only and is "
+    "not built; the row has no end date, and the stop changes only by his yes, not before 30 new trades; CLAUDE.md LONG-TERM-STOP-10, "
+    "the amendment of 26 Nov 2026 inside the LONG-TERM entry; written with config_sync --set right before the restart that loads this "
+    "list; the way back is config_sync --set long_term_stop_fraction=0.15 (the trial of 24 Nov) or long_term_stop_fraction=0.2 (the "
+    "shipped default), with this entry changed in the same change")
+
+_DECIDED_25_NOV_1419 = (
+    "set by the operator's yes of Wed 25 Nov 2026, 14:19:41 ET, on his words: \"Okay, can you add to the evening build? And can you "
+    "start working on it? So just like before you start, you have to do research, make sure you're 100% sure.\" (read as his yes "
+    "to this one row, a reading and not his sentence about the key: the bot's reply of 14:13:05 ET said that the +5% level changes "
+    "paper trading and needs his yes; his message came after a second reply, 14:14:33 ET, about a dip right after a buy, and it "
+    "also asks to add that dip research to the evening build; the bot said at 14:21:45 ET that it read his Okay as the yes for this "
+    "row, and that one no from him drops it before the merge; CLAUDE.md LONG-TERM-PROFIT-FLOOR, the amendment of 25 Nov 2026); "
+    "the profit floor then sells an armed lot at a fresh printed bid at or below its price paid plus 5%, where the built-in level 0.0 "
+    "is the price paid itself (evidence: hindsight on 29 real lots of 19 to 25 Nov, +$120 on 3 lots, far below the 30-window "
+    "floor: section 3 of the research brief of 25 Nov 2026); he can set it back to 0.0 at any time")
+
+OPERATOR_SET_ROWS: dict[str, tuple[Any, str]] = {
+    "long_term_stop_fraction": (0.10, _DECIDED_26_NOV_2040),
+    "long_term_profit_floor_level": (0.05, _DECIDED_25_NOV_1419),
+}
+"""Settings rows the operator set by hand ON PURPOSE, each at exactly the value he set, with the dated reason
+(OPERATOR-SET-ROWS, 24 Nov 2026; the research brief of that night, box G2 of the night plan).
+
+The first entry is the stop of 10% (his answer of 26 Nov 2026, 20:40:38 ET: LONG-TERM-STOP-10; it replaced the 15% trial of 24 Nov 2026,
+LONG-TERM-STOP-15); the second (E2, 25 Nov 2026) is the profit floor's sell level 0.05 (the
+built-in level is 0.0, the price paid). Before this list a bare ``config_sync --apply`` deleted the row
+(``deleted ['long_term_stop_fraction']``, exit 0), and the settings read wrote "Clear it with: ... --apply
+long_term_stop_fraction" at WARNING 267 times on 24 Nov 2026, so a reader who followed the log undid the trial. It is
+the same class of defect as SHADOW-AUTO-PROMOTE-STALE (10 Nov 2026) and S-C11 (20 Nov 2026).
+
+A row is listed only while it holds THIS value, of this type: the same key at another value is a new decision nobody
+has listed, and is warned about as before. :func:`standing_rollback_rows` includes the listed rows, so
+:mod:`tbot.storage.config_sync` says each is kept on purpose (INFO, once per boot, nothing to clear, the way back is
+``--set``) and a bare ``--apply`` leaves it. Naming the key on the command line still clears it: that is the operator
+going back on purpose.
+
+Not a rollback, not a pin and not a default: it changes no value, adds no ``DEFAULTS`` key and gates nothing, so no
+frozen rule hash moves (the freeze reads ``DEFAULTS``, the settings rows and the profile pins, never this list).
+**Every ``--set`` of one of these keys needs this list edited in the same change**, and so does every new trial row he
+sets: nothing enforces that, so an entry that no longer matches is named once at INFO (:func:`operator_set_notes`,
+logged by ``config_sync.apply_overlay``) and its row is warned about as stale again. Every key must be a real setting
+whose default differs (``tests/test_operator_set_rows.py``), and each entry's words are checked against the transcript at the
+time its own reason gives. The list expires with the trial, not by date: when he decides, either the value moves into
+``DEFAULTS`` and the entry goes, or the row is set back and the entry goes.
+
+**Profile-blind, like the ten shadow rows** (:data:`ACKNOWLEDGED_SHADOW_ROWS`): on a prod profile the same row is said
+to be deliberate and a bare ``--apply`` leaves it, so a prod-host command cannot delete the paper host's row from the
+shared table. It changes no value: a key that a prod pin, floor or ceiling names must say so in its reason (a build-time
+guard, ``tests/test_operator_set_rows.py``); ``long_term_stop_fraction`` is in no pin and ``long_term`` is pinned off on
+prod (:data:`LONG_TERM_PINNED`)."""
+
+
+def operator_set_rows(rows: Mapping[str, Any]) -> dict[str, str]:
+    """``{key: reason}`` of the rows in ``rows`` that hold exactly the listed value (:data:`OPERATOR_SET_ROWS`).
+    Same type and equal: a ``15`` is not a listed ``0.15``, nor is ``"0.15"``, ``True`` or ``0.1500001``. No profile
+    and no mode condition."""
+    out: dict[str, str] = {}
+    for key, (value, reason) in OPERATOR_SET_ROWS.items():
+        if key in rows and type(rows[key]) is type(value) and rows[key] == value:
+            out[key] = reason
+    return out
+
+
+def operator_set_notes(rows: Mapping[str, Any]) -> dict[str, str]:
+    """``{key: sentence}`` for every listed key that has a row at ANOTHER value, for one INFO line per boot: the list
+    went stale (he moved the row and nobody edited the list), so the row is warned about as stale again and the
+    operator is not left to guess why."""
+    standing = operator_set_rows(rows)
+    return {key: (f"operator-set row {key} is now {rows[key]!r}, not the listed {value!r}: update OPERATOR_SET_ROWS in "
+                  f"tbot.config in the same change that set it, or clear the row")
+            for key, (value, _reason) in OPERATOR_SET_ROWS.items()
+            if key in rows and key not in standing}
 
 
 def standing_rollback_rows(config: Mapping[str, Any],
@@ -3735,6 +4706,9 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # Manual close (OPERATOR-MANUAL-CLOSE, 9 Nov 2026): the same reasoning, one row, a NEW key.
     kept |= frozenset(k for k, v in MANUAL_CLOSE_ROLLBACK.items()
                       if k in rows and rows[k] is v)
+    # The Sell button acts at once (N16, 20 Nov 2026): the same reasoning, one row, a NEW key.
+    kept |= frozenset(k for k, v in MANUAL_CLOSE_FAST_LANE_ROLLBACK.items()
+                      if k in rows and rows[k] is v)
     # LONG-TERM (27 Oct 2026): the way back is four rows (`long_term_enabled` false; its
     # capital, per-contract cap and daily cap at their floors), deliberate in either state of
     # every switch above for the chart gate's reason: all four keys are NEW, no old default can
@@ -3742,6 +4716,39 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # operator's decision.
     kept |= frozenset(k for k, v in LONG_TERM_ROLLBACK.items()
                       if k in rows and rows[k] == v)
+    # LONG-TERM-SAME-DAY (18 Nov 2026): the way back is one row (`long_term_same_day_only` false),
+    # a NEW key with no stale seeded copy; a bare `--apply` would delete it and re-seed True under
+    # the operator's rollback. A bool only, judged with `is`, so a `0` is not the operator going
+    # back.
+    kept |= frozenset(k for k, v in LONG_TERM_SAME_DAY_ROLLBACK.items()
+                      if k in rows and rows[k] is v)
+    # LONG-TERM-ONE-SIDE and LONG-TERM-GATE-FIRST-SHADOW (wave 3): the way back is one row each (each set to
+    # False), both NEW keys with no stale seeded copy; a bare `--apply` would delete either and re-seed True
+    # under the rollback. A bool only, judged with `is`.
+    for rollback in (LONG_TERM_ONE_SIDE_ROLLBACK, LONG_TERM_GATE_FIRST_ROLLBACK, LONG_TERM_ENTRY_RECORD_ROLLBACK):
+        kept |= frozenset(k for k, v in rollback.items() if k in rows and rows[k] is v)
+    # LONG-TERM-PROFIT-FLOOR (24 Nov 2026): the way back is one row (`long_term_profit_floor_enabled` false), a NEW key with no
+    # stale seeded copy; a bare `--apply` would delete it and re-seed True under the rollback. A bool only, judged with `is`.
+    kept |= frozenset(k for k, v in LONG_TERM_PROFIT_FLOOR_ROLLBACK.items() if k in rows and rows[k] is v)
+    # ...and the pause's (fix round): a NUMBER row, so equality on a real number (never a bool: `False == 0`).
+    kept |= frozenset(k for k, v in LONG_TERM_PROFIT_FLOOR_PAUSE_ROLLBACK.items()
+                      if k in rows and type(rows[k]) in (int, float) and rows[k] == v)
+    # LONG-TERM-SESSION-END-STALE (24 Nov 2026): the way back is one row (`long_term_session_end_stale_ok` false), a NEW key with no
+    # stale seeded copy; a bare `--apply` would delete it and re-seed True under the rollback. A bool only, judged with `is`.
+    kept |= frozenset(k for k, v in LONG_TERM_SESSION_END_STALE_ROLLBACK.items() if k in rows and rows[k] is v)
+    # LONG-TERM-STOP-2READINGS (27 Nov 2026): the way back is one row (`long_term_stop_second_reading` false), a NEW key with no stale seeded
+    # copy; a bare `--apply` would delete it and re-seed True under the rollback. A bool only, judged with `is`.
+    kept |= frozenset(k for k, v in LONG_TERM_STOP_SECOND_READING_ROLLBACK.items() if k in rows and rows[k] is v)
+    # LONG-TERM-FIRST-ENTRY (27 Nov 2026): the way back is one NUMBER row (`long_term_first_entry_min` 1.0), a NEW key with no stale seeded copy:
+    # an exact real number (never a bool: `True == 1.0`), or a bare `--apply` would delete it and re-seed 20.0.
+    kept |= frozenset(k for k, v in LONG_TERM_FIRST_ENTRY_ROLLBACK.items()
+                      if k in rows and type(rows[k]) in (int, float) and rows[k] == v)
+    # PAPER-LOSS-HALTS-OFF (18 Nov 2026): the way back is one row per switch (each set to True), both
+    # NEW keys with no stale seeded copy; a bare `--apply` would delete either and re-seed the paper
+    # default (False) under the rollback. A bool only, judged with `is`, so a `1` is not the
+    # operator going back.
+    for rollback in (PAPER_LOSS_HALTS_ROLLBACK, PAPER_FRICTION_BUDGET_ROLLBACK):
+        kept |= frozenset(k for k, v in rollback.items() if k in rows and rows[k] is v)
     # R17-SAME-DAY (19 Oct 2026): the way back is one row (`earnings_blackout_mode` full), a NEW
     # key with no stale seeded copy; a bare `--apply` would delete it and re-seed `same_day`.
     kept |= frozenset(k for k, v in R17_ROLLBACK.items()
@@ -3782,6 +4789,50 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # default (True) under the operator's rollback. A bool only, judged with `is`.
     kept |= frozenset(k for k, v in SHADOW_AUTO_PROMOTION_ROLLBACK.items()
                       if k in rows and rows[k] is v)
+    # LEARNING-LOOP (17 Nov 2026): the way back is one row per switch (the nightly loop off; the
+    # Apply gate lifted, a gate retired on 25 Nov 2026), both NEW keys with no stale seeded copy. A bare `--apply` would delete
+    # either and re-seed the paper default (True) under the rollback. A bool only, judged with `is`.
+    for rollback in (RULE_LOOP_ROLLBACK, RULE_PROMOTION_GATE_ROLLBACK, LEARNING_ARCHIVE_ROLLBACK):
+        kept |= frozenset(k for k, v in rollback.items() if k in rows and rows[k] is v)
+    # DESK-SHADOW-BAR (18 Nov 2026): the way back is one row (the what-if switch false), a NEW key
+    # with no stale seeded copy; a bare `--apply` would delete it and re-seed the paper default
+    # (True) under the rollback. A bool only, judged with `is`.
+    kept |= frozenset(k for k, v in SIGNAL_DESK_SHADOW_BAR_ROLLBACK.items()
+                      if k in rows and rows[k] is v)
+    # ARMS-WHILE-REFUSED (24 Nov 2026): the way back is one row (`shadow_arms_enabled` false); a bare
+    # `--apply` would delete it and re-seed the paper default (True) under the rollback. A bool only,
+    # judged with `is`, so a `0` is not the operator going back.
+    kept |= frozenset(k for k, v in SHADOW_ARMS_ROLLBACK.items()
+                      if k in rows and rows[k] is v)
+    # HELD-WATCH-ACT (17 Nov 2026): the way back is one row (`held_read_mode` off), a NEW key with
+    # no stale seeded copy, deliberate in either state of every switch above; a bare `--apply`
+    # would delete it and re-seed `act` under the operator's rollback. `shadow` is a deliberate
+    # row too (the read is sent and decides nothing). A string only, judged by exact equality, so
+    # `Off` or a number is not the operator going back.
+    kept |= frozenset(k for k, v in HELD_READ_ROLLBACK.items()
+                      if k in rows and type(rows[k]) is str and rows[k] == v)
+    if type(rows.get("held_read_mode")) is str and rows["held_read_mode"] == "shadow":
+        kept |= frozenset({"held_read_mode"})
+    # HELD-READ-EVERY-5S (22 Nov 2026): the way back is one row (`held_read_keep_trying` false), a NEW key with no
+    # stale seeded copy; a bare `--apply` would delete it and re-seed True under the operator's rollback. A bool
+    # only, judged with `is`, so a `0` is not the operator going back.
+    kept |= frozenset(k for k, v in HELD_READ_KEEP_TRYING_ROLLBACK.items()
+                      if k in rows and rows[k] is v)
+    # LONG-TERM-ENTRY-READ (wave 3, plan row 16): the way back is one row (`off`), a NEW key with no stale
+    # seeded copy. The built-in default is `read_resend`, so a bare `--apply` would delete an `off`, `shadow`
+    # or `read` row and re-seed the default under the operator's choice: all three are kept. A string only,
+    # judged by exact equality, so `Off` or a number is not the operator going back.
+    if (type(rows.get("long_term_entry_read_mode")) is str
+            and rows["long_term_entry_read_mode"] in LONG_TERM_ENTRY_READ_MODES
+            and rows["long_term_entry_read_mode"] != DEFAULTS["long_term_entry_read_mode"]):
+        kept |= frozenset({"long_term_entry_read_mode"})
+    # S-C11 (20 Nov 2026): the deliberate shadow rows, each at the value the operator chose. Not a
+    # rollback; kept for the same two reasons: said as deliberate, never advised for clearing, and
+    # left alone by a bare `--apply`.
+    kept |= frozenset(acknowledged_shadow_rows(rows, config))
+    # OPERATOR-SET-ROWS (24 Nov 2026): a row the operator set by hand at exactly the listed value (the stop and the floor level). Not a
+    # rollback and not a shadow row; kept for the same two reasons, and left alone by a bare `--apply`.
+    kept |= frozenset(operator_set_rows(rows))
     return kept | watch | exit_fill
 
 
@@ -4113,6 +5164,14 @@ def enforce_profile(cfg: dict[str, Any],
                     "prod: %s=%r is the paper account's manual-close CLI; using %r. Manual "
                     "close runs on paper only", key, cfg[key], pinned)
                 cfg[key] = pinned
+        # N16 (20 Nov 2026): the fast lane sends a real order within seconds of a click, from a
+        # pass that is not a cycle. OFF on prod at every door, judged with `is not`.
+        for key, pinned in MANUAL_CLOSE_FAST_LANE_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r is the paper account's instant Sell; using %r. The fast lane "
+                    "runs on paper only", key, cfg[key], pinned)
+                cfg[key] = pinned
         # LONG-TERM (27 Oct 2026): the operator's long-term strategy is the paper account's own
         # decision and has shown no edge (every real variant lost money on 21 sessions, Part A
         # of docs/audit/research/long-term-strategy.md). A prod profile (or any real-money
@@ -4123,6 +5182,105 @@ def enforce_profile(cfg: dict[str, Any],
                 log.warning(
                     "prod: %s=%r is the paper account's long-term strategy; using %r. The "
                     "operator's long-term rule runs on paper only", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # LONG-TERM-SAME-DAY (18 Nov 2026): the same-day sale only adds a sale and removes
+        # overnight gap risk, so a prod profile (or any real-money venue's credentials) holds it
+        # ON at every door. Judged with `is not`: a `0`, a string or `None` is replaced by the
+        # real boolean.
+        for key, pinned in LONG_TERM_SAME_DAY_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r would carry a long-term lot overnight; using %r. Only a paper "
+                    "profile may carry a long-term lot overnight", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # LONG-TERM-ONE-SIDE (wave 3): R22 only refuses an entry, so a prod profile (or any real-money
+        # venue's credentials) holds it ON at every door, judged with `is not`.
+        for key, pinned in LONG_TERM_ONE_SIDE_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r would let long_term hold both sides; using %r. The one-side rule "
+                    "holds on every profile", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # LONG-TERM-GATE-FIRST-SHADOW (wave 3): the gate-first record is the paper account's own
+        # measurement. A prod profile (or any real-money venue's credentials) holds it OFF at every door.
+        for key, pinned in LONG_TERM_GATE_FIRST_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r is the paper account's gate-first record; using %r. The record runs "
+                    "on paper only", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # LONG-TERM-PROFIT-FLOOR (24 Nov 2026): the floor is the paper account's own decision. A prod profile (or any
+        # real-money venue's credentials) holds it OFF at every door, judged with `is not`.
+        for key, pinned in LONG_TERM_PROFIT_FLOOR_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r is the paper account's long-term profit floor; using %r. The floor runs on paper "
+                    "only", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # LONG-TERM-SESSION-END-STALE (24 Nov 2026): the close sale prices an order off an OLD print: the paper account's own
+        # decision. A prod profile (or any real-money venue's credentials) holds it OFF at every door, judged with `is not`.
+        for key, pinned in LONG_TERM_SESSION_END_STALE_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r would sell a long_term lot off an old print; using %r. The close sale off the last known "
+                    "bid runs on paper only", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # LONG-TERM-STOP-2READINGS (27 Nov 2026): selling a falling lot one reading later is the paper account's own decision. A prod profile (or any
+        # real-money venue's credentials) holds it OFF (the plain stop) at every door, judged with `is not`.
+        for key, pinned in LONG_TERM_STOP_SECOND_READING_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r would sell a long_term lot one reading later than the plain stop; using %r. The second-reading stop "
+                    "runs on paper only", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # The floor's pause (fix round): moot on prod, and held at 0 like the switch beside it. Exact number, exact type.
+        for key, pinned in LONG_TERM_PROFIT_FLOOR_PAUSE_PINNED.items():
+            if key in cfg and not (type(cfg[key]) is float and cfg[key] == pinned):
+                log.warning(
+                    "prod: %s=%r would pause long_term after a profit-floor sale; using %r. The floor and its pause run on "
+                    "paper only", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # PAPER-LOSS-HALTS-OFF (18 Nov 2026): the three loss halts and R7 are off on the PAPER
+        # account only. A prod profile (or any real-money venue's credentials) holds both
+        # switches ON at every door, judged with `is not` so a `0`, a string or None is replaced
+        # by the real boolean.
+        for pins in (PAPER_LOSS_HALTS_PINNED, PAPER_FRICTION_BUDGET_PINNED):
+            for key, pinned in pins.items():
+                if key in cfg and cfg[key] is not pinned:
+                    log.warning(
+                        "prod: %s=%r would switch off a loss control; using %r. The loss halts "
+                        "and the daily friction budget are off on the paper account only",
+                        key, cfg[key], pinned)
+                    cfg[key] = pinned
+        # HELD-WATCH-ACT (17 Nov 2026): the in-cycle held-contract read makes a held lot sellable
+        # on a price the chain scan did not produce. It is the paper account's own decision and
+        # rests on no measured edge, so a prod profile (or any real-money venue's credentials)
+        # runs it OFF at every door. Judged by exact string equality, so a `True`, a number or
+        # `Act` does not slip by.
+        for key, pinned in HELD_READ_PINNED.items():
+            if key in cfg and not (type(cfg[key]) is str and cfg[key] == pinned):
+                log.warning(
+                    "prod: %s=%r is the paper account's held-contract read; using %r. Selling "
+                    "a held lot off a read the chain scan did not produce is paper-only",
+                    key, cfg[key], pinned)
+                cfg[key] = pinned
+        # HELD-READ-EVERY-5S (22 Nov 2026): a held read that keeps trying is the paper account's own decision and
+        # rests on no measured edge. A prod profile (or any real-money venue's credentials) runs it OFF at every
+        # door, judged with `is not` so a `1`, a string or `None` is replaced by the real boolean.
+        for key, pinned in HELD_READ_KEEP_TRYING_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r is the paper account's keep-trying held read; using %r. A held read that "
+                    "keeps trying through a pause is paper-only", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # LONG-TERM-ENTRY-READ (wave 3, plan row 16): pricing a `long_term` entry off a fresh read and
+        # sending it once more after a cancel is the paper account's own decision. A prod profile (or any
+        # real-money venue's credentials) runs it OFF at every door, judged by exact string equality.
+        for key, pinned in LONG_TERM_ENTRY_READ_PINNED.items():
+            if key in cfg and not (type(cfg[key]) is str and cfg[key] == pinned):
+                log.warning(
+                    "prod: %s=%r is the paper account's entry read; using %r. Pricing an entry off a "
+                    "fresh read, and sending it once more, is paper-only", key, cfg[key], pinned)
                 cfg[key] = pinned
         # R17-SAME-DAY (19 Oct 2026): opening R17's earnings blackout to same-day trades is the
         # paper account's own decision and rests on no measurement. A prod profile (or any
@@ -4168,6 +5326,32 @@ def enforce_profile(cfg: dict[str, Any],
                 log.warning(
                     "prod: %s=%r would let opening_drive trade below its own earned "
                     "confidence; using %r. Paper only", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # LEARNING-LOOP (17 Nov 2026): the nightly loop is the paper account's own research tool.
+        # A prod profile (or any real-money venue's credentials) runs it OFF at every door.
+        for key, pinned in RULE_LOOP_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r is the paper account's nightly rule loop; using %r. The "
+                    "loop runs on paper only", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # LEARNING-LOOP (17 Nov 2026): the Apply gate was a restriction, so prod held it ON. The gate and the Apply
+        # button were removed on 25 Nov 2026 (D12) and nothing reads the switch; the pin stays so a prod host holds the same
+        # value the eight registered rules froze. Judged with `is not`: a `1`, a string or None is replaced by the real boolean.
+        for key, pinned in RULE_PROMOTION_GATE_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r is the retired Apply-gate switch (nothing reads it since 25 Nov 2026); using "
+                    "%r, the value the registered rules froze", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # DESK-SHADOW-BAR (18 Nov 2026): the desk's what-if rows are the paper account's own
+        # research record. A prod profile (or any real-money venue's credentials) runs the switch
+        # OFF at every door. Judged with `is not`: a `1` or a string is replaced.
+        for key, pinned in SIGNAL_DESK_SHADOW_BAR_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r is the paper account's desk what-if record; using %r. The "
+                    "desk records what-if rows on paper only", key, cfg[key], pinned)
                 cfg[key] = pinned
         # DRIVE-TRIGGER (13 Oct 2026): the earlier trigger and the one-minute re-entry gap are the
         # paper account's own decision. A FLOOR, because for both a higher number is the safer

@@ -108,6 +108,8 @@ __all__ = [
     "EXIT_CONCESSION_FLOOR_FRACTION",
     "EXIT_CONCESSION_PER_UNFILLED",
     "GAIN_REASONS",
+    "LONG_TERM_SESSION_END",
+    "LONG_TERM_SESSION_END_STALE",
     "MIN_TICK",
     "MUST_FILL_REASONS",
     "THETA_BUDGET_DEFAULT",
@@ -596,8 +598,9 @@ class ExitRules:
     trail_max_quote_age_s: float = 30.0
     """How old a quote may be and still be trusted to *ratchet* the trail.
 
-    30 seconds, matching ``MAX_PYTH_STAMP_AGE_S`` and the real-time gate M1
-    in DESIGN-webull-primary-chain section 7. This governs only whether the
+    30 seconds, matching ``webull_chain.MAX_STOCK_PRINT_REALTIME_AGE_S`` (once
+    ``MAX_PYTH_STAMP_AGE_S``) and the real-time gate M1 in
+    DESIGN-webull-primary-chain section 7. This governs only whether the
     stop may move (freeze rather than guess, section 2.5); it has no effect
     on whether the trail *fires* -- see F11 at the top of this module and
     ``test_a_stale_trail_quote_stopped_the_trail_exit_from_firing``, which
@@ -1178,6 +1181,34 @@ def _require_aware(now: dt.datetime) -> None:
     """Refuse a naive clock rather than let ``astimezone`` guess the host's zone."""
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("timestamps must be timezone-aware")
+
+
+EDGE_TOLERANCE = 1e-9
+"""How far short of its edge a gain fraction may land and still count as AT the edge.
+
+``(mark - entry) / entry`` is binary floating point, and a price that is exactly +50% of the price
+paid is not exactly 0.5: 2.52 paid and a 3.78 mark give 0.4999999999999999, so ``>= 0.50`` held a
+lot the rule says to sell, and a bid at exactly -25% (0.60 paid, 0.45 bid) gave -0.2499999999999999
+against ``<= -0.25``. Found for ``long_term`` first (M-1, 21 Nov 2026,
+``tbot.paper_trading.risk.long_term_exits.EDGE_TOLERANCE``, the same number, pinned equal by
+``tests/test_a_mark_at_exactly_the_ladder_target_missed_the_target.py``); this is the shared
+ladder's own copy, so that no import cycle is needed and either change reverts alone.
+
+Why 1e-9: the arithmetic's own error is about 1e-16, so 1e-9 is ten million times it. And it is far
+below any real price step: one cent on the dearest premium the bot may buy ($50) is 2e-4 of the
+price paid, so 1e-9 is about five millionths of one tick. No price on the tick grid can fall inside
+the margin without being exactly at the edge. A module constant, not a setting: it is a numeric
+margin and moves no edge by a tick."""
+
+
+def _reached_target(change: float, target_fraction: float) -> bool:
+    """Is the gain at or above the target, to within :data:`EDGE_TOLERANCE`?"""
+    return change >= target_fraction - EDGE_TOLERANCE
+
+
+def _reached_stop(change: float, stop_fraction: float) -> bool:
+    """Is the gain at or below the stop (``-stop_fraction``), to within :data:`EDGE_TOLERANCE`?"""
+    return change <= -stop_fraction + EDGE_TOLERANCE
 
 
 PRE_RELEASE_DAYS = (1, 2)
@@ -2394,7 +2425,7 @@ def should_exit(
         and trail_stop >= entry_price
         and trail_sized_this_cycle
     )
-    if change >= r.target_fraction and not trail_is_holding_this_position_open:
+    if _reached_target(change, r.target_fraction) and not trail_is_holding_this_position_open:
         return ExitDecision(ExitReason.TARGET, f"{change:+.0%} against a "
                                                f"{r.target_fraction:+.0%} target")
     # QUICK_PROFIT: where TARGET sits in the precedence list, and checked after it, so
@@ -2439,7 +2470,7 @@ def should_exit(
         stop_change, basis = (sellable - entry_price) / entry_price, "bid"
     else:
         stop_change, basis = change, "mark"
-    if stop_change <= -r.stop_fraction:
+    if _reached_stop(stop_change, r.stop_fraction):
         detail = (f"{stop_change:+.0%} on the {basis} against a "
                   f"-{r.stop_fraction:.0%} stop")
         if basis == "bid":
@@ -2820,10 +2851,34 @@ below. It binds the tick term only. The per-unfilled ladder above
 evidence of a falling contract and keeps its own, deeper cap.
 """
 
-MUST_FILL_REASONS: frozenset[ExitReason] = frozenset(
+LONG_TERM_SESSION_END = "long_term_session_end"
+"""The value of ``tbot.paper_trading.risk.long_term_exits.LongTermExitReason.SESSION_END``, the
+``long_term`` strategy's own same-day sale (LONG-TERM-SAME-DAY, 18 Nov 2026).
+
+Declared HERE, as a plain string, because :data:`MUST_FILL_REASONS` must name it and this module
+may not import ``long_term_exits`` (that module already imports from this one, and the reverse
+import would cycle). ``long_term_exits`` builds its enum member from THIS constant, so the two
+cannot drift apart (``test_the_session_end_value_in_must_fill_is_the_enums``). Both reason enums are
+``StrEnum``, so ``LongTermExitReason.SESSION_END in MUST_FILL_REASONS`` is a plain string match."""
+
+LONG_TERM_SESSION_END_STALE = "long_term_session_end_stale"
+"""The value of ``tbot.paper_trading.risk.long_term_exits.LongTermExitReason.SESSION_END_STALE``: ``long_term``'s same-day sale
+struck from the LAST KNOWN printed bid when no fresh one exists in the last ten minutes before the close
+(LONG-TERM-SESSION-END-STALE, 24 Nov 2026). Declared HERE for the reason :data:`LONG_TERM_SESSION_END` is: :data:`MUST_FILL_REASONS`
+must name it and this module may not import ``long_term_exits``. ``long_term_exits`` builds its enum member from THIS constant, so
+the two cannot drift apart. It starts with ``long_term_`` (the ledger views find an exit order by that prefix) and is a member of
+no re-buy set: it fires on the calendar, not on the price."""
+
+MUST_FILL_REASONS: frozenset[ExitReason | str] = frozenset(
     {ExitReason.STOP, ExitReason.TRAIL, ExitReason.SESSION_END, ExitReason.EXPIRY,
-     ExitReason.UNPRICEABLE})
+     ExitReason.UNPRICEABLE, LONG_TERM_SESSION_END, LONG_TERM_SESSION_END_STALE})
 """The rungs whose offer is conceded twice as far: the ones that exist to be out.
+
+``long_term``'s own same-day sale (:data:`LONG_TERM_SESSION_END`) is the one member that is not an
+:class:`ExitReason`: like the shared session-end flatten it has no better cycle, because its lot
+is carried overnight if the sale does not fill. Its stop (``long_term_stop``) is NOT a member and
+keeps its own concession, so no other paper exit changed. The same sale struck from an old print
+(:data:`LONG_TERM_SESSION_END_STALE`, 24 Nov 2026) is the second member of that kind, for the same reason.
 
 A stop fires because the contract is falling, so the bid at the venue is more likely a tick or
 two under the printed one than on any other rung; the session-end flatten, an expiry and an

@@ -39,15 +39,15 @@ from tbot.web.api_namespace import (
     namespaced_path,
 )
 from tests.page_harness import legacy_path
-from tests.test_dashboard_render import fetched_paths, script_code
+from tests.test_dashboard_render import READS_STOPPED_ON_PURPOSE, fetched_paths, script_code
 
 #: Pinned by name. Changing a route's bucket must change this file too.
 PAPER = {"/api/long_term"}
 SHADOW = {
     "/api/drive_earn_back", "/api/opening_drive", "/api/macd_rsi", "/api/watch_macd_rsi",
-    "/api/lab", "/api/model_proposed_books", "/api/shadow",
+    "/api/lab", "/api/shadow",
     "/api/shadow_pnl", "/api/shadow_auto_promotions", "/api/exit_arms",
-    "/api/strategy_boxes", "/api/signals",
+    "/api/strategy_boxes", "/api/signals", "/api/rule_loop",
 }
 
 #: The query strings the page itself sends (index.html's refresh()).
@@ -56,19 +56,22 @@ PAGE_QUERIES = {
     "/api/trades": "?limit=200",
     "/api/cycles": "?limit=30",
     "/api/watch_macd_rsi": "?symbol=all",
+    "/api/all_trades": "?days=5",
 }
 
 #: FastAPI's own routes and the page itself: not data routes, never namespaced.
 NOT_NAMESPACED = {"/", "/openapi.json", "/api/docs", "/docs/oauth2-redirect", "/redoc",
                   "/static"}
 
-#: LLM-CONSOLE Features 7 and 7b (14 Nov 2026): this dashboard's first-ever POST routes, user-
-#: triggered actions rather than data the page reads on load -- never part of the GET-based
-#: old-path/namespaced-path aliasing this whole file guards (`_old_paths` already excludes
-#: non-GET routes for the same reason). Pinned by its own fetched prefix (the longest literal
-#: text `fetched_paths()` can ever capture from a dynamic template-literal URL), the same
-#: "pinned by name" convention every other set in this file already uses.
-ACTION_ROUTE_PREFIXES = {"/api/long_term/council_proposals/", "/api/manual_close/"}
+#: LLM-CONSOLE Feature 7b (14 Nov 2026) (D12, 25 Nov 2026: the Apply, Reject and Run Council Now routes went
+#: with the model layer, so only the Sell route is left): this
+#: dashboard's POST route, user-triggered actions rather than data the page reads on load --
+#: never part of the GET-based old-path/namespaced-path aliasing this whole file guards
+#: (`_old_paths` already excludes non-GET routes for the same reason). Pinned by its own
+#: fetched prefix (the longest literal text `fetched_paths()` can ever capture from a dynamic
+#: template-literal URL, or the exact static path when the route has no dynamic segment), the
+#: same "pinned by name" convention every other set in this file already uses.
+ACTION_ROUTE_PREFIXES = {"/api/manual_close/"}
 
 NAMESPACED = re.compile(r"^/api/(?:" + "|".join(BUCKETS) + r")/")
 
@@ -213,15 +216,18 @@ def test_the_page_reads_every_route_at_its_namespaced_path_and_no_old_path(app):
     served = set(_api_routes(app))
     unserved = sorted(u for u in api_asked if u not in served)
     assert not unserved, f"the page reads a path the API does not serve: {unserved}"
-    unread = sorted({namespaced_path(p) for p in API_NAMESPACE} - api_asked)
+    # Layout C, group 1, step 8 (26 Nov 2026, his answer 9): eight routes stay served and the page does not read them.
+    stopped = {namespaced_path(p) for p in READS_STOPPED_ON_PURPOSE}
+    unread = sorted({namespaced_path(p) for p in API_NAMESPACE} - api_asked - stopped)
     assert not unread, f"a namespaced route the page never reads: {unread}"
+    assert not (stopped & api_asked), f"the page reads a route it stopped reading: {sorted(stopped & api_asked)}"
 
 
 def test_every_url_the_page_fetches_is_answered_by_the_real_app(app):
     client = TestClient(app, raise_server_exceptions=False)
     urls = sorted(u for u in fetched_paths() if u.startswith("/api/")
                   and not any(u.startswith(p) for p in ACTION_ROUTE_PREFIXES))
-    assert len(urls) == len(API_NAMESPACE), urls
+    assert len(urls) == len(API_NAMESPACE) - len(READS_STOPPED_ON_PURPOSE), urls         # step 8: eight routes are served and not read
     for url in urls:
         response = client.get(url)
         assert response.status_code == 200, (url, response.status_code, response.text[:300])

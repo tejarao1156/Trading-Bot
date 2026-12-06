@@ -29,7 +29,7 @@ measured**, and the design note's model is optimistic by about 10x against the l
 |---|---|
 | **Writer, and its cycle** | `Application._watch_tick`, on the loop's own thread, every `held_watch_seconds` inside the idle gap of each cycle while a long lot is held at this broker's venue. Inputs: `WebullChainBuilder.refresh` (one option request for every held contract, one stock print). |
 | **Reader, and where it is visible** | `/api/positions` (a row's `mark` is the newer of the cycle's and the watch's, with `marked_at`, `mark_age_s`, `mark_source`, `mark_stale`, `mark_basis`), `/api/account` (equity priced with the same marks, `mark_age_s` of the OLDEST mark), `/api/health` (one `held_watch` row), the page's mark cell, a per-gap INFO line, the boot line, and `data_dir/held_watch/<ET date>.jsonl`. No new route. |
-| **Across a restart** | Nothing in memory is relied on. The shared rate ledger still carries the window (another writer's sends count against this process); the first scan re-teaches the reservation its request count and until then the watch asks nothing; the recorder reads its own file back for its keys; the dashboard reading is `None` until the first tick, which is the unchanged payload. |
+| **Across a restart** | Nothing in memory is relied on. The shared rate ledger still carries the window (another writer's sends count against this process); the first scan re-teaches the reservation its request count and until then the watch asks nothing; the recorder reads its own file back for its keys; the dashboard reading is `None` until the first tick, and rows carry their cycle marks' age keys until then (G13). |
 | **Which venue is asking** | The lots read are the long lots whose venue agrees with `engine.broker.venue` (or is unknown, as `venues_disagree` reads it). A lot at another venue is the interlock's to name, not the watch's to read. |
 
 ## The request budget (the arithmetic the code uses)
@@ -105,9 +105,20 @@ so is a quote whose own stamp is older than the exits' fresh-bid bound
 (`ExitRules.trail_max_quote_age_s`, 30 s, the number `quick_profit_bid` refuses a bid older than,
 read off the rules the engine is exiting on): the position keeps the cycle's mark, labelled the
 cycle's, with its own age. A quote the exits would not sell off is never drawn "live". A watch mark
-older than 15 s (a ticking watch over a slow quote, or a stopped one) is `mark_stale`. The overlay applies only where the watch's reading is newer than the cycle the view
-describes; the cycle's snapshot, marks, history and view are never written by the watch. With the
-watch off (or before its first tick) every payload is exactly what it was.
+older than 15 s (a ticking watch over a slow quote, or a stopped one) is `mark_stale`. The overlay applies, per contract, only where the watch's mark is **dated newer** than the cycle's mark
+of that contract (G13, 17 Nov 2026: it used to compare the watch's time with the cycle's own instant,
+so a cycle that published a mark read off an 80-minute-old book replaced a watch mark seconds old); the
+cycle's snapshot, marks, history and view are never written by the watch.
+
+A **cycle mark is dated by its own book**: `marked_at` is `marks_detail_at` (the instant `get_marks`
+measured the ages at) minus that contract's `Mark.effective_age_s`, `mark_age_s` is now minus that,
+and `mark_stale` is `mark_age_s` over twice the cycle length. A mark whose age is unknown (no
+detail row, NaN, infinite, negative) is `mark_stale: true` with `mark_age_s: null`: unknown is not
+fresh. A lot with no mark at all has `mark_age_s`, `mark_source` and `mark_stale` all `null`. With
+the watch off (or before its first tick) the rows and the account carry these keys too, so a stale
+cycle mark is labelled in both modes; the promise "every payload is exactly what it was" holds
+for everything but those age keys (`/api/account` gains `marked_at`, `mark_age_s`, `mark_source` and
+`mark_stale`, the oldest priced mark's).
 
 No freshmark shift is applied to a watch mark: a book seconds old has no age to correct, the shift
 needs a second spot source the watch does not have, and a modelled number on a fresh book is
@@ -155,6 +166,33 @@ own recorded book had no quote update at all inside 60 s for 7% of the low-delta
 contract may sit on the cycle's mark more often than a fast one; the recorder's `quote_age_s` and
 `mark_gap` fields are what will say, after the first session that runs the watch.
 
+## The in-cycle read (HELD-WATCH-ACT, 17 Nov 2026): the engine's own read, not the watch's tick
+
+`held_watch_mode: act` stays reserved and refused. What the operator answered at 22:51 ET on 17 Nov
+2026 ("yes to all", to a chat table whose row L2 read "Stop and target act on the watcher's prices |
+The next night after R4, with your yes"; the wording "Change B: ... (D3)" is the plan file's; read as
+yes to L2, a reading and not his words about L2: CLAUDE.md section 4 has the full quotation) is built
+as a different thing, under a key of its own, `held_read_mode` (`off`, `shadow`, `act`; paper
+default `act`; a prod profile or any real-money credential runs `off`). Why not the watch's tick
+(option 1 of `docs/audit/research/held-watch-act-2026-11-17.md`): a tick is 8 to 190 s old at the
+exit stage, usable in 18 of 68 cycles on 17 Nov, and the watch is silent exactly when the scan is
+failing (its gate holds while the shared reader counts a failure). So the engine asks once, itself.
+
+* **When.** Only for a held `long_term` lot at this broker's venue whose chain quote is missing or
+  older than the exits' fresh-bid bound (30 s), inside the session. A healthy cycle sends nothing.
+* **What.** `Engine._held_read_picks`, at the top of `_run_exits`, calls `held_reads`
+  (`tbot.data.webull_held_read.HeldReader`): one batched option request on the shared reader
+  (`WebullQuotes.held_snapshot`, the watch's request behind a gate that holds only for an open
+  breaker), counted on the scan's own rolling window before it is sent and never waited for.
+* **The price.** The lot's quote AND its mark both come from that one read (a stale level beside a
+  fresh spread fires a false stop); the decision is the same `long_term_exits.decide`, the order is
+  the same one `broker.submit` in the same loop, and the age is measured at the instant of the
+  decision, not at the receipt. Two-sided, stamped, stamp at most 2 s ahead of the clock, at most
+  30 s old, or no sale.
+* **Not here.** No other strategy's lot is read. The cycle's own marks (equity, kill switch,
+  drawdown) are unchanged. No confirmation rule for a stop (decision O2 of the brief, open). The
+  dashboard's stale-mark labelling (Q1) is a separate change.
+
 ## Not built here (part B and later, named so nobody mistakes the key for it)
 
 `act` (the engine's exit action on a tick), `_exit_one`, `marks_from`, the confirmation rule, the
@@ -182,3 +220,18 @@ section 5 is roughly four weeks away.
   base_tsla's, byte for byte. Paper and prod both run `publish`; prod may switch it off and never
   runs it faster than 5 s or above 12 requests a minute. **Not measured:** any live cadence. The
   design note's model is optimistic by about 10x.
+
+## Amended 22 Nov 2026: the watch keeps trying (HELD-READ-EVERY-5S, `held_read_keep_trying`)
+
+With `held_read_keep_trying` ON (paper only) the watch no longer goes silent for a slow host. The
+idle loop keeps its 5 s step through a shared pause, a run of timeouts, a connection error or a
+server error. It stops sending for two reasons only: a rate limit (HTTP 429: 60 s, then 120, 300
+and 900 s when repeated with no answer between, counted from the answer) and a refusal of access
+(HTTP 401 or 403: 60 s, drawn red on the health row). A tick that may not send says why on its
+reading. The stock print keeps the strict gate, and so does the chain scan. Without a scan count
+(after a restart) it assumes 40 requests. One request needs one request of the shared window (the
+8-request reserve is dropped), and its own ceiling of 12 a minute stays. OFF, everything above is
+the text of this file as it was. The paragraph "a 429 on it opens the shared breaker for 900 s
+exactly as the scan's would" still holds for the scan, the listing, the stock print and the entry
+read, and the 900 s is still set after a held 429; the held read alone goes back after the short
+wait. Entry: `CLAUDE.md` section 4, HELD-READ-EVERY-5S.

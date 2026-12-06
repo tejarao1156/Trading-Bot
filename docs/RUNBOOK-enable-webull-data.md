@@ -82,7 +82,7 @@ quotes host and the real-money order host are the *same* endpoint,
 | `TBOT_WEBULL_CHAIN` | **arms a REAL chain reader (§2)** | off | with it off, `webull_chain` is still the only registered chain source, and every cycle is a no-book cycle (§2) |
 | `WEBULL_DATA_APP_KEY` / `WEBULL_DATA_APP_SECRET` | quotes AND chain | — | shared by both; read only by `tbot.data.webull_quotes` |
 | `WEBULL_DATA_ENDPOINT` | quotes AND chain (optional) | `api.sandbox.webull.com` | **no inline `#` comment** -- see §3 below |
-| `TBOT_STANDBY_PYTH` | spot standby | ON | `0` removes Pyth's independent spot vote entirely |
+| `TBOT_STANDBY_PYTH` | **nothing. Read nowhere.** | — | The Pyth spot source was removed on 26 Nov 2026 (P1). If set, one boot WARNING says it is IGNORED and nothing else happens |
 | `TBOT_STANDBY_STOCKANALYSIS` | spot standby | ON | `0` removes only the spot-consensus vote; the 5-minute/daily bar chart is unaffected |
 | `TBOT_ALLOW_YAHOO` | Yahoo BAR fallback + 2 Yahoo news feeds only | off | no longer gates any option chain -- Yahoo's chain client is deleted (design §0/§2.2) |
 | `TBOT_STANDBY_CBOE` | **nothing. Read nowhere.** | — | Cboe's chain is removed entirely (design §0). If set, one boot WARNING says so and nothing else happens |
@@ -195,15 +195,21 @@ the run rather than quietly falling back.
 
 ## 4. The remaining standby switches -- spot only, chain has none left
 
-Webull is the primary spot source. Every OTHER source of the same spot data
+Webull is the primary spot source. The one OTHER source of the same spot data
 still has its own switch, default ON, read at `build()` time:
 
-    TBOT_STANDBY_PYTH=0            # remove Pyth's independent spot vote entirely
     TBOT_STANDBY_STOCKANALYSIS=0   # remove only the spot-consensus contribution
 
 Removing a standby is a stronger statement than "Webull usually wins it" --
-the source is never constructed and never asked. With `TBOT_STANDBY_PYTH=0`
-the spot rotation has no independent vote and no mark is ever corrected.
+the source is never asked. With `TBOT_STANDBY_STOCKANALYSIS=0` the spot rotation
+has no independent vote and no mark is ever corrected.
+
+*26 Nov 2026 (P1): the Pyth spot source was removed.* There was a second switch,
+`TBOT_STANDBY_PYTH=0`, which removed Pyth's independent vote. Pyth answered HTTP 403
+to every price request from 28 Sep 2026, so the source was deleted with its client,
+parser and key reader, and the variable is read nowhere. A host that still sets it
+gets one boot WARNING that says it is IGNORED; the line can be deleted. A `PYTH` or
+`PYTH_API_KEY` line in `.env` is read by nothing either.
 
 There is no `TBOT_STANDBY_CBOE` equivalent for the option chain any more: it
 would need an alternative to fall back to, and there isn't one (design §0).

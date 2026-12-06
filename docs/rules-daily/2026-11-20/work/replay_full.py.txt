@@ -1,0 +1,25 @@
+import sys
+sys.path.insert(0,'<scratchpad>/rules-daily/A-work')
+from sim import *
+DAYS=['2026-11-18','2026-11-19','2026-11-20']
+def conc(tr):
+    ev=[]
+    for _,r in tr.iterrows():
+        et=r.exit_t if r.exit_t is not None else r.entry_t
+        ev.append((r.entry_t,+r.cost)); ev.append((et,-r.cost))
+    ev.sort(key=lambda x:x[0]); cur=0; mx=0; n=0; mxn=0
+    for t,c in ev:
+        cur+=c; n+= 1 if c>0 else -1
+        mx=max(mx,cur); mxn=max(mxn,n)
+    return mx,mxn
+variants=[('base (live rows)',{}),('cap 500 + env 1000',dict(cap=500,cap_total=1000)),('stop 0.25',dict(stop=0.25)),('gate-first picker',dict(gate_first=True))]
+for name,kw in variants:
+    allt=[];per=[];mxd=0;mxn=0
+    for d in DAYS:
+        tr,_=simulate(d,**kw); tr['day']=d; allt.append(tr); per.append(round(tr.net.sum()))
+        a,b=conc(tr); mxd=max(mxd,a); mxn=max(mxn,b)
+        print(name,d,len(tr),round(tr.net.sum()),flush=True)
+    t=pd.concat(allt)
+    print('SUMMARY',name,'n',len(t),'net',round(t.net.sum()),'wins',int((t.net>0).sum()),'worst',round(t.net.min()),'per day',per,'stops',int((t.reason=='stop').sum()),'targets',int((t.reason=='target').sum()),'sess',int((t.reason=='session_end').sum()),'max deployed',round(mxd),'max lots',mxn,flush=True)
+    if name.startswith('base'):
+        print(t[t.day=='2026-11-20'].to_string(),flush=True)

@@ -16,6 +16,13 @@ it. Meanwhile a fresh connection from the same host answered ``select 1`` in
 indexes) against Postgres itself, never caller data, so any exception it sees
 is a broken link, never a bad row: closing unconditionally on failure is safe
 and is the "smallest fix that closes it".
+
+**Superseded in part (S3-2, 21 Nov 2026).** That premise no longer holds. OPS-1 (D1) made ``_execute`` drop the link
+itself, and only for an error that shows a dead link; a server that ANSWERED a probe with an error is a live link,
+and ``_query`` no longer closes it (it holds that probe off ``retry_base_s`` instead:
+``test_a_failed_catalogue_select_redialled_every_cycle.py``). ``_query`` also serves ``_same_ledger``'s one data row.
+What this file guards is unchanged and still passes: a link error (here ``OperationalError`` with no SQLSTATE) drops
+the dead connection so the next ``connect()`` dials fresh.
 """
 from __future__ import annotations
 
@@ -89,6 +96,11 @@ def test_the_next_connect_dials_fresh_after_a_query_broke_the_link():
     ``connect()`` must attempt a real dial rather than reusing nothing."""
     mirror = _mirror_with_broken_connection()
     mirror._query("SELECT 1")  # breaks the link, per the test above
+    # A drop now holds the next dial off `retry_base_s` (review D2, 20 Nov 2026), so a link that
+    # dials fine and then dies is not redialled in every cycle; the cycle that follows is a
+    # `retry_base_s` later. What this test guards is unchanged: the dead object is not reused.
+    import time
+    mirror.clock = lambda: time.monotonic() + mirror.retry_base_s + 1.0
 
     with patch("psycopg.connect") as fake_connect:
         fake_connect.side_effect = OSError("still no network")

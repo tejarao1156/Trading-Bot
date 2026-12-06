@@ -50,17 +50,18 @@ def test_the_new_page_against_the_old_api_did_not_blank_every_panel(tmp_path):
     named after."""
     routes = load_pre_ui7_fixture()
     out = run(tmp_path, routes, "Object.fromEntries("
-              "['c-live','c-open','c-cal','c-ext','c-chain','c-pnl-day','c-pnl-all',"
-              "'pairasof','positions','shadow','deskline','refusalwriter',"
+              "['c-live','c-open','c-cal','c-ext','c-chain','c-pnl-day',"
+              "'pairasof','positions','top-picks','deskline','refusalwriter',"
               "'daysorphans','floatbasis','account',"
               "'trades','t-trades','refusals','blockers'].map("
               "id=>[id,{t:__els[id].textContent,h:__els[id].innerHTML,"
               "cls:__els[id].className,hidden:__els[id].hidden}]))")
-    assert out["c-live"]["t"] in ("live", "starting up") or "stale" in out["c-live"]["t"], (
+    # Layout C, step 7 (26 Nov 2026): the status chip says "running · paper money · trading: ..." in plain words (was "live").
+    assert out["c-live"]["t"].startswith(("running", "starting up", "stopped", "bot not running")), (
         "the header did not get drawn")
     # New blocks say "not served" or keep their old behaviour -- never a bare
     # number, never a "0", never hidden.
-    assert "did not answer" in out["shadow"]["h"]
+    assert "did not answer" in out["top-picks"]["h"]
     assert "not served by this process yet" in out["deskline"]["h"]
     assert "not classified by this process" in out["daysorphans"]["h"]
     assert out["c-cal"]["t"] == "calendar: not checked by this process"
@@ -94,8 +95,8 @@ def test_one_panel_that_threw_blanked_the_header(tmp_path):
               "/api/shadow": {"available": True, "by_signal": [None], "definition": 1}}
     out = run(tmp_path, routes,
               "{live:__els['c-live'].textContent, upd:__els['c-updated'].textContent,"
-              " sh:__els['shadow'].innerHTML}")
-    assert out["live"] == "live", "one malformed panel blanked the header"
+              " sh:__els['top-picks'].innerHTML}")
+    assert out["live"].startswith("running"), "one malformed panel blanked the header"        # step 7: "running · ...", was "live"
     assert out["upd"].endswith(" ET")
     assert "failed to draw" in out["sh"]
     assert "TypeError" in out["sh"]
@@ -126,7 +127,7 @@ def test_every_ui7_panel_that_threw_left_the_header_and_its_neighbours_drawn(tmp
             "h:__els[i].innerHTML,k:__els[i].className}]))")
     out = run(tmp_path, routes, read,
               pre='renderOpenChip=function(){ throw new RangeError("boom"); };')
-    assert out["c-live"]["t"] == "live", "a panel that threw blanked the header"
+    assert out["c-live"]["t"].startswith("running"), "a panel that threw blanked the header"    # step 7: "running · ...", was "live"
     assert out["c-updated"]["t"].endswith(" ET")
     for chip_id in ("c-open", "c-cal"):
         assert out[chip_id]["t"].startswith("this panel failed to draw: "), (
@@ -177,7 +178,7 @@ def test_every_id_the_page_writes_exists_in_the_markup():
     # "potential-scroll"/"potlearned" (the candidates column) and "calendar" (the News tab)
     # were cut with their tabs in the same redesign; they are no longer must-exist ids.
     for new in ("pair", "pairasof", "t-pos", "positions-scroll",
-                "c-open", "c-cal", "deskline", "daysorphans", "shadow",
+                "c-open", "c-cal", "deskline", "daysorphans", "top-picks",
                 "t-shadow", "shadownote", "shadowstatus", "refusalwriter",
                 "floatbasis"):
         assert f'id="{new}"' in html, new
@@ -216,7 +217,7 @@ def test_every_key_ui7_adds_has_a_reader_in_the_page():
     readers = {
         "/api/positions": {("renderPositions",): ["dte"]},
         "/api/potential": {("renderPositions", "pairCaption"): ["cycle_at"]},
-        "/api/quote": {("renderQuote",): ["regular_session_now"]},
+        "/api/quote": {("renderQuote",): ["regular_session_now", "asked", "why"]},
         "/api/account": {("renderAccount",): [
             ("label", r"\bfb\.label\b"), "mandate_basis", "counted"]},
         "/api/pnl": {("orphanBlock",): ["orphan_orders"]},
@@ -269,17 +270,13 @@ def test_every_key_ui7_adds_has_a_reader_in_the_page():
     assert not unread, f"served and read by nothing that draws it: {unread}"
 
 
-def test_the_page_makes_forty_five_reads_per_refresh(tmp_path):
+def test_the_page_makes_forty_two_reads_per_refresh(tmp_path):
     routes = {**load_pre_ui7_fixture(), "/api/shadow": {"available": True, "by_signal": []},
               "/api/shadow_pnl": {"available": True, "by_signal": []},
               "/api/strategy_boxes": {"available": True, "paper": {}, "shadow": {},
                                      "lab_books": {}},
               "/api/parameter_proposals": {"available": True, "proposals": {},
                                            "demotions": {}},
-              "/api/model_proposed_books": {"available": True, "proposals": {}},
-              "/api/llm_council": {"available": True, "entries": []},
-              "/api/daily_review": {"available": True, "days": [], "tokens": None},
-              "/api/llm_console": {"available": True, "strategies": {}, "gate": None},
               "/api/shadow_auto_promotions": {"available": True, "promotions": {}},
               "/api/drive_earn_back": {"available": True, "eligible": False}}
     fetches = run_page(f"""
@@ -319,15 +316,28 @@ __out=made;""", tmp_path=tmp_path)
     # /api/llm_console (LLM-CONSOLE, 13 Nov 2026: the per-strategy, per-day merge of the
     # review/discussion boards and the tuning/promotion data above, drawn in its own panel on
     # the same LLM Council tab, one read -- hence 52 to 53 below).
+    # /api/rule_loop (LEARNING-LOOP T3.5, 17 Nov 2026: the loop's nightly report and the
+    # automatic-pause state, one read, drawn by the Shadow/Learning panel and by the global
+    # strip's failure banner -- hence 53 to 54 below).
+    # /api/all_trades (ALL-TRADES, item 17, 18 Nov 2026: every trade made or would-have-made,
+    # one read as D.atr, drawn twice: long_term on Paper Trading, every other strategy on
+    # Shadow/Learning -- hence 54 to 55 below).
     # Navigation adds none: every tab draws from these same reads.
-    assert sum(fetches.values()) == 53, sorted(fetches.items())
-    for path in ("/api/exit_arms", "/api/cost_alternatives", "/api/switches",
-                 "/api/event_study", "/api/premarket", "/api/research_daily", "/api/macd_rsi",
+    # D12 (25 Nov 2026): five reads went with the model layer (/api/model_proposed_books, /api/llm_council,
+    # /api/daily_review, /api/llm_console and /api/router), hence 55 to 50.
+    # Layout C, group 1, step 8 (26 Nov 2026, his answer 9: "Stop the 8 unused data reads: yes"): eight reads went (contracts, regime,
+    # forecast, watchlist, precedent, cost_alternatives, event_study, research_daily), because no panel draws them: 50 to 42.
+    assert sum(fetches.values()) == 42, sorted(fetches.items())
+    for stopped in ("/api/contracts", "/api/regime", "/api/forecast", "/api/watchlist", "/api/precedent", "/api/cost_alternatives",
+                    "/api/event_study", "/api/research_daily"):
+        assert stopped not in fetches, f"the page reads {stopped} again"
+    for path in ("/api/exit_arms", "/api/switches",
+                 "/api/premarket", "/api/macd_rsi",
                  "/api/watch_macd_rsi", "/api/long_term", "/api/strategy_status",
                  "/api/shadow_pnl", "/api/strategy_boxes",
-                 "/api/parameter_proposals", "/api/model_proposed_books",
-                 "/api/shadow_auto_promotions", "/api/llm_council", "/api/daily_review",
-                 "/api/drive_earn_back", "/api/llm_console"):
+                 "/api/parameter_proposals",
+                 "/api/shadow_auto_promotions",
+                 "/api/drive_earn_back", "/api/rule_loop"):
         assert fetches[path] == 1, path
     assert fetches["/api/intraday"] == 1
     assert fetches["/api/money_confidence"] == 1

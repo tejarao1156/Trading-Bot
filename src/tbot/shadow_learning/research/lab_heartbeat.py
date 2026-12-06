@@ -88,7 +88,10 @@ from collections import Counter
 from dataclasses import dataclass, field
 
 __all__ = [
+    "BOOK_CYCLE_UNIT",
     "BUCKET_SECONDS",
+    "CYCLE_UNIT",
+    "CYCLE_WORDS",
     "OUTCOMES",
     "BookBeat",
     "Heartbeat",
@@ -377,6 +380,41 @@ class Heartbeat:
 
 
 # --------------------------------------------------------------------- read
+CYCLE_WORDS: dict[str, str] = {
+    "traded": "opened a position",
+    "exited": "closed a position and opened none",
+}
+"""How :func:`sentence` words the two outcomes that sound like trades.
+
+S9 of the Shadow-tab fixes (22 Nov 2026). The Lab row of ``A_short`` showed TRADES 37
+and, in its text, ``36 traded, 26 exited``. Those are cycle counts, one outcome per
+book per cycle: a cycle that opens two positions counts once, and a cycle that both
+closes and opens reads ``traded`` (see :data:`OUTCOMES`). The TRADES column counts
+closed round trips. A reader took the two for one thing. The cause of 36 against 37 is
+NOT a cycle that opened two positions: no book of that journal ever did. One open of
+``A_short`` has no heartbeat row (its five-minute bucket was lost when a process stopped,
+:meth:`Heartbeat.record`), so the cycle count is a lower bound (VERIFY-1 of this change,
+note 2; corrected at the wave-4 join, 23 Nov 2026).
+
+The words follow a unit, :data:`CYCLE_UNIT` for one book and :data:`BOOK_CYCLE_UNIT`
+for the whole lab (fix round 1, REVIEW-1 F1). "a position" and not "one" (F2): a cycle
+that closed three positions is an ``exited`` cycle too. "and opened none" is the
+definition of ``exited``.
+"""
+
+CYCLE_UNIT: tuple[str, str] = ("cycle", "cycles")
+"""``(singular, plural)``: the unit of an outcome count for ONE book (a Lab row)."""
+
+BOOK_CYCLE_UNIT: tuple[str, str] = ("book-cycle", "book-cycles")
+"""``(singular, plural)``: the unit of an outcome count summed over several books.
+
+The header sentence (``/api/lab`` ``diagnosis``, the ``StrategyLab.report()`` header)
+adds the outcome counts of every book, so two books that open in one cycle count 2. The
+first build of S9 wrote "568 cycles opened a position" in the header of the 20 Nov
+journal, where at most 192 cycles opened anything (REVIEW-1 F1).
+"""
+
+
 def cycles_recorded(rows: list[dict]) -> int:
     """How many lab cycles the journal actually records, across every restart.
 
@@ -454,11 +492,34 @@ def summarise(rows: list[dict], *, book_id: str | None = None) -> dict:
     }
 
 
+def _outcome_text(name: str, n: int, unit: tuple[str, str] = CYCLE_UNIT) -> str:
+    """``36 cycles opened a position`` for ``traded``; the plain ``940 refused`` for the rest.
+
+    ``unit`` is :data:`CYCLE_UNIT` or :data:`BOOK_CYCLE_UNIT`.
+    """
+    words = CYCLE_WORDS.get(name)
+    if words is None:
+        return f"{n} {name}"
+    return f"{n} {unit[0] if n == 1 else unit[1]} {words}"
+
+
 def sentence(summary: dict, *, books: int, bar: float | None = None) -> str:
     """The one line the panel needs, built from counts rather than adjectives.
 
     "12 books, 340 cycles, 12 candidates, all refused by the repricer at the
     open, none since" -- rather than twelve zeros that mean nothing.
+
+    ``N cycles`` is the number of cycles the lab ran (the most any one book ran).
+    Each outcome count is one outcome per book per cycle (:data:`OUTCOMES`). For ONE
+    book (``books == 1``, a Lab row) that is a count of cycles. For the whole lab (the
+    header) :func:`summarise` adds the counts of every book, so it is a count of
+    book-cycles: two books that open in one cycle count 2. ``traded`` and ``exited``
+    are written with that unit, "cycles opened a position" or "book-cycles opened a
+    position", "... closed a position and opened none" (:data:`CYCLE_WORDS`), because
+    the Lab table's TRADES column counts closed round trips and the numbers differ.
+    "cycles" is used only when ``books == 1`` AND the summary holds no more than one
+    book: the journal is append-only, so a summary can hold the rows of a book that
+    has left the roster. The other outcomes keep their bare word (``940 refused``).
     """
     cycles = summary.get("cycles", 0)
     if not cycles:
@@ -468,7 +529,9 @@ def sentence(summary: dict, *, books: int, bar: float | None = None) -> str:
     parts = [f"{books} books", f"{cycles} cycles"]
     ordered = [(name, outcomes.get(name, 0)) for name in OUTCOMES
                if outcomes.get(name)]
-    parts.append(", ".join(f"{n} {name}" for name, n in ordered))
+    one_book = books == 1 and int(summary.get("books", 1) or 0) <= 1
+    unit = CYCLE_UNIT if one_book else BOOK_CYCLE_UNIT
+    parts.append(", ".join(_outcome_text(name, n, unit) for name, n in ordered))
     best = summary.get("best_confidence")
     if best is not None and bar is not None:
         parts.append(f"best score {best:.3f} against a {bar:.2f} bar")

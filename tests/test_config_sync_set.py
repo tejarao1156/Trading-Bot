@@ -1044,10 +1044,14 @@ def test_a_prod_check_that_failed_stopped_the_write(capsys, monkeypatch):
 
 
 @pytest.mark.parametrize("pair, said", [
-    (f"{NEWS}=false", True),                  # differs from the built-in value, no rollback
+    # differs from the built-in value, no rollback, not acknowledged. (`news_cluster_enabled` false
+    # was this example until S-C11, 20 Nov 2026, acknowledged it as a deliberate row: a bare
+    # `--apply` keeps it, so it is the example of the opposite case further down.)
+    ("max_trades_per_day=7", True),
     ("capital=2500", True),
     (f"{NEWS}=true", False),                  # the same as the built-in value: not drift
     ("quick_profit_fraction=0", False),       # a documented rollback row: kept by a bare --apply
+    (f"{NEWS}=false", False),                 # an acknowledged deliberate row (S-C11): kept too
     ("max_cost_per_contract=250", False),
 ])
 def test_a_bare_apply_deleted_the_row_just_set_and_nothing_said_so(capsys, pair, said):
@@ -1195,11 +1199,13 @@ def test_a_configuration_that_would_not_load_stopped_the_write(capsys, monkeypat
 
     monkeypatch.setattr(config_sync, "load_config", broken)
 
-    code, out, pg = _run(capsys, "--set", f"{NEWS}=false")
+    # `news_cluster_enabled` false was this example until S-C11 (20 Nov 2026) acknowledged it as a
+    # deliberate row, which a bare `--apply` keeps; `max_trades_per_day` 7 is not.
+    code, out, pg = _run(capsys, "--set", "max_trades_per_day=7")
 
     assert code == 0, out
-    assert pg.rows() == {NEWS: False}
-    assert "bare --apply deletes the row for news_cluster_enabled" in out
+    assert pg.rows() == {"max_trades_per_day": 7}
+    assert "bare --apply deletes the row for max_trades_per_day" in out
 
 
 # ----------------------------------------------------------------- credentials

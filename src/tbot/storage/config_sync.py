@@ -72,20 +72,27 @@ from typing import Any
 
 from tbot.compute.timeto import market_date
 from tbot.config import (
+    ACKNOWLEDGED_SHADOW_ROWS,
     DEFAULTS,
     ENV_OVERRIDES,
     OLD_KEY_ROLLBACKS,
     OLD_KEY_SINCE,
     PROD,
     AutoPromotedRow,
+    acknowledgement_notes,
     auto_promoted_rows,
     enforce_profile,
     env_set_keys,
     load_config,
     local_database_path,
+    operator_set_notes,
+    operator_set_rows,
     standing_rollback_rows,
 )
+from tbot.learning import change_ledger_door
+from tbot.learning.rule_loop_door import check_approved_promotion
 from tbot.learning.tier_promotion import (
+    STRATEGY_MODE_KEYS,
     STRATEGY_OF_TUNABLE_KEY,
     TUNABLE_KEYS,
     bump_parameter_version,
@@ -138,6 +145,13 @@ clearing a row does not."""
 AUTO_PROMOTION_TABLE = "strategy_parameter_auto_promotion"
 """The local audit table :mod:`tbot.shadow_learning.learning.shadow_auto_promotion` writes one row to for
 every settings row it writes (``schema.sql``). Read here, never written."""
+
+_LONG_TERM_PREFIX = "long_term_"
+"""Every ``long_term_*`` setting is the long-term strategy's own. With the four ``<strategy>_mode``
+keys (:data:`STRATEGY_MODE_KEYS`), these are the rows a hand-typed ``--set`` could write that the
+dashboard's Apply (the rule loop's gate, LEARNING-LOOP T3.6) refused until D12 (25 Nov 2026) removed
+that button. A prefix, not a list of keys: :func:`_notes` may not spell a ``DEFAULTS`` key out
+(``tests/test_config_sync.py::test_the_helper_cannot_make_an_unread_key_look_wired_up``)."""
 
 _AUTO_PROMOTION_STRATEGIES = frozenset(TUNABLE_KEYS) - {"long_term"}
 """The strategies shadow auto-promotion may write a key for: the same set as
@@ -247,6 +261,49 @@ def _promoted_on(record: AutoPromotedRow) -> str:
         return f"an unreadable date ({record.applied_at!r})"
 
 
+def _shadow_in_every_source(mode_key: str, config: Mapping[str, Any], rows: Mapping[str, Any]) -> bool:
+    """``True`` only when every source that speaks to ``mode_key`` says exactly ``shadow`` (the built-in value, the
+    environment and a settings row). Any other word withdraws the acknowledgement: a strategy promoted to ``act`` is paper
+    and its stepped dials drive real orders, so its rows must come back into view."""
+    seen = [config.get(mode_key, DEFAULTS.get(mode_key))]
+    if mode_key in rows:
+        seen.append(rows[mode_key])
+    return all(type(v) is str and v == "shadow" for v in seen)
+
+
+def _ledgered(config: Mapping[str, Any], rows: Mapping[str, Any],
+              drifted: Mapping[str, tuple[Any, Any]]) -> dict[str, change_ledger_door.Ack]:
+    """The drifting rows the change ledger says are deliberate (W3-REVIEW R3-4, 21 Nov 2026; S-C11 again).
+
+    A row is deliberate when the LATEST ledger change of that key is ``written`` or ``live``, of kind ``setting`` (the daily
+    review's applier) or ``retro`` (a dated seed of a decision the operator made), the row holds exactly its value, of exactly
+    its type, **the key is one of the shadow keys the review may name** (``change_ledger_door.SHADOW_KEY_OWNERS``, which also names
+    its owner: never the ledger's label, a ledger row is a text file) **and the ledger row names that same strategy**, and that
+    strategy is in ``shadow`` mode in every source. So a row for a risk rule, the shared act bar or any other key is never
+    silenced by a ledger line, and a row that names the wrong strategy is not trusted (fix round of 22 Nov 2026, S2). Never a
+    ``long_term`` row, never a strategy this module does not know. Read only; a missing, locked or unreadable ledger is no
+    acknowledgement and never an error: this runs inside the boot overlay and inside every live settings re-read."""
+    if not drifted:
+        return {}
+    try:
+        acks, _complaint = change_ledger_door.acknowledged_rows(config.get("data_dir"))
+    except Exception:                                   # a ledger that cannot be read acknowledges nothing
+        return {}
+    out: dict[str, change_ledger_door.Ack] = {}
+    for key, (row, _built_in) in drifted.items():
+        ack = acks.get(key)
+        if ack is None or type(row) is not type(ack.value) or row != ack.value:
+            continue
+        owner = change_ledger_door.SHADOW_KEY_OWNERS.get(key)
+        mode_key = STRATEGY_MODE_KEYS.get(owner) if owner is not None else None
+        if mode_key is None or owner == "long_term" or ack.strategy != owner or key.startswith(_LONG_TERM_PREFIX):
+            continue
+        if not _shadow_in_every_source(mode_key, config, rows):
+            continue
+        out[key] = ack
+    return out
+
+
 @dataclass(frozen=True, slots=True)
 class Cleared:
     """What a sync actually did. Reported, never inferred from success."""
@@ -282,7 +339,8 @@ def drift(config: Mapping[str, Any],
 
 def describe(drifted: Mapping[str, tuple[Any, Any]], *,
              deliberate: Iterable[str] = (),
-             auto_promoted: Mapping[str, AutoPromotedRow] | None = None) -> list[str]:
+             auto_promoted: Mapping[str, AutoPromotedRow] | None = None,
+             ledgered: Mapping[str, change_ledger_door.Ack] | None = None) -> list[str]:
     """One line per disagreement, naming both values and the remedy, with the key in it.
 
     ``deliberate`` is the set of rows that are the documented rollback of the paper override
@@ -298,6 +356,7 @@ def describe(drifted: Mapping[str, tuple[Any, Any]], *,
     """
     kept = set(deliberate)
     promoted = dict(auto_promoted or {})
+    stepped = dict(ledgered or {})
     out = []
     for key, (row, built_in) in sorted(drifted.items()):
         if key in promoted:
@@ -312,6 +371,27 @@ def describe(drifted: Mapping[str, tuple[Any, Any]], *,
                 f"{SET_REMEDY} {key}={_show(built_in)} (this also restarts {record.strategy}'s "
                 f"learning window; deleting the row does not, and shadow auto-promotion never "
                 f"applies the same value twice, so a deleted row does not come back).")
+        elif key in stepped:
+            ack = stepped[key]
+            out.append(
+                f"{key}: the settings table says {row!r} and the built-in configuration says "
+                f"{built_in!r}; this is a deliberate setting, the daily rule review's change {ack.change_id} "
+                f"({ack.kind}, {ack.state}, proposed for {ack.proposed_day or 'an unknown day'}; "
+                f"`<data_dir>/change_ledger.jsonl`). Nothing to clear. To go back, set the old value on purpose "
+                f"({SET_REMEDY} {key}=<old>, from the ledger row's rollback text) or clear it by name: {remedy_for(key)}")
+        elif key in kept and key in operator_set_rows({key: row}):
+            # OPERATOR-SET-ROWS (24 Nov 2026): a row the operator set by hand, at the listed value. Neither a rollback
+            # nor a shadow row, so neither generic sentence fits; and it must never carry a command that deletes it
+            # (no "--apply", no "Clear it with": the 267 lines of 24 Nov told the reader to undo his trial).
+            # E2 (25 Nov 2026): only a strategy's TUNED key bumps a parameter version (`_bump_versions_for_tuned_keys`), so only
+            # its line may promise a new learning window; the second listed row, the profit floor's level, is not one.
+            window = ("this also starts a new learning window; deleting the row does not" if key in STRATEGY_OF_TUNABLE_KEY else
+                      "this bumps no parameter version and starts no new learning window, and neither does deleting the row")
+            out.append(
+                f"{key}: the settings table says {row!r} and the built-in configuration says "
+                f"{built_in!r}; this is the operator's own setting, {operator_set_rows({key: row})[key]}. "
+                f"Nothing to clear. To go back on purpose: {SET_REMEDY} {key}={_show(built_in)} ({window}, "
+                f"and the next start would seed the built-in value back without a word).")
         elif key in kept and key in OLD_KEY_ROLLBACKS:
             # DRIVE-TRIGGER and FRIDAY-MODE: an OLD key. A row at the old value is the documented
             # rollback AND what every table seeded before the change holds, and a value cannot say
@@ -323,6 +403,13 @@ def describe(drifted: Mapping[str, tuple[Any, Any]], *,
                 f"nothing to do) OR a copy an earlier boot seeded (then the new value is NOT "
                 f"running), and a value cannot say which. A bare --apply keeps it. If it was "
                 f"seeded, clear it by name: {remedy_for(key)}")
+        elif key in kept and key in ACKNOWLEDGED_SHADOW_ROWS:
+            # S-C11 / L3 of the G4 review (20 Nov 2026): a deliberate setting, not a rollback. The
+            # sentence below is the generic one for a rollback row, which is false for these ten.
+            out.append(
+                f"{key}: the settings table says {row!r} and the built-in configuration says "
+                f"{built_in!r}; this is a deliberate setting, {ACKNOWLEDGED_SHADOW_ROWS[key][1]}. "
+                f"Nothing to clear. To go back, set or clear it by name: {remedy_for(key)}")
         elif key in kept:
             out.append(
                 f"{key}: the settings table says {row!r} and the built-in configuration "
@@ -362,6 +449,19 @@ def value_sources(keys: Iterable[str], config: Mapping[str, Any],
 
 
 # ------------------------------------------------------------------ merging
+_NAMED_ONCE: set[tuple[str, str, str]] = set()
+"""What this process has already said at INFO about a deliberate row (S-C11): ``(kind, key, value)``.
+Per process, so once per boot. Tests that count INFO lines per call clear it."""
+
+
+def _first_time(stamp: tuple[str, str, str]) -> bool:
+    """``True`` the first time ``stamp`` is seen in this process, and remembers it."""
+    if stamp in _NAMED_ONCE:
+        return False
+    _NAMED_ONCE.add(stamp)
+    return True
+
+
 def apply_overlay(config: Mapping[str, Any], overlay: Mapping[str, Any], *,
                   env: Mapping[str, str] | None = None) -> dict[str, Any]:
     """Merge the settings table over the configuration, out loud.
@@ -414,11 +514,32 @@ def apply_overlay(config: Mapping[str, Any], overlay: Mapping[str, Any], *,
         promoted, unread = _auto_promoted(config, usable, drifted)
         if unread:
             log.warning("%s", unread)
+        # W3-REVIEW R3-4 (21 Nov 2026): a row the daily review's applier wrote is deliberate too (a ledger row at this
+        # exact value, the strategy in shadow mode). Read-only, never raises; INFO once per process like the others.
+        ledgered = _ledgered(config, usable, drifted)
         for key, line in zip(sorted(drifted),
-                             describe(drifted, deliberate=kept, auto_promoted=promoted),
+                             describe(drifted, deliberate=kept, auto_promoted=promoted, ledgered=ledgered),
                              strict=True):
-            (log.info if key in promoted or (key in kept and key not in OLD_KEY_ROLLBACKS)
-             else log.warning)("%s", line)
+            if key in promoted or key in ledgered or (key in kept and key not in OLD_KEY_ROLLBACKS):
+                # A deliberate row is named ONCE per process (the boot), not on every read: the
+                # refresh runs this every cycle through `Engine.promoted_strategies`. A row whose
+                # value changes is a different row and is named again. This also quiets the other
+                # INFO rows (documented rollbacks, auto-promoted rows) after their first line.
+                if _first_time(("row", key, repr(drifted[key][0]))):
+                    log.info("%s", line)
+            else:
+                log.warning("%s", line)
+        # L4 of the G4 review: an acknowledged row that no longer matches is named once at INFO,
+        # so a stale list is visible and the row's WARNING is not the only word about it.
+        for key, note in sorted(acknowledgement_notes(usable, config).items()):
+            if key in ledgered:             # the ledger covers this value: no advice to edit the code list
+                continue
+            if _first_time(("note", key, repr(usable[key]))):
+                log.info("%s", note)
+        # OPERATOR-SET-ROWS (24 Nov 2026): the same for a listed row he has since moved to another value.
+        for key, note in sorted(operator_set_notes(usable).items()):
+            if _first_time(("operator-note", key, repr(usable[key]))):
+                log.info("%s", note)
         merged.update(usable)
         offered = set(usable)
     except Exception as exc:                        # pragma: no cover - guard
@@ -799,6 +920,47 @@ def _order_notes(new: Mapping[str, Any], standing: Mapping[str, Any],
     return notes
 
 
+def _watched_for_loop_approval(key: str) -> bool:
+    """Whether a hand-set row for ``key`` gets the rule-loop notice: a ``long_term_*`` key or one
+    of the four ``<strategy>_mode`` keys."""
+    return key.startswith(_LONG_TERM_PREFIX) or key in STRATEGY_MODE_KEYS.values()
+
+
+def _promotion_notes(new: Mapping[str, Any], config: Mapping[str, Any]) -> list[str]:
+    """One note for each row set by hand on a ``long_term_*`` key or a ``<strategy>_mode`` key
+    that the rule loop's database holds no approved promotion for (LEARNING-LOOP T3.6, review
+    finding R3a-F15; plan section 4, T3.6).
+
+    Until D12 (25 Nov 2026) the dashboard's Apply refused such a change without an approved loop
+    promotion; that button is gone. This command has never checked
+    the loop; the note says so, and why the loop does not approve this row, instead of leaving
+    the difference unsaid. It is a
+    courtesy and never a refusal. It reads the loop database through
+    :func:`tbot.learning.rule_loop_door.check_approved_promotion` (read-only; never creates the
+    database file or writes it; on a write-ahead-log file SQLite may create ``-shm`` and
+    ``-wal`` beside it). A file that is locked, cannot be read or has a schema this tool does not
+    read is "could not confirm an approved promotion", not "holds no approved promotion": the
+    first says the tool does not know (review finding F11). Printed by the command line only:
+    :func:`apply_tuned_row` runs inside the bot and never builds notes.
+    """
+    notes: list[str] = []
+    data_dir = config.get("data_dir")
+    for key in sorted(new):
+        if not _watched_for_loop_approval(key):
+            continue
+        check = check_approved_promotion(data_dir, key, new[key])
+        if check.ok:
+            continue
+        verdict = ("could not confirm an approved promotion" if check.unreadable
+                   else "holds no approved promotion")
+        notes.append(
+            f"  note: {key} is a strategy setting and is being set by hand: the rule loop "
+            f"{verdict} for {_show(new[key])} ({check.reason}). The dashboard's Apply button, which "
+            f"refused such a change, was removed on 25 Nov 2026; this command does not check the loop. "
+            f"A hand change is allowed, and it is not a promotion by the loop.")
+    return notes
+
+
 def _notes(new: Mapping[str, Any], standing: Mapping[str, Any]) -> list[str]:
     """What the operator should know about these rows beyond whether they are valid.
 
@@ -834,11 +996,17 @@ def _notes(new: Mapping[str, Any], standing: Mapping[str, Any]) -> list[str]:
     # A row shadow auto-promotion wrote is kept by a bare `--apply` too (`main`), so it is judged
     # the same way here. Its unreadable-record complaint is `main`'s and the boot's to say.
     promoted, _unread_note = _auto_promoted(config, table, disagreeing)
-    kept = standing_rollback_rows(config, table) | frozenset(promoted)
+    kept = (standing_rollback_rows(config, table) | frozenset(promoted)
+            | frozenset(_ledgered(config, table, disagreeing)))
     exposed = sorted(key for key in new if key in disagreeing and key not in kept)
     if exposed:
         notes.append(f"  note: a bare --apply deletes the row for {', '.join(exposed)} because it "
                      f"differs from the built-in value. Name the rows you mean to clear.")
+    # OPERATOR-SET-ROWS (24 Nov 2026): a key on the operator's list set to another value is off the list: say so, so the
+    # list is edited in the same change.
+    for key, sentence in sorted(operator_set_notes(table).items()):
+        if key in new:
+            notes.append(f"  note: {sentence}.")
     # `apply_overlay` drops a row for a key the host's environment sets. This process can see
     # only its own environment and .env, so it can name a variable it sees and no more.
     pinned = env_set_keys()
@@ -846,6 +1014,12 @@ def _notes(new: Mapping[str, Any], standing: Mapping[str, Any]) -> list[str]:
         notes.append(f"  note: {key}: this environment sets {_ENV_NAME_OF[key]}. A host that sets "
                      f"it uses the variable and ignores this row.")
     notes += _order_notes(new, standing, config, pinned)
+    try:
+        notes += _promotion_notes(new, config)
+    except Exception:
+        # A note never stops a write (review finding F7): say the check was not made.
+        notes.append("  note: could not read the rule loop's database, so whether it approves "
+                     "these rows was not checked. This never stops a write.")
     return notes
 
 
@@ -1240,8 +1414,9 @@ def main(argv: list[str] | None = None, *, table: Any = None,
     promoted, unread = _auto_promoted(config, rows, disagreeing)
     if unread:
         print(f"  ! {unread}")
-    kept = standing_rollback_rows(config, rows) | frozenset(promoted)
-    for line in describe(disagreeing, deliberate=kept, auto_promoted=promoted):
+    ledgered = _ledgered(config, rows, disagreeing)
+    kept = standing_rollback_rows(config, rows) | frozenset(promoted) | frozenset(ledgered)
+    for line in describe(disagreeing, deliberate=kept, auto_promoted=promoted, ledgered=ledgered):
         print(line)
     # What is left to clear: every disagreeing row except the documented rollback, which a
     # bare `--apply` must never delete. Naming a rollback row on the command line still
@@ -1253,7 +1428,12 @@ def main(argv: list[str] | None = None, *, table: Any = None,
     # whose value shadow auto-promotion's own record holds is not ambiguous: the record says who.
     ambiguous = sorted(k for k in kept
                        if k in OLD_KEY_ROLLBACKS and k in disagreeing and k not in promoted)
-    plain = sorted(k for k in kept if k not in OLD_KEY_ROLLBACKS and k not in promoted)
+    # OPERATOR-SET-ROWS: the operator's own rows are kept, said apart, and never called a rollback row. They are SAID to stand
+    # only when the row disagrees with the configuration (the environment can set the key to the row's own value).
+    operator_listed = frozenset(operator_set_rows(rows))
+    operator = frozenset(k for k in operator_listed if k in disagreeing)
+    plain = sorted(k for k in kept if k not in OLD_KEY_ROLLBACKS and k not in promoted and k not in ledgered
+                   and k not in operator_listed)
     # The date the ambiguous rows' values date from: one date when they share it (the sentence the
     # drive-trigger rows always had), both when a Friday row stands beside a drive-trigger one.
     since = " and ".join(sorted({OLD_KEY_SINCE[k] for k in ambiguous},
@@ -1262,8 +1442,12 @@ def main(argv: list[str] | None = None, *, table: Any = None,
         print("the settings table agrees with the built-in configuration"
               + (f", except the documented rollback rows, which stand: "
                  f"{', '.join(plain)}" if plain else "")
-              + (f"{';' if plain else ','} except the rows shadow auto-promotion wrote, which "
-                 f"stand: {', '.join(sorted(promoted))}" if promoted else ""))
+              + (f"{';' if plain else ','} except the operator's own settings, which stand: "
+                 f"{', '.join(sorted(operator))}" if operator else "")
+              + (f"{';' if plain or operator else ','} except the rows shadow auto-promotion wrote, which "
+                 f"stand: {', '.join(sorted(promoted))}" if promoted else "")
+              + (f"; except the rows the daily rule review wrote (the change ledger), which stand: "
+                 f"{', '.join(sorted(ledgered))}" if ledgered else ""))
         if ambiguous and not args.keys:
             print(f"\nnot clean: {', '.join(ambiguous)} hold the value from before {since} "
                   f"and outrank the new default; a bare --apply keeps them. If they were "
@@ -1287,10 +1471,18 @@ def main(argv: list[str] | None = None, *, table: Any = None,
     if ambiguous and not args.keys:
         print(f"not cleared, on purpose: {', '.join(ambiguous)} (the value from before {since}; "
               f"kept in case it is the rollback). To clear: {remedy_for(*ambiguous)}")
+    kept_operator = sorted(k for k in operator if k not in set(wanted))
+    if kept_operator:
+        print(f"not cleared, on purpose: {', '.join(kept_operator)} (the operator's own setting; see the line above "
+              f"for each).")
     kept_promoted = sorted(k for k in promoted if k not in set(wanted))
     if kept_promoted:
         print(f"not cleared, on purpose: {', '.join(kept_promoted)} (written by shadow "
               f"auto-promotion; see the line above for each).")
+    kept_ledgered = sorted(k for k in ledgered if k not in set(wanted))
+    if kept_ledgered:
+        print(f"not cleared, on purpose: {', '.join(kept_ledgered)} (written by the daily rule review; see the "
+              f"line above for each).")
     return 1 if remaining or result.complaints or (ambiguous and not args.keys) else 0
 
 

@@ -50,6 +50,7 @@ beside them.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import datetime as dt
 import logging
@@ -61,14 +62,22 @@ from tbot.compute.decision import apply_volatility, rank_contracts, sized_for_le
 from tbot.compute.marketview import MarketView, entry_limit
 from tbot.compute.money_gate import real_money_refusal
 from tbot.compute.repricer import reprice
-from tbot.data.chain import ChainSnapshot
+from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.risk.cost_gate import cost_gate, passes_cost_gate
 from tbot.risk.order import Leg, OrderIntent, Side
-from tbot.shadow_learning.research.lab_signals import SIGNALS, reading_for
+from tbot.shadow_learning.research.lab_signals import (
+    SIGNALS,
+    SILENCE_ERROR,
+    SILENCE_OFF,
+    SILENCE_READ,
+    reading_for,
+    silence_reason,
+)
 
 log = logging.getLogger(__name__)
 
-__all__ = ["LIVE_SIGNALS", "SIGNAL_CONFIG_KEYS", "propose_signal_desk"]
+__all__ = ["LIVE_SIGNALS", "NO_CONTRACT_STAGES", "SIGNAL_CONFIG_KEYS", "DeskFate", "DeskShadowFault",
+           "DeskShadowView", "DeskSilence", "propose_signal_desk"]
 
 
 LIVE_SIGNALS: tuple[str, ...] = tuple(name for name in SIGNALS if name != "clock")
@@ -120,6 +129,85 @@ one line of this dict is a ``KeyError`` on the next cycle.
 """
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class DeskShadowView:
+    """One WHAT-IF view (DESK-SHADOW-BAR, 18 Nov 2026): the contract the desk would have picked
+    for a view whose actable reading sits at or over the shadow bar and under the shared acting
+    bar. A plain record. It is not an ``OrderIntent``: it has no leg, no side and no quantity, it
+    is never returned by :func:`propose_signal_desk` and nothing that trades reads it."""
+
+    tag: str
+    direction: str
+    reading_confidence: float
+    """The signal's own raw claim, as ``readings_out`` records it."""
+    actable: float
+    """What the shared bar's comparison saw: the claim after the ladder ceiling and the chart cap."""
+    score: float
+    """The contract score at which the pick was actionable (``sig.confidence``): the number any
+    bar between the shadow bar and the shared bar can be applied to offline."""
+    quote: OptionQuote
+    limit_price: float
+    limit_basis: str | None
+    limit_shift: float | None
+    quote_age_s: float | None
+    underlying_age_s: float | None
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class DeskShadowFault:
+    """A fault the what-if branch caught (it never raises into the desk). Travels in the same
+    out-list as the views so the recorder counts it; the desk's note is unchanged."""
+
+    tag: str
+    cause: str
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class DeskSilence:
+    """Why one desk SIGNAL read nothing this cycle, or that it did read (S-C7, 21 Nov 2026). A plain record, staged in the
+    same out-list as the what-if views and read by attribute: it has no leg, no side, no quantity and no contract, it is
+    never returned by :func:`propose_signal_desk` and nothing that trades reads it. ``tag`` is the signal's own name
+    (never a mirror's: a mirror is silent exactly when its parent is). ``silence_code`` is one of
+    ``lab_signals.SILENCE_*`` / a reason code; ``silence_text`` carries the figure that said no."""
+
+    tag: str
+    silence_code: str
+    silence_text: str
+
+
+FATE_CLEARED_INTENT = "cleared_intent"
+FATE_CLEARED_HELD = "cleared_held"
+FATE_CLEARED_NO_CONTRACT = "cleared_no_contract"
+FATE_CLEARED_PRICING_ERROR = "cleared_pricing_error"
+FATE_UNDER_SHADOW_BAR = "under_shadow_bar"
+FATE_NO_CONTRACT_PREFIX = "no_contract:"
+FATE_STAGE_FAULT = "stage_fault"
+"""The fates the desk itself decides (F10, 24 Nov 2026). The recorder decides the rest (a duplicate contract, an unreadable
+view, a row written, updated, over the ceiling, displaced or failed). The closed set is
+``tbot.storage.signal_silence.FATE_CODES``; this module may not import storage, so a test pins the two."""
+
+NO_CONTRACT_STAGES: tuple[str, ...] = (
+    "no_side_rows", "no_actionable_score", "over_cap", "unpriced", "limit_refused", "friction_unknown",
+    "cost_gate_refused", "qty_zero")
+"""How far a candidate got in :func:`_best_intent`, in the order of its checks, nearest first. The furthest stage any
+candidate reached is the nearest miss and names the fate ``no_contract:<stage>``. A test pins this tuple to
+``tbot.storage.signal_silence.NO_CONTRACT_STAGES``."""
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class DeskFate:
+    """What became of one directional desk reading, decided by the desk (F10, 24 Nov 2026). A plain record, staged in the same
+    out-list as the what-if views and read by attribute: it has no leg, no side, no quantity and no contract, it is never
+    returned by :func:`propose_signal_desk` and nothing that trades reads it. ``tag`` is the READING's own tag (a mirror is
+    ``<name>_inverted``: a fate is per reading, not per signal). ``fate_code`` is one of the fates above or
+    ``no_contract:<stage>``; ``fate_text`` carries the figure or the sentence that explains it. A reading whose what-if
+    view was staged has no fate here: the recorder decides it."""
+
+    tag: str
+    fate_code: str
+    fate_text: str
+
+
 def propose_signal_desk(
     *,
     view: MarketView,
@@ -135,6 +223,8 @@ def propose_signal_desk(
     decision_features_out: list | None = None,
     last_fired: Mapping[str, tuple[dt.datetime, str]] | None = None,
     refire_min_gap_min: float = 0.0,
+    shadow_bar: float | None = None,
+    shadow_out: list | None = None,
 ) -> tuple[list[OrderIntent], str | None]:
     """Run every live signal once, independent of the news/chart thesis.
 
@@ -172,6 +262,30 @@ def propose_signal_desk(
     a row are filled in only if that tag actually produces a fired ``OrderIntent`` this
     cycle; otherwise they stay ``None``, matching that table's own "NULL when no intent
     fired" contract. ``None`` (the default) collects nothing, same as ``readings_out``.
+
+    ``shadow_bar`` and ``shadow_out`` (DESK-SHADOW-BAR, 18 Nov 2026) are RECORD-ONLY. For a view
+    that did not clear ``act_threshold`` and whose actable reading is at or over ``shadow_bar``
+    (itself under ``act_threshold``), the contract the desk would pick at that lower bar is staged
+    as a plain :class:`DeskShadowView` in ``shadow_out``. To price that pick the branch has
+    ``_best_intent`` build an ``OrderIntent`` in memory, reads its quote, limit and ages, and
+    DROPS it: it is never returned, never appended to ``intents``, never submitted. Nothing is
+    added to the returned list, the note is unchanged, and the chart cap stays the one passed in.
+    A fault in that branch (the pricing or the rotation of the staged views) is caught inside it
+    and staged as a :class:`DeskShadowFault`, its traceback logged once per cause. Both
+    parameters default to ``None``, which stages nothing. The bar is read by the caller, not here: a config
+    key named in this module would join the strategy fingerprints (``promotion.PATH_KEYS``).
+
+    **Why silent (S-C7, record only).** With ``shadow_out`` given, ONE :class:`DeskSilence` per signal per cycle is staged
+    after the views (so the views keep their order): ``read`` when the signal had a reading, ``off`` when its switch is
+    off, ``error`` when it raised, otherwise ``lab_signals.silence_reason``'s code and text for why it read nothing. A
+    fault in the reason is caught and staged as an ``error`` entry; it never changes a reading, an intent or the note.
+
+    **What became of each reading (F10, 24 Nov 2026, record only).** With ``shadow_out`` and ``shadow_bar`` given and the money
+    gate shut (no refusal), every directional reading that is not staged as a what-if view gets ONE :class:`DeskFate`, staged
+    after the silence entries: ``cleared_intent``, ``cleared_held``, ``cleared_no_contract``, ``cleared_pricing_error``,
+    ``under_shadow_bar``, ``no_contract:<stage>`` (the furthest stage a candidate reached: :data:`NO_CONTRACT_STAGES`) or
+    ``stage_fault``. A reading whose view was staged is decided by the recorder. Nothing here changes a reading, an intent or
+    the note: ``_best_intent`` only appends a stage to the list it is given, and a fault in the record is swallowed.
     """
     if not bool(config.get("signal_desk_enabled", True)):
         return [], None
@@ -184,10 +298,17 @@ def propose_signal_desk(
     level_ceiling = float(getattr(level, "confidence_ceiling", 1.0))
     intents: list[OrderIntent] = []
     reports: list[str] = []
+    staged_from = len(shadow_out) if shadow_out is not None else 0
+    silence: list[DeskSilence] = []
+    # F10: fates are decided only where the what-if views are staged (the same three conditions); a cycle with no shadow bar,
+    # or a shut money gate, records none (the review says "none recorded", never zero).
+    record_fates = shadow_out is not None and shadow_bar is not None and gate_refusal is None
+    fates: list[DeskFate] = []
 
     for name in LIVE_SIGNALS:
         if not bool(config.get(SIGNAL_CONFIG_KEYS[name], True)):
             reports.append(f"{name}: off")
+            silence.append(DeskSilence(name, SILENCE_OFF, f"switched off ({SIGNAL_CONFIG_KEYS[name]})"))
             continue
         for tag, invert in ((name, False), (f"{name}_inverted", True)):
             try:
@@ -208,10 +329,16 @@ def propose_signal_desk(
                 log.exception("signal desk: %s raised; treated as no reading",
                              tag)
                 reports.append(f"{tag}: error ({type(exc).__name__})")
+                if not invert:
+                    silence.append(DeskSilence(name, SILENCE_ERROR, f"the signal raised {type(exc).__name__}"))
                 continue
             if reading is None:
                 reports.append(f"{tag}: no view")
+                if not invert and shadow_out is not None:
+                    silence.append(_silence_entry(view, name, config=config, chart_cap=chart_cap))
                 continue
+            if not invert:
+                silence.append(DeskSilence(name, SILENCE_READ, f"a {reading.direction} reading"))
             if reading.direction not in ("up", "down"):
                 # `mean_reversion` and `macd_cross` cannot return this --
                 # `opposite` maps every direction they emit onto its
@@ -270,12 +397,23 @@ def propose_signal_desk(
                 feature_row = _decision_feature_row(tag, reading, view)
                 decision_features_out.append(feature_row)
             if not cleared:
+                # RECORD-ONLY (DESK-SHADOW-BAR): a view under the shared bar may leave a plain
+                # what-if record. Never an intent, and never while the money gate is shut.
+                if (shadow_out is not None and shadow_bar is not None
+                        and gate_refusal is None):
+                    _stage_shadow_view(
+                        reading, actable=actable, tag=tag, into=shadow_out,
+                        shadow_bar=shadow_bar, act_threshold=act_threshold,
+                        rows=rows, view=view, snapshot=snapshot, config=config, cap=cap,
+                        chart_cap=chart_cap, level=level, fates_out=fates)
                 continue
             held = _refire_held(tag, reading.direction, now=view.now,
                                 last_fired=last_fired,
                                 min_gap_min=refire_min_gap_min)
             if held is not None:
                 reports[-1] += f" (held: {held})"
+                if record_fates:
+                    _note_fate(fates, tag, FATE_CLEARED_HELD, held)
                 continue
             if gate_refusal is not None:
                 # Read, reported, and stopped here -- never silently, and
@@ -283,18 +421,27 @@ def propose_signal_desk(
                 # would leave a paper-only signal's belief indistinguishable
                 # from a decision this process actually took.
                 continue
+            why: list | None = [] if record_fates else None
             try:
                 intent = _best_intent(
                     reading, tag=tag, rows=rows, view=view, snapshot=snapshot,
                     config=config, cap=cap, act_threshold=act_threshold,
-                    chart_cap=chart_cap, level=level)
+                    chart_cap=chart_cap, level=level, why_out=why)
             except Exception as exc:
                 log.exception(
                     "signal desk: %s raised while pricing; treated as no "
                     "candidate", tag)
                 reports.append(f"{tag}: pricing error ({type(exc).__name__})")
+                if record_fates:
+                    _note_fate(fates, tag, FATE_CLEARED_PRICING_ERROR, type(exc).__name__)
                 continue
+            if intent is None and record_fates:
+                stage, why_text = _nearest_miss(why)
+                _note_fate(fates, tag, FATE_CLEARED_NO_CONTRACT if stage else FATE_STAGE_FAULT,
+                           f"{stage}: {why_text}" if stage else why_text)
             if intent is not None:
+                if record_fates:
+                    _note_fate(fates, tag, FATE_CLEARED_INTENT, "an intent was built and goes to the engine's rules")
                 intents.append(intent)
                 # Only a tag that actually fired an order this cycle has a real
                 # quote/underlying age to report -- every other row (not cleared,
@@ -307,6 +454,11 @@ def propose_signal_desk(
                     feature_row["underlying_age_s"] = intent.underlying_age_s
 
     intents = _rotated(intents, now=view.now)
+    if shadow_out is not None:
+        _rotate_staged(shadow_out, staged_from, now=view.now)
+        if gate_refusal is None:
+            _stage_silence(shadow_out, silence)
+            _stage_fates(shadow_out, fates)
     prefix = "signal desk"
     if gate_refusal is not None:
         prefix += f" (paper-only, money-gated: {gate_refusal})"
@@ -431,11 +583,180 @@ def _rotated(intents: list[OrderIntent], *, now: dt.datetime) -> list[OrderInten
     return sorted(intents, key=key)
 
 
+_logged_shadow_causes: set[str] = set()
+"""Fault causes the what-if branch has already logged a traceback for, in this process: once per
+cause (the type of the exception), like the recorder's own ``_logged_causes``. A persistent fault
+logged one traceback per failing view per cycle, about three a minute all day."""
+
+
+def _silence_entry(view: MarketView, name: str, *, config: dict, chart_cap: float) -> DeskSilence:
+    """The reason one signal read nothing. Never raises: a fault in the reason is logged once per cause and staged as
+    an ``error`` entry (a fault in the record is not the rule saying no) and costs nothing the desk decides."""
+    try:
+        code, text = silence_reason(
+            view, name, chart_cap=chart_cap,
+            mean_reversion_rsi_low=float(config.get("signal_desk_mean_reversion_rsi_low", 30.0)),
+            mean_reversion_rsi_high=float(config.get("signal_desk_mean_reversion_rsi_high", 70.0)))
+    except Exception as exc:
+        _log_shadow_fault("silence " + name, exc, kind="silence")
+        return DeskSilence(name, SILENCE_ERROR, f"the reason could not be read: {type(exc).__name__}")
+    return DeskSilence(name, code, text)
+
+
+def _stage_silence(into: list, silence: list[DeskSilence]) -> None:
+    """Stage this cycle's silence entries after the what-if views. Never raises: a list that cannot grow costs the
+    record only."""
+    with contextlib.suppress(Exception):
+        into.extend(silence)
+
+
+def _stage_fates(into: list, fates: list[DeskFate]) -> None:
+    """Stage this cycle's fates after the silence entries (and so after the what-if views, which keep their order). Never
+    raises: a list that cannot grow costs the record only."""
+    with contextlib.suppress(Exception):
+        into.extend(fates)
+
+
+def _note_fate(fates: list, tag: str, code: str, text: object) -> None:
+    """Add one :class:`DeskFate`. Never raises: a fault in the record is not a fault of the desk."""
+    with contextlib.suppress(Exception):
+        fates.append(DeskFate(tag=str(tag), fate_code=str(code), fate_text=str(text)[:200]))
+
+
+def _why(why_out: list, stage: str, template: str = "", *args: object) -> None:
+    """Note one stage a candidate failed at, with its sentence (``template`` filled with ``args``). Never raises: a sentence
+    that cannot be built is left empty and the stage is still noted. Called only while a list is being kept."""
+    try:
+        detail = template.format(*args)[:160]
+    except Exception:
+        detail = ""
+    with contextlib.suppress(Exception):
+        why_out.append((stage, detail))
+
+
+def _nearest_miss(why: list | None) -> tuple[str | None, str]:
+    """The furthest stage any candidate reached (the nearest miss) and its sentence. ``None`` for the stage when none was
+    noted: every way out of :func:`_best_intent` with no contract notes one, so an empty list is a fault of the record, and
+    the caller files it as ``stage_fault``, never as a stage it did not see."""
+    best: tuple[int, str, str] | None = None
+    for item in why or ():
+        try:
+            stage, detail = item
+            rank = NO_CONTRACT_STAGES.index(stage)
+        except (TypeError, ValueError):
+            continue
+        if best is None or rank > best[0]:
+            best = (rank, stage, str(detail))
+    if best is None:
+        return None, "no stage was recorded for a pick that found no contract"
+    return best[1], best[2]
+
+
+def _rotate_staged(shadow_out: list, start: int, *, now: dt.datetime) -> None:
+    """Rotate this call's staged views (``shadow_out[start:]``) by the clock. Never raises: the
+    rotation runs inside the desk every cycle, so a fault here keeps the views in the order they
+    were staged and stages a :class:`DeskShadowFault`; it can never cost the desk its cycle."""
+    try:
+        if len(shadow_out) > start + 1:
+            # The same clock rotation the real intents get, so a later tag is not always the one
+            # that loses a collision on `(cycle_at, occ_symbol)` when the rows are written.
+            shadow_out[start:] = _rotated_views(shadow_out[start:], now=now)
+    except Exception as exc:
+        _log_shadow_fault("rotation", exc)
+        with contextlib.suppress(Exception):
+            shadow_out.append(DeskShadowFault(tag="(rotation)",
+                                              cause=f"{type(exc).__name__}: {exc}"[:200]))
+
+
+def _log_shadow_fault(what: str, exc: Exception, *, kind: str | None = None) -> None:
+    """Log a what-if branch fault with its traceback once per cause (the step, ``kind``, and the
+    exception's type); later ones at DEBUG."""
+    cause = f"{kind or what}:{type(exc).__name__}"
+    if cause not in _logged_shadow_causes:
+        _logged_shadow_causes.add(cause)
+        log.exception("signal desk: the what-if branch (%s) raised; the desk is unaffected, and "
+                      "this cause is not logged again at this level", what)
+    else:
+        log.debug("signal desk: the what-if branch (%s) raised again: %s", what, exc)
+
+
+def _rotated_views(views: list, *, now: dt.datetime) -> list:
+    """This cycle's what-if views with the signal order rotated by the minute: the rule
+    :func:`_rotated` applies to real intents, on the view's tag. A parent stays beside its mirror
+    and the order is reproducible from the clock alone."""
+    if len(views) < 2:
+        return views
+    n = len(LIVE_SIGNALS)
+    try:
+        offset = int(now.timestamp() // 60) % n
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return views
+    rank = {name: (i - offset) % n for i, name in enumerate(LIVE_SIGNALS)}
+    return sorted(views, key=lambda v: rank.get(str(getattr(v, "tag", "")).removesuffix("_inverted"), n))
+
+
+def _stage_shadow_view(reading, *, actable: float, tag: str, into: list, shadow_bar: float,
+                       act_threshold: float, rows: list, view: MarketView,
+                       snapshot: ChainSnapshot, config: dict, cap: float, chart_cap: float,
+                       level, fates_out: list | None = None) -> None:
+    """Stage one what-if view, or nothing. RECORD-ONLY and never raises.
+
+    Stages only when ``shadow_bar <= actable < act_threshold`` and ``shadow_bar < act_threshold``,
+    so the shadow bar can only ADD records under the shared bar and can never change which real
+    intents exist. The contract is picked by :func:`_best_intent` unchanged (the same side filter,
+    R6 line, ranking, pricing and cost gate) with the shadow bar as its one ``act_threshold``, so
+    the bar reaches both comparisons that matter: ``rank_contracts`` and ``apply_volatility``.
+    ``chart_cap`` is the caller's, untouched. The intent ``_best_intent`` builds is read for its
+    quote, limit and ages and dropped.
+
+    ``fates_out`` (F10, record only): when a list is given, a reading that stages NO view leaves one :class:`DeskFate` in it
+    (``under_shadow_bar``, ``no_contract:<stage>`` or ``stage_fault``); a staged view leaves none, because the recorder
+    decides what became of it. ``None`` (every caller before F10) keeps the function exactly as it was.
+    """
+    try:
+        if not (math.isfinite(shadow_bar) and math.isfinite(act_threshold)
+                and shadow_bar < act_threshold and shadow_bar <= actable < act_threshold):
+            if fates_out is not None:
+                _note_fate(fates_out, tag, FATE_UNDER_SHADOW_BAR,
+                           f"the actable reading {actable:.3f} is not between the shadow bar {shadow_bar:.3f} "
+                           f"and the act bar {act_threshold:.3f}")
+            return
+        why: list | None = [] if fates_out is not None else None
+        intent = _best_intent(
+            reading, tag=tag, rows=rows, view=view, snapshot=snapshot, config=config,
+            cap=cap, act_threshold=shadow_bar, chart_cap=chart_cap, level=level, why_out=why)
+        if intent is None:
+            if fates_out is not None:
+                stage, why_text = _nearest_miss(why)
+                _note_fate(fates_out, tag, FATE_NO_CONTRACT_PREFIX + stage if stage else FATE_STAGE_FAULT, why_text)
+            return
+        meta = intent.meta or {}
+        shift = meta.get("limit_shift")
+        into.append(DeskShadowView(
+            tag=tag, direction=str(reading.direction),
+            reading_confidence=float(reading.confidence), actable=float(actable),
+            score=float(meta["confidence"]), quote=intent.legs[0].quote,
+            limit_price=float(intent.limit_price),
+            limit_basis=None if meta.get("limit_basis") is None else str(meta["limit_basis"]),
+            limit_shift=None if shift is None else float(shift),
+            quote_age_s=intent.quote_age_s, underlying_age_s=intent.underlying_age_s))
+    except Exception as exc:
+        _log_shadow_fault("pricing " + tag, exc, kind="pricing")
+        with contextlib.suppress(Exception):       # a list that cannot grow costs the record only
+            into.append(DeskShadowFault(tag=tag, cause=f"{type(exc).__name__}: {exc}"[:200]))
+        if fates_out is not None:
+            _note_fate(fates_out, tag, FATE_STAGE_FAULT, f"{type(exc).__name__}: {exc}")
+
+
 def _best_intent(reading, *, tag: str, rows: list, view: MarketView,
                  snapshot: ChainSnapshot, config: dict, cap: float,
                  act_threshold: float, chart_cap: float, level,
-                 ) -> OrderIntent | None:
+                 why_out: list | None = None) -> OrderIntent | None:
     """This signal's one candidate this cycle, or ``None``.
+
+    ``why_out`` (F10, record only): when a list is given, every way out with no contract, and every candidate dropped on the
+    way, appends ``(stage, sentence)`` to it (:data:`NO_CONTRACT_STAGES`). It is only appended to; no return value, no
+    comparison and no order of evaluation depends on it, and ``None`` (every caller before F10) does nothing.
 
     Only the side the reading actually expresses is ranked. ``rank_contracts``
     alone does not exclude the other side -- ``score_contract``'s flow factor
@@ -458,6 +779,10 @@ def _best_intent(reading, *, tag: str, rows: list, view: MarketView,
     side_rows = [r for r in rows if r.right == want
                  and passes_cost_gate(r.friction, r.ask, config)]
     if not side_rows:
+        if why_out is not None:
+            _why(why_out, "no_side_rows",
+                 "none of {} candidate contracts is a {} that passes the cost gate and the cap",
+                 len(rows), "call" if want == "C" else "put")
         return None
 
     signals = rank_contracts(side_rows, reading, regime=None, data=view.accuracy,
@@ -465,15 +790,24 @@ def _best_intent(reading, *, tag: str, rows: list, view: MarketView,
     signals = apply_volatility(signals, view.vols, act_threshold=act_threshold)
 
     now, asof = view.now, view.asof
+    any_actionable = False
     for sig in signals:
         if not sig.is_actionable:
             continue
+        any_actionable = True
         quote = view.quote(sig.row.occ_symbol)
         if quote is None or quote.ask * 100.0 > cap:
+            if why_out is not None:
+                if quote is None:
+                    _why(why_out, "unpriced", "no quote for the ranked contract")
+                else:
+                    _why(why_out, "over_cap", "the ask {:.2f} x 100 is over the cap {:.0f}", quote.ask, cap)
             continue
         rp = reprice(quote, surface=view.surface, live_spot=snapshot.spot,
                      asof=asof, staleness_s=snapshot.data_age_s, now=now)
         if rp is None:
+            if why_out is not None:
+                _why(why_out, "unpriced", "the repricer gave no fair value")
             continue
         # `entry_limit`, not the repricer's own `marketable_limit` alone --
         # the freshness-corrected limit the news path and the opening drive
@@ -482,9 +816,13 @@ def _best_intent(reading, *, tag: str, rows: list, view: MarketView,
         # `marketview.entry_limit` and `_opening_drive_intents`.
         el = entry_limit(rp, view.mark(quote.occ_symbol), max_cost=cap)
         if el is None:
+            if why_out is not None:
+                _why(why_out, "limit_refused", "the market asks above fair value")
             continue      # the market is asking above fair value
         friction = quote.round_trip_friction()
         if friction is None:
+            if why_out is not None:
+                _why(why_out, "friction_unknown", "the round-trip friction is not known")
             continue
         # On the limit this order will really carry (shifted or rounded up), and the next
         # ranked candidate is tried when it does not clear. The pre-rank cut used a LOWER
@@ -492,9 +830,14 @@ def _best_intent(reading, *, tag: str, rows: list, view: MarketView,
         # so that the line R6 refuses on is checked against the real order and not only
         # against its bound -- defence in depth, not a second ranking.
         if not cost_gate(friction, el.price, config).ok:
+            if why_out is not None:
+                _why(why_out, "cost_gate_refused", "friction {:.2f} on a limit of {:.2f} fails the cost gate",
+                     friction, el.price)
             continue
         qty = sized_for_level(sig.quantity, level)
         if qty <= 0:
+            if why_out is not None:
+                _why(why_out, "qty_zero", "the capability level sizes the order to zero")
             continue
         return OrderIntent(
             legs=[Leg(quote=quote, side=Side.BUY)],
@@ -557,4 +900,7 @@ def _best_intent(reading, *, tag: str, rows: list, view: MarketView,
                 "factors": {"signal_desk": sig.confidence},
             },
         )
+    if why_out is not None and not any_actionable:
+        _why(why_out, "no_actionable_score", "{} contract(s) ranked, none actionable at the bar {:.2f}",
+             len(signals), act_threshold)
     return None

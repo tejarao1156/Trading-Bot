@@ -1,7 +1,16 @@
 """LONG-TERM (27 Oct 2026): the single most important correctness property in this build.
 
-A long-term lot must escape the overnight session-end flatten -- that is the entire point of the
-strategy -- and every OTHER lot (opening-drive, MACD/RSI, signal-desk, or any position this
+**CHANGED 18 Nov 2026 (LONG-TERM-SAME-DAY, plan section 6.4).** Until then a long-term lot escaped
+the overnight session-end flatten -- that was the entire point of the strategy -- and "no
+SESSION_END, ever" was this file's first test. Paper now sells every lot the day it is bought
+(``long_term_same_day_only``, default True), through ``long_term_exits.decide``'s OWN last rung and
+never through ``should_exit``. What these tests keep is the isolation: with the rollback row
+(``CFG`` below sets it False) a long-term lot is still carried past the 15:40 flatten, and a lot
+that is NOT this strategy's is still decided by ``should_exit`` byte for byte. The new rule is
+pinned in ``tests/test_long_term_same_day.py``.
+
+A long-term lot must escape the SHARED overnight session-end flatten, and every OTHER lot
+(opening-drive, MACD/RSI, signal-desk, or any position this
 engine has ever managed) must be decided by `should_exit` EXACTLY as it was before this branch,
 byte for byte. These two tests, together, are the differential the task brief asks for.
 """
@@ -24,7 +33,8 @@ from tests.test_risk_rules import quote
 
 OPEN = dt.datetime(2026, 9, 3, 11, 0, tzinfo=ET)
 AFTER_FLATTEN = dt.datetime(2026, 9, 3, 15, 50, tzinfo=ET)   # past the 15:40 session-end flatten
-CFG = {**load_config(env={}), **LEGACY_FRIDAY, "capital": 5000.0, "long_term_enabled": True}
+CFG = {**load_config(env={}), **LEGACY_FRIDAY, "capital": 5000.0, "long_term_enabled": True,
+       "long_term_same_day_only": False}   # the rollback row: these tests pin the OLD carry
 
 
 def ladder_at(now: dt.datetime) -> CapabilityLadder:

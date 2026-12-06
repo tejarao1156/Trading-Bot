@@ -94,8 +94,10 @@ def test_the_real_schema_translates_without_leftovers():
     # change have composite primary keys and add no BIGSERIAL. And `long_term_proposal_resolution`
     # (LLM-CONSOLE, 13 Nov 2026), the record of every Apply/Reject click on a long_term council
     # proposal -- local disk only, never mirrored, but its own CREATE TABLE still translates too.
-    # Twenty-four in all.
-    assert out.count("BIGSERIAL") == 24
+    # And `strategy_parameter_proposal_history` and `run_now_request` (RUN-COUNCIL-NOW,
+    # 15 Nov 2026) -- both local disk only, never mirrored, both their own CREATE TABLE still
+    # translates too. Twenty-six in all.
+    assert out.count("BIGSERIAL") == 26
     assert "PRAGMA" not in out and "AUTOINCREMENT" not in out
     assert not [ln for ln in out.splitlines()
                 if " REAL " in ln or ln.rstrip().endswith(" REAL")]

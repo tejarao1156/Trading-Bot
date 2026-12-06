@@ -35,8 +35,11 @@ __all__ = [
     "CONFIDENCE_REFUSAL_SIGNAL",
     "COUNTERFACTUAL_SIGNALS",
     "DEGRADED_JOIN_S",
+    "DESK_BELOW_BAR_RULE",
+    "DESK_BELOW_BAR_SIGNALS",
     "DESK_BLOCKED_MARKERS",
     "DETECTS",
+    "EXIT_EARLY_GRACE_S",
     "HOST_GAP_DETECTS",
     "HOST_GAP_MARKER",
     "LONG_TERM_FEATURES_TABLE",
@@ -44,6 +47,7 @@ __all__ = [
     "LONG_TERM_SIGNAL",
     "LONG_TERM_SIZING_TABLE",
     "PREDICTION_TABLES",
+    "REFUSAL_DETAIL_CHARS",
     "RICH_LIFTED_SIGNAL",
     "RICH_SKIP_RULE",
     "SHADOW_PREDICTION_TABLE",
@@ -61,6 +65,7 @@ __all__ = [
     "count_arm_rows",
     "count_signal_rows",
     "degraded_windows",
+    "desk_below_bar_signal",
     "graded_by_signal",
     "has_prediction",
     "load_arm_sessions",
@@ -164,6 +169,25 @@ was never a data problem, just an unrecorded one. Its own signal name, never ``o
 for the same reason :data:`RICH_LIFTED_SIGNAL` is one: so every per-signal reader of this table
 keeps the real strategy's record apart from this counterfactual by construction."""
 
+EXIT_EARLY_GRACE_S = 120.0
+"""How far BEFORE the due time a book snapshot may sit and still be "the exit" of a graded what-if (LEARN-5, 20 Nov
+2026). Two cycles at the 60 s cadence. ``tbot.learning.shadow.resolve_due`` grades only inside
+``[-EXIT_EARLY_GRACE_S, +tolerance]`` seconds of the due time; :attr:`PredictionRow.graded_before_hold_ended` reads
+the same constant. It lives here, beside the row, so the grading window and the marker cannot drift apart.
+Rollback: set it to ``DEFAULT_EXIT_TOLERANCE_S`` (900), which restores the old symmetric window exactly."""
+
+REFUSAL_DETAIL_CHARS = 1000
+"""How much of a refusal or stage sentence the ledger's ``rejection.detail`` keeps (S-C3, 20 Nov 2026).
+
+It was 400, and 72% of the drive's notes (259 of 361 cycles on 20 Nov, 227 of 335 on 19 Nov) were longer, so the
+end-of-day review read them as "unknown, text clipped". The longest drive sentence in the log of 18 to 20 Nov
+was 685 characters, so 1,000 keeps the whole sentence with room for a longer chart clause. **One value, named
+once:** ``tbot.app._REFUSAL_DETAIL_CHARS`` is this constant (hunk H5) and the review's ``CLIP_LIMIT`` is this
+constant. ``rejection``'s natural key holds ``as_of`` (the cycle's own clock) beside the detail, so a longer cut
+cannot duplicate a row: a retry cuts at one length and writes the same key, and a restart does not re-emit an earlier
+cycle's notes. Every ledger written before the raise holds notes cut at exactly 400, which the
+review still reads as clipped (``eod_review.LEGACY_CLIP_LIMIT``)."""
+
 CONFIDENCE_REFUSAL_RULE = "CONFIDENCE_BELOW_THRESHOLD"
 """The ``refusing_rule`` of a :data:`CONFIDENCE_REFUSAL_SIGNAL` row. Not a risk rule's code --
 nothing in ``tbot.risk`` can emit it -- so a row carrying it can never be mistaken for a
@@ -176,10 +200,43 @@ taken, on the cycle it first fired in a session, with the cost gate, the spread 
 rich-expiry skip lifted. One row per arm per session per direction. Never ``opening_drive``;
 every reader that must not see them excludes them by these names."""
 
-COUNTERFACTUAL_SIGNALS = (RICH_LIFTED_SIGNAL, *ARM_SIGNALS, CONFIDENCE_REFUSAL_SIGNAL)
+DESK_BELOW_BAR_SIGNALS = (
+    "conviction_below_bar", "conviction_inverted_below_bar",
+    "momentum_below_bar", "momentum_inverted_below_bar",
+    "mean_reversion_below_bar", "mean_reversion_inverted_below_bar",
+    "macd_cross_below_bar", "macd_cross_inverted_below_bar",
+    "negative_gamma_below_bar", "negative_gamma_inverted_below_bar",
+)
+"""The ``signal`` of a signal-desk WHAT-IF row (DESK-SHADOW-BAR, 18 Nov 2026): the contract the
+desk would have picked for a view whose actable reading is at or over the shadow bar and under
+the shared acting bar. One name per desk tag and per mirror, ``f"{tag}_below_bar"``.
+
+Literal here, never built from ``tbot.shadow_learning.compute.signal_desk.LIVE_SIGNALS``: the
+desk imports ``tier_promotion``, which imports the engine, so a storage import of the desk is a
+cycle waiting to happen. ``tests/test_desk_what_if_rows_are_counterfactual.py`` pins the ten
+names to the desk's own roster, so a signal added to the desk fails the build until it is added
+here. Never a name in any ``tier_promotion.STRATEGY_TAGS`` list: a what-if graded at a bar of
+0.08 must not count toward a desk that trades only at 0.33."""
+
+DESK_BELOW_BAR_RULE = "BELOW_SHADOW_BAR"
+"""The ``refusing_rule`` of a :data:`DESK_BELOW_BAR_SIGNALS` row. Not a risk rule's code --
+nothing in ``tbot.risk`` can emit it -- so a row carrying it can never be mistaken for a
+candidate a risk rule refused; it was never offered to a risk rule, because the desk's own
+shared bar stopped it one stage earlier."""
+
+COUNTERFACTUAL_SIGNALS = (RICH_LIFTED_SIGNAL, *ARM_SIGNALS, CONFIDENCE_REFUSAL_SIGNAL,
+                          *DESK_BELOW_BAR_SIGNALS)
 """Every signal that is a counterfactual: written, graded and read apart from the bot's own
 record. A reader of ``shadow_prediction`` that computes a statement about what the bot proposed
 excludes exactly these."""
+
+
+def desk_below_bar_signal(tag: str) -> str | None:
+    """The what-if signal name for one desk tag (``macd_cross`` -> ``macd_cross_below_bar``), or
+    ``None`` for a tag that is not one of the desk's ten. Never builds a name that is not in
+    :data:`DESK_BELOW_BAR_SIGNALS`."""
+    name = f"{tag}_below_bar"
+    return name if name in DESK_BELOW_BAR_SIGNALS else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,6 +280,25 @@ class PredictionRow:
     table: str = SHADOW_PREDICTION_TABLE
     """Which table this row was read from (:data:`PREDICTION_TABLES`). ``id`` numbers each
     table on its own, so ``(table, id)`` -- never ``id`` alone -- names one row."""
+
+    @property
+    def graded_before_hold_ended(self) -> bool:
+        """True when the row was graded on a snapshot more than :data:`EXIT_EARLY_GRACE_S` before its hold ended.
+
+        **The marker of a break in the what-if series (LEARN-5, 20 Nov 2026).** Rows graded before the build that
+        carries LEARN-5 were graded on the snapshot nearest the due time within plus or minus 900 s, so one could be
+        graded up to 15 minutes early (``long_term_prediction`` row 1595: due 15:32:02, graded on 15:20:13, +110%). Rows
+        graded after it never are. A row for which this is true was therefore graded by the OLD rule and would be graded
+        differently, or ``UNKNOWN``, by the new one; a reader that pools old and new grades (tier promotion, the tuner,
+        the council inputs) can filter on it instead of guessing. ``False`` when the row has no exit time: unknown is
+        not early. Read-only; no learner reads it yet.
+        """
+        if self.exit_at is None or self.resolve_after is None:
+            return False
+        try:
+            return self.exit_at < self.resolve_after - dt.timedelta(seconds=EXIT_EARLY_GRACE_S)
+        except TypeError:                                   # a naive stamp on one side: not placed, not marked
+            return False
 
     @property
     def outcome_at(self) -> dt.datetime | None:
@@ -428,6 +504,10 @@ def record_shadow_candidate(conn: sqlite3.Connection, *,
                 if claimed:
                     _release_arm_slot(conn, market_date=market_date, signal=signal,
                                       right=right)
+                if signal in DESK_BELOW_BAR_SIGNALS:
+                    _record_displaced_desk_view(
+                        conn, cycle_at=cycle_at, occ_symbol=occ_symbol, signal=str(signal),
+                        market_date=market_date, confidence=confidence, table=table, now=now)
                 return False
             if context is not None:
                 _write_context(conn, cycle_at=cycle_at, occ_symbol=occ_symbol,
@@ -455,6 +535,33 @@ def record_shadow_candidate(conn: sqlite3.Connection, *,
             except sqlite3.Error:
                 pass
         return False
+
+
+def _record_displaced_desk_view(conn: sqlite3.Connection, *, cycle_at: dt.datetime, occ_symbol: str,
+                                signal: str, market_date: dt.date, confidence: float | None,
+                                table: str, now: str) -> None:
+    """F-19a (21 Nov 2026): a desk what-if whose ``(cycle_at, occ_symbol)`` another row already holds leaves ATTRIBUTION
+    only: "this desk signal also pointed at that contract in that cycle", with the signal of the row that holds it.
+
+    Never a second graded row (it would count one trade twice) and the key is never widened: the side table has no
+    entry, exit or result and nothing resolves it. Called under the write lock from the collision branch of
+    :func:`record_shadow_candidate`; it is an annotation, so its failure is logged at debug and costs nothing (the
+    caller reports the collision exactly as before). Idempotent on ``(cycle_at, occ_symbol, signal)``: a retried cycle
+    updates its row. ``held_by_signal`` is NULL when the holder cannot be read (unknown is not "a drive row")."""
+    try:
+        holder = conn.execute(
+            f"SELECT signal FROM {table} WHERE cycle_at = ? AND occ_symbol = ?",
+            (cycle_at.isoformat(), occ_symbol)).fetchone()
+        conn.execute(
+            """INSERT INTO shadow_prediction_also
+                 (cycle_at, occ_symbol, signal, market_date, confidence, held_by_signal, recorded_at)
+               VALUES (?,?,?,?,?,?,?)
+               ON CONFLICT(cycle_at, occ_symbol, signal) DO UPDATE SET
+                 confidence = excluded.confidence, held_by_signal = excluded.held_by_signal""",
+            (cycle_at.isoformat(), occ_symbol, signal, market_date.isoformat(), _number(confidence),
+             None if holder is None else holder[0], now))
+    except sqlite3.Error as exc:
+        log.debug("shadow prediction attribution not recorded for %s at %s: %s", occ_symbol, cycle_at.isoformat(), exc)
 
 
 def _claim_arm_slot(conn: sqlite3.Connection, *, cycle_at: dt.datetime, occ_symbol: str,
@@ -834,6 +941,25 @@ def has_prediction(conn: sqlite3.Connection, *, cycle_at: dt.datetime,
     except sqlite3.Error:
         return False
     return row is not None
+
+
+def desk_view_displaced(conn: sqlite3.Connection, *, cycle_at: dt.datetime, occ_symbol: str,
+                        signal: str) -> tuple[bool, str | None]:
+    """Did this desk what-if lose its row to another row, and to whom? ``(True, holder)`` when ``shadow_prediction_also``
+    holds the attribution row (F-19a) of ``(cycle_at, occ_symbol, signal)``; ``holder`` is the signal of the row that holds
+    the key, ``None`` when it was not recorded. ``(False, None)`` when no such row exists, for a naive stamp and on any
+    database error: unknown is not "displaced" (F10 tells a displaced view from a failed write by this read). A READ only."""
+    if cycle_at.tzinfo is None:
+        return False, None
+    try:
+        row = conn.execute(
+            "SELECT held_by_signal FROM shadow_prediction_also WHERE cycle_at = ? AND occ_symbol = ? AND signal = ?",
+            (cycle_at.astimezone(dt.UTC).isoformat(), occ_symbol, signal)).fetchone()
+    except sqlite3.Error:
+        return False, None
+    if row is None:
+        return False, None
+    return True, None if row[0] is None else str(row[0])
 
 
 def count_signal_rows(conn: sqlite3.Connection, signal: str,

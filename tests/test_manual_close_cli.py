@@ -124,3 +124,45 @@ def test_a_reason_that_looks_like_an_email_is_refused(tmp_path):
     code, out = _run(tmp_path, OCC, "--reason", "contact me at a@b.com")
     assert code == 1
     assert "email address" in out
+
+
+# ------------------------------------------- what the message promises (N16 review E5, 20 Nov 2026)
+def test_the_message_promised_seconds_with_the_fast_lane_off(tmp_path):
+    """"Within seconds" is true only while the fast lane is on and its read can act. With the
+    rollback row (``manual_close_fast_lane`` false) or the held read in ``shadow``, a Sell waits for
+    the next cycle: the message says that, and does not promise seconds."""
+    for env in ({"TBOT_MANUAL_CLOSE_FAST_LANE": "false"}, {"TBOT_HELD_READ_MODE": "shadow"},
+                {"TBOT_HELD_READ_MODE": "off"}):
+        case = tmp_path / "-".join(f"{k}{v}" for k, v in env.items())
+        case.mkdir()
+        _ledger(case)
+        code, out = _run(case, OCC, env=env)
+        assert code == 0, (env, out)
+        assert "within seconds" not in out, (env, out)
+        assert "next cycle" in out, (env, out)
+
+
+def test_the_message_over_promised_with_the_fast_lane_on(tmp_path):
+    """With the switch on (the paper default) and the read in ``act``, the message says "usually sells
+    it within seconds" AND names the fallback, so a click that waited a minute was not promised more."""
+    _ledger(tmp_path)
+    code, out = _run(tmp_path, OCC)
+    assert code == 0, out
+    assert "usually sells it within seconds" in out and "next cycle" in out, out
+
+
+def test_the_sale_timing_sentence_read_a_switch_that_was_not_exactly_true():
+    """The sentence is chosen with the same exact tests as the engine's: the switch ``is True``,
+    ``manual_close_enabled`` ``is True``, the profile is exactly ``paper`` and the held read is
+    exactly ``act``. A ``1``, a string, a missing key or a prod profile gets the cycle sentence."""
+    on = {"manual_close_fast_lane": True, "manual_close_enabled": True, "profile": "paper",
+          "held_read_mode": "act"}
+    assert "usually sells it within seconds" in manual_close._sale_timing_sentence(on)
+    for key, bad in (("manual_close_fast_lane", 1), ("manual_close_fast_lane", "true"),
+                     ("manual_close_fast_lane", None), ("manual_close_enabled", 1),
+                     ("profile", "prod"), ("profile", None), ("profile", "Paper"),
+                     ("held_read_mode", "shadow"), ("held_read_mode", "Act"),
+                     ("held_read_mode", None)):
+        sentence = manual_close._sale_timing_sentence({**on, key: bad})
+        assert "within seconds" not in sentence and "next cycle" in sentence, (key, bad, sentence)
+    assert "within seconds" not in manual_close._sale_timing_sentence({})

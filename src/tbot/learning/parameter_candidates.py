@@ -341,11 +341,23 @@ def _resolve_open_opening_drive_candidates(conn: sqlite3.Connection, config: dic
             conn.commit()
 
 
+def _contract_of(occ_symbol: str | None) -> str:
+    """The ``contract`` column of a candidate row: its ``occ_symbol``, or ``''`` when it has none.
+
+    The unique key of ``strategy_parameter_candidate`` is ``(strategy, key, proposed_value, cycle_at, contract)``
+    (schema v24, 21 Nov 2026). It is NOT NULL on purpose: SQLite treats NULLs as distinct in a UNIQUE key, so a NULL
+    would let a retry of a row with no contract (macd_rsi tests a signal and never selects one) duplicate it. Two
+    lots that fire on one cycle, key and value are two contracts and so two rows.
+    ``tests/test_the_candidate_key_carried_no_contract.py::test_a_candidate_writer_forgot_the_contract`` fails the
+    build if a writer names no ``contract``."""
+    return occ_symbol if occ_symbol else ""
+
+
 def _record_opening_drive_fire(conn: sqlite3.Connection, *, key: str, proposed_value: float,
                                cycle_at: dt.datetime, occ_symbol: str, direction: str,
                                entry_price: float, quantity: int = 1) -> None:
     """Write one opening_drive candidate fire row. Idempotent on
-    ``(strategy, key, proposed_value, cycle_at)`` -- a retried cycle or a restart replaces the
+    ``(strategy, key, proposed_value, cycle_at, contract)`` -- a retried cycle or a restart replaces the
     row rather than duplicating it, and a row already ``resolved`` is never clobbered back to
     ``open`` by a later replay of the same cycle (the ``WHERE`` on the conflict update)."""
     if cycle_at.tzinfo is None:
@@ -355,15 +367,15 @@ def _record_opening_drive_fire(conn: sqlite3.Connection, *, key: str, proposed_v
         conn.execute(
             "INSERT INTO strategy_parameter_candidate "
             "(strategy, key, proposed_value, cycle_at, market_date, occ_symbol, direction, "
-            "entry_price, quantity, status, recorded_at) "
-            "VALUES ('opening_drive', ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?) "
-            "ON CONFLICT(strategy, key, proposed_value, cycle_at) DO UPDATE SET "
+            "entry_price, quantity, status, recorded_at, contract) "
+            "VALUES ('opening_drive', ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?) "
+            "ON CONFLICT(strategy, key, proposed_value, cycle_at, contract) DO UPDATE SET "
             "market_date=excluded.market_date, occ_symbol=excluded.occ_symbol, "
             "direction=excluded.direction, entry_price=excluded.entry_price, "
             "quantity=excluded.quantity, recorded_at=excluded.recorded_at "
             "WHERE strategy_parameter_candidate.status = 'open'",
             (key, proposed_value, cycle_at.isoformat(), market_date(cycle_at).isoformat(),
-             occ_symbol, direction, entry_price, quantity, recorded_at))
+             occ_symbol, direction, entry_price, quantity, recorded_at, _contract_of(occ_symbol)))
         conn.commit()
 
 
@@ -489,7 +501,8 @@ def record_candidate_fire(conn: sqlite3.Connection, *, strategy: str, key: str,
                           proposed_value: float, cycle_at: dt.datetime,
                           occ_symbol: str | None = None, direction: str | None = None,
                           entry_price: float | None = None, quantity: int = 1) -> None:
-    """Write one candidate fire, idempotent on ``(strategy, key, proposed_value, cycle_at)``.
+    """Write one candidate fire, idempotent on ``(strategy, key, proposed_value, cycle_at, contract)``
+    (``contract`` is ``occ_symbol``, or ``''`` for a row with none: macd_rsi never selects one).
 
     ``ON CONFLICT ... DO UPDATE`` touches only the descriptive columns a retried write of the
     SAME trial could legitimately refresh -- never ``status``/``resolution``/``pnl_dollars``/
@@ -502,15 +515,15 @@ def record_candidate_fire(conn: sqlite3.Connection, *, strategy: str, key: str,
         conn.execute(
             "INSERT INTO strategy_parameter_candidate (strategy, key, proposed_value, "
             "cycle_at, market_date, occ_symbol, direction, entry_price, quantity, status, "
-            "recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?) "
-            "ON CONFLICT(strategy, key, proposed_value, cycle_at) DO UPDATE SET "
+            "recorded_at, contract) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?) "
+            "ON CONFLICT(strategy, key, proposed_value, cycle_at, contract) DO UPDATE SET "
             "market_date=excluded.market_date, occ_symbol=excluded.occ_symbol, "
             "direction=excluded.direction, entry_price=excluded.entry_price, "
             "quantity=excluded.quantity, recorded_at=excluded.recorded_at "
             "WHERE strategy_parameter_candidate.status = 'open'",
             (strategy, key, float(proposed_value), cycle_at.isoformat(),
              market_date(cycle_at).isoformat(), occ_symbol, direction, entry_price,
-             int(quantity), recorded_at))
+             int(quantity), recorded_at, _contract_of(occ_symbol)))
         conn.commit()
 
 
@@ -534,7 +547,7 @@ def open_candidate_rows(conn: sqlite3.Connection, strategy: str, key: str,
     conn.row_factory = sqlite3.Row
     return conn.execute(
         "SELECT * FROM strategy_parameter_candidate WHERE strategy = ? AND key = ? AND "
-        "proposed_value = ? AND status = 'open' ORDER BY cycle_at ASC",
+        "proposed_value = ? AND status = 'open' ORDER BY cycle_at ASC, id ASC",
         (strategy, key, float(proposed_value))).fetchall()
 
 
@@ -544,7 +557,7 @@ def candidate_rows(conn: sqlite3.Connection, strategy: str, key: str,
     conn.row_factory = sqlite3.Row
     return conn.execute(
         "SELECT * FROM strategy_parameter_candidate WHERE strategy = ? AND key = ? AND "
-        "proposed_value = ? ORDER BY cycle_at ASC",
+        "proposed_value = ? ORDER BY cycle_at ASC, id ASC",
         (strategy, key, float(proposed_value))).fetchall()
 
 
@@ -724,10 +737,39 @@ class LongTermCandidateContext:
     printed_bid: float | None = None
     quote_age_s: float | None = None
     next_event_date: dt.date | None = None
+    close_before_end_min: float | None = None
+    """The session-end flatten window in minutes before the close at ``now``
+    (``Engine.flatten_window_min``), handed to ``long_term_exits.decide`` so a hypothetical lot is
+    sold the same day when ``long_term_same_day_only`` is on, as the live lot is
+    (LONG-TERM-SAME-DAY, review fix 2, 18 Nov 2026). ``None`` is "no window" (a hand-built
+    context): only the earlier-day half of the rule can fire."""
     real_exit_reason: str | None = None
     """``str(decision.reason)`` from the REAL cycle's own ``long_term_exits.decide`` call for
     this lot this cycle, or ``None`` when the book holds no long_term lot. A read-only
     comparison value."""
+    floor_peak: float | None = None
+    """LONG-TERM-PROFIT-FLOOR (24 Nov 2026): the engine's memory of this lot's highest fresh printed bid since its fill, as
+    the real cycle handed it to ``long_term_exits.decide`` (``None``: unknown, a restart, no fresh bid yet, or the floor off).
+    The exit candidate hands it to its hypothetical ``decide`` so the live lot and the hypothetical one run the same floor
+    and differ in the proposed key only. Never handed to an entry candidate's hypothetical lot (another contract, another
+    price paid, no recorded bid path)."""
+    stop_previous_bid: float | None = None
+    """LONG-TERM-STOP-2READINGS (27 Nov 2026): the engine's memory of this lot's PREVIOUS fresh printed bid, as the real cycle handed it
+    to ``long_term_exits.decide`` (``None``: no fresh bid seen yet, a stale cycle only, or the memory does not apply)."""
+    stop_memory: bool = False
+    """Whether the engine had a reading path for this lot (a lot opened since this process started, the rule on): handed to the
+    hypothetical ``decide`` with :attr:`stop_previous_bid`, so a proposed stop fraction is judged on the SAME two readings the live lot
+    had. **False** (the default: every entry candidate's hypothetical lot, which has no recorded bid path, and a hand-built context) is
+    the plain stop: sold at the first fresh reading at or under the proposed line. Said plainly: for an entry candidate the proposed
+    stop is therefore judged on one reading, as before."""
+
+    lots: tuple[LongTermCandidateContext, ...] = ()
+    """EVERY open long_term lot's own context this cycle (PAPER-5, 21 Nov 2026): this context's
+    entry side and exit fields, with each lot's exit inputs in place of the flat fields above. The
+    flat exit-side fields stay the last lot's (what a single-lot caller always read); the exit test
+    runs on each of these. Empty for a hand-built context (every older caller) and for a cycle that
+    holds no long_term lot: the exit test then runs on the flat fields, as it always did. Two lots
+    were open together on 5 of 15 entries on 19-20 Nov, and only the lot processed last was tested."""
 
 
 def _long_term_record_fire(conn: sqlite3.Connection, *, key: str, proposed_value: float,
@@ -737,22 +779,29 @@ def _long_term_record_fire(conn: sqlite3.Connection, *, key: str, proposed_value
                            pnl_dollars: float | None = None,
                            resolved_at: dt.datetime | None = None) -> None:
     """Idempotent write to ``strategy_parameter_candidate`` for ``long_term``. A resubmitted
-    fire for the same ``(strategy, key, proposed_value, cycle_at)`` REPLACES the row, never
-    piling up beside it. Separate from :func:`record_candidate_fire` above because an exit-side
+    fire for the same ``(strategy, key, proposed_value, cycle_at, contract)`` REPLACES the row,
+    never piling up beside it. Separate from :func:`record_candidate_fire` above because an exit-side
     fire resolves IMMEDIATELY (status, resolution, pnl_dollars and resolved_at all set in the
-    same write) where that generic helper always writes ``status='open'``."""
+    same write) where that generic helper always writes ``status='open'``.
+
+    **The contract is in the unique key (schema v24, S3-1, 21 Nov 2026).** Two lots that both fire on the same
+    cycle, key and value are two contracts and so two rows, each at the engine's own ``cycle_at``: neither
+    replaces the other. Wave 2 (PAPER-5, review M8) had kept them apart by moving the second lot's ``cycle_at``
+    one step later per lot already on the key, at most 64, and skipping the fire past that; that approximation, its
+    cap and the ``keep_another_lots_row`` flag are gone. Rows that wave wrote before the v24 boot keep their
+    ``cycle_at`` as written (up to 63 microseconds after the clock; no reader groups by it)."""
     if cycle_at.tzinfo is None:
         raise ValueError("_long_term_record_fire: cycle_at must be timezone-aware")
-    cycle_at_iso = cycle_at.astimezone(dt.UTC).isoformat()
     recorded_at = dt.datetime.now(dt.UTC).isoformat()
     resolved_iso = None if resolved_at is None else resolved_at.astimezone(dt.UTC).isoformat()
+    cycle_at_iso = cycle_at.astimezone(dt.UTC).isoformat()
     with write_lock():
         conn.execute(
             "INSERT INTO strategy_parameter_candidate (strategy, key, proposed_value, "
             "cycle_at, market_date, occ_symbol, direction, entry_price, quantity, status, "
-            "resolution, pnl_dollars, resolved_at, recorded_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(strategy, key, proposed_value, cycle_at) DO UPDATE SET "
+            "resolution, pnl_dollars, resolved_at, recorded_at, contract) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(strategy, key, proposed_value, cycle_at, contract) DO UPDATE SET "
             "occ_symbol=excluded.occ_symbol, direction=excluded.direction, "
             "entry_price=excluded.entry_price, quantity=excluded.quantity, "
             "status=excluded.status, resolution=excluded.resolution, "
@@ -761,7 +810,7 @@ def _long_term_record_fire(conn: sqlite3.Connection, *, key: str, proposed_value
             (LONG_TERM, key, float(proposed_value), cycle_at_iso,
              market_date(cycle_at).isoformat(), occ_symbol, direction,
              entry_price, int(quantity), status, resolution, pnl_dollars, resolved_iso,
-             recorded_at))
+             recorded_at, _contract_of(occ_symbol)))
         conn.commit()
 
 
@@ -850,7 +899,7 @@ def _resolve_long_term_candidates(conn: sqlite3.Connection,
             now=context.now, entry_price=float(entry_price), mark=mark, sellable=sellable,
             opened_at=opened_at, expiry=quote.expiry, config=context.config,
             next_event_date=context.next_event_date, printed_bid=quote.bid,
-            quote_age_s=quote_age_s)
+            quote_age_s=quote_age_s, close_before_end_min=context.close_before_end_min)
         if not decision.should_close:
             continue
         bid_used = fresh_printed_bid(sellable, quote.bid, quote_age_s, ExitRules())
@@ -913,7 +962,9 @@ def _long_term_exit_candidate(conn: sqlite3.Connection, key: str, proposed_value
         now=context.now, entry_price=context.entry_price, mark=context.mark,
         sellable=context.sellable, opened_at=context.opened_at, expiry=context.expiry,
         config=hypothetical_config, next_event_date=context.next_event_date,
-        printed_bid=context.printed_bid, quote_age_s=context.quote_age_s)
+        printed_bid=context.printed_bid, quote_age_s=context.quote_age_s,
+        close_before_end_min=context.close_before_end_min, floor_peak=context.floor_peak,
+        stop_previous_bid=context.stop_previous_bid, stop_memory=context.stop_memory)
     if not hyp_decision.should_close:
         return
     hyp_reason = str(hyp_decision.reason)
@@ -962,7 +1013,15 @@ def _long_term_candidate_handler(conn: sqlite3.Connection, config: dict, now: dt
         if key in ENTRY_KEYS:
             _long_term_entry_candidate(conn, key, float(proposed_value), ctx)
         elif key in EXIT_KEYS:
-            _long_term_exit_candidate(conn, key, float(proposed_value), ctx)
+            # Each open lot on its own inputs (PAPER-5); its own try, so one lot's fault cannot
+            # skip another's test.
+            for lot_ctx in (getattr(ctx, "lots", ()) or (ctx,)):
+                try:
+                    _long_term_exit_candidate(conn, key, float(proposed_value), lot_ctx)
+                except Exception:
+                    log.exception("long_term exit candidate failed for key=%r lot=%r; no real "
+                                  "position or order is affected", key,
+                                  getattr(lot_ctx, "occ_symbol", None))
     except Exception:
         log.exception("long_term candidate handler failed for key=%r; no real position or "
                       "order is affected", key)

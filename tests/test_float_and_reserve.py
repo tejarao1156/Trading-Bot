@@ -905,9 +905,7 @@ def test_the_dashboard_still_has_no_route_that_writes():
     app = create_app(DashboardState(
         config=dict(LIVE), portfolio=Portfolio(starting_cash=FLOAT),
         registry=SourceRegistry(), snapshot=None))
-    pinned_write_paths = {"/api/long_term/council_proposals/{key}/apply",
-                           "/api/long_term/council_proposals/{key}/dismiss",
-                           "/api/manual_close/{occ_symbol}/request"}
+    pinned_write_paths = {"/api/manual_close/{occ_symbol}/request"}   # D12 (25 Nov 2026): Sell is the one write route left
     for route in app.routes:
         methods = getattr(route, "methods", set()) or set()
         if route.path in pinned_write_paths:

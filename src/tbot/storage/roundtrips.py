@@ -39,6 +39,7 @@ from typing import Any
 
 from tbot.broker.base import SIMULATED_VENUES, VENUE_UNKNOWN
 from tbot.market_calendar import ET
+from tbot.research.pnl_summary import ONE_SESSION_WHY, PnlSummary, summarize
 from tbot.risk.exits import trading_hours_between
 from tbot.risk.portfolio import (
     is_positively_simulated,
@@ -576,7 +577,6 @@ def _why_bought(meta: dict) -> dict:
         "greeks": meta.get("greeks") or {},
         "repriced": meta.get("repriced") or {},
         "drive": meta.get("drive"),
-        "agent": meta.get("agent"),
     }
 
 
@@ -913,6 +913,24 @@ def read_round_trips(
             [o for _, o in orphans])
 
 
+def _se_keys(s: PnlSummary) -> dict:
+    """The standard-error keys of one money total, served beside its ``trades`` and ``net`` (MONEY-FIGURES, 25 Nov 2026, INV-11).
+
+    ``mean`` is the net a lot. ``se`` counts the lots as independent draws and is ``None`` with a reason in ``se_why`` for a
+    one-session window (the lots of one day are not independent) and below two lots; ``lower`` is the one-sided 95% t bound of
+    that SE. ``se_sessions`` and ``lower_sessions`` are the session-clustered figures (CR1, the exit-arms formula; ``sessions - 1``
+    degrees of freedom), present from two sessions. A reading, never a verdict: nothing reads these keys to decide."""
+    return {
+        "mean": None if s.mean is None else round(s.mean, 2),
+        "se": None if s.se is None else round(s.se, 2),
+        "lower": None if s.lower is None else round(s.lower, 2),
+        "sessions": s.sessions,
+        "se_sessions": None if s.se_sessions is None else round(s.se_sessions, 2),
+        "lower_sessions": None if s.lower_sessions is None else round(s.lower_sessions, 2),
+        "se_why": s.se_why,
+    }
+
+
 def _totals(rows: list[RoundTrip]) -> dict:
     """The flat arithmetic for one set of round trips. One tier, or none."""
     wins = [t for t in rows if t.won]
@@ -924,6 +942,7 @@ def _totals(rows: list[RoundTrip]) -> dict:
         "gross": round(sum(t.gross for t in rows), 2),
         "fees": round(sum(t.fees for t in rows), 4),
         "net": round(sum(t.net for t in rows), 2),
+        **_se_keys(summarize([t.net for t in rows], session_keys=[t.closed_on for t in rows], unit="lot")),
     }
 
 
@@ -980,7 +999,10 @@ def strategy_window_counts(
 
 
 _NO_HEADLINE = {"trades": 0, "wins": None, "losses": None, "win_rate": None,
-                "gross": None, "fees": None, "net": None}
+                "gross": None, "fees": None, "net": None,
+                "mean": None, "se": None, "lower": None, "sessions": None, "se_sessions": None,
+                "lower_sessions": None,
+                "se_why": "no single-tier headline: tiers are never added, so there is no single total to give an SE"}
 """Several tiers and no recorded one: there is no single-tier headline to give,
 and a sum across them is the thing this function exists to stop."""
 
@@ -1091,7 +1113,10 @@ def pnl_summary(trips: list[RoundTrip], *, now: dt.datetime) -> dict:
     for trip in trips:
         day = by_day.setdefault(trip.closed_on.isoformat(),
                                 {"trades": 0, "wins": 0, "net": 0.0,
-                                 "fees": 0.0, "gross": 0.0, "tiers": []})
+                                 "fees": 0.0, "gross": 0.0, "tiers": [],
+                                 # A session row is ONE session: its lots are not independent draws, so it has no SE of
+                                 # its own and says why (MONEY-FIGURES, INV-11).
+                                 "se": None, "se_why": ONE_SESSION_WHY})
         day["trades"] += 1
         day["wins"] += int(trip.won)
         day["net"] = round(day["net"] + trip.net, 2)

@@ -233,7 +233,8 @@ __fire('interval'); await __settle();
 __out={before, after:__els['c-live'].textContent,
        cls:__els['c-live'].className};
 """, tmp_path=tmp_path, boot=GOOD)
-    assert out["before"] == "live", "the bootstrap's refresh drew no header"
+    # Layout C, step 7 (26 Nov 2026): the status chip says "running · ..." in plain words (was "live").
+    assert out["before"].startswith("running"), "the bootstrap's refresh drew no header"
     assert "not refreshing" in out["after"], out
     assert "dead" in out["cls"]
 
@@ -246,7 +247,7 @@ await refresh();
 watchRefresh(Date.now());
 __out=__els['c-live'].textContent;
 """)
-    assert out == "live"
+    assert out.startswith("running") and "not refreshing" not in out, out      # step 7: "running · ...", was "live"
 
 
 # ------------------------------------ review of survivor 19: slow is not dead

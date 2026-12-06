@@ -60,17 +60,18 @@ NOW = dt.datetime(2026, 9, 24, 14, 0, 0, tzinfo=dt.UTC)
 EXPIRY = dt.date(2026, 10, 20)
 
 
-# ============================================================ M5 / Pyth key
-def test_the_pyth_gap_read_the_freshness_flag_instead_of_the_dashboards_own_spot_key(
+# ====================================================== M5 / the dashboard's spot key
+def test_the_consensus_gap_read_the_freshness_flag_instead_of_the_dashboards_own_spot_key(
     mwc, monkeypatch,
 ):
     """``/api/market`` serves the live spot under ``realtime_spot``, not
     ``underlying_realtime`` -- that key is a BOOLEAN freshness flag on the
-    Webull book itself. Reading it as the Pyth price would have compiled and
+    Webull book itself. Reading it as the spot would have compiled and
     run (``bool`` is an ``int`` subclass, so ``float(True) == 1.0``) and
-    made M5's gap-to-Pyth silently, permanently wrong (n>0 but every value
+    made M5's consensus gap silently, permanently wrong (n>0 but every value
     nonsense) rather than the honestly-absent n=0 the prior version at least
-    produced."""
+    produced. (The reader was ``_pyth_underlying`` and this test was named for
+    a "Pyth gap" until P1, 26 Nov 2026, removed the Pyth source.)"""
     body = {"realtime_spot": 379.65, "underlying_realtime": True}
 
     def _fake_urlopen(url, timeout=5):
@@ -90,14 +91,14 @@ def test_the_pyth_gap_read_the_freshness_flag_instead_of_the_dashboards_own_spot
                         lambda fp: body)  # sidestep the file-like protocol
     monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
 
-    result = mwc._pyth_underlying()
+    result = mwc._dashboard_spot()
     assert result == 379.65, (
-        f"_pyth_underlying() returned {result!r} -- expected the dashboard's "
+        f"_dashboard_spot() returned {result!r} -- expected the dashboard's "
         "own realtime_spot key (379.65), not a value derived from the "
         "underlying_realtime freshness flag (which would read as 1.0)")
 
 
-def test_the_pyth_gap_was_always_n_equals_zero_against_the_real_dashboard(
+def test_the_consensus_gap_was_always_n_equals_zero_against_the_real_dashboard(
     mwc, monkeypatch,
 ):
     """The mirror of the test above, driven the other way: a dashboard body
@@ -119,13 +120,13 @@ def test_the_pyth_gap_was_always_n_equals_zero_against_the_real_dashboard(
     monkeypatch.setattr(mwc.json, "load", lambda fp: body)
     monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
 
-    assert mwc._pyth_underlying() == 401.23, (
+    assert mwc._dashboard_spot() == 401.23, (
         "a dashboard body carrying only the real 'realtime_spot' key was "
-        "not read at all -- M5's gap to Pyth would be n=0 forever, exactly "
+        "not read at all -- M5's consensus gap would be n=0 forever, exactly "
         "the WB-2 round-2 finding this guards against")
 
 
-# ======================================== M5 / gap measured against Pyth
+# ======================================== M5 / the gap to the dashboard's consensus
 class _FakeSnapshot:
     """A minimal stand-in for ``ChainSnapshot`` -- only the attributes
     ``run()`` actually reads."""
@@ -159,114 +160,33 @@ def _builder_returning(snap):
     return _OneSnapshotBuilder
 
 
-class _FixedPythClient:
-    """A fake Pyth client returning the same reading every ``fetch()``."""
-
-    def __init__(self, quote):
-        self._quote = quote
-
-    def fetch(self, now):
-        return self._quote
-
-
-class _FixedPythQuote:
-    def __init__(self, price, at):
-        self.price = price
-        self.at = at
-
-
-def test_the_pyth_gap_was_measured_against_a_two_source_median_not_pyth(
+def test_the_consensus_gap_was_reported_under_its_own_name_and_no_pyth_gap_was(
     mwc, monkeypatch, tmp_path,
 ):
-    """Survivor 6, VALIDATE-0927-FINDINGS.json: M5's 'gap to Pyth' read
-    ``/api/market``'s ``realtime_spot``, which is ``RotatingSpot.
-    consensus()`` -- the MEDIAN of every fresh source (today Pyth AND
-    stockanalysis), not Pyth by itself, and read off the bot's last cycle
-    rather than fetched at this script's own instant.
-
-    Scenario: a stock print that agrees almost exactly with a REAL Pyth
-    reading, next to a stale two-source dashboard consensus that does not.
-    On the code this guards against, the reported 'Pyth gap' is actually the
-    large consensus distance; fixed, it is the true, tiny Pyth distance."""
-    real_pyth_price = 400.00
+    """Survivor 6, VALIDATE-0927-FINDINGS.json: M5's gap read ``/api/market``'s
+    ``realtime_spot``, which is ``RotatingSpot.consensus()`` -- the MEDIAN of every
+    fresh source, read off the bot's last cycle rather than fetched at this
+    script's own instant -- and was once passed off as a gap to one source. It is
+    reported under its own name, with a note saying what it is. Since P1
+    (26 Nov 2026) the script builds no Pyth client and reports no ``m5_pyth_*``
+    key (``tests/test_pyth_is_gone.py`` pins that for the whole run)."""
     stock_print = 400.02
-    stale_consensus = 372.00  # what the dashboard's realtime_spot serves
+    dashboard_consensus = 372.00
 
     snap = _FakeSnapshot(spot=stock_print, underlying_last=stock_print,
                          underlying_last_ts=NOW)
-    pyth_quote = _FixedPythQuote(price=real_pyth_price, at=NOW)
 
     monkeypatch.setattr(mwc, "_build_reader", lambda: (object(), None))
     monkeypatch.setattr(mwc, "WebullChainBuilder", _builder_returning(snap))
-    monkeypatch.setattr(
-        mwc, "_build_pyth_client",
-        lambda: (_FixedPythClient(pyth_quote), None))
-    monkeypatch.setattr(mwc, "_pyth_underlying", lambda: stale_consensus)
+    monkeypatch.setattr(mwc, "_dashboard_spot", lambda: dashboard_consensus)
 
     report = mwc.run(cycles=1, interval_s=0.0, data_dir=tmp_path)
 
-    true_gap = abs(stock_print - real_pyth_price)
-    consensus_gap = abs(stock_print - stale_consensus)
-    assert report["m5_pyth_gap_usd_median"] == pytest.approx(true_gap), (
-        f"m5_pyth_gap_usd_median={report['m5_pyth_gap_usd_median']} -- "
-        f"expected the real Pyth gap (${true_gap:.2f}), not the dashboard "
-        f"consensus gap (${consensus_gap:.2f})")
-    assert report["m5_pyth_gap_n"] == 1
-    # the consensus number must still be reported, but under its own name --
-    # never presented as the Pyth comparison (fix_hint: "never the Pyth
-    # name").
     assert report["m5_consensus_gap_usd_median"] == pytest.approx(
-        consensus_gap)
-
-
-def test_the_pyth_gap_dropped_a_pair_whose_stamps_did_not_agree(
-    mwc, monkeypatch, tmp_path,
-):
-    """A Pyth reading stamped well outside the pairing bound is not paired
-    with the stock print at all -- CLAUDE.md's "missing data must never
-    become invented data" applies to a stale pairing exactly as it does to a
-    missing reading."""
-    snap = _FakeSnapshot(
-        spot=400.0, underlying_last=400.0, underlying_last_ts=NOW)
-    stale_quote = _FixedPythQuote(
-        price=400.05, at=NOW - dt.timedelta(
-            seconds=mwc.PYTH_GAP_MAX_PAIR_SKEW_S + 5))
-
-    monkeypatch.setattr(mwc, "_build_reader", lambda: (object(), None))
-    monkeypatch.setattr(mwc, "WebullChainBuilder", _builder_returning(snap))
-    monkeypatch.setattr(
-        mwc, "_build_pyth_client",
-        lambda: (_FixedPythClient(stale_quote), None))
-    monkeypatch.setattr(mwc, "_pyth_underlying", lambda: None)
-
-    report = mwc.run(cycles=1, interval_s=0.0, data_dir=tmp_path)
-
-    assert report["m5_pyth_gap_n"] == 0, (
-        "a pair whose stamps disagree by more than the pairing bound was "
-        "counted as a measurement")
-    assert report["m5_pyth_gap_pairs_dropped"] == 1
-    assert "skew" in (report["m5_pyth_gap_reason"] or "")
-
-
-def test_the_pyth_gap_with_no_key_configured_said_so_rather_than_reporting_silence(
-    mwc, monkeypatch, tmp_path,
-):
-    """No Pyth key -> m5_pyth_gap_n is 0 with a stated reason, never a
-    substituted reference (fix_hint, survivor 6)."""
-    snap = _FakeSnapshot(
-        spot=400.0, underlying_last=400.0, underlying_last_ts=NOW)
-
-    monkeypatch.setattr(mwc, "_build_reader", lambda: (object(), None))
-    monkeypatch.setattr(mwc, "WebullChainBuilder", _builder_returning(snap))
-    monkeypatch.setattr(
-        mwc, "_build_pyth_client", lambda: (None, "no Pyth key configured"))
-    monkeypatch.setattr(mwc, "_pyth_underlying", lambda: None)
-
-    report = mwc.run(cycles=1, interval_s=0.0, data_dir=tmp_path)
-
-    assert report["m5_pyth_gap_n"] == 0
-    assert report["m5_pyth_gap_usd_median"] is None
-    assert report["m5_pyth_gap_reason"] == "no Pyth key configured"
+        abs(stock_print - dashboard_consensus))
+    assert report["m5_consensus_gap_n"] == 1
+    assert report["m5_consensus_gap_note"]
+    assert not [k for k in report if k.startswith("m5_pyth")], sorted(report)
 
 
 # ============================================== refused cycles keep no reason
@@ -305,7 +225,6 @@ def test_a_refused_cycle_left_no_reason_in_the_report(
     monkeypatch.setattr(
         mwc, "WebullChainBuilder",
         _builder_refusing_with_logged_reason(the_reason))
-    monkeypatch.setattr(mwc, "_build_pyth_client", lambda: (None, "n/a"))
 
     report = mwc.run(cycles=1, interval_s=0.0, data_dir=tmp_path)
 
@@ -341,7 +260,6 @@ def test_a_refusal_with_no_logged_reason_said_so_rather_than_inventing_one(
     monkeypatch.setattr(mwc, "_build_reader", lambda: (object(), None))
     monkeypatch.setattr(
         mwc, "WebullChainBuilder", _SilentlyRefusingBuilder)
-    monkeypatch.setattr(mwc, "_build_pyth_client", lambda: (None, "n/a"))
 
     report = mwc.run(cycles=1, interval_s=0.0, data_dir=tmp_path)
 
@@ -380,8 +298,7 @@ def test_a_mid_session_refusal_was_distinguished_from_a_warm_up_refusal(
 
     monkeypatch.setattr(mwc, "_build_reader", lambda: (object(), None))
     monkeypatch.setattr(mwc, "WebullChainBuilder", _FlakyBuilder)
-    monkeypatch.setattr(mwc, "_build_pyth_client", lambda: (None, "n/a"))
-    monkeypatch.setattr(mwc, "_pyth_underlying", lambda: None)
+    monkeypatch.setattr(mwc, "_dashboard_spot", lambda: None)
 
     report = mwc.run(cycles=3, interval_s=0.0, data_dir=tmp_path)
 
@@ -572,7 +489,7 @@ def test_the_default_data_dir_wrote_into_the_bots_own_data_directory(
     should point anywhere durable."""
     captured: dict[str, pathlib.Path] = {}
 
-    def _fake_run(cycles, interval_s, data_dir):
+    def _fake_run(cycles, interval_s, data_dir, *, concurrency=1):
         captured["data_dir"] = pathlib.Path(data_dir)
         assert captured["data_dir"].is_dir(), (
             "the temp data_dir must already exist when run() is called")
@@ -604,7 +521,7 @@ def test_an_explicit_data_dir_was_still_honoured_and_not_deleted(
     chosen.mkdir()
     captured: dict[str, pathlib.Path] = {}
 
-    def _fake_run(cycles, interval_s, data_dir):
+    def _fake_run(cycles, interval_s, data_dir, *, concurrency=1):
         captured["data_dir"] = pathlib.Path(data_dir)
         return {"measured": False, "reason": "test stub"}
 

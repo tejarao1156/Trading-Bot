@@ -81,6 +81,7 @@ something else did. Every public function is total.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import datetime as dt
 import logging
@@ -93,8 +94,9 @@ import threading
 from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import lru_cache
 
-from tbot.market_calendar import ET, market_seconds_between, session_for
+from tbot.market_calendar import ET, Session, market_seconds_between, session_for
 
 log = logging.getLogger(__name__)
 
@@ -195,9 +197,15 @@ calls it asleep. The first cycle is the slow one (every feed is fetched cold, an
 one."""
 
 GAP_NOTICE_S = 24 * 3600.0
-"""How long a closed gap stays on the page as a notice. A gap is a fact about the
-session it happened in; it is shown for the rest of that day and the morning
-after, then it is history (``host_gap`` keeps it)."""
+"""How long the host's last wake stays on the page as a record (``last_wake``).
+
+It no longer governs the missed-cycles notice (N1, 20 Nov 2026). A closed gap is a
+fact about the session it happened in, so its notice follows the exchange calendar
+and the Eastern date, never an age: see :func:`_gap_view`. It is shown, undated,
+for the rest of the day it closed on; shown with its date until 30 minutes after
+the next session opens (or for as long as no session has run); then it is history
+(``host_gap`` keeps it). On 19 Nov the 24-hour age showed 18 Nov's gap, with times
+only, on top of the session it did not belong to."""
 
 _MAX_GAP_DAYS = 10
 """``market_seconds_between`` returns the plain wall clock past ten days, which
@@ -314,6 +322,33 @@ def span_text(seconds: float) -> str:
 
 def _et(when: dt.datetime) -> str:
     return when.astimezone(ET).strftime("%H:%M")
+
+
+_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def _day_text(day: dt.date) -> str:
+    """``Wed 18 Nov``. Fixed English names and ``day.day`` (no zero padding): never
+    ``strftime``, whose names follow the locale and whose ``%d`` pads."""
+    return f"{_WEEKDAYS[day.weekday()]} {day.day} {_MONTHS[day.month - 1]}"
+
+
+def _market_day(when: dt.datetime) -> dt.date:
+    """The Eastern market date of an instant: never the UTC date (at 21:34 ET the UTC
+    date is already tomorrow). The same one line as ``tbot.compute.timeto.market_date``,
+    kept here because this module may import only the exchange calendar and the host
+    clock (``test_the_guards_own_modules_import_no_decision_module``); a test pins that
+    the two agree."""
+    if when.tzinfo is None:
+        raise ValueError("timestamp must be timezone-aware")
+    return when.astimezone(ET).date()
+
+
+def _et_dated(when: dt.datetime) -> str:
+    """``Wed 18 Nov 15:58``: for a gap whose two ends fall on different Eastern days."""
+    local = when.astimezone(ET)
+    return f"{_day_text(local.date())} {local.strftime('%H:%M')}"
 
 
 def _utc_iso(when: dt.datetime) -> str:
@@ -642,14 +677,21 @@ class Gap:
         """The ladder refused new entries on the cycle that closed this gap."""
         return self.state in (ACT, ASLEEP)
 
-    def message(self) -> str:
-        """The sentence the WARNING, the page and the record all use."""
+    def message(self, dated: bool = False) -> str:
+        """The sentence the WARNING, the page and the record all use.
+
+        ``dated`` is for a gap whose two ends fall on different Eastern days (a stall
+        across the close): "from 15:58 to 09:31" would read as one afternoon, so each
+        end then carries its day. Every other caller keeps the times-only form.
+        """
         cause = (" (this process had just started; the last cycle on disk was the "
                  "previous process's)" if self.after_restart else "")
         slept = ("" if self.slept_s is None else
                  f" (the host slept: its wall clock ran {span_text(self.slept_s)} "
                  f"ahead of its monotonic clock)")
-        return (f"no cycle began from {_et(self.start)} to {_et(self.end)} ET "
+        ends = (f"{_et_dated(self.start)} to {_et_dated(self.end)}" if dated
+                else f"{_et(self.start)} to {_et(self.end)}")
+        return (f"no cycle began from {ends} ET "
                 f"({span_text(self.in_session_s)} of the session){cause}{slept}")
 
 
@@ -696,6 +738,83 @@ class _Cycle:
     wall: dt.datetime
     gap_s: float | None         # in-session seconds since the previous cycle
     in_session: bool
+
+
+# ------------------------------------------------------------------ gap notice
+@dataclass(frozen=True, slots=True)
+class GapView:
+    """How the page words one closed gap (N1): its Eastern date, whether that is today,
+    the day words a notice from an earlier day starts with, and whether its two ends
+    need their own dates."""
+
+    day: dt.date | None         # the Eastern market date of the cycle that closed it
+    is_today: bool | None       # None: the reading could not be dated (PG-P11)
+    day_words: str | None       # "yesterday, Wed 18 Nov", "Fri 13 Nov" or None
+    dated: bool                 # start and end fall on different Eastern days
+
+
+@lru_cache(maxsize=32)
+def _previous_session_date(today: dt.date) -> dt.date | None:
+    """The last trading session before ``today``, read from the exchange calendar
+    (never "the previous weekday": Thanksgiving, Good Friday, 3 Jul 2026). ``None``
+    when none falls inside ``_MAX_GAP_DAYS``. Raises when the calendar cannot answer,
+    and a raise is not cached."""
+    for back in range(1, _MAX_GAP_DAYS + 1):
+        day = today - dt.timedelta(days=back)
+        if session_for(day) is not None:
+            return day
+    return None
+
+
+def _gap_view(g: Gap, at: dt.datetime, sess: Session | None) -> GapView | None:
+    """Whether the page still shows ``g`` as of ``at``, and in what words. Total.
+
+    Date and calendar, never an age (N1, 20 Nov 2026). ``day`` is the Eastern date of
+    the cycle that closed the gap and ``today`` that of ``at``, both through
+    ``_market_day``: the UTC date is already tomorrow from 19:00 or 20:00 ET.
+
+    * a reading that cannot be dated at all (a naive ``at``, a gap stamp with no zone):
+      shown, undated, with ``is_today`` and, for a stamp with no zone, ``day`` left ``None``.
+      Unknown is not "an earlier day" and not a date guessed from the host's zone (PG-P11).
+    * ``day >= today`` (a later date is clock skew: show it): shown, undated.
+    * ``day < today``: shown, dated, while no trading session has run since ``day``, up
+      to 30 minutes (``WINDOW_S``, the page's own window) after today's open; for as long
+      as today has no session it stays; otherwise it is history and ``host_gap`` keeps it.
+
+    ``sess`` is today's session, or ``None``. An unreadable calendar shows the notice and
+    says so once: a gap is never hidden because the calendar failed.
+    """
+    try:
+        today = _market_day(at)
+        day = _market_day(g.end)
+        dated = _market_day(g.start) != day
+        if day >= today:
+            return GapView(day=day, is_today=True, day_words=None, dated=dated)
+        words = None
+        if not dated:
+            words = ("yesterday, " if day == today - dt.timedelta(days=1) else "") + _day_text(day)
+        view = GapView(day=day, is_today=False, day_words=words, dated=dated)
+        try:
+            previous = _previous_session_date(today)
+        except Exception as exc:
+            _say_once("gap-notice", f"the exchange calendar could not say which session "
+                      f"came before {today} ({type(exc).__name__}); the missed-cycles "
+                      f"notice is shown whatever its age")
+            return view
+        if previous is not None and previous > day:
+            return None                              # a whole session has run since
+        if sess is not None and at >= sess.open + dt.timedelta(seconds=WINDOW_S):
+            return None                              # today's session has run on time
+        return view
+    except Exception as exc:
+        _say_once("gap-notice", f"the missed-cycles notice could not be dated "
+                  f"({type(exc).__name__}); it is shown as it is")
+        # Total, and honest: the gap's own date only when its stamp carries a zone (a naive
+        # `astimezone` would read the host's zone, and "is today" is not known here).
+        day = None
+        with contextlib.suppress(Exception):
+            day = _market_day(g.end)
+        return GapView(day=day, is_today=None, day_words=None, dated=False)
 
 
 # ---------------------------------------------------------------------- monitor
@@ -916,8 +1035,10 @@ class CadenceMonitor:
         longest = (round(max(spans), 1) if (recent or last is not None) else None)
 
         notice = None
-        if gaps and (at - gaps[-1].end).total_seconds() <= GAP_NOTICE_S:
-            notice = self._gap_json(gaps[-1])
+        if gaps:
+            view = _gap_view(gaps[-1], at, sess)
+            if view is not None:
+                notice = self._gap_json(gaps[-1], view)
         wake_json = None
         if woke is not None and (at - woke.at).total_seconds() <= GAP_NOTICE_S:
             wake_json = {"at": _utc_iso(woke.at), "at_et": _et(woke.at),
@@ -933,15 +1054,20 @@ class CadenceMonitor:
             power=self.power.read(), last_gap=notice, last_wake=wake_json, at=at)
 
     @staticmethod
-    def _gap_json(g: Gap) -> dict[str, object]:
+    def _gap_json(g: Gap, view: GapView) -> dict[str, object]:
+        prefix = f"{view.day_words}: " if view.day_words else ""
         return {
             "start": _utc_iso(g.start), "end": _utc_iso(g.end),
             "start_et": _et(g.start), "end_et": _et(g.end),
             "wall_s": round(g.wall_s, 1), "in_session_s": round(g.in_session_s, 1),
             "state": page_state(g.state), "entries_blocked": g.entries_blocked,
             "after_restart": g.after_restart,
-            "notice": (f"{g.message()}: exits and entries were not evaluated in that "
-                       f"time, and nothing was watching any open position"),
+            "date_et": None if view.day is None else view.day.isoformat(),
+            "is_today": view.is_today,
+            "day_words": view.day_words,
+            "notice": (f"{prefix}{g.message(dated=view.dated)}: exits and entries were "
+                       f"not evaluated in that time, and nothing was watching any open "
+                       f"position"),
         }
 
     def _message(self, state: str, blocked: bool, open_dominates: bool,
@@ -965,9 +1091,15 @@ class CadenceMonitor:
                         f"every {span_text(self.th.period_s)}; it is running late and "
                         f"its reading of the market is that old{stake}{withheld}")
         else:
-            text = (f"the bot ran again at {_et(held.end)} ET after "
+            # A gap across the close or the night reads "15:58 to 09:31" as one afternoon:
+            # each end then carries its day (the page draws this sentence, not the notice,
+            # while the state is late or asleep).
+            across = _market_day(held.start) != _market_day(held.end)
+            began, ended = ((_et_dated(held.start), _et_dated(held.end)) if across
+                            else (_et(held.start), _et(held.end)))
+            text = (f"the bot ran again at {ended} ET after "
                     f"{span_text(held.in_session_s)} with no cycle "
-                    f"({_et(held.start)} to {_et(held.end)} ET); the market and any "
+                    f"({began} to {ended} ET); the market and any "
                     f"open position were not watched in that time{stake}{withheld}")
         power = self.power.read()
         if power.lid == "closed":

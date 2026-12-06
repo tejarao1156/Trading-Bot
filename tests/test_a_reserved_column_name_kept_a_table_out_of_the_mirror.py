@@ -108,11 +108,22 @@ def test_a_reserved_column_name_kept_shadow_arm_session_out_of_the_mirror(tmp_pa
     # added long_term_prediction, long_term_decision_features and long_term_sizing_overlay,
     # 52 -> 55. SIGNAL-DESK-MAXIMAL-CAPTURE (13 Nov 2026) added
     # signal_desk_decision_features, 55 -> 56. LLM-CONSOLE (13 Nov 2026) added
-    # long_term_proposal_resolution, 56 -> 57.
-    assert len(declared) == 57, "the scan found a different number of tables than the schema has"
+    # long_term_proposal_resolution, 56 -> 57. RUN-COUNCIL-NOW (15 Nov 2026) added
+    # strategy_parameter_proposal_history and run_now_request, 57 -> 59. W2-SCHEMA (21 Nov 2026,
+    # schema v23) added shadow_prediction_also, signal_desk_silence and big_move_record, 59 -> 62, and
+    # big_move_coverage (review R2 of W2-RECORDS), 62 -> 63. W3-SCHEMA (21 Nov 2026, schema v24) added
+    # long_term_gate_first, 63 -> 64.
+    assert len(declared) == 64, "the scan found a different number of tables than the schema has"
     assert pg.refused == [], f"Postgres would refuse: {pg.refused}"
     assert "shadow_arm_session" in pg.created
-    assert declared <= pg.created, f"never created in the mirror: {sorted(declared - pg.created)}"
+    # Schema v23's four tables were HELD BACK from the shared database until the operator said yes (21 Nov 2026,
+    # 19:00:26 ET) and are created now. Schema v24 (W3-SCHEMA, wave 3) is held again, because his yes named wave 2's
+    # list only: `long_term_gate_first` is the one table that may be missing, and only while the constant names it
+    # (`tests/test_p21w3_mirror_v24_first_boot.py` pins the constant).
+    held = set(pgmod.HELD_BACK_FROM_SHARED_DATABASE.tables)
+    assert held == {"long_term_gate_first"}, "a hold changed: this test must say which tables it expects to be missing"
+    assert held.isdisjoint(pg.created), f"held back and created anyway: {sorted(held & pg.created)}"
+    assert declared - held <= pg.created, f"never created in the mirror: {sorted(declared - held - pg.created)}"
     assert ok is True, "a schema statement failed on the reconnect"
     assert mirror.last_error is None, mirror.last_error
 

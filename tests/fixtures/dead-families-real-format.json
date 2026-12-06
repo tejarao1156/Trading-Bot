@@ -1,0 +1,135 @@
+{
+  "format": "dead-families/1",
+  "written": "2026-11-17",
+  "task": "LEARNING-LOOP T0.3",
+  "purpose": "Families of rules that the ledger and the 16-17 Nov 2026 reports show to be dead. A rule in one of these families is refused unless it carries a stated_reason, or uses a data tier newer than the one named in dead_until.",
+  "fields": {
+    "id": "stable key; lower case with underscores",
+    "description": "one line",
+    "evidence": "ledger lines (docs/audit/research/LEDGER-what-has-been-tried.md, as of 29 Oct 2026; the ledger only grows at the end, so these line numbers stay valid), notes and reports",
+    "dead_until_kind": "new_data_tier or stated_reason",
+    "dead_until": "the condition that reopens the family",
+    "variants": "optional; names of variants already covered by this family"
+  },
+  "not_claimed": "Dead means no measured edge on the data held. It does not prove that no edge exists. Credences in the evidence are the ledger's own.",
+  "families": [
+    {
+      "id": "direction_filters_on_tape",
+      "description": "Direction filters on the 8-year TSLA 1-minute tape: cheap signals on the underlying such as overnight drift, opening range, volatility regimes, FOMC, premarket, the big-move-day gate, a 13-signal model and a next-hour sign model.",
+      "evidence": [
+        "docs/audit/research/LEDGER-what-has-been-tried.md line 20 (T01): 0 of 11 signals on 1,173 sessions; 357 trials, 0 survivors; the tape cannot resolve 5 to 15 bp",
+        "docs/audit/research/LEDGER-what-has-been-tried.md line 35: closed; reopen only with a new data tier (not 1-minute prints) or the unopened final year used once for one frozen rule",
+        "docs/audit/research/LEDGER-what-has-been-tried.md line 163 (W3, T-D): next-hour sign, 5,763 decisions; 95% upper bounds 3.6 to 5.1 bp against a 15 bp cost",
+        "docs/audit/research/premarket-predictability.md: 1,659 sessions, 322 trials, none tradeable (via Report 1 table A)",
+        "docs/audit/research/overnight-and-reversal.md: night-before call 54.8% against 54.65% for always-up; oracle flip +302 bp against random +297 bp (via Report 1 table A)",
+        "docs/audit/research/CONFIDENCE-RATE.md line 109: more cheap directional filters on the 8-year tape do not raise the rate",
+        "docs/research/money-research-2026-11-16.md: Report 1 (table A), Report 7 (section 2, do-not-retest list)"
+      ],
+      "dead_until_kind": "new_data_tier",
+      "dead_until": "A new data tier that is not 1-minute prints (ledger line 35). The one use of the unopened final tape year is already planned (Report 7, test 3). Report 7 section 3 item 4 says no tape year is clean, so the tape only screens: a pass proves nothing."
+    },
+    {
+      "id": "macd_rsi_threshold_forms",
+      "description": "Every MACD/RSI threshold form on price bars: the operator's rule, learned values, regime or index context, and the named variants rsi35, rsi40, 3bar and noturn.",
+      "evidence": [
+        "docs/audit/research/LEDGER-what-has-been-tried.md line 198 (M1): 0 of 12 pre-registered forms survive; the operator's rule nets -19.37 bp a trade, wins 33.7% against 57.9% needed",
+        "docs/audit/research/LEDGER-what-has-been-tried.md line 200 (M3): learned values, out of sample +16.3 bp, p 0.186, not shown",
+        "docs/audit/research/LEDGER-what-has-been-tried.md line 202 (M4): SPY and QQQ, 0 of 24",
+        "docs/audit/research/LEDGER-what-has-been-tried.md line 206 (M5): regime system, 0 of 10",
+        "docs/audit/research/LEDGER-what-has-been-tried.md line 208 (M6): QQQ and SPY context, 0 of 8",
+        "docs/research/indicator-edge-measured.md line 26: RSI(5m) below 25 went up 40.0% of the time against a 50.2% base, n=140 (via Report 2)",
+        "docs/audit/research/macd-rsi-2026-10-18.md line 288: none of the 12 versions makes money (via Report 2)",
+        "docs/research/money-research-2026-11-16.md: Report 2 (head), Report 7 (section 2, section 7)"
+      ],
+      "dead_until_kind": "new_data_tier",
+      "dead_until": "A new data tier. Report 7 names no other condition: 'Do NOT re-test without a new data tier'.",
+      "variants": [
+        "rsi35",
+        "rsi40",
+        "3bar",
+        "noturn"
+      ]
+    },
+    {
+      "id": "price_bar_regime_classifiers",
+      "description": "Regime classifiers built only from price bars (ADX with DI and EMA, Kaufman efficiency ratio, trending, ranging or flat labels), used to tell 'still falling' from 'about to reverse'.",
+      "evidence": [
+        "docs/audit/research/LEDGER-what-has-been-tried.md line 206 (M5): 0 of 10 cells survive, all excluded; after a strong ADX down-trend the price was higher 30 minutes later 51.9% of the time against a 50.4% base",
+        "docs/audit/research/LEDGER-what-has-been-tried.md line 208 (M6): no QQQ or SPY state separates a real bottom from a falling knife",
+        "docs/audit/research/premarket-predictability.md line 122: no flag known by 09:29 identifies the losing days, family-wise p 0.98 (via Report 7)",
+        "docs/research/money-research-2026-11-16.md: Report 7 (section 2, do-not-retest list)"
+      ],
+      "dead_until_kind": "new_data_tier",
+      "dead_until": "A new data tier. Report 7 names no other condition."
+    },
+    {
+      "id": "realised_volatility_regime",
+      "description": "Realised-volatility regime or a volatility forecast (HAR-RV) used as an entry or sizing condition.",
+      "evidence": [
+        "docs/audit/research/LEDGER-what-has-been-tried.md line 163 (W3, T-A): HAR-RV beats its baseline as a forecast, but the forecast error is 11 to 13 volatility points against a measured implied-minus-realised gap of -0.7 points, so noise swamps what it would trade",
+        "docs/audit/research/LEDGER-what-has-been-tried.md line 27 (T08): at-the-money implied minus realised -0.7 volatility points (interval -3.8 to +1.7)",
+        "docs/research/money-research-2026-11-16.md: Report 4 section 4 (23 days: implied 50.3% against realised 52.3%; insufficient), Report 7 section 2 (do-not-retest list: 'realised-volatility regime (priced)')"
+      ],
+      "dead_until_kind": "new_data_tier",
+      "dead_until": "A new data tier. Report 7 names no other condition."
+    },
+    {
+      "id": "time_of_day_alone",
+      "description": "Entry clock or time of day by itself as a rule: the opening window, a midday entry, the 09:46 clock books.",
+      "evidence": [
+        "docs/audit/research/LEDGER-what-has-been-tried.md line 23 (T04): carry plus friction $12.7 at 09:35, $10.4 at 10:30 and $3.1 at 12:00, but midday is still -$5.20 a trade",
+        "docs/audit/research/entry-time-of-day.md: 58 trades, no bucket reaches 30, the open is worst at -$20.36 (via Report 1 table A)",
+        "docs/research/money-research-2026-11-16.md: Report 4 section 6 (clock family n=210, -$3,340.77, 30.5% wins against 39.8% needed; the only n>=30 positive cell is three exit variants of the same 24 entries), Report 7 section 7 (clock@0946c is the best of 21 books at the dearest clock)"
+      ],
+      "dead_until_kind": "new_data_tier",
+      "dead_until": "A new data tier: the cost-surface table from bought option history (Report 7 section 2, test 2). A signal that moves less than twice its cell's hurdle gets no option test."
+    },
+    {
+      "id": "longer_dated_itm_vertical_structures",
+      "description": "Other long structures offered as a fix for a failing signal: longer-dated contracts, in-the-money legs, vertical spreads, ordinary-day straddles and midpoint limits.",
+      "evidence": [
+        "docs/audit/research/LEDGER-what-has-been-tried.md line 23 (T04): 240 signal-free cells, none positive; in-the-money legs cannot be bought under the $330 cap and the $3.00 friction line; verticals worst; the straddle loses at all 11 clocks",
+        "docs/audit/research/LEDGER-what-has-been-tried.md line 206 (M5): regime with long-dated contracts, 0 of 10",
+        "docs/research/strategy-validation-2026-11-16.md line 290: opening_drive on 14 to 30 DTE with the same entries and exits, -$34 to -$43 a trade against -$10, n=60",
+        "docs/research/money-research-2026-11-16.md: Report 4 section 4 (an at-the-money straddle bought at 10:00 and held to expiry lost on 14 of 23 days, mean -11.8% of mid), Report 7 section 2"
+      ],
+      "dead_until_kind": "new_data_tier",
+      "dead_until": "A new data tier. Report 7 names no other condition."
+    },
+    {
+      "id": "passive_limit_orders",
+      "description": "Passive (resting) limit orders as a way to cut friction instead of crossing the spread.",
+      "evidence": [
+        "docs/audit/research/LEDGER-what-has-been-tried.md line 93 (N3): passive-then-chase at the mid, 5 minutes, minus marketable: -$5.11 a trade, 90% session interval -7.13 to -3.29, 25 of 33 sessions negative; the paper ledger cannot say anything about passive fills",
+        "docs/audit/research/CONFIDENCE-RATE.md lines 36, 78 and 109: credence 2% to 3%; passive fills judged from quotes alone do not raise the rate",
+        "docs/research/money-research-2026-11-16.md: Report 5 section C item 1 (timed or passive fills can cut cost 3 to 5 times but fail through adverse selection), Report 7 section 2"
+      ],
+      "dead_until_kind": "new_data_tier",
+      "dead_until": "A new data tier: second-level NBBO quotes plus a fill log (Report 5, section C item 1)."
+    },
+    {
+      "id": "opening_drive_on_longer_contracts",
+      "description": "opening_drive entries on longer contracts (14 to 30 DTE) with the same entries and exits.",
+      "evidence": [
+        "docs/research/strategy-validation-2026-11-16.md line 290: -$34 to -$43 a trade against -$10, n=60; 'the contract is the problem' is NOT supported",
+        "docs/research/money-research-2026-11-16.md: Report 4 section 1 (opening_drive 63 trades, -$758.20, 15 wins, 24%), Report 4 section 3 (direction right on 26 of 61)",
+        "docs/research/money-research-2026-11-16.md: Report 1 table A"
+      ],
+      "dead_until_kind": "stated_reason",
+      "dead_until": "A stated_reason that is not 'the contract is the problem'. The 16 Nov result found that claim not supported, and the loss follows direction, not contract."
+    },
+    {
+      "id": "exit_tuning_on_current_entries",
+      "description": "Exit tuning on the entries the bot makes today: stops, targets, give-back, trend exits, MACD/RSI exits and hold limits.",
+      "evidence": [
+        "docs/audit/research/LEDGER-what-has-been-tried.md line 22 (T03): 13 exits replayed on the same entries, all negative; best no-stop -$2.70; credence 4%",
+        "docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md: 108 dynamic MACD/RSI exits, 0 robust, no design made money (via Report 1 table A)",
+        "docs/audit/research/short-term-parameter-sweep-refresh-2026-11-05.md: 1,750 cells, 0 of 350 adequately sized cells net positive (via Report 1 table A)",
+        "docs/audit/research/CONFIDENCE-RATE.md lines 78 and 109: exits under 1%; exit tuning on the same entries does not raise the rate",
+        "docs/research/money-research-2026-11-16.md: Report 7 section 2 (exits are second-order), Report 8 section 9 item 1"
+      ],
+      "dead_until_kind": "stated_reason",
+      "dead_until": "An entry that has passed the frozen Half B hold-out test (Report 7 section 2: at most two exit arms, only on an entry that passed Half B). Until then, exits do not repair a negative entry."
+    }
+  ]
+}

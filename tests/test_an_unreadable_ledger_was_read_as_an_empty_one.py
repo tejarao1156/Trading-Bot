@@ -39,6 +39,9 @@ class _Engine:
     def seed_spend(self, day, spent, entries=None):
         self.seeded.append((day, spent))
 
+    def seed_long_term_entries(self, entries):
+        """M-2 (21 Nov 2026): the seed also names today's long_term entries to the engine."""
+
 
 def test_an_unreadable_ledger_was_seeded_as_a_day_with_nothing_spent():
     conn = sqlite3.connect(":memory:")          # no `fill` table: the SELECT fails

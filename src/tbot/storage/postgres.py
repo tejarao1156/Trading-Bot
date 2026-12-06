@@ -104,7 +104,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from tbot.storage.db import write_lock
+from tbot.storage.db import V24_NEW_COLUMNS, V24_NEW_TABLES, write_lock
 
 log = logging.getLogger(__name__)
 
@@ -334,6 +334,81 @@ def _row_level(exc: BaseException) -> bool:
     return str(getattr(exc, "sqlstate", "") or "")[:2] in _ROW_LEVEL
 
 
+_LINK_ERROR_CLASSES = frozenset({"OperationalError", "InterfaceError"})
+"""psycopg's own classes for "the session or the transport is broken", matched by
+name so this module still imports without the driver (an absent psycopg turns the
+mirror off at ``connect``; it must not break the boot)."""
+
+_LINK_ERROR_WORDS = (
+    "another command is already in progress",
+    "connection is closed", "connection already closed",
+    "server closed the connection", "could not send data", "could not receive data",
+    "can't assign requested address", "connection reset", "broken pipe",
+    "connection timed out", "network is unreachable", "no route to host",
+    "eof detected", "ssl syscall", "terminating connection",
+)
+
+
+def _utc_now() -> dt.datetime:
+    return dt.datetime.now(dt.UTC)
+
+
+NO_UNIQUE_INDEX = "no unique index on"
+"""The reason ``unkeyed`` gives for a table Postgres has but cannot key (RULES-10: ``gex_levels``).
+``status()`` leaves a table out of ``behind_rows`` only when its reason starts with this; a table
+that is MISSING in Postgres ("no such table in Postgres") is a lag that ends when someone fixes it,
+and stays counted (review D4)."""
+
+_LINK_SQLSTATES = ("08", "57P01", "57P02", "57P03", "XX")
+"""The SQLSTATEs that say the CONNECTION is gone: class 08 (connection exception), 57P01 to 57P03
+(admin shutdown, crash shutdown, cannot connect now) and class XX (internal error: a pooler that
+lost its backend says this). Every other SQLSTATE is the server ANSWERING on a live link, however
+unwelcome the answer (``QueryCanceled`` 57014, ``DiskFull`` 53100, ``DeadlockDetected`` 40P01,
+``LockNotAvailable`` 55P03, a row too big 54000, a refused value 22/23, a missing object 42)."""
+
+_LINK_SEVERITIES = ("FATAL", "PANIC")
+"""A server error whose own severity says the backend ended the session (an idle-in-transaction
+timeout 25P03, an idle-session timeout 57P05): the connection is gone whatever its class."""
+
+
+def _link_error(exc: BaseException) -> bool:
+    """Whether a failed statement says the *connection* is bad, not the row or the statement.
+
+    **A server that answered is a live link.** In psycopg 3 ``OperationalError`` is also the parent
+    of codes Postgres sends on a healthy connection (``QueryCanceled``, ``DiskFull``,
+    ``DeadlockDetected``, ``LockNotAvailable``, ``ProgramLimitExceeded``), so the class is not
+    evidence by itself. The rule, in order:
+
+    1. an ``OSError`` or ``EOFError`` (a cut socket, the 10 s statement cut's ``TimeoutError``): dead;
+    2. an error that carries a SQLSTATE came from the server: dead only for a connection class
+       (:data:`_LINK_SQLSTATES`) or a FATAL or PANIC severity (:data:`_LINK_SEVERITIES`), live
+       otherwise;
+    3. an error with NO SQLSTATE did not come from the server. psycopg's ``OperationalError`` and
+       ``InterfaceError`` are the client's word for a broken session (they carry the live messages
+       ``Can't assign requested address`` and ``another command is already in progress``), and for
+       an error class this module does not know, the words those messages use.
+
+    Live 20 Nov 2026 (OPS-1 = RULES-9): the mirror asked ``.closed`` and nothing else, psycopg left
+    ``.closed`` False on a poisoned connection, and it was kept, and read "connected", for four
+    hours. Wrong in the other direction is not free either (review D1): a cancelled multi-row INSERT
+    used to be split by the per-row fallback and copied, and a ``DiskFull`` drain used to keep its
+    connection; calling those a dead link stopped the batch, redialled every cycle and copied
+    nothing.
+    """
+    if isinstance(exc, OSError | EOFError):
+        return True
+    state = str(getattr(exc, "sqlstate", "") or "")
+    if state:
+        if state.startswith(_LINK_SQLSTATES):
+            return True
+        severity = getattr(getattr(exc, "diag", None), "severity_nonlocalized", None)
+        return str(severity or "").upper() in _LINK_SEVERITIES
+    if any(c.__name__ in _LINK_ERROR_CLASSES for c in type(exc).__mro__):
+        return True
+    text = str(exc).lower()
+    return any(word in text for word in _LINK_ERROR_WORDS)
+
+
 _QUEUE_TABLE_LEVEL = {"42P01", "42501"}
 """A queued row refused because its table is missing or not ours to write: the
 table is wrong, not the row, so the row is kept for when it is fixed."""
@@ -491,6 +566,59 @@ _PG_UNIQUE_SQL = """SELECT c.relname, a.attname
                         ON a.attrelid = c.oid AND a.attnum = i.indkey[0]
                      WHERE i.indisunique AND i.indnatts = 1
                        AND c.relnamespace = current_schema()::regnamespace"""
+
+
+@dataclass(frozen=True)
+class HeldBack:
+    """Schema the mirror does NOT send to the shared database: whole tables (their ``CREATE TABLE`` and the
+    ``CREATE INDEX`` on them) and single columns (their ``ALTER TABLE ... ADD COLUMN``)."""
+
+    tables: frozenset
+    columns: frozenset
+
+
+HELD_BACK_FROM_SHARED_DATABASE = HeldBack(
+    tables=frozenset(V24_NEW_TABLES),
+    columns=frozenset((table, column) for table, column, _decl in V24_NEW_COLUMNS))
+"""Schema v24 (21 Nov 2026, wave 3 of the night build) reaches the LOCAL ledger only, until the operator says yes to
+changing the shared Postgres (RULES-10: the shared database is his decision). His yes of 21 Nov 2026, 19:00:26 ET
+("Okay, I approve 1. ..."), named wave 2's counted list (4 tables, 1 index, 9 columns): v23, which is released. v24
+is a different list: ONE table (``long_term_gate_first``) and ONE column (``strategy_parameter_candidate.contract``),
+both empty and neither read in Postgres (neither table is on the mirror's copy list). The mirror applies the DDL of
+EVERY table in ``schema.sql`` on every boot and reconnect, so without this the first boot would create the table
+there and send ``ALTER TABLE "strategy_parameter_candidate" ADD COLUMN IF NOT EXISTS "contract" TEXT``. With it,
+:meth:`_apply_schema` skips the held table's ``CREATE TABLE`` and ``CREATE INDEX`` (boot path AND reconnect path) and
+:meth:`_add_missing_columns` skips the held pair. The candidate table's own ``CREATE TABLE IF NOT EXISTS`` is still
+sent: it is a no-op where the table exists (the old shape stays there, empty) and builds the new shape on a database
+that has none. Built from the migration's own lists (``db.V24_NEW_TABLES``, ``db.V24_NEW_COLUMNS``), never typed twice.
+
+**His yes is one edit PLUS one number:** set this to ``HeldBack(frozenset(), frozenset())`` AND ``STAGE_BUDGET_S`` to
+22.0, then restart. The one new table is one more ``CREATE TABLE`` in every reconnect: the stage then leaves 0.94 s of
+room at 21 s (measured on the fake at 0.17 s a statement), under the 1.0 s floor of
+``test_two_new_tables_pushed_a_healthy_reconnect_past_its_stage_budget``, and 1.94 s at 22 s
+(``tests/test_p21w3_mirror_v24_first_boot.py::test_the_v24_release_needs_a_wider_stage_budget`` pins both). With the
+hold in force the room is 1.11 s. Replace ``tests/fixtures/shared_database_shape_v23.json`` in the same edit. A
+module-level constant: no settings row, no ``TBOT_*`` variable, no profile test, so it holds on every profile (a
+real-money host's credentials would inherit it, the safe direction)."""
+
+_CREATE_TABLE_NAME = re.compile(r"CREATE TABLE(?: IF NOT EXISTS)?\s+(\w+)", re.IGNORECASE)
+_CREATE_INDEX_TABLE = re.compile(r"CREATE (?:UNIQUE )?INDEX\b.*?\bON\s+(\w+)", re.IGNORECASE | re.DOTALL)
+
+
+def _held_back(statement: str) -> bool:
+    """Whether ``statement`` is a ``CREATE TABLE`` or ``CREATE INDEX`` of a table in
+    :data:`HELD_BACK_FROM_SHARED_DATABASE`. Read at call time, so emptying the constant releases it."""
+    held = HELD_BACK_FROM_SHARED_DATABASE.tables
+    if not held:
+        return False
+    head = statement.lstrip()[:16].upper()
+    if head.startswith("CREATE TABLE"):
+        found = _CREATE_TABLE_NAME.match(statement.lstrip())
+    elif head.startswith("CREATE INDEX") or head.startswith("CREATE UNIQUE"):
+        found = _CREATE_INDEX_TABLE.match(statement.lstrip())
+    else:
+        return False
+    return found is not None and found.group(1) in held
 
 
 def _statements(sql: str) -> list[str]:
@@ -923,6 +1051,8 @@ class PostgresMirror:
     used to hold the last one, and the settings DDL applied at boot after the
     ledger schema replaced it: a reconnect re-created one table."""
     _schema_done: set = field(default_factory=set)
+    _held_noted: bool = False
+    """Said once per process that part of the schema is held back from the shared database."""
     _schema_next: dict = field(default_factory=dict)
     _schema_failed: dict = field(default_factory=dict)
     _identity: dict = field(default_factory=dict)
@@ -930,11 +1060,23 @@ class PostgresMirror:
     _sweep_pos: dict = field(default_factory=dict)
     _pg_columns: dict | None = None
     _pg_unique: dict | None = None
+    _probe_hold: dict = field(default_factory=dict)
+    """Catalogue and identity probes held off, by probe key, until this ``clock()`` reading (S3-2, 21 Nov 2026).
+    A probe the SERVER answered with an error is not asked again for ``retry_base_s``; the link is kept. Cleared on
+    every new dial: a fresh backend deserves a fresh probe."""
     _cursors: dict = field(default_factory=dict)
     _cursors_loaded: bool = False
     _was_connected: bool = False
     _stalls: int = 0
     """Consecutive statements that missed the deadline; backs the breaker off."""
+    _last_statement_ok: bool | None = None
+    """How the last statement through ``_execute`` ended: ``True`` it was
+    answered (a refusal about a row is an answer), ``False`` the link failed it,
+    ``None`` none yet on this connection. Served as ``status()['last_statement_ok']``;
+    ``connected`` does not read it (a link error closes the connection, which is what
+    makes ``connected`` False)."""
+    wall_now: Callable[[], dt.datetime] = _utc_now
+    """The wall clock ``status()`` ages ``last_write_at`` against. Injectable."""
 
     def __post_init__(self) -> None:
         if self.dsn is None:
@@ -983,12 +1125,14 @@ class PostgresMirror:
             self._bound_statements(self._conn)
             self.failed_connects = 0
             self._retry_at = 0.0
+            self._last_statement_ok = None
             # A new backend may be a new schema. What Postgres has is asked on
             # every connection rather than remembered across one, because a
             # reconnect is exactly where a migration would have landed -- and a
             # fresh backend gets exactly one fresh schema attempt, never one per
             # cycle, because the script is twenty-four round trips.
             self._pg_columns = self._pg_unique = None
+            self._probe_hold = {}
             self._schema_done = set()
             self._schema_next = {}
             self._schema_failed = {}
@@ -1107,6 +1251,47 @@ class PostgresMirror:
         self._pg_columns = self._pg_unique = None
 
     def _execute(self, cur: Any, sql: str, params: Any = None) -> None:
+        """Every mirror statement, bounded, and its outcome told to the link.
+
+        A statement the link failed drops the connection here, at the one place
+        every statement of the mirror passes (``_query``, ``_insert``,
+        ``_insert_many``, the schema script and the column ALTERs), so no caller
+        has to remember to ask ``.closed``: psycopg leaves it False for several
+        ways a socket dies, and a connection kept after one stalled the mirror
+        for hours on five nights (OPS-1 = RULES-9). The exception is re-raised
+        unchanged: each caller still decides what the failure means for its own
+        rows.
+        """
+        try:
+            self._execute_bounded(cur, sql, params)
+        except Exception as exc:
+            if _link_error(exc):
+                self._drop_dead_link(exc)
+            else:
+                self._last_statement_ok = True    # the server answered
+            raise
+        self._last_statement_ok = True
+
+    def _drop_dead_link(self, exc: BaseException) -> None:
+        """Forget a connection a statement just proved bad, and hold off redialling it.
+
+        One WARNING per DROP (not per episode), and at most one drop per ``retry_base_s``: a link
+        that dials fine and then kills every statement used to be dialled again by ``mirror_local``
+        and by ``drain`` in every cycle, because ``connect()`` zeroes ``_retry_at`` on a dial that
+        merely succeeds. The statement-cut path (``_execute_bounded``) already held off one
+        ``retry_base_s``; so does this (review D2, 20 Nov 2026).
+        """
+        self._last_statement_ok = False
+        self._note_error(f"{type(exc).__name__}: {exc}")
+        if self._was_connected:
+            log.warning("Postgres mirror lost; the trade record is on local disk "
+                        "only until it returns, and the next dial is held off "
+                        "%.0fs (%s)", self.retry_base_s, type(exc).__name__)
+        self._was_connected = False
+        self._retry_at = self.clock() + self.retry_base_s
+        self.close()
+
+    def _execute_bounded(self, cur: Any, sql: str, params: Any = None) -> None:
         """``cur.execute``, cut off after ``statement_timeout_s``.
 
         A timer shuts the connection's socket down if the statement is still
@@ -1235,6 +1420,12 @@ class PostgresMirror:
         was re-created and no ledger column was ever added again.
         """
         digest = self._remember_schema(sql)
+        held = HELD_BACK_FROM_SHARED_DATABASE
+        if (held.tables or held.columns) and not self._held_noted:
+            self._held_noted = True
+            log.info("mirror schema: %d table(s) and %d column(s) of schema v24 are held back from the "
+                     "shared database until the operator says yes (postgres.HELD_BACK_FROM_SHARED_DATABASE)",
+                     len(held.tables), len(held.columns))
         if not self.connect():
             return False
         return self._apply_schema(digest, resume=False)
@@ -1253,7 +1444,7 @@ class PostgresMirror:
         statement next cycle, rather than starting again and never finishing.
         """
         sql = self._schemas[digest]
-        statements = _statements(sql)
+        statements = [st for st in _statements(sql) if not _held_back(st)]
         start = self._schema_next.get(digest, 0) if resume else 0
         failed = self._schema_failed.get(digest, 0) if resume else 0
         for i in range(start, len(statements)):
@@ -1261,7 +1452,7 @@ class PostgresMirror:
                 self._schema_next[digest] = i
                 self._schema_failed[digest] = failed
                 return False
-            if getattr(self._conn, "closed", False):
+            if self._link_down():
                 # The link went mid-script; a new connection starts it again.
                 return False
             try:
@@ -1271,6 +1462,12 @@ class PostgresMirror:
                 failed += 1
                 self._note_error(f"schema: {exc}")
                 log.error("mirror schema statement failed: %s", exc)
+                if self._link_down():
+                    # A dead link fails every statement left in the script the
+                    # same way; the next connection starts it again.
+                    self._schema_next[digest] = i
+                    self._schema_failed[digest] = failed
+                    return False
         if not self._add_missing_columns(sql):
             self._schema_next[digest] = len(statements)
             self._schema_failed[digest] = failed
@@ -1299,15 +1496,20 @@ class PostgresMirror:
         have = self._columns_in_postgres()
         if have is None:
             # Unasked is not "nothing missing": said not finished, so it is
-            # asked again rather than recorded as done.
-            return not self._out_of_time() and not getattr(
-                self._conn, "closed", False)
+            # asked again rather than recorded as done. ALWAYS False: this used
+            # to return `not out_of_time and not link_down`, which was False
+            # only because `_query` closed the link on any error. A probe the
+            # server answered with an error now keeps the link (S3-2), and True
+            # here would have recorded the schema script DONE for the
+            # connection, so the column catch-up would never run on it again.
+            return False
         added = 0
+        held = HELD_BACK_FROM_SHARED_DATABASE
         for table, columns in declared_columns(sql).items():
-            if table not in have:
+            if table not in have or table in held.tables:
                 continue
             for name, kind in columns:
-                if name in have[table]:
+                if name in have[table] or (table, name) in held.columns:
                     continue
                 if self._out_of_time():
                     return False
@@ -1321,6 +1523,8 @@ class PostgresMirror:
                     self._note_error(f"alter {table}.{name}: {exc}")
                     log.warning("could not add %s.%s to the mirror: %s",
                                 table, name, type(exc).__name__)
+                    if self._link_down():
+                        return False
         if added:
             log.info("mirror schema caught up: %d column(s) added", added)
         return True
@@ -1331,18 +1535,33 @@ class PostgresMirror:
             if digest in self._schema_done:
                 continue
             self._apply_schema(digest, resume=True)
-            if self._out_of_time() or getattr(self._conn, "closed", False):
+            if self._out_of_time() or self._link_down():
                 return False
         return True
 
     # -------------------------------------------------------- what PG really has
-    def _query(self, sql: str, params: Any = None) -> list | None:
+    def _query(self, sql: str, params: Any = None, *, hold: str | None = None) -> list | None:
+        """One read statement the mirror asks Postgres about itself: the catalogue probes, and ``_same_ledger``'s one row.
+
+        **A server that ANSWERED is a live link** (D1, OPS-1): an error with a SQLSTATE that is not a connection class
+        and not FATAL leaves the link alone, notes the error, and, when ``hold`` names the probe, holds that probe off
+        for ``retry_base_s`` (``_probe_hold``). The probe returns ``None`` (unasked is never "nothing there") and is
+        asked again after the hold, not every cycle. This used to close the link on ANY error with no hold-off, so a
+        server that failed every catalogue probe was redialled every cycle and each new connection re-applied the whole
+        remembered schema (about 106 statements, up to 18 s of the 21 s stage, copying nothing).
+
+        A link error (D1's ``_link_error``) is dropped by ``_execute`` with D2's dial hold-off before it gets here. One
+        raised OUTSIDE ``_execute`` (the cursor, ``fetchall``) is dropped here, once: the guard on ``_conn`` stops a
+        second drop, a second hold and a second WARNING for an error ``_execute`` already handled.
+        """
         if self._conn is None or getattr(self._conn, "closed", False):
             # Dropped earlier this cycle. Asking it again only overwrites the
             # reason on the panel with "the connection is closed".
             return None
         if self._out_of_time():
             return None
+        if hold is not None and self.clock() < self._probe_hold.get(hold, 0.0):
+            return None           # held off: no round trip, and the reason on the panel is left alone
         try:
             with self._lock, self._conn.cursor() as cur:
                 self._execute(cur, sql, params)
@@ -1351,21 +1570,22 @@ class PostgresMirror:
             self._note_error(f"probe: {type(exc).__name__}: {exc}")
             log.info("could not read the mirror's own schema: %s",
                      type(exc).__name__)
-            # A statement that raised here is a broken link, not a bad row --
-            # this only ever runs a catalog SELECT, never caller data -- and
-            # psycopg does not reliably flip `.closed` for every way the
-            # socket can die (measured live 2026-09-27: a dark-wake network
-            # drop raised OperationalError from here every cycle for 6.5
-            # hours with `.closed` still False, so `connect()`'s cheap check
-            # kept reusing the same dead connection). Close it ourselves so
-            # the next `connect()` dials fresh instead of retrying the same
-            # socket forever.
-            self.close()
+            if _link_error(exc):
+                if self._conn is not None:
+                    self._drop_dead_link(exc)
+                return None
+            if hold is not None:
+                self._probe_hold[hold] = self.clock() + self.retry_base_s
             return None
+
+    def _probe_wait_note(self, *holds: str) -> str:
+        """`` (asked again in 41 s)`` while one of these probes is held off, else ``''``. For the panel's reason."""
+        left = max((self._probe_hold.get(h, 0.0) - self.clock() for h in holds), default=0.0)
+        return f" (asked again in {left:.0f} s)" if left > 0 else ""
 
     def _columns_in_postgres(self) -> dict[str, set[str]] | None:
         if self._pg_columns is None:
-            rows = self._query(_PG_COLUMNS_SQL)
+            rows = self._query(_PG_COLUMNS_SQL, hold="columns")
             if rows is None:
                 return None
             found: dict[str, set[str]] = {}
@@ -1376,7 +1596,7 @@ class PostgresMirror:
 
     def _unique_in_postgres(self) -> dict[str, set[str]] | None:
         if self._pg_unique is None:
-            rows = self._query(_PG_UNIQUE_SQL)
+            rows = self._query(_PG_UNIQUE_SQL, hold="unique")
             if rows is None:
                 return None
             found: dict[str, set[str]] = {}
@@ -1402,7 +1622,10 @@ class PostgresMirror:
             return True
         except Exception as exc:
             log.info("mirror write deferred (%s): %s", table, type(exc).__name__)
-            self.close()
+            # A server that answered (a refused value) is a live link: keep it. A link error is dropped by
+            # `_execute` with the dial hold-off; one raised outside it is dropped here, once (S3-2).
+            if _link_error(exc) and self._conn is not None:
+                self._drop_dead_link(exc)
             return self._enqueue(table, row, conflict_key)
 
     def _insert(self, table: str, row: dict, conflict_key: str | None) -> None:
@@ -1492,7 +1715,7 @@ class PostgresMirror:
                 continue
             key = self._key_for(spec)
             if key is None:
-                if getattr(self._conn, "closed", False):
+                if self._link_down():
                     # The link went mid-probe. Nine more probes on a dead
                     # connection would each overwrite the reason with "the
                     # connection is closed", and the reason is what the panel
@@ -1503,7 +1726,8 @@ class PostgresMirror:
                 if self._pg_columns is None or self._pg_unique is None:
                     if not self._out_of_time():
                         self.stalled[spec.table] = (
-                            "could not read what Postgres has; not copied")
+                            "could not read what Postgres has; not copied"
+                            + self._probe_wait_note("columns", "unique"))
                 else:
                     # Refused for want of a key; `unkeyed` says why.
                     self.stalled.pop(spec.table, None)
@@ -1599,12 +1823,13 @@ class PostgresMirror:
         row = local[0]
         there = self._query(
             "SELECT " + ", ".join(f'"{c}"' for c in identity)
-            + f' FROM "{spec.table}" WHERE "{key}" = %s', (row["_k"],))
+            + f' FROM "{spec.table}" WHERE "{key}" = %s', (row["_k"],),
+            hold=f"identity:{spec.table}")
         if there is None:
-            if not self._out_of_time() and not getattr(self._conn, "closed",
-                                                       False):
+            if not self._out_of_time() and not self._link_down():
                 self.stalled[spec.table] = (
-                    "could not check the mirror holds this ledger; not copied")
+                    "could not check the mirror holds this ledger; not copied"
+                + self._probe_wait_note(f"identity:{spec.table}"))
             return False
 
         def norm(v: Any) -> str | None:
@@ -1651,7 +1876,7 @@ class PostgresMirror:
                 self.keys_used[spec.table] = candidate
                 return candidate
         self.unkeyed[spec.table] = (
-            f"no unique index on {spec.key}"
+            f"{NO_UNIQUE_INDEX} {spec.key}"
             + (f" or {spec.fallback_key}" if spec.fallback_key else ""))
         self.keys_used.pop(spec.table, None)
         return None
@@ -1852,7 +2077,7 @@ class PostgresMirror:
                 continue
             except Exception as exc:
                 self._note_error(f"{spec.table}: {type(exc).__name__}: {exc}")
-                if getattr(self._conn, "closed", False):
+                if self._link_down() or _link_error(exc):
                     self.close()
                     return _STOP
             refused: list[BaseException] = []
@@ -1866,7 +2091,7 @@ class PostgresMirror:
                     refused.append(exc)
                     self._note_error(
                         f"{spec.table}: {type(exc).__name__}: {exc}")
-                    if getattr(self._conn, "closed", False):
+                    if self._link_down() or _link_error(exc):
                         self.close()
                         return _STOP
             lone_bad_row = len(refused) == 1 and _row_level(refused[0])
@@ -2140,7 +2365,7 @@ class PostgresMirror:
                     except Exception as exc:
                         self._note_error(
                             f"drain {table}: {type(exc).__name__}: {exc}")
-                        if getattr(self._conn, "closed", False):
+                        if self._link_down() or _link_error(exc):
                             log.info("drain stopped at row %d, link lost: %s",
                                      rid, type(exc).__name__)
                             self.close()
@@ -2178,6 +2403,23 @@ class PostgresMirror:
             log.info("mirrored %d queued rows to Postgres", sent)
         return sent
 
+    def _last_write_age_s(self) -> float | None:
+        """Seconds since the ledger tail last copied a row (``last_write_at``); ``None`` when
+        never in this process, or when the stamp cannot be read. Never 0 for "unknown".
+
+        ``last_write_at`` is set only by ``mirror_local`` when it copied rows: ``drain`` (the
+        queue) and ``write`` do not advance it, and it is in memory, so it reads ``None`` after
+        each restart until the first copy (review D6)."""
+        if not self.last_write_at:
+            return None
+        try:
+            then = dt.datetime.fromisoformat(self.last_write_at)
+            if then.tzinfo is None:
+                return None              # a naive stamp is not a time
+            return max(0.0, (self.wall_now() - then).total_seconds())
+        except (ValueError, TypeError):
+            return None
+
     def status(self) -> dict:
         """Everything an operator needs to tell a working mirror from a hope.
 
@@ -2188,11 +2430,34 @@ class PostgresMirror:
 
         ``behind`` is the number that matters and ``pending`` is not: the tail
         never queues, so a mirror that is 3,000 rows behind has an empty queue.
+
+        **``connected`` means a connection is held that no statement has found
+        dead**, not "the driver has not marked its object closed": psycopg leaves
+        ``.closed`` False for several ways a socket dies, and on 20 Nov 2026 the
+        page said connected for four hours while every statement failed (OPS-1 =
+        RULES-9). A link error drops the connection at once (``_execute``), so a
+        dead link reads False here as soon as a statement meets it. It is NOT
+        "a statement has worked": a fresh dial reads connected before its first
+        statement. ``last_statement_ok`` says which it is: ``None`` (none yet on
+        this connection), ``True`` (answered; a refused row is an answer) or
+        ``False`` (the link failed it; kept until the next dial).
+
+        **``behind_rows`` counts only rows that can be copied.** A table with no
+        unique index in Postgres is refused by design (``unkeyed``) and never
+        catches up; its rows were summed in, so ``behind_rows`` could not reach 0
+        (``gex_levels``, 15,076 rows, RULES-10) and a real stall hid in the
+        permanent floor. They are named in ``behind_unkeyed`` and
+        ``behind_unkeyed_rows`` instead, and ``behind`` still lists every table.
+        A table that is MISSING in Postgres is also in ``unkeyed`` (with its own
+        reason) but is a lag, not a design: it stays in ``behind_rows`` (review D4).
         """
+        unkeyed_behind = {t: n for t, n in self.backlog.items()
+                          if n and str(self.unkeyed.get(t, "")).startswith(NO_UNIQUE_INDEX)}
         return {
             "enabled": self.enabled,
             "connected": self._conn is not None
                          and not getattr(self._conn, "closed", True),
+            "last_statement_ok": self._last_statement_ok,
             "pending": self.pending(),
             "dropped": self.dropped,
             "dead_letter": self.dead_letters(),
@@ -2200,13 +2465,17 @@ class PostgresMirror:
             "failed_connects": self.failed_connects,
             "retry_in_s": max(0.0, self._retry_at - self.clock()),
             "last_write_at": self.last_write_at,
+            "last_write_age_s": self._last_write_age_s(),
             "last_error": self.last_error,
             "last_error_at": self.last_error_at,
             "copied": self.copied,
             "rejected": self.rejected,
             "resent": self.resent,
             "behind": dict(self.backlog),
-            "behind_rows": sum(self.backlog.values()),
+            "behind_rows": sum(n for t, n in self.backlog.items()
+                               if t not in unkeyed_behind),
+            "behind_unkeyed": unkeyed_behind,
+            "behind_unkeyed_rows": sum(unkeyed_behind.values()),
             # Said rather than hidden: a partial copy that looks complete is the
             # failure this whole module is being fixed for.
             "dropped_columns": dict(self.dropped_columns),

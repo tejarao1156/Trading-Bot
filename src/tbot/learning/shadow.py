@@ -50,20 +50,23 @@ read only there.
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import logging
 import math
+import re
 import sqlite3
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from tbot.compute.timeto import market_date
 from tbot.data.chain import OptionQuote
 from tbot.engine import CycleResult
-from tbot.market_calendar import session_for
+from tbot.market_calendar import ET, session_for
 from tbot.risk.exits import ExitRules
 from tbot.risk.order import OrderIntent
 from tbot.storage import shadow as shadow_db
+from tbot.storage import signal_silence
 
 log = logging.getLogger(__name__)
 
@@ -74,14 +77,31 @@ __all__ = [
     "CONFIDENCE_REFUSAL_DAILY_CEILING_KEY",
     "CONFIDENCE_REFUSAL_ENABLED_KEY",
     "DEFAULT_EXIT_TOLERANCE_S",
+    "DESK_SHADOW_BAR_KEY",
+    "DESK_SHADOW_DAILY_CEILING_KEY",
+    "DESK_SHADOW_ENABLED_KEY",
+    "EXIT_EARLY_GRACE_S",
     "LATE_BOOK_GRACE_S",
     "LIFTED_DAILY_CEILING_KEY",
     "LIFTED_ENABLED_KEY",
+    "WHATIF_CEILING_ZERO",
+    "WHATIF_COLLIDED",
+    "WHATIF_NOT_PRICED",
+    "WHATIF_NO_CONTRACT",
+    "WHATIF_OVER_CEILING",
+    "WHATIF_RECORDER_DID_NOT_RUN",
+    "WHATIF_RECORDER_FAILED",
+    "WHATIF_STAGE_ERROR",
+    "WHATIF_SWITCH_OFF",
     "ArmBatch",
     "ArmRow",
     "ArmStats",
     "ConfidenceRefusalBatch",
     "ConfidenceRefusalStats",
+    "DeskShadowBatch",
+    "DeskShadowRow",
+    "DeskShadowStats",
+    "NoRowLine",
     "ResolveSummary",
     "RichLiftedBatch",
     "RichLiftedRow",
@@ -89,15 +109,23 @@ __all__ = [
     "ShadowStats",
     "build_arm_batch",
     "decision_features",
+    "desk_shadow_bar",
     "exit_instant",
+    "format_no_row_line",
     "independent_n",
     "independent_rows",
+    "independent_windows",
+    "note_confidence_fire",
+    "note_confidence_no_row",
+    "parse_no_row_line",
     "record_arm_batch",
     "record_confidence_refusal",
+    "record_desk_shadow",
     "record_forward_cycle",
     "record_rich_lifted",
     "resolve_due",
     "stage_confidence_refusal",
+    "stage_desk_shadow",
     "stage_rich_lifted",
     "stats_for",
     "wilson_interval",
@@ -136,12 +164,24 @@ still well inside one session, so nothing waits overnight for a snapshot that
 is never coming."""
 
 DEFAULT_EXIT_TOLERANCE_S = 900.0
-"""How far from the target exit instant an option-book snapshot may sit and
+"""How far AFTER the target exit instant an option-book snapshot may sit and
 still count as "the exit". Fifteen minutes: generous against the 60-second
 cadence the recorder writes on, but not unbounded -- a bot that restarted six
 times in four days will have gaps in its book, and a prediction whose nearest
-snapshot is an hour away is not resolved, it is guessed. Outside the window the
-outcome is ``UNKNOWN``, never estimated and never dropped."""
+snapshot is an hour away is not resolved, it is guessed. Before the instant the
+window is :data:`EXIT_EARLY_GRACE_S` (two cycles), not this (LEARN-5, 20 Nov
+2026: it was symmetric, and a "1-hour hold" was graded up to 15 minutes early).
+Outside the window the outcome is ``UNKNOWN``, never estimated and never
+dropped."""
+
+EXIT_EARLY_GRACE_S = shadow_db.EXIT_EARLY_GRACE_S
+"""How far BEFORE the due time a snapshot may sit and still count as "the exit" (LEARN-5, 20 Nov 2026): two cycles at
+the 60 s cadence. The value lives in :mod:`tbot.storage.shadow` beside :attr:`PredictionRow.graded_before_hold_ended`,
+which reads the same constant; this is the same object under the grader's name. The tolerance above still holds for a
+snapshot AFTER the due time. Without this a "1-hour hold" was graded on a snapshot up to 15 minutes before the hold
+ended (``long_term_prediction`` row 1595: due 15:32:02, graded on 15:20:13, +110%, the largest what-if win in the
+sample). A snapshot earlier than this is not the exit: the prediction waits for the book to reach the due time, as it
+does for a book not yet written, and is scored ``UNKNOWN`` when the book has passed the window with nothing in it."""
 
 
 def hold_hours(config: dict) -> float:
@@ -730,6 +770,58 @@ class ConfidenceRefusalStats:
     failures: int = 0
     last_failure: str | None = None
     last_written_at: dt.datetime | None = None
+    fires_seen: int = 0
+    """Cycles where the drive fired and the confidence gate refused it (S-C2, 20 Nov 2026): each is one FIRE, and
+    each ends in exactly one outcome, a row written or a reason in :attr:`no_row`."""
+    no_row: dict[str, int] = field(default_factory=dict)
+    """Why a fire left no row: reason (the ``WHATIF_*`` names) to cycles."""
+    naive_clock: int = 0
+    """Fires refused because the clock they came with had no time zone (never guessed into a day)."""
+    _open: dt.datetime | None = field(default=None, repr=False)
+    _by_day: dict[dt.date, list[int]] = field(default_factory=dict, repr=False)
+    """Eastern date to ``[fires, rows, no_row]``."""
+
+    def _day(self, at: dt.datetime) -> list[int]:
+        return self._by_day.setdefault(market_date(at), [0, 0, 0])
+
+    def note_fire(self, at: dt.datetime) -> None:
+        """A cycle where the drive fired and was refused at the confidence gate. A fire still open from an
+        earlier cycle is settled first, as "the recorder did not run" (nothing ever said what became of it)."""
+        if at.tzinfo is None:
+            self.naive_clock += 1
+            return
+        if self._open == at:
+            return
+        if self._open is not None:
+            self._settle(self._open, WHATIF_RECORDER_DID_NOT_RUN)
+        self._open = at
+        self.fires_seen += 1
+        self._day(at)[0] += 1
+
+    def note_no_row(self, at: dt.datetime, reason: str) -> None:
+        """The fire of cycle ``at`` leaves no row, and ``reason`` is why. One INFO line says so."""
+        self._settle(at, reason)
+
+    def _settle(self, at: dt.datetime, reason: str | None) -> None:
+        """Close the fire of cycle ``at`` with a row (``reason`` None) or with a reason. A cycle that never
+        noted its fire (a direct call of the recorder) is opened first, so fires always equal outcomes."""
+        if at.tzinfo is None:
+            self.naive_clock += 1
+            return
+        if self._open != at:
+            self.note_fire(at)
+        self._open = None
+        day = self._day(at)
+        if reason is None:
+            day[1] += 1
+            return
+        day[2] += 1
+        self.no_row[reason] = self.no_row.get(reason, 0) + 1
+        log.info("%s", format_no_row_line(at, reason, fires_today=day[0], rows_today=day[1]))
+
+    def fires_today(self, day: dt.date) -> int:
+        """Fires counted on the Eastern date ``day`` (the INFO line carries the same figure)."""
+        return self._by_day.get(day, [0, 0, 0])[0]
 
     def as_dict(self) -> dict:
         return {
@@ -739,7 +831,84 @@ class ConfidenceRefusalStats:
             "failures": self.failures, "last_failure": self.last_failure,
             "last_written_at": (self.last_written_at.isoformat()
                                 if self.last_written_at is not None else None),
+            "fires_seen": self.fires_seen, "no_row": dict(self.no_row), "naive_clock": self.naive_clock,
         }
+
+
+WHATIF_NO_CONTRACT = "no contract selected"
+WHATIF_NOT_PRICED = "the contract could not be priced"
+WHATIF_SWITCH_OFF = "the recorder is switched off (shadow_confidence_refusal_enabled false)"
+WHATIF_STAGE_ERROR = "the stage raised"
+WHATIF_OVER_CEILING = "the day's row ceiling was reached"
+WHATIF_CEILING_ZERO = "the row ceiling is zero"
+WHATIF_COLLIDED = "another strategy already holds that contract at that cycle"
+WHATIF_RECORDER_FAILED = "the recorder failed"
+WHATIF_RECORDER_DID_NOT_RUN = "the recorder did not run for that cycle"
+"""Why a fire left no row (S-C2). ``WHATIF_STAGE_ERROR`` and ``WHATIF_RECORDER_FAILED`` are followed by ``: `` and the
+exception's class name. Hunk H4 of ``INTEGRATOR-HUNKS.md`` raises the first four in ``app._stage_confidence_refusal``."""
+
+_NO_ROW_TEXT = ("what-if recorder: no row for the opening_drive confidence refusal of {at:%Y-%m-%d %H:%M:%S} ET: "
+                "{reason} (fires today {fires}, rows today {rows})")
+_NO_ROW_PATTERN = re.compile(
+    r"what-if recorder: no row for the opening_drive confidence refusal of "
+    r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) ET: (.+) \(fires today (\d+), rows today (\d+)\)\s*$")
+
+
+def format_no_row_line(at: dt.datetime, reason: str, *, fires_today: int, rows_today: int) -> str:
+    """The one INFO line a cycle with a fire and no row writes. The review parses it with
+    :func:`parse_no_row_line`; both read the same template, so the two cannot drift."""
+    return _NO_ROW_TEXT.format(at=at.astimezone(ET), reason=reason, fires=fires_today, rows=rows_today)
+
+
+@dataclass(frozen=True, slots=True)
+class NoRowLine:
+    at: dt.datetime
+    reason: str
+    fires_today: int
+    rows_today: int
+
+
+def parse_no_row_line(line: str) -> NoRowLine | None:
+    """The cycle, reason and day's counts of a :func:`format_no_row_line` line, or ``None`` for any other text.
+    The bot's own prefix (date, ``ET``, level) before the sentence is ignored."""
+    match = _NO_ROW_PATTERN.search(line or "")
+    if match is None:
+        return None
+    try:
+        at = dt.datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=ET)
+    except ValueError:
+        return None
+    return NoRowLine(at, match.group(2), int(match.group(3)), int(match.group(4)))
+
+
+def _funnel_stats(state) -> ConfidenceRefusalStats | None:
+    """The state's recorder counters, made on first use. ``None`` when the state cannot carry them."""
+    stats = getattr(state, "confidence_refused_stats", None)
+    if stats is None:
+        stats = ConfidenceRefusalStats()
+        with contextlib.suppress(Exception):
+            state.confidence_refused_stats = stats
+    return stats if getattr(state, "confidence_refused_stats", None) is stats else None
+
+
+def note_confidence_fire(state, *, at: dt.datetime) -> None:
+    """Called by the proposer when the drive fired and the confidence gate refused it. Never raises."""
+    try:
+        stats = _funnel_stats(state)
+        if stats is not None:
+            stats.note_fire(at)
+    except Exception:
+        log.debug("what-if recorder: a fire could not be counted", exc_info=True)
+
+
+def note_confidence_no_row(state, *, at: dt.datetime, reason: str) -> None:
+    """Called by the proposer when its stage left no candidate for the cycle, with the reason. Never raises."""
+    try:
+        stats = _funnel_stats(state)
+        if stats is not None:
+            stats.note_no_row(at, reason)
+    except Exception:
+        log.debug("what-if recorder: a no-row reason could not be counted", exc_info=True)
 
 
 def stage_confidence_refusal(quote: OptionQuote, *, price_of, cycle_at: dt.datetime,
@@ -788,11 +957,13 @@ def record_confidence_refusal(conn: sqlite3.Connection, batch: ConfidenceRefusal
     stats = stats if stats is not None else ConfidenceRefusalStats()
     try:
         if not bool(config.get(CONFIDENCE_REFUSAL_ENABLED_KEY, True)):
+            stats.note_no_row(batch.cycle_at, WHATIF_SWITCH_OFF)
             return 0
         stats.cycles_staged += 1
         ceiling = int(config.get(CONFIDENCE_REFUSAL_DAILY_CEILING_KEY,
                                  CONFIDENCE_REFUSAL_DEFAULT_DAILY_CEILING))
         if ceiling <= 0:
+            stats.note_no_row(batch.cycle_at, WHATIF_CEILING_ZERO)
             return 0
         asof = market_date(batch.cycle_at)
         is_update = shadow_db.has_prediction(
@@ -804,6 +975,7 @@ def record_confidence_refusal(conn: sqlite3.Connection, batch: ConfidenceRefusal
                 raise RuntimeError("the day's confidence-refusal row count could not be read")
             if used >= ceiling:
                 stats.rows_over_ceiling += 1
+                stats.note_no_row(batch.cycle_at, WHATIF_OVER_CEILING)
                 return 0
         ok = shadow_db.record_shadow_candidate(
             conn,
@@ -824,13 +996,17 @@ def record_confidence_refusal(conn: sqlite3.Connection, batch: ConfidenceRefusal
             stats.cycles_written += 1
             stats.rows_written += 1
             stats.last_written_at = batch.cycle_at
+            stats._settle(batch.cycle_at, None)
             return 1
         stats.rows_collided += 1
+        stats.note_no_row(batch.cycle_at, WHATIF_COLLIDED)
         return 0
     except Exception as exc:
         cause = f"{type(exc).__name__}: {exc}"
         stats.failures += 1
         stats.last_failure = cause[:200]
+        with contextlib.suppress(Exception):
+            stats.note_no_row(batch.cycle_at, f"{WHATIF_RECORDER_FAILED}: {type(exc).__name__}")
         key = "confidence_refusal:" + type(exc).__name__
         if key not in _logged_causes:
             _logged_causes.add(key)
@@ -840,6 +1016,368 @@ def record_confidence_refusal(conn: sqlite3.Connection, batch: ConfidenceRefusal
         else:
             log.debug("shadow loop: the confidence-refusal recorder failed again: %s", cause)
         return 0
+
+
+# =========================================================================
+# The signal desk's what-if rows (DESK-SHADOW-BAR, 18 Nov 2026)
+# =========================================================================
+#
+# The desk is a SHADOW strategy and, at the shared acting bar (0.33), it can never act: on 18 Nov
+# 0 of 164 desk rows reached a contract (the reading is cut by the chart cap, then the contract
+# score is about half of the reading). So it produced no shadow trades and nobody could see which of
+# its views would have won. The desk now stages, for each view whose actable reading is at or over a
+# lower SHADOW bar and under the shared bar, a plain record of the contract it would pick at that
+# lower bar (`tbot.shadow_learning.compute.signal_desk.DeskShadowView`); the recorder below writes
+# it as a `shadow_prediction` row of the counterfactual signal `<tag>_below_bar`, graded by
+# `resolve_due` unchanged. RECORD-ONLY, like the opening drive's confidence-refusal what-if above:
+# the desk builds an `OrderIntent` in memory to price the pick and DROPS it (never returned,
+# submitted or appended), so no order, no decision, price, size or refusal moves. The chart cap and the shared bar
+# are not touched, and the rows are outside every strategy's own record by name.
+#
+# The three keys are read HERE and in `tbot.app`, never in the desk or the scoring modules: a key
+# named there would join the strategy fingerprints (`promotion.PATH_KEYS`).
+
+DESK_SHADOW_ENABLED_KEY = "signal_desk_shadow_bar_enabled"
+DESK_SHADOW_BAR_KEY = "signal_desk_shadow_act_threshold"
+DESK_SHADOW_DAILY_CEILING_KEY = "shadow_signal_desk_max_rows_per_day"
+DESK_SHADOW_DEFAULT_DAILY_CEILING = 400
+"""About one row a cycle (390 cycles a session). The ten what-if names share ONE count, read from
+the table so a restart does not reset it; the day's row count is a lower bound on how often a view
+sat between the two bars, never the count itself."""
+
+
+FATE_VIEW_UNREADABLE = "view_unreadable"
+FATE_DUPLICATE_CONTRACT = "duplicate_contract_in_cycle"
+FATE_ROW_WRITTEN = "row_written"
+FATE_ROW_UPDATED = "row_updated"
+FATE_OVER_CEILING = "over_ceiling"
+FATE_DISPLACED = "displaced"
+FATE_WRITE_FAILED = "write_failed"
+"""The fates this module decides (F10, 24 Nov 2026): what became of a desk reading whose what-if view was staged. The desk
+decides the rest. The closed set is ``tbot.storage.signal_silence.FATE_CODES``; a test pins every code named here to it."""
+
+
+def _is_paper_and_on(config: Mapping[str, object] | None) -> bool:
+    """The record-only switch is on AND this is provably the paper profile.
+
+    A second lock beside ``SIGNAL_DESK_SHADOW_BAR_PINNED`` (which holds the switch off on a prod
+    profile at every door): anything that cannot be proved paper reads as off, and the switch must
+    be the real boolean ``True`` (a ``1`` or a string is off).
+    """
+    return (config is not None and config.get("profile") == "paper"
+            and config.get(DESK_SHADOW_ENABLED_KEY) is True)
+
+
+def desk_shadow_bar(config: Mapping[str, object] | None, act_threshold: object) -> float | None:
+    """The desk's shadow bar for this run, or ``None`` when there is none.
+
+    ``None`` when the switch is off, when the profile is not provably paper, when the bar or the
+    shared bar is not a finite number, and when the bar is not strictly between zero and the
+    shared bar (a bar at or above it stages nothing: the shadow bar can only add records UNDER
+    the shared bar). Pure. Read once per boot by ``tbot.app._make_proposer``.
+    """
+    if not _is_paper_and_on(config):
+        return None
+    bar = config.get(DESK_SHADOW_BAR_KEY)
+    for value in (bar, act_threshold):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        if not math.isfinite(value):
+            return None
+    if not 0.0 < bar < act_threshold:
+        return None
+    return float(bar)
+
+
+@dataclass(frozen=True, slots=True)
+class DeskShadowRow:
+    """One what-if row, ready to write: a desk view's contract and the limit it would carry."""
+
+    signal: str
+    """The ``<tag>_below_bar`` name (:data:`tbot.storage.shadow.DESK_BELOW_BAR_SIGNALS`)."""
+    tag: str
+    direction: str
+    quote: OptionQuote
+    limit_price: float
+    confidence: float
+    """The contract score the pick was actionable at, so any later bar between the shadow bar and
+    the shared bar can be applied offline."""
+    reading_confidence: float
+    actable: float
+    limit_basis: str | None
+    limit_shift: float | None
+    quote_age_s: float | None
+    underlying_age_s: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class DeskShadowBatch:
+    """One cycle's desk what-if rows, staged by the proposer and written after the tick."""
+
+    cycle_at: dt.datetime
+    rows: tuple[DeskShadowRow, ...]
+    faults: tuple[str, ...]
+    """Faults the desk's what-if branch caught this cycle; the recorder counts them."""
+    act_threshold: float
+    shadow_bar: float
+    spot: float | None
+    spot_source: str | None
+    silence: tuple[tuple[str, str, str | None], ...] = ()
+    """``(signal, code, text)`` of every desk signal this cycle: why it read nothing, or ``read`` (S-C7). Counted per
+    day by :func:`tbot.storage.signal_silence.record_cycle`; it adds no row to any prediction table."""
+    fates: tuple[tuple[str, str, str | None], ...] = ()
+    """``(tag, fate, text)`` of the readings whose fate was decided BEFORE a row was tried (F10): the desk's own
+    (``cleared_*``, ``under_shadow_bar``, ``no_contract:<stage>``, ``stage_fault``) and the staging's (a duplicate contract in
+    the cycle, an unreadable view). The fate of each row in ``rows`` is decided by :func:`record_desk_shadow`. Counted per day
+    by :func:`tbot.storage.signal_silence.record_fates`; it adds no row to any prediction table, and ``silence`` is not
+    touched."""
+
+
+@dataclass(slots=True)
+class DeskShadowStats:
+    """What the desk what-if recorder did since this process started: in-process, reset by a
+    restart (the durable counts are the rows)."""
+
+    cycles_staged: int = 0
+    cycles_written: int = 0
+    rows_written: int = 0
+    rows_collided: int = 0
+    """Declined because ANOTHER strategy's row already holds that `(cycle_at, occ_symbol)` (two
+    desk views on one contract are reduced to the first when the batch is staged)."""
+    rows_over_ceiling: int = 0
+    failures: int = 0
+    last_failure: str | None = None
+    last_written_at: dt.datetime | None = None
+    ceiling_logged_for: dt.date | None = None
+    """The market date the day's ceiling was last SAID for (once a date, never every cycle)."""
+    silence_cycles: int = 0
+    """Cycles whose silence entries were counted (S-C7)."""
+    fate_cycles: int = 0
+    """Cycles whose reading fates were counted (F10)."""
+
+
+def stage_desk_shadow(views, *, cycle_at: dt.datetime, act_threshold: float,
+                      shadow_bar: float, spot: float | None,
+                      spot_source: str | None) -> DeskShadowBatch | None:
+    """Turn the desk's staged records into one batch, or ``None`` when there is nothing to write.
+
+    ``views`` is the list ``propose_signal_desk(shadow_out=...)`` filled: ``DeskShadowView`` records,
+    ``DeskShadowFault`` records and ``DeskSilence`` records (S-C7: why a signal read nothing, carried on the batch as
+    ``silence`` and never turned into a row), read by attribute (this module may not import the desk). A
+    view with no finite positive limit, no quote, or a tag outside the desk's ten is skipped, never
+    written with an invented price. Pure and never raises: a record it cannot read is dropped.
+    """
+    rows: list[DeskShadowRow] = []
+    faults: list[str] = []
+    silence: list[tuple[str, str, str | None]] = []
+    fates: list[tuple[str, str, str | None]] = []
+    claimed: dict[str, str] = {}
+
+    def unreadable(view, why: str) -> None:
+        tag = str(getattr(view, "tag", "") or "")
+        if tag:
+            fates.append((tag, FATE_VIEW_UNREADABLE, why))
+
+    try:
+        for view in views:
+            try:
+                fate = getattr(view, "fate_code", None)
+                if fate is not None:
+                    text = getattr(view, "fate_text", None)
+                    fates.append((str(view.tag), str(fate), None if text is None else str(text)))
+                    continue
+                code = getattr(view, "silence_code", None)
+                if code is not None:
+                    text = getattr(view, "silence_text", None)
+                    silence.append((str(view.tag), str(code), None if text is None else str(text)))
+                    continue
+                cause = getattr(view, "cause", None)
+                if cause is not None:
+                    faults.append(f"{getattr(view, 'tag', '?')}: {cause}"[:200])
+                    continue
+                signal = shadow_db.desk_below_bar_signal(str(view.tag))
+                price = _finite_or_none(view.limit_price)
+                score = _finite_or_none(view.score)
+                if signal is None or price is None or price <= 0.0 or score is None:
+                    unreadable(view, "no what-if name, or no finite positive limit or score")
+                    continue
+                if getattr(view, "quote", None) is None:
+                    unreadable(view, "the view carries no quote")
+                    continue
+                if view.quote.occ_symbol in claimed:
+                    # Two views on one contract in one cycle: the table is unique on
+                    # `(cycle_at, occ_symbol)`, so only the FIRST (the desk stages them in its
+                    # clock-rotated order) could ever keep a row. Dropped here, so a certain
+                    # collision is not written, queried or counted against the day's ceiling.
+                    fates.append((str(view.tag), FATE_DUPLICATE_CONTRACT,
+                                  f"{view.quote.occ_symbol} was already claimed by {claimed[view.quote.occ_symbol]}"))
+                    continue
+                claimed[view.quote.occ_symbol] = str(view.tag)
+                rows.append(DeskShadowRow(
+                    signal=signal, tag=str(view.tag), direction=str(view.direction),
+                    quote=view.quote, limit_price=price, confidence=score,
+                    reading_confidence=_finite_or_none(view.reading_confidence) or 0.0,
+                    actable=_finite_or_none(view.actable) or 0.0,
+                    limit_basis=view.limit_basis, limit_shift=_finite_or_none(view.limit_shift),
+                    quote_age_s=_finite_or_none(view.quote_age_s),
+                    underlying_age_s=_finite_or_none(view.underlying_age_s)))
+            except Exception:
+                log.debug("shadow loop: a desk what-if record could not be read", exc_info=True)
+                unreadable(view, "the view could not be read")
+    except Exception:
+        log.debug("shadow loop: the desk what-if records could not be staged", exc_info=True)
+        return None
+    # F10: fates alone do not make a batch. The desk stages its silence entries (one per signal, always) beside its fates, so a
+    # batch of fates with no silence cannot come from the desk; a list of views the recorder cannot read at all stays `None`,
+    # as it was before the fates (`test_a_desk_view_with_no_priced_contract_became_a_row`).
+    if not rows and not faults and not silence:
+        return None
+    return DeskShadowBatch(
+        cycle_at=cycle_at, rows=tuple(rows), faults=tuple(faults),
+        act_threshold=_finite_or_none(act_threshold) or 0.0,
+        shadow_bar=_finite_or_none(shadow_bar) or 0.0, spot=spot, spot_source=spot_source,
+        silence=tuple(silence), fates=tuple(fates))
+
+
+def _count_silence(conn: sqlite3.Connection, batch: DeskShadowBatch, stats: DeskShadowStats) -> None:
+    """Count this cycle's "why silent" entries per day (S-C7). Never raises and never changes the rows written: the
+    store logs its own failure and returns 0, and any other fault is caught here (the count is an annotation)."""
+    if not batch.silence:
+        return
+    try:
+        if signal_silence.record_cycle(conn, batch.silence, cycle_at=batch.cycle_at):
+            stats.silence_cycles += 1
+    except Exception:
+        log.debug("shadow loop: the desk's silence count failed", exc_info=True)
+
+
+def _count_fates(conn: sqlite3.Connection, batch: DeskShadowBatch, stats: DeskShadowStats,
+                 outcomes: list[tuple[str, str | None]]) -> None:
+    """Count this cycle's reading fates per day (F10): the fates decided before a row was tried (``batch.fates``) and the
+    outcome of each row (``outcomes``, one per row of the batch, in order). Never raises and never changes a row written: the
+    store logs its own failure and returns 0, and any other fault is caught here (the count is an annotation)."""
+    try:
+        entries = list(batch.fates)
+        entries.extend((row.tag, fate, text) for row, (fate, text) in zip(batch.rows, outcomes, strict=False))
+        if entries and signal_silence.record_fates(conn, entries, cycle_at=batch.cycle_at):
+            stats.fate_cycles += 1
+    except Exception:
+        log.debug("shadow loop: the desk's fate count failed", exc_info=True)
+
+
+def record_desk_shadow(conn: sqlite3.Connection, batch: DeskShadowBatch, *, config: dict,
+                       stats: DeskShadowStats | None = None) -> int:
+    """Write one cycle's desk what-if rows. Never raises. Returns the rows written.
+
+    Bounded the way the sibling recorders are, on its own keys: ``signal_desk_shadow_bar_enabled``
+    (and a provably paper profile) and ``shadow_signal_desk_max_rows_per_day``, ONE count across the
+    ten what-if names read from ``shadow_prediction`` itself, so the ceiling survives a restart. A
+    count that cannot be read, or a ceiling that is not a whole number, writes nothing (a failure
+    is recorded): unknown is not zero, and nothing here is ever looser than it can prove.
+    Idempotent on ``(cycle_at, occ_symbol, signal)``: a replay updates the row and an update is
+    not counted against the day. Written through :func:`tbot.storage.shadow.record_shadow_candidate`
+    with ``risk_allowed=False`` and the refusing rule ``BELOW_SHADOW_BAR``, so ``resolve_due``
+    grades it unchanged and no reader of the desk's own record can mistake it for a trade.
+    """
+    stats = stats if stats is not None else DeskShadowStats()
+    written_now = 0
+    outcomes: list[tuple[str, str | None]] | None = None
+    try:
+        if not _is_paper_and_on(config):
+            return 0
+        stats.cycles_staged += 1
+        # F10: every staged row ends with ONE fate. A row this function never reaches (an exception, an early return) is
+        # `write_failed` with the reason: unknown is not "written". Counted in the `finally`, after the rows.
+        outcomes = [(FATE_WRITE_FAILED, "the recorder stopped before this row")] * len(batch.rows)
+        for cause in batch.faults:
+            stats.failures += 1
+            stats.last_failure = cause[:200]
+        _count_silence(conn, batch, stats)
+        if not batch.rows:
+            return 0
+        ceiling = config.get(DESK_SHADOW_DAILY_CEILING_KEY, DESK_SHADOW_DEFAULT_DAILY_CEILING)
+        if isinstance(ceiling, bool) or not isinstance(ceiling, int):
+            raise RuntimeError(f"the daily row ceiling is not a whole number: {ceiling!r}")
+        if ceiling <= 0:
+            outcomes = [(FATE_OVER_CEILING, f"the daily ceiling is {ceiling}")] * len(batch.rows)
+            return 0
+        asof = market_date(batch.cycle_at)
+        used = 0
+        for name in shadow_db.DESK_BELOW_BAR_SIGNALS:
+            count = shadow_db.count_signal_rows(conn, name, asof)
+            if count is None:
+                raise RuntimeError("the day's desk what-if row count could not be read")
+            used += count
+        for index, row in enumerate(batch.rows):
+            is_update = shadow_db.has_prediction(
+                conn, cycle_at=batch.cycle_at, occ_symbol=row.quote.occ_symbol,
+                signal=row.signal)
+            if not is_update and used >= ceiling:
+                stats.rows_over_ceiling += 1
+                outcomes[index] = (FATE_OVER_CEILING, f"{used} of {ceiling} rows already written today")
+                if stats.ceiling_logged_for != asof:
+                    stats.ceiling_logged_for = asof
+                    log.warning(
+                        "shadow loop: the desk what-if daily ceiling (%d rows, %s) was reached "
+                        "for %s; no more desk what-if rows are written that day (declined so "
+                        "far in this process: %d)", ceiling, DESK_SHADOW_DAILY_CEILING_KEY,
+                        asof, stats.rows_over_ceiling)
+                continue
+            ok = shadow_db.record_shadow_candidate(
+                conn,
+                cycle_at=batch.cycle_at, market_date=asof, rank=1,
+                occ_symbol=row.quote.occ_symbol,
+                **shadow_db.candidate_columns(row.quote, asof),
+                entry_price=row.limit_price,
+                spot=batch.spot, spot_source=batch.spot_source,
+                signal=row.signal, confidence=row.confidence, hold_hours=hold_hours(config),
+                # Never confusable with a candidate a risk rule refused: the desk's own
+                # shared bar stopped it one stage earlier, and no risk rule ever saw it.
+                risk_allowed=False, refusing_rule=shadow_db.DESK_BELOW_BAR_RULE,
+                quantity=1, resolve_after=exit_instant(batch.cycle_at, config),
+                context={"limit_basis": row.limit_basis, "limit_shift": row.limit_shift},
+                features=decision_features({}, row.quote, quote_age_s=row.quote_age_s,
+                                           underlying_age_s=row.underlying_age_s))
+            if ok:
+                written_now += 1
+                stats.rows_written += 1
+                outcomes[index] = (FATE_ROW_UPDATED if is_update else FATE_ROW_WRITTEN, None)
+                if not is_update:
+                    used += 1
+            else:
+                stats.rows_collided += 1
+                # F10: an annotation. Any fault in this read (not only an sqlite error) leaves the row `write_failed`
+                # (unknown is not displaced) and must not cost the rows after it their turn.
+                try:
+                    displaced, holder = shadow_db.desk_view_displaced(
+                        conn, cycle_at=batch.cycle_at, occ_symbol=row.quote.occ_symbol, signal=row.signal)
+                except Exception:
+                    log.debug("shadow loop: the displaced-view read failed", exc_info=True)
+                    displaced, holder = False, None
+                outcomes[index] = (
+                    (FATE_DISPLACED, f"the contract is held by {holder or 'a row whose signal was not recorded'}")
+                    if displaced else
+                    (FATE_WRITE_FAILED, "the writer declined the row and left no attribution row"))
+        if written_now:
+            stats.cycles_written += 1
+            stats.last_written_at = batch.cycle_at
+        return written_now
+    except Exception as exc:
+        cause = f"{type(exc).__name__}: {exc}"
+        stats.failures += 1
+        stats.last_failure = cause[:200]
+        key = "desk_shadow:" + type(exc).__name__
+        if key not in _logged_causes:
+            _logged_causes.add(key)
+            log.warning("shadow loop: the desk what-if recorder failed (%s); the cycle is "
+                        "unaffected and this cause is not logged again at this level", cause,
+                        exc_info=True)
+        else:
+            log.debug("shadow loop: the desk what-if recorder failed again: %s", cause)
+        return written_now
+    finally:
+        if outcomes is not None:
+            _count_fates(conn, batch, stats, outcomes)
 
 
 # =========================================================================
@@ -1080,6 +1618,9 @@ class ResolveSummary:
 
     Not resolved and not unknown -- a third answer, and the honest one. See
     :data:`LATE_BOOK_GRACE_S`."""
+    early_skipped: int = 0
+    """Predictions whose only snapshot inside the tolerance was more than :data:`EXIT_EARLY_GRACE_S` before the due
+    time. They are not graded on it (they wait, or score ``UNKNOWN``); the count says how often that happened."""
 
 
 def _book_has_passed(rows, resolve_after: dt.datetime,
@@ -1113,8 +1654,16 @@ def resolve_due(conn: sqlite3.Connection, option_book_root: str, *,
     """Score every prediction whose hold has elapsed. Never raises.
 
     For each one, the option book is asked for the snapshot nearest
-    ``resolve_after`` on that contract's own ``occ_symbol``, within
-    ``tolerance_s``. When one exists the exit price is the **bid** -- crossing
+    ``resolve_after`` on that contract's own ``occ_symbol`` **inside the
+    one-sided window** from :data:`EXIT_EARLY_GRACE_S` (120 s) before it to
+    ``tolerance_s`` (900 s) after it (LEARN-5, 20 Nov 2026; the window was
+    symmetric, plus or minus ``tolerance_s``, and graded a "1-hour hold" on a
+    snapshot up to 15 minutes before the hold ended). A snapshot earlier than
+    the grace is not the exit: the prediction waits for the book, or scores
+    ``UNKNOWN`` once the book has passed the window, and is counted in
+    :attr:`ResolveSummary.early_skipped`. **Rows graded before this rule keep
+    their grade**; :attr:`tbot.storage.shadow.PredictionRow.graded_before_hold_ended`
+    marks them. When one exists the exit price is the **bid** -- crossing
     the spread on a sale, never the mid -- and the outcome is WIN or LOSS by
     the sign of the realised dollar P&L. When none exists the prediction is
     resolved to ``UNKNOWN``: scored (so it stops being re-checked every cycle)
@@ -1135,7 +1684,7 @@ def resolve_due(conn: sqlite3.Connection, option_book_root: str, *,
     from tbot.storage.option_book import load_option_book
 
     pending = shadow_db.pending_predictions(conn, now)
-    resolved = wins = losses = unknown = deferred = 0
+    resolved = wins = losses = unknown = deferred = early_skipped = 0
     # One row that cannot be placed on the timeline must not stop the rest
     # being scored. `min`/`max` below compared every `resolve_after` at once,
     # so a single naive (or unparsed, None) stamp among aware ones raised
@@ -1172,14 +1721,25 @@ def resolve_due(conn: sqlite3.Connection, option_book_root: str, *,
         if book is not None and len(book):
             rows = book[book["occ_symbol"] == pred.occ_symbol]
             if len(rows):
-                deltas = (rows["snapshot_ts"] - pred.resolve_after).abs()
-                idx = deltas.idxmin()
-                if deltas.loc[idx].total_seconds() <= tolerance_s:
+                # Signed seconds from the due time. The window is one-sided where it matters (LEARN-5): at most
+                # EXIT_EARLY_GRACE_S before the due time, at most `tolerance_s` after it.
+                signed = (rows["snapshot_ts"] - pred.resolve_after).dt.total_seconds()
+                # ... and never before the entry: a hold shorter than the grace (``exit_instant`` returns the entry
+                # itself inside the flatten window) reaches back at most to the cycle that made the prediction.
+                try:
+                    early_s = min(EXIT_EARLY_GRACE_S, max((pred.resolve_after - pred.cycle_at).total_seconds(), 0.0))
+                except TypeError:                       # a naive entry stamp: the grace alone (never raise)
+                    early_s = EXIT_EARLY_GRACE_S
+                inside = signed[(signed >= -early_s) & (signed <= tolerance_s)]
+                if len(inside):
+                    idx = inside.abs().idxmin()
                     row = rows.loc[idx]
                     if row["bid"] is not None and not _is_nan(row["bid"]):
                         exit_price = float(row["bid"])
                         exit_source = str(row["snapshot_key"])
                         exit_at = row["snapshot_ts"].to_pydatetime()
+                elif (signed.abs() <= tolerance_s).any():
+                    early_skipped += 1                  # only a snapshot too early to be the exit was near
 
         if exit_price is None:
             # "The book has nothing for this instant" and "the book has not
@@ -1224,7 +1784,10 @@ def resolve_due(conn: sqlite3.Connection, option_book_root: str, *,
             wins += 1
         else:
             losses += 1
-    return ResolveSummary(resolved, wins, losses, unknown, deferred)
+    if early_skipped:
+        log.info("shadow loop: %d prediction(s) had only a snapshot more than %.0f s before their hold ended; "
+                 "not graded on it (LEARN-5)", early_skipped, EXIT_EARLY_GRACE_S)
+    return ResolveSummary(resolved, wins, losses, unknown, deferred, early_skipped)
 
 
 def _is_nan(x: object) -> bool:
@@ -1386,6 +1949,34 @@ def independent_rows(rows) -> list:
             kept.append(r)
             frontier = r.resolve_after
     return kept
+
+
+@dataclass(frozen=True, slots=True)
+class _HoldWindow:
+    """One item's hold window, shaped the way :func:`independent_rows` reads a row."""
+
+    cycle_at: object
+    resolve_after: object
+    item: object
+
+
+def independent_windows(items, *, opened, closed) -> list:
+    """The items whose hold windows are independent, by the SAME rule as :func:`independent_rows`.
+
+    RD20-1 (20 Nov 2026): a paper lot is independent only when its hold window does not overlap the previous
+    kept lot's. ``opened`` and ``closed`` say how to read an item's window (a round trip's ``opened_at`` and
+    ``closed_at``, a post-mortem row's two stamps); the sweep itself is :func:`independent_rows`, never a second
+    copy of it. An item whose window cannot be read (a missing stamp, a naive one) is left out of the kept set
+    and is never read as a zero-length window; it is still an item of the caller's own count of lots.
+    Returns the kept items themselves, in the sweep's order (earliest end first).
+    """
+    windows = []
+    for item in items:
+        try:
+            windows.append(_HoldWindow(opened(item), closed(item), item))
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue                                    # an item that cannot say when it was held
+    return [w.item for w in independent_rows(windows)]
 
 
 def stats_for(rows) -> ShadowStats:

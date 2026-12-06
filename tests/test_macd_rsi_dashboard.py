@@ -374,15 +374,20 @@ def test_the_macd_rsi_panel_had_no_reader_in_the_page(tmp_path):
     refresh = code.split("async function refresh(")[1].split("function paint(")[0]
     assert 'get("/api/shadow_learning/macd_rsi")' in refresh and "D.mr=mr" in refresh
     paint = code.split("function paint(")[1]
-    assert 'dr("paper","macdrsi",()=>renderMacdRsi(D.mr))' in paint
-    assert 'dr("paper","macdrsi-rows",()=>renderMacdRsiRows(D.mr),"row")' in paint
+    # Layout C (26 Nov 2026): `dr("paper", id, ...)` is `draw(id, ...)`; there is no tab to name.
+    assert 'draw("macdrsi",()=>renderMacdRsi(D.mr))' in paint
+    assert 'draw("macdrsi-rows",()=>renderMacdRsiRows(D.mr),"row")' in paint
     html = INDEX.read_text(encoding="utf-8")
     section = re.search(r'<section class="s12" id="macdrsi-sec">.*?</section>', html, re.S)
     assert section, "the panel's section is not on the page"
     for ident in ("macdrsi", "macdrsi-asof", "t-macdrsi", "macdrsi-rows", "macdrsi-note"):
         assert f'id="{ident}"' in section.group(0), ident
-    assert ("The operator decided to run this rule on paper money. This is not a measured edge."
-            in section.group(0))
+    # UI-N11 (20 Nov 2026): the static line no longer says the rule trades on paper money (macd_rsi is
+    # a shadow strategy at the shipped `macd_rsi_mode`). It says an operator decision, not an edge, and
+    # that the dynamic line (set from `strategy_mode`) names the mode; the act-mode sentence is drawn
+    # by `renderMacdRsi` (tests/test_p21_page_macd_dead_feed.py).
+    assert "An operator decision, not a measured edge." in section.group(0)
+    assert "paper money" not in section.group(0)
     from tests.test_a_dashboard_panel_was_added_and_the_browser_check_never_looked_at_it import (
         verify_ui_rows,
     )
@@ -511,7 +516,7 @@ __out={{block: __els['macdrsi'].innerHTML, rows: __els['macdrsi-rows'].innerHTML
 """, tmp_path=tmp_path)
     assert "this panel failed to draw: TypeError" in out["block"]
     assert "this panel failed to draw: TypeError" in out["rows"]
-    assert out["live"] == "live", "the rest of the page was not drawn"
+    assert out["live"].startswith("running"), "the rest of the page was not drawn"       # layout C, step 7: "running · ...", was "live"
 
 
 def test_the_macd_rsi_panel_hid_the_window_the_state_published(tmp_path):

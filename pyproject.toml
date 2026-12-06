@@ -116,3 +116,13 @@ extend-exclude = ["src/tbot/research/kronos_vendor/model"]
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+# Two frozen research scripts (the numbers they printed are quoted in docs/research). Their style
+# is left as it was written, because fixing B023 means rebinding loop variables and splitting
+# the one-line statements, and a changed script is a script that may no longer reproduce what the
+# notes cite. Only the six style codes they trip are waived; undefined names, unused imports and
+# syntax errors still fail. A new script under docs/research/scripts is NOT covered.
+# LINT-1: `ruff check` at the repository root had 33 errors in these and in test_selfcheck.py.
+"docs/research/scripts/indicator_edge.py" = ["E401", "E702", "F841", "I001"]
+"docs/research/scripts/indicator_edge_stress.py" = ["B023", "E401", "E701", "E702", "I001"]

@@ -743,9 +743,15 @@ def test_the_rich_lifted_recorder_is_called_from_the_cycle_not_merely_built():
     rec = next(n for n in cls.body if isinstance(n, ast.FunctionDef)
                and n.name == "_record_shadow_loop")
     c = calls(rec)
-    assert "record_rich_lifted" in c and "resolve_due" in c
-    assert c["record_forward_cycle"] < c["record_rich_lifted"] < c["resolve_due"], (
+    # N3a (20 Nov 2026) moved the grading call out of `_record_shadow_loop` into its own method,
+    # `_resolve_shadow_due`, which the loop still calls last (and `run_once` calls at the end of the
+    # tail): the call the test follows is that one, and the method holds `resolve_due`.
+    assert "record_rich_lifted" in c and "_resolve_shadow_due" in c
+    assert c["record_forward_cycle"] < c["record_rich_lifted"] < c["_resolve_shadow_due"], (
         "the counterfactual must be written after the real candidates and before the grading")
+    resolver = next(n for n in cls.body if isinstance(n, ast.FunctionDef)
+                    and n.name == "_resolve_shadow_due")
+    assert "resolve_due" in calls(resolver)
 
 
 # ====================================== every reader of shadow_prediction
@@ -755,7 +761,50 @@ KNOWN_READERS = {
     "src/tbot/app.py": "the writer's seam: after the tick, after the real candidates",
     "src/tbot/storage/db.py": "the timestamp migration: signal-agnostic, restamps to UTC",
     "src/tbot/web/api.py": "/api/shadow: by_signal, counts, newest -- LIFTED excluded by name",
+    "src/tbot/web/trades_view.py": (
+        "the all-trades view (item 17, 18 Nov 2026): reads shadow_prediction row by row and "
+        "decides every counterfactual by NAME. A COUNTERFACTUAL_SIGNALS row is `what_if` "
+        "whatever its risk_allowed, never `shadow`; an own-tag row is `shadow` only when "
+        "risk_allowed is 1; `sources` is keyed per (table, kind) so a counterfactual row never "
+        "stands for the bot's own newest pick (the mistake "
+        "test_a_confidence_refusal_row_made_the_shadow_page_look_fresh names)"),
+    "src/tbot/research/eod_review.py": (
+        "the end-of-day review (item 18, 18 Nov 2026): reads shadow_prediction directly and "
+        "through trades_view.build_day. It decides every counterfactual by NAME: a "
+        "COUNTERFACTUAL_SIGNALS row (the rich-lifted row included) or a risk-refused row is a "
+        "what-if stream, never the strategy's own record (eod_review.py, the stream classifier); "
+        "its per-strategy samples count only own-tag rows with risk_allowed 1"),
     "scripts/shadow_report.py": "the report: per signal, the block is its own",
+    "scripts/daily_rule_review.py": (
+        "the daily review's command (W3-REVIEW, 21-22 Nov 2026; joined in the wave-3 join): reads "
+        "load_shadow_predictions and hands the rows to rule_review.window_practice, which decides every "
+        "counterfactual by NAME through eod_review.strategy_samples. A strategy's own practice trade is a "
+        "graded row of its EXACT tag with risk_allowed 1. A COUNTERFACTUAL_SIGNALS row (the rich-lifted "
+        "row, the arm rows, the confidence refusal, the desk's <tag>_below_bar rows) or a risk-refused "
+        "row is a what-if stream, never a strategy's own record; for the drive and the desk only "
+        "(rule_review.WHAT_IF_COUNTS_FOR) a graded what-if row answers the review's 'traded or not', "
+        "labelled what-if and counted by independent windows. Since 22 Nov 2026 the same rows also give "
+        "a MONEY sample (rule_review.day_money): it leaves out the desk's _inverted mirror rows "
+        "(reported apart, never counted), the drive's experiment arms and rich-lifted rows (by name) and "
+        "rows graded by the old window (graded_before_hold_ended), and never adds own and what-if rows. "
+        "It writes no learning state: a day file and change-ledger rows in the data folder"),
+    "scripts/what_if_regrade.py": (
+        "the what-if re-grade's command (25 Nov 2026): reads load_shadow_predictions of BOTH prediction tables, read only, "
+        "and prints a second grade (wl1: the strategy's own exit replayed on the recorded book) beside the one-hour grade "
+        "(wl0). It decides every counterfactual by NAME (tbot.research.what_if_ladder.stream_kind, from "
+        "COUNTERFACTUAL_SIGNALS and the desk's _inverted_ mirror) and prints each (table, signal) stream apart: a "
+        "counterfactual row is a what-if stream, never the strategy's own record, and the streams are never added. It "
+        "writes only a side file of its own (what_if_grades.sqlite3) and only when asked; no learner reads it yet"),
+    "src/tbot/research/what_if_ladder.py": (
+        "the re-grade's grader: takes rows the command loaded, never queries the ledger for rows itself (the one SELECT is "
+        "the real lots' fills). Every row keeps its own table, signal and risk_allowed in the grade; counterfactual signals "
+        "and the mirror are labelled by name (stream_kind) and summarised per (table, signal), so a re-grade can never "
+        "stand for the bot's own record of a strategy"),
+    "src/tbot/research/take_profit_shadow.py": (
+        "the offline take-profit shadow (option A, 26 Nov 2026): reads load_shadow_predictions of the long_term table only, one session "
+        "at a time, read only, and grades each row under seven take-profit rules through the what-if grader. A row is a what-if "
+        "(a fill at the row's ask that no order may have had) and is labelled so; it never adds a row to any strategy's own record, writes "
+        "no prediction row and no ledger row, and feeds no learner: its one output is a report block and a side file of its own"),
     "src/tbot/learning/tier_promotion.py": (
         "the promotion gate: filters on the EXACT real strategy tags "
         "(opening_drive/macd_rsi/long_term/strategy_space/the five signal_desk sub-signals) -- "

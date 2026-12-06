@@ -28,6 +28,26 @@ from pathlib import Path
 
 import pytest
 
+# DATA-DIR (21 Nov 2026): the generic guard against any test write under the live data folder (a new module, so this
+# file takes one import; see its docstring). The PD-2 marker guard below stays as it was. The import is tolerant for the same
+# reason `_child_python_module` is: `test_a_test_reached_a_third_party_host`, `test_the_root_logger_leaked_between_tests` and
+# `test_webull_chain_suite_isolation` copy THIS file into a scratch tree to run a nested pytest, where there is no `tests`
+# package. In the real tree the import cannot fail without `tests/test_the_suite_never_writes_under_the_real_data_dir.py`
+# failing first (it imports the module and checks that this file carries both fixtures).
+with contextlib.suppress(ImportError):
+    from tests._real_data_dir_guard import (  # noqa: F401  (fixtures: autouse and overridable)
+        _no_test_writes_under_the_real_data_dir,
+        _real_data_dir_for_guard,
+    )
+
+# LEARNING-ARCHIVE (22 Nov 2026): the suite never sets an immutable file flag (one tolerant import, as above). See its docstring.
+with contextlib.suppress(ImportError):
+    from tests._archive_flags_off import (  # noqa: F401  (fixtures: autouse and opt-in)
+        _archive_flag_stub,
+        archive_flag_calls,
+        real_archive_flags,
+    )
+
 FIXTURES = Path(__file__).parent / "fixtures"
 CHAIN_GZ = FIXTURES / "tsla_chain_20260903.json.gz"
 SRC_TBOT = Path(__file__).resolve().parent.parent / "src" / "tbot"
@@ -73,6 +93,7 @@ def pytest_configure(config):
     # drives the hooks by hand in a probe process; no option was given there.
     if config is None or not config.getoption("--network"):
         install_the_third_party_host_guard()
+    ship_the_paper_loss_switches_on_for_the_old_suite()
 
 
 def pytest_unconfigure(config):
@@ -81,6 +102,46 @@ def pytest_unconfigure(config):
     if module is not None:
         module.uninstall()
     uninstall_the_third_party_host_guard()
+    put_the_paper_loss_switches_back()
+
+
+PAPER_LOSS_SWITCHES = ("paper_loss_halts_enabled", "paper_friction_budget_enabled")
+"""PAPER-LOSS-HALTS-OFF (18 Nov 2026): the two paper-account switches, both False as shipped."""
+
+_shipped_paper_loss_switches: dict[str, object] = {}
+"""The two DEFAULTS as shipped (False), kept while the suite runs them True. Empty when the suite
+is not holding them."""
+
+
+def ship_the_paper_loss_switches_on_for_the_old_suite() -> None:
+    """Run the whole session with both paper-loss DEFAULTS True, from COLLECTION onward.
+
+    About sixty test files build the paper configuration at MODULE level
+    (``CFG = {**load_config(env={}), ...}``), which is evaluated at import, before any per-test
+    fixture can patch anything: a patch that lived only in a fixture left those constants carrying
+    the shipped False, and eighteen tests of the kill switch, the drawdown halt and the streak halt
+    silently tested a desk that never halts (found on the first run of PAPER-LOSS-HALTS-OFF). So the
+    two values are set here, in ``pytest_configure``, and put back in ``pytest_unconfigure``. The
+    one test that reads the shipped default asks for ``real_paper_loss_switches``.
+    """
+    try:
+        from tbot.config import DEFAULTS
+    except Exception:                  # a probe process with no tbot on its path: nothing to hold
+        return
+    for key in PAPER_LOSS_SWITCHES:
+        if key in DEFAULTS and key not in _shipped_paper_loss_switches:
+            _shipped_paper_loss_switches[key] = DEFAULTS[key]
+            DEFAULTS[key] = True
+
+
+def put_the_paper_loss_switches_back() -> None:
+    try:
+        from tbot.config import DEFAULTS
+    except Exception:
+        return
+    for key, value in _shipped_paper_loss_switches.items():
+        DEFAULTS[key] = value
+    _shipped_paper_loss_switches.clear()
 
 
 # ----------------------------------------- no test reaches a third-party host
@@ -348,20 +409,29 @@ def _no_test_could_see_an_openrouter_key(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _the_listing_breaker_starts_closed():
-    """The old roster fetch keeps a module-level breaker under the listing key.
-    Three failures in a row open it for five minutes of the real clock, so a test
-    that simulates an outage must not leave it open for the tests that follow."""
+def _the_once_per_boot_memory_of_the_settings_overlay_lasts_one_test():
+    """`tbot.storage.config_sync._NAMED_ONCE` is one process's memory of which deliberate settings
+    rows `apply_overlay` has already named at INFO (S-C11: once per boot, not once per cycle). The
+    suite is many boots in one process, so a row named by one test is silent in the next, and a test
+    that asserts its INFO line passes or fails by the order it runs in.
+
+    Measured 21 Nov 2026 (W2-LEARN): the 34 files that touch `apply_overlay` and read the log, run in
+    reverse order, failed once:
+    `test_a_row_the_shadow_mechanism_itself_wrote_is_not_reported_stale.py::
+    test_the_boot_told_the_operator_to_clear_a_row_shadow_auto_promotion_wrote` (the test after it in
+    the file names the same key at the same value first). Cleared before and after every test; the two
+    S-C11 files keep their own fixtures, which now only repeat this one. Looked up in `sys.modules`
+    so a test that never imports `config_sync` does not start importing it."""
     import sys
 
-    def close() -> None:
-        module = sys.modules.get("tbot.llm.catalog")
-        if module is not None:
-            module.LISTING_BREAKER.record_success(module.LISTING_KEY)
+    def forget() -> None:
+        memory = getattr(sys.modules.get("tbot.storage.config_sync"), "_NAMED_ONCE", None)
+        if memory is not None:
+            memory.clear()
 
-    close()
+    forget()
     yield
-    close()
+    forget()
 
 
 @pytest.fixture(autouse=True)
@@ -381,6 +451,53 @@ def _the_suite_never_shares_a_request_window_with_the_live_bot(
     monkeypatch.setenv(
         "TBOT_CHAIN_RATE_DIR",
         str(tmp_path_factory.mktemp("webull-rate")))
+
+
+def real_data_dir() -> Path:
+    """The live bot's data folder, taken from the password database and not from HOME (a test, or a guarded run, may change
+    HOME): ``<home of the user>/.trading-bot``."""
+    import pwd
+
+    return Path(pwd.getpwuid(os.getuid()).pw_dir) / ".trading-bot"
+
+
+@pytest.fixture()
+def _pd2_real_data_dir() -> Path:
+    """The folder the guard below calls the real one. A fixture and not a bare call, so the test of the guard can point it at a
+    temporary folder with a fixture of the same name in its own module (this ``conftest`` is imported by pytest as ``conftest``
+    and by ``from tests.conftest import ...`` as ``tests.conftest``: two module objects, so patching an attribute of one does not
+    reach the other)."""
+    return real_data_dir()
+
+
+@pytest.fixture(autouse=True)
+def _no_test_writes_the_pd2_marker_under_the_real_data_dir(monkeypatch, _pd2_real_data_dir):
+    """No test writes the PD-2 once-a-day marker (``big_moves_nightly.json``) into the live bot's data folder (N5 of the second
+    verification of W2-RECORDS, 21 Nov 2026: the file appeared in the live ``~/.trading-bot`` at 14:29 ET).
+
+    ``tbot.research.big_moves`` has no fallback to the real data folder (a config with no ``data_dir`` covers nothing), but a
+    test that builds an application with the default configuration, with hunk H9 applied, points ``data_dir`` at it. The marker's
+    one writer, ``_write_state``, is wrapped: a write whose directory is the real data folder is refused, recorded, and fails
+    the test at teardown, so the test that did it is the one named. The fixture yields the refusals so the guard can be tested
+    (``tests/test_the_suite_never_writes_the_pd2_marker_to_the_real_data_dir.py``)."""
+    from tbot.research import big_moves
+
+    refused: list[str] = []
+    real_write = big_moves._write_state
+
+    def guarded(data_dir, state):
+        try:
+            inside = Path(data_dir).expanduser().resolve().is_relative_to(Path(_pd2_real_data_dir).resolve())
+        except (OSError, ValueError, RuntimeError):
+            inside = False
+        if inside:
+            refused.append(str(data_dir))
+            return False
+        return real_write(data_dir, state)
+
+    monkeypatch.setattr(big_moves, "_write_state", guarded)
+    yield refused
+    assert not refused, f"a test wrote the PD-2 marker under the real data folder: {refused}"
 
 
 @pytest.fixture(autouse=True)
@@ -856,21 +973,27 @@ def credential_shaped_env_names_read_under(root: Path) -> frozenset[str]:
     return frozenset(names)
 
 
-KNOWN_UNSHAPED_CREDENTIAL_ALIASES = ("DATABENTO", "PYTH")
+KNOWN_UNSHAPED_CREDENTIAL_ALIASES = ("DATABENTO", "PYTH", "PYTH_API_KEY")
 """Real credential names the scan above cannot find on its own.
 
 ``tbot.data.databento.api_key`` accepts the bare ``DATABENTO`` (the name the
-operator's ``.env`` used before ``DATABENTO_API_KEY`` existed) and
-``tbot.data.spot.pyth_key`` accepts the bare ``PYTH``, "because a key present
-under the wrong name is not a reason to behave as though there is none." Both
-are real, live-reachable credentials -- but neither carries a ``*_KEY``,
-``*_SECRET``, ``*_TOKEN``, ``*_URL``, ``*_ENDPOINT`` or ``*_ACCOUNT_ID*``
-suffix, and neither starts with ``TBOT_ALLOW_``, so no shape-based scan can
-derive them from the source. Kept as a short, named, cited exception rather
-than widening the shape patterns to match two words that happen to be short
-company names, which would start matching things that are not credentials at
-all. ``test_a_new_credential_name_was_not_blanked_in_tests`` holds this list
-to account, the same as it holds the scan.
+operator's ``.env`` used before ``DATABENTO_API_KEY`` existed). That one is a
+real, live-reachable credential, and it carries no ``*_KEY``, ``*_SECRET``,
+``*_TOKEN``, ``*_URL``, ``*_ENDPOINT`` or ``*_ACCOUNT_ID*`` suffix and does not
+start with ``TBOT_ALLOW_``, so no shape-based scan can derive it from the source.
+Kept as a short, named, cited exception rather than widening the shape patterns
+to match a word that happens to be a short company name, which would start
+matching things that are not credentials at all.
+``test_a_new_credential_name_was_not_blanked_in_tests`` holds this list to
+account, the same as it holds the scan.
+
+``PYTH`` and ``PYTH_API_KEY`` are the two names the Pyth spot source read
+(``tbot.data.spot.pyth_key``, removed on 26 Nov 2026: P1). Nothing in ``src``
+reads either now, and the scan finds ``PYTH_API_KEY`` by shape only while a
+literal of it stands in the source, which none does. The operator's ``.env`` still
+holds a key, and a test that built the app must never be handed it, so both stay
+here: fail-safe only, with no reader to guard. ``tests/test_pyth_is_gone.py``
+holds them to account.
 """
 
 
@@ -1105,6 +1228,40 @@ def _a_test_leaves_the_root_logger_as_it_found_it():
         yield
 
 
+@pytest.fixture
+def real_disk_floor():
+    """Opt out of ``_the_databento_disk_floor_never_reads_this_hosts_disk``.
+
+    A test that is *about* the disk floor requests this fixture and then stubs
+    ``shutil.disk_usage`` itself, so the real reader runs against a stated disk.
+    Nothing else should ask for it.
+    """
+
+
+@pytest.fixture(autouse=True)
+def _the_databento_disk_floor_never_reads_this_hosts_disk(request, monkeypatch):
+    """No test's result depends on how full the machine running it is.
+
+    ``DatabentoClient.billable`` refuses a download that would leave under 15 GiB
+    free, and reads the free space from the host. Measured on 17 Nov 2026 with
+    the host reporting 2 GiB free: four tests that are about something else
+    (the CLI's exit code on a vendor error, the arming check) went red with
+    "refused ... under the 15.0 GiB floor". The same four would go red on any
+    laptop that is nearly full, or a small CI disk.
+
+    So the reader the floor uses, ``tbot.data.databento._free_bytes``, reports
+    plenty here. It is replaced by name, not ``shutil.disk_usage`` globally, so
+    nothing else that reads the disk is touched, and ``raising`` stays True: a
+    rename of the reader fails every test at setup instead of quietly guarding
+    nothing. Tests about the floor opt out with ``real_disk_floor``.
+    """
+    if "real_disk_floor" in request.fixturenames:
+        return
+    import tbot.data.databento as databento
+
+    monkeypatch.setattr(databento, "_free_bytes", lambda _path: 10**13)
+
+
 @pytest.fixture(autouse=True)
 def _no_test_spawns_pmset():
     """No test starts a ``pmset`` process, and none reads this machine's power.
@@ -1125,3 +1282,83 @@ def _no_test_spawns_pmset():
     cadence.run_ioreg = lambda timeout_s=2.0: None
     yield original          # a test that checks the real runners asks for this fixture by name
     cadence.run_pmset, cadence.run_ioreg = original
+
+
+@pytest.fixture
+def real_chain_concurrency():
+    """Opt out of ``_the_chain_fetch_asks_one_batch_at_a_time_unless_a_test_asks``.
+
+    A test that is about the module's own default (``CHAIN_CONCURRENCY``) requests this
+    fixture and then reads the constant as shipped. Nothing else should ask for it.
+    """
+
+
+@pytest.fixture
+def real_paper_loss_switches():
+    """Opt out of ``_the_paper_loss_switches_are_on_unless_a_test_asks``.
+
+    A test that is about the SHIPPED paper default of ``paper_loss_halts_enabled`` and
+    ``paper_friction_budget_enabled`` (False: the three loss halts and R7 for ``long_term`` are
+    off on paper, ``tests/test_paper_loss_halts_off.py``) requests this fixture and then reads them
+    as shipped. Nothing else should ask for it.
+    """
+
+
+@pytest.fixture(autouse=True)
+def _the_paper_loss_switches_are_on_unless_a_test_asks(request, monkeypatch):
+    """No existing test meets the paper account's OFF switches by accident.
+
+    PAPER-LOSS-HALTS-OFF (18 Nov 2026) ships ``paper_loss_halts_enabled`` and
+    ``paper_friction_budget_enabled`` False on paper. About sixty test files build the paper
+    configuration with ``load_config(env={})`` and were written when the kill switch, the drawdown
+    halt, the losing-days halt and R7 always ran; with the shipped False they would each test a
+    desk that never halts. So the whole session runs with both DEFAULTS True
+    (:func:`ship_the_paper_loss_switches_on_for_the_old_suite`, from collection, so module-level
+    configurations carry it too) and this fixture holds them True for the length of each test --
+    unless the test requests ``real_paper_loss_switches``, in which case it reads them as shipped, or
+    sets the key itself on the configuration it builds.
+    ``test_the_paper_default_still_halted_paper_trading`` reads the shipped value so a mutant default
+    of True is caught here, not hidden.
+    """
+    from tbot.config import DEFAULTS
+
+    if "real_paper_loss_switches" in request.fixturenames:
+        for key in PAPER_LOSS_SWITCHES:
+            monkeypatch.setitem(DEFAULTS, key, _shipped_paper_loss_switches.get(key, DEFAULTS[key]))
+        return
+    for key in PAPER_LOSS_SWITCHES:
+        monkeypatch.setitem(DEFAULTS, key, True)
+
+
+@pytest.fixture(autouse=True)
+def _the_chain_fetch_asks_one_batch_at_a_time_unless_a_test_asks(request, monkeypatch):
+    """No test's result depends on the order parallel option-snapshot batches finish in.
+
+    R4 (17 Nov 2026) keeps ``CHAIN_CONCURRENCY`` (6) requests in flight in the chain
+    builder. A fake reader that records its calls in a list, or moves a fake clock inside a
+    call, is written for one request at a time; run from several threads it would give a
+    different order each run. So every test builds the builder at 1, which is the rollback
+    and the old loop byte for byte, unless the test is about parallel batches. Those pass
+    ``concurrency=`` to the builder themselves (``tests/test_webull_chain_concurrency.py``)
+    or request ``real_chain_concurrency``. The constant is replaced by name with ``raising``
+    left True, so a rename fails every test at setup instead of quietly guarding nothing.
+    """
+    if "real_chain_concurrency" in request.fixturenames:
+        return
+    import tbot.data.webull_chain as webull_chain
+
+    monkeypatch.setattr(webull_chain, "CHAIN_CONCURRENCY", 1)
+
+
+@pytest.fixture(autouse=True)
+def _the_change_ledger_door_reads_nothing_real(request, monkeypatch):
+    """W3-REVIEW R3-4 (21 Nov 2026), named after the mistake it would be: `config_sync.apply_overlay` reads
+    `<data_dir>/change_ledger.jsonl` (the daily review's change ledger) to say which stepped shadow rows are deliberate. A
+    test that builds its configuration on the default data folder would read the MACHINE'S ledger, and a row of the real
+    ledger at the same value as a test's row would turn a stale-row WARNING the test expects into an INFO line. The door
+    answers an empty ledger unless the test module sets `REAL_CHANGE_LEDGER_DOOR = True` and passes its own folder."""
+    if getattr(request.module, "REAL_CHANGE_LEDGER_DOOR", False):
+        return
+    from tbot.learning import change_ledger_door
+
+    monkeypatch.setattr(change_ledger_door, "acknowledged_rows", lambda data_dir: ({}, None))

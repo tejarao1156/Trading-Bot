@@ -147,11 +147,20 @@ def test_a_stale_quote_age_withholds_the_sale_even_at_the_target():
     assert d.reason is ExitReason.HOLD
 
 
-def test_never_session_end_however_late_in_the_day():
-    """The entire point of this module: no SESSION_END rung exists here at all."""
+def test_never_session_end_however_late_in_the_day_with_the_same_day_rule_off():
+    """CHANGED 18 Nov 2026 (LONG-TERM-SAME-DAY, plan section 6.4): this test said "the entire point
+    of this module: no SESSION_END rung exists here at all", the rule paper ran until then. A lot is
+    now sold the day it is bought while ``long_term_same_day_only`` is on (``tests/
+    test_long_term_same_day.py`` pins that). What this test keeps is the OFF state: a profile built
+    directly has ``same_day_only`` False, and with the rollback row set a lot is carried overnight
+    exactly as before, whatever window the caller passes."""
     late = dt.datetime(2026, 9, 3, 15, 55, tzinfo=ET)
-    d = decide(now=late, entry_price=10.00, mark=10.00, sellable=10.05, opened_at=OPENED,
-              expiry=dt.date(2026, 10, 30), config={}, next_event_date=None,
-              printed_bid=10.05, quote_age_s=5.0, profile=PROFILE)
-    assert d.reason is not ExitReason.SESSION_END
-    assert "session_end" not in str(d.reason).lower()
+    for window in (None, 20.0, 30.0):
+        d = decide(now=late, entry_price=10.00, mark=10.00, sellable=10.05, opened_at=OPENED,
+                  expiry=dt.date(2026, 10, 30), config={}, next_event_date=None,
+                  printed_bid=10.05, quote_age_s=5.0, profile=PROFILE,
+                  close_before_end_min=window)
+        assert d.reason is not ExitReason.SESSION_END
+        assert d.reason is ExitReason.HOLD
+        assert "session_end" not in str(d.reason).lower()
+    assert PROFILE.same_day_only is False

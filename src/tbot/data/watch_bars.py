@@ -1,28 +1,26 @@
-"""Real-time 1-minute bars for the record-only MACD/RSI watcher (SPY, QQQ), on the bars path the
-bot already uses for TSLA, and the gate that keeps them off TSLA's request window.
+"""The request gate and the constants of the record-only MACD/RSI watcher's pre-market look.
 
-**What this is.** ``WebullBarBook`` (``tbot.data.webull_bars``) is symbol-generic: it takes a
-reader, a symbol, a recorder and a source label. This module builds one such book per watched
-symbol over the SAME credentialed Webull client (``WebullQuotes``: one HTTP client, the same host)
-through :meth:`WebullQuotes.shadow_bars_fetch`, the record-only lane with its OWN breaker, and
-records each in its own file (``<data_dir>/bars/webull-<SYMBOL>-<date>.jsonl``). The TSLA file
-``webull-<date>.jsonl`` is never written by it, and the TSLA bars breaker is never opened by it.
-Nothing here imports a trade client, an order type or the risk engine: ``test_a_shadow_trade_sent
-_an_order`` holds the watcher's import closure to that.
+**SPY and QQQ were removed on 20 Nov 2026 (N13).** The operator, 19 Nov 2026 11:07 ET: "I don't
+want that to trade for spy and qqq, right? Add to a plan, remove it." The watcher no longer keeps a
+bar book per symbol, so this module no longer builds one: ``ShadowBarReader``, ``build_book`` and
+``source_for`` are gone, and ``SYMBOL_CATEGORY`` holds TSLA alone. In session the watcher sends no
+request at all; before the open it asks for TSLA's pre-market bars, through
+:meth:`WebullQuotes.shadow_bars_fetch` (the record-only lane, with its OWN breaker). Nothing here
+imports a trade client, an order type or the risk engine: ``test_a_shadow_trade_sent_an_order``
+holds the watcher's import closure to that.
 
-**The request budget, stated.** At most ONE bars request per symbol per cycle (the book makes at
-most one), two symbols in session, so at most two a cycle; before the open one request per symbol
-per :data:`PREMARKET_EVERY_S`. TSLA's scan asks 27 / 31 / 33 option requests (p50 / p90 / max) of a
-60-per-60-s window (``docs/audit/research/design-universe-spy-qqq-2026-10-16.md``). The bars
-endpoint is a different endpoint with its own venue limit, but the key is one, so the watcher is a
-guest: :class:`RequestGate` lets it ask only when (a) the TSLA chain is not in a breaker, (b) the
-TSLA bars book is not in a breaker, (c) the shared option-snapshot window the chain counts in
-(``<TBOT_CHAIN_RATE_DIR>/option_snapshot.json``, read, never written) has at least
-:data:`MIN_OPTION_ROOM` requests free, which is the held-position watch's own ceiling, so a lot
-being watched always has the window first, and (d) its own ledger (``shadow_bars.json`` beside it)
-shows fewer than :data:`OWN_CAP_PER_60S` sends in the last 60 s. When it yields, the cycle is
-recorded as skipped with the reason; it never waits and never retries. The watcher writes NOTHING
-to the chain's ledger: the chain's window is the chain's.
+**The request budget, stated.** At most ONE bars request per symbol per :data:`PREMARKET_EVERY_S`
+before the open (the first step of the day asks for the regular-session history, every later one for
+the pre-market), and none in session. TSLA's scan asks 27 / 31 / 33 option requests (p50 / p90 /
+max) of the shared window. The bars endpoint is a different endpoint with its own venue limit, but
+the key is one, so the watcher is a guest: :class:`RequestGate` lets it ask only when (a) the TSLA
+chain is not in a breaker, (b) the TSLA bars book is not in a breaker, (c) the shared
+option-snapshot window the chain counts in (``<TBOT_CHAIN_RATE_DIR>/option_snapshot.json``, read,
+never written) has at least :data:`MIN_OPTION_ROOM` requests free, which is the held-position
+watch's own ceiling, so a lot being watched always has the window first, and (d) its own ledger
+(``shadow_bars.json`` beside it) shows fewer than :data:`OWN_CAP_PER_60S` sends in the last 60 s.
+When it yields, the cycle is recorded as skipped with the reason; it never waits and never retries.
+The watcher writes NOTHING to the chain's ledger: the chain's window is the chain's.
 """
 
 from __future__ import annotations
@@ -31,16 +29,13 @@ import datetime as dt
 import logging
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
 
-from tbot.data.webull_bars import WebullBarBook
 from tbot.data.webull_chain import (
     SNAPSHOT_REQUESTS_PER_60S,
     WATCH_NOISE_RESERVE,
     _default_rate_ledger_dir,
     _RollingRequestLimiter,
 )
-from tbot.storage.bar_book import BarBook
 
 log = logging.getLogger(__name__)
 
@@ -51,15 +46,12 @@ __all__ = [
     "PREMARKET_EVERY_S",
     "SYMBOL_CATEGORY",
     "RequestGate",
-    "ShadowBarReader",
-    "build_book",
     "category_for",
-    "source_for",
 ]
 
-SYMBOL_CATEGORY: dict[str, str] = {"SPY": "US_ETF", "QQQ": "US_ETF", "TSLA": "US_STOCK"}
-"""The venue category per watched symbol. ``US_ETF`` for SPY and QQQ is the 5 Oct probe's
-(HTTP 200, delay 0). A symbol not listed is not asked: the watcher's universe is this table."""
+SYMBOL_CATEGORY: dict[str, str] = {"TSLA": "US_STOCK"}
+"""The venue category per watched symbol: TSLA alone since 20 Nov 2026 (N13; SPY and QQQ, ``US_ETF``,
+were removed). A symbol not listed is not asked: the watcher's universe is this table."""
 
 MIN_OPTION_ROOM = 12
 """Free requests the shared option-snapshot window must show for the watcher to ask. Twelve is the
@@ -68,9 +60,9 @@ lot's watch are using the window the watcher yields. After a normal scan (27-33 
 free; after a cold first cycle (up to 60) none."""
 
 OWN_CAP_PER_60S = 6
-"""The watcher's own sends in any rolling 60 s, all symbols together: two symbols at one a cycle
-is two; six leaves room for a restart or a pre-market refresh without ever approaching the venue's
-limit."""
+"""The watcher's own sends in any rolling 60 s, all symbols together. TSLA alone is at most one
+a cycle, and none in session; six leaves room for a restart or a pre-market refresh without ever
+approaching the venue's limit."""
 
 HISTORY_COUNT = 1200
 """Minutes asked for in the one history request of the pre-market look. It is the reader's own
@@ -88,30 +80,6 @@ _CHAIN_LEDGER = "option_snapshot.json"
 def category_for(symbol: str) -> str | None:
     """The venue category for ``symbol``, or ``None`` when it is not a watched symbol."""
     return SYMBOL_CATEGORY.get((symbol or "").strip().upper())
-
-
-def source_for(symbol: str) -> str:
-    """The bar-file source label: ``webull-SPY``, never the TSLA book's bare ``webull``."""
-    return f"webull-{(symbol or '').strip().upper()}"
-
-
-class ShadowBarReader:
-    """The ``BarReader`` contract (``stock_bars_fetch`` + ``bar_breaker_reason``) over the
-    record-only lane of a ``WebullQuotes``. One per category; it holds no failure state itself.
-    """
-
-    def __init__(self, quotes: Any, category: str) -> None:
-        self._quotes = quotes
-        self._category = category
-
-    def stock_bars_fetch(self, symbol: str, count: int = 200, *, now: dt.datetime,
-                         end_time: dt.datetime | None = None) -> Any | None:
-        if end_time is not None:        # the lane never pages: an end time is not asked
-            return None
-        return self._quotes.shadow_bars_fetch(symbol, count, now=now, category=self._category)
-
-    def bar_breaker_reason(self) -> str | None:
-        return self._quotes.shadow_bars_breaker_reason()
 
 
 class RequestGate:
@@ -202,16 +170,3 @@ class RequestGate:
     def chain_room(self, now: dt.datetime) -> int:
         """Free requests in the chain's window, for the record. Read-only."""
         return self._chain.remaining(self._instant(now))
-
-
-def build_book(symbol: str, quotes: Any, data_dir: str | Path, *,
-               recorder: BarBook | None = None) -> WebullBarBook | None:
-    """The symbol's own ``WebullBarBook`` over the record-only lane, or ``None`` when ``symbol``
-    is not watched. It records to ``bars/webull-<SYMBOL>-<date>.jsonl`` only."""
-    category = category_for(symbol)
-    if category is None or quotes is None:
-        return None
-    return WebullBarBook(
-        ShadowBarReader(quotes, category), symbol=symbol.strip().upper(),
-        recorder=recorder if recorder is not None else BarBook(data_dir),
-        source=source_for(symbol))

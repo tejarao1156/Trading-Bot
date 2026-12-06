@@ -93,8 +93,8 @@ ask /api/health '
 
 echo "-- 5 venue + halts + account"
 ask /api/webull '{connected, checked_age_s, halted, halt_reason: (.halt_reason // null)}' -c
-ask /api/drawdown '{drawdown_breached: .breached, drawdown_latched: .latched, streak_armed: .consecutive_losses.armed, streak_latched: .consecutive_losses.latched}' -c
-ask /api/account '{cash, float_equity, reserve, friction_today, friction_budget, open_positions}' -c
+ask /api/drawdown '{paper_halts_off, drawdown_breached: .breached, drawdown_latched: .latched, streak_armed: .consecutive_losses.armed, streak_latched: .consecutive_losses.latched}' -c
+ask /api/account '{cash, float_equity, reserve, friction_today, friction_budget, paper_r7_off, open_positions}' -c
 
 echo "-- 6 refusals filed today, by rule (NO_CANDIDATE carries the drive's own sentences)"
 ask "/api/refusals?limit=3" '

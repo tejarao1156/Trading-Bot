@@ -237,12 +237,11 @@ def test_a_naive_clock_was_guessed_by_the_window():
         is_in_event_window(dt.datetime(2026, 10, 20, 10, 0), earnings_mode="same_day")
 
 
-def test_the_cutoff_was_a_hard_coded_clock_on_a_half_day(monkeypatch):
+def test_the_cutoff_was_a_hard_coded_clock_on_a_half_day():
     """A report after the close of a 13:00 session still gets a 14:00 cut-off that is after the
-    close: harmless, and the close is the calendar's, not a literal 16:00. The synthetic reports
-    fall after the one approved report, so the approval date is moved for this test only: the
-    subject here is the session clock, not the approval (that has its own test)."""
-    monkeypatch.setattr(ev, "SAME_DAY_AUTHORISED_THROUGH", dt.date(2026, 12, 31))
+    close: harmless, and the close is the calendar's, not a literal 16:00. (Until 21 Nov 2026
+    this test moved the one-report approval date for the synthetic reports; the allowance has no
+    end date now, so there is nothing to move.)"""
     # Fri 27 Nov 2026 closes at 13:00. A 13:05 report is after that day's close.
     after_early_close = ScheduledEvent("synthetic earnings",
                                        dt.datetime(2026, 11, 27, 13, 5, tzinfo=ET),
@@ -299,8 +298,9 @@ def test_the_proposer_hands_the_view_the_mode_r17_reads():
     mode of the SAME config the engine's rules read (a reader nobody calls is not a feature)."""
     app_src = (SRC / "tbot" / "app.py").read_text()
     assert "earnings_mode=earnings_blackout_mode(config)" in app_src
-    assert app_src.count("earnings_mode=earnings_blackout_mode(config)") >= 2, (
-        "the veto fallback re-asks the window and must read the same mode")
+    # D12 (25 Nov 2026): the news-thesis veto's fallback (the second caller) went with the model layer.
+    assert app_src.count("earnings_mode=earnings_blackout_mode(config)") >= 1, (
+        "the proposer must hand the view the mode R17 reads")
     api_src = (SRC / "tbot" / "web" / "api.py").read_text()
     assert "earnings_mode=earnings_blackout_mode(state.config)" in api_src
     mv_src = (SRC / "tbot" / "compute" / "marketview.py").read_text()
@@ -339,12 +339,14 @@ def test_the_module_keeps_one_reader_of_the_mode():
     assert ev.earnings_blackout_mode is earnings_blackout_mode
 
 
-def test_the_same_day_allowance_also_opened_every_later_report():
-    """The operator approved same-day trading for ONE report, Tesla's Q3 2026 (Wed 21 Oct 2026):
-    "New trades allowed Tue and Wed until 14:00 and Thu". The allowance had no end date, so on
-    paper it also opened the next report's window (verifier finding 3: Tue 26 Jan 2027 10:00
-    passed). A later report gets no cut-off, so the full blackout applies to it; this week's
-    report keeps its 14:00 cut-off."""
+def test_the_same_day_allowance_opens_every_later_report_since_21_nov_2026():
+    """The operator approved same-day trading for ONE report on 19 Oct 2026, Tesla's Q3 2026
+    (Wed 21 Oct): "New trades allowed Tue and Wed until 14:00 and Thu". The allowance then had an
+    end date, because the verifier found it also opened the next report's window (Tue 26 Jan 2027
+    10:00 passed) and a later report got the full blackout. On 21 Nov 2026 he renewed it for every
+    report ("anyway we look at all the values right it shouldnt stop trading it have to trade
+    whateevr it is", 19:47:11 ET): a later report has the same 14:00 cut-off, and the days before
+    and after it are open on paper. R17-EVERY-REPORT: `tests/test_r17_every_report.py`."""
     from dataclasses import replace
 
     q3 = next(e for e in ev.TSLA_SCHEDULE if e.kind == "earnings"
@@ -354,6 +356,9 @@ def test_the_same_day_allowance_also_opened_every_later_report():
     assert ev.is_in_event_window(tue, [q3], earnings_mode="same_day") is None
     later = replace(q3, name="a later report (test)",
                     when=dt.datetime(2027, 1, 27, 16, 5, tzinfo=ev.ET))
-    assert ev.same_day_cutoff(later) is None
+    assert ev.same_day_cutoff(later) == dt.datetime(2027, 1, 27, 14, 0, tzinfo=ev.ET)
     jan_tue = dt.datetime(2027, 1, 26, 10, 0, tzinfo=ev.ET)
-    assert ev.is_in_event_window(jan_tue, [later], earnings_mode="same_day") is later
+    assert ev.is_in_event_window(jan_tue, [later], earnings_mode="same_day") is None
+    assert ev.is_in_event_window(dt.datetime(2027, 1, 27, 14, 0, tzinfo=ev.ET), [later],
+                                 earnings_mode="same_day") is later
+    assert ev.is_in_event_window(jan_tue, [later], earnings_mode="full") is later

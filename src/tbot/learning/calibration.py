@@ -29,12 +29,15 @@ import logging
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from tbot.learning.earned import valid_judged_record
 from tbot.learning.reflection import Reflection
 from tbot.storage.ledger_join import SIMULATED, SIMULATED_VENUES
 
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "MANUAL_EXIT_REASON",
+    "MANUAL_KEYS",
     "MIN_BAND_SAMPLE",
     "MIN_CLASS_SAMPLE",
     "MIN_SOURCE_SAMPLE",
@@ -42,6 +45,7 @@ __all__ = [
     "SOURCE_WRITER_FIXED_AT",
     "Adjustment",
     "Calibration",
+    "annotate_dropped",
     "calibrate",
     "grade_paths",
     "graded_for_path",
@@ -174,6 +178,16 @@ class Calibration:
     A lesson filed under five names is five entries in the dict and one lesson,
     and the sentence the operator reads says lessons.
     """
+    judged_at_floor: dict[str, dict] = field(default_factory=dict)
+    """Per path: the last record that reached ``MIN_INDEPENDENT`` independent windows (DRIVE-LOCK, 21 Nov 2026).
+
+    ``{path: {"n", "wins", "floor", "seen_at", "seen_by"}}``. ``floor`` is the floor the record was judged at;
+    ``seen_at`` is the aware UTC instant this process first saw that record and ``seen_by`` is ``recalibrate`` or
+    ``boot``. ``LearningLoop`` writes and carries it (``calibrate`` builds a FRESH ``Calibration`` on every call and
+    knows nothing of it); :func:`tbot.learning.earned.earned_confidence` reads it. It is replaced only by a record that
+    is itself at or over the floor, and it is never lowered or deleted by a re-grade: a path judged at 31 windows and
+    refused is not returned to its prior by a later count of 29. An older file has no key: empty, "never judged".
+    """
 
     @property
     def is_learning(self) -> bool:
@@ -236,6 +250,7 @@ class Calibration:
             "refused_sources": self.refused_sources,
             "legacy_sources": self.legacy_sources,
             "legacy_lessons": self.legacy_lessons,
+            "judged_at_floor": self.judged_at_floor,
         }
 
     def save(self, path: str | Path) -> None:
@@ -277,6 +292,9 @@ class Calibration:
                             if isinstance(raw.get("legacy_sources"), dict)
                             else {}),
             legacy_lessons=_count(raw.get("legacy_lessons")),
+            # Absent in a file written before DRIVE-LOCK: "never judged". A mark that is not a valid record is
+            # dropped and said, one line each: unknown is not a judgement, and a damaged mark must not refuse to boot.
+            judged_at_floor=_restore_judged_at_floor(raw.get("judged_at_floor")),
         )
 
 
@@ -354,6 +372,29 @@ def _count(raw) -> int:
         return max(int(raw), 0)
     except (TypeError, ValueError):
         return 0
+
+
+def _restore_judged_at_floor(raw) -> dict[str, dict]:
+    """The stored ``judged_at_floor``, keeping only the entries that are valid judged records (DRIVE-LOCK).
+
+    Never raises: a section of the wrong type is empty, and each entry that is not a record
+    (:func:`tbot.learning.earned.valid_judged_record`) is dropped with one warning that names the path.
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        log.warning("judged_at_floor is a %s, not an object; no path is held by a judgement from it",
+                    type(raw).__name__)
+        return {}
+    kept: dict[str, dict] = {}
+    for path, entry in raw.items():
+        record = valid_judged_record(entry)
+        if record is None:
+            log.warning("the judged record of %r is not a valid record and is dropped: that path is read as "
+                        "never judged at the floor", path)
+            continue
+        kept[str(path)] = record
+    return kept
 
 
 def _predates(r: Reflection, legacy_before: dt.datetime | None) -> bool:
@@ -463,11 +504,39 @@ def _independent(rows: list[Reflection]) -> list[Reflection]:
     ``Reflection`` itself carries rather than to a ``PredictionRow``'s
     ``cycle_at``/``resolve_after``: ``outcome.holding_s`` is the REALISED hold
     -- ``loop.py``'s ``(ended_at - entry["at"]).total_seconds()`` -- and
-    ``resolved_at`` is the record time closest to that exit this dataclass
-    keeps, so ``[resolved_at - holding_s, resolved_at)`` is the trade's own
-    observed window, exact rather than assumed. Sort by end, keep a window
-    only when it starts at or after the last KEPT window's end -- deterministic,
+    ``resolved_at`` is the instant the lesson was RESOLVED, so
+    ``[resolved_at - holding_s, resolved_at)`` has the right LENGTH and is
+    placed at the lesson's resolution time. Sort by end, keep a window only
+    when it starts at or after the last KEPT window's end -- deterministic,
     because ``sorted`` is stable and the key is values, never the rows.
+
+    **The window is not exact (LEARN-2, 21 Nov 2026).** An earlier version of
+    this text called it the trade's own observed window and said it was exact,
+    not assumed. That holds only for a lot still open at its horizon. A lot
+    SOLD before the horizon (60 minutes after the entry, ``DEFAULT_HORIZON_MIN``
+    in ``loop.py``) is resolved at the horizon, not at the sale, so its window
+    sits up to 57 minutes after the hold it measures: a lot sold after 3
+    minutes keeps a 3-minute window that ends at the horizon. The lesson's own
+    ``entry["closed_at"]`` (kept in ``lessons.json``) is the instant of the
+    sale, and nothing here reads it. Measured by the gap hunt on the live
+    lessons on 20 Nov 2026 (read only, not repeated here): 11 of the 16 usable
+    ``long_term`` lots were sold under the horizon; with each lesson's own
+    window the same sweep gives 11 independent windows and 9 wins for
+    ``long_term`` (9 and 7 as placed) and 30 for ``opening_drive`` (31 as
+    placed).
+
+    No count moves with this text. Whether to place the window from
+    ``closed_at`` is the operator's decision: ``earned_confidence`` reads this
+    ``n`` against ``MIN_INDEPENDENT`` (30), and ``opening_drive``'s earned
+    confidence is 0.186 at 31 windows and 0.167 at 30. A count of 29 or fewer
+    gives the prior 0.55 to a path that was never judged at the floor. It no
+    longer does so for a path that WAS judged there and refused (DRIVE-LOCK,
+    21 Nov 2026): the last record judged at the floor is kept
+    (:attr:`Calibration.judged_at_floor`) and held, so a change that moves this
+    count below 30 cannot return the drive to the prior. The same rule
+    sets :func:`_independent_count` (the source, event-class and band floors).
+    ``tests/test_the_independent_window_docstring_claimed_an_exact_window.py``
+    pins today's counting.
     """
     ordered = sorted(
         rows,
@@ -661,6 +730,7 @@ def grade_paths(usable: list[Reflection], *,
                 round_trip_net: dict[str, float] | None = None,
                 venue_of: dict[str, str] | None = None,
                 ledger_tier_of: dict[str, str] | None = None,
+                exit_reason_of: dict[str, str] | None = None,
                 ) -> dict[str, dict]:
     """How each evidence path is actually doing, one tier only.
 
@@ -736,11 +806,97 @@ def grade_paths(usable: list[Reflection], *,
     # cannot.
     return _grade(tier_by_path(usable, venue_of=venue_of,
                                ledger_tier_of=ledger_tier_of),
-                  round_trip_net=round_trip_net)
+                  round_trip_net=round_trip_net, exit_reason_of=exit_reason_of)
+
+
+DROPPED_KEYS = ("lessons", "impaired", "impaired_net")
+"""The keys :func:`annotate_dropped` adds to a ``path_performance`` row (LEARN-1)."""
+
+MANUAL_EXIT_REASON = "operator_manual"
+"""The ``meta.reason`` the exit order of a lot the operator closed with the Sell button carries.
+Spelled out here, not imported from ``tbot.risk.exits`` (``ExitReason.OPERATOR_MANUAL``): the
+learner does not import the exit ladder. ``tests/test_a_manual_sell_was_pooled_with_the_strategys_
+own_exit.py`` fails the build if the two words differ."""
+
+MANUAL_KEYS = ("manual", "manual_net", "exit_unknown")
+"""The keys :func:`_grade` puts on a ``path_performance`` row for the exit cause (LEARN-4):
+``manual`` (graded lots closed by a manual Sell), ``manual_net`` (what those lots made, from the
+ledger) and ``exit_unknown`` (graded lots whose exit cause the ledger does not carry, so
+``manual`` is a lower bound while it is above zero). All three are ``None`` when no exit causes
+were supplied: unknown is not zero."""
+
+
+def _manual_counts(rows: list[Reflection], exit_reason_of: dict[str, str] | None,
+                   round_trip_net: dict[str, float] | None
+                   ) -> tuple[int | None, float | None, int | None]:
+    """``(manual, manual_net, exit_unknown)`` over the lots a path row grades (LEARN-4).
+
+    Counted in lots, the unit of the row's ``lots`` (not of its independent-window ``n``). A
+    decision that several lots closed carries its LAST lot's exit reason (``LearningLoop.
+    exit_reasons``), so ``manual`` is a lower bound on those; a one-lot decision is exact. Record
+    only: nothing here changes which lesson is graded. ``manual_net`` is ``None`` when any manual
+    lot has no round trip in the ledger (a partial sum looks like a measurement of the whole), and
+    ``0.0`` when no lot is manual."""
+    if exit_reason_of is None:
+        return None, None, None
+    manual_lots = [r for r in rows if exit_reason_of.get(r.decision_id) == MANUAL_EXIT_REASON]
+    unknown = sum(1 for r in rows if not exit_reason_of.get(r.decision_id))
+    if not manual_lots:
+        return 0, 0.0, unknown
+    if round_trip_net is None or any(r.decision_id not in round_trip_net for r in manual_lots):
+        return len(manual_lots), None, unknown
+    return (len(manual_lots), round(sum(round_trip_net[r.decision_id] for r in manual_lots), 2),
+            unknown)
+
+
+def annotate_dropped(entries: dict[str, dict], resolved: list[Reflection], *,
+                     round_trip_net: dict[str, float] | None) -> None:
+    """Say, on each path's row, how many of its lessons were dropped as degraded (LEARN-1).
+
+    ``resolved`` is EVERY resolved lesson, not the usable ones: :func:`grade_paths` is handed only
+    the usable lessons and cannot count what it never saw, so the two production callers
+    (:func:`calibrate`, and ``LearningLoop.restate_path_performance``) add this afterwards from the
+    full list, and both must, or the record at rest and the live one disagree and every boot
+    "restates" a row to itself. In place. Keys added to each row that exists:
+
+    ``lessons``
+        every resolved lesson of the path (``carried_by``), whatever happened to it: provisional
+        marks of positions still open and lessons of other venue tiers are in it too. So the number
+        of lessons USED is ``lots`` (with the set-aside counts), never ``lessons - impaired``; the
+        two agree on a row only when nothing else was left out.
+    ``impaired``
+        how many of them were taken while the system was degraded and so are not used
+        (:attr:`Reflection.impaired`; CLAUDE.md section 5: an outage is not a market condition).
+        A lesson that is only provisional is not counted here.
+    ``impaired_net``
+        what those lessons made, summed from the fill ledger; ``None`` when there is no ledger or
+        any of them has no round trip in it (unknown is not zero, and a partial sum looks like a
+        measurement of the whole). ``0.0`` when nothing was dropped.
+
+    Record only: nothing here changes which lesson is graded, learned from or counted in ``n``,
+    ``wins`` or ``lots``. A path whose every lesson was dropped has no graded evidence and so no
+    row to carry the count (``_grade`` skips it, as it always did).
+    """
+    by_path: dict[str, list[Reflection]] = {}
+    for r in resolved:
+        by_path.setdefault(r.carried_by, []).append(r)
+    for path, entry in entries.items():
+        lessons = by_path.get(path, [])
+        dropped = [r for r in lessons if r.impaired]
+        if not dropped:
+            net: float | None = 0.0
+        elif round_trip_net is None or any(r.decision_id not in round_trip_net for r in dropped):
+            net = None
+        else:
+            net = round(sum(round_trip_net[r.decision_id] for r in dropped), 2)
+        entry["lessons"] = len(lessons)
+        entry["impaired"] = len(dropped)
+        entry["impaired_net"] = net
 
 
 def _grade(tiered: dict[str, dict], *,
-           round_trip_net: dict[str, float] | None) -> dict[str, dict]:
+           round_trip_net: dict[str, float] | None,
+           exit_reason_of: dict[str, str] | None = None) -> dict[str, dict]:
     """:func:`grade_paths` over a tiering already made, so one is made once."""
     from tbot.research.metrics import wilson_interval
 
@@ -791,7 +947,10 @@ def _grade(tiered: dict[str, dict], *,
         else:
             net, net_source = round(sum(joined), 2), "ledger"
         set_aside = {b: bucket[b] for b in SET_ASIDE_BUCKETS}
+        manual, manual_net, exit_unknown = _manual_counts(rows, exit_reason_of, round_trip_net)
         entry = {"n": len(indep), "wins": wins, "lots": len(rows),
+                 # LEARN-4: how many of the graded lots a manual Sell closed (record only).
+                 "manual": manual, "manual_net": manual_net, "exit_unknown": exit_unknown,
                  "net_after_costs": net,
                  "net_source": net_source, "ledgered": len(joined),
                  "priced": len(priced),
@@ -836,6 +995,7 @@ def calibrate(
     venue_of: dict[str, str] | None = None,
     ledger_tier_of: dict[str, str] | None = None,
     legacy_before: dt.datetime | None = None,
+    exit_reason_of: dict[str, str] | None = None,
 ) -> Calibration:
     """Derive learned values from resolved outcomes.
 
@@ -879,6 +1039,10 @@ def calibrate(
     12 do. See :func:`grade_paths` for the breakdown of which six and why one
     of them stays out.
 
+    ``exit_reason_of`` maps a decision id to the ``meta.reason`` of the order that closed it, read
+    from the same ledger join (``LearningLoop.exit_reasons``). It only feeds the record-only
+    ``manual`` counters of each path row (LEARN-4); ``None`` leaves them ``None``.
+
     ``legacy_before`` is the instant the source WRITER was fixed
     (:data:`SOURCE_WRITER_FIXED_AT`; the one production caller passes it). A
     lesson that carries a name which is not a source is reported in
@@ -914,8 +1078,11 @@ def calibrate(
     # see `LearningLoop.restate_path_performance`. One definition there too.
     classified = _classified(usable, venue_of=venue_of,
                              ledger_tier_of=ledger_tier_of)
-    cal.path_performance.update(
-        _grade(_tier(classified), round_trip_net=round_trip_net))
+    graded_paths = _grade(_tier(classified), round_trip_net=round_trip_net,
+                          exit_reason_of=exit_reason_of)
+    # LEARN-1: say how many lessons the usable filter dropped, per path. Record only.
+    annotate_dropped(graded_paths, reflections, round_trip_net=round_trip_net)
+    cal.path_performance.update(graded_paths)
 
     # The source, class and band arms read the SAME tiering. They looped over
     # `usable`, so the tiering above bound one arm of four: MEASURED, 30

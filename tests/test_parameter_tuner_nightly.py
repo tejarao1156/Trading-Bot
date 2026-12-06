@@ -107,4 +107,5 @@ def test_a_resubmission_the_same_day_replaces_rather_than_duplicates(ledger, tmp
 def test_the_nightly_state_file_is_valid_json_with_an_iso_date(tmp_path):
     pt._mark_nightly_run(tmp_path, MONDAY)
     raw = json.loads((tmp_path / pt.NIGHTLY_STATE_FILENAME).read_text())
+    # D12 (25 Nov 2026): the run-now cursor is gone from the file; only the day is written.
     assert raw == {"last_run_date": "2026-11-02"}

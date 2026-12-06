@@ -1,0 +1,23 @@
+import sys; sys.path.insert(0,'<scratchpad>/rules-daily/work')
+import json,os
+def load(day):
+    p=os.path.expanduser(f'~/.trading-bot/bars/webull-{day}.jsonl'); bars={}
+    for l in open(p):
+        try: r=json.loads(l)
+        except: continue
+        if r.get('kind')=='version' and r.get('interval')=='1m' and r.get('symbol')=='TSLA': bars[r['bar_ts']]=r
+    return [bars[k] for k in sorted(bars)]
+for d in ["2026-11-16","2026-11-17","2026-11-18","2026-11-19","2026-11-20"]:
+    b=[x for x in load(d) if '09:30'<=x['bar_ts'][11:16]<'16:00']
+    o=b[0]['o']; seq=[]
+    for x in b:
+        t=x['bar_ts'][11:16]
+        if not ('09:31'<=t<='15:30'): continue
+        m=(x['c']/o-1)*100
+        s='up' if m>=0.15 else ('down' if m<=-0.15 else 'flat')
+        seq.append((t,s))
+    flips=sum(1 for i in range(1,len(seq)) if seq[i][1]!=seq[i-1][1] and 'flat' not in (seq[i][1],seq[i-1][1]))
+    changes=sum(1 for i in range(1,len(seq)) if seq[i][1]!=seq[i-1][1])
+    cnt={k:sum(1 for t,s in seq if s==k) for k in ('up','down','flat')}
+    first=next((t for t,s in seq if s!='flat'),None)
+    print(d,cnt,'up<->down flips',flips,'any change',changes,'first non-flat',first)

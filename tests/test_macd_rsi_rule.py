@@ -620,3 +620,36 @@ def test_the_overnight_gap_reached_the_indicator_input():
         assert abs(getattr(a, field) - getattr(b, field)) < 1e-6, (field, getattr(a, field),
                                                                    getattr(b, field))
     assert gapped.is_signal, gapped.line()
+
+
+# ---------------------------------------------------------------- UI-N10: the reason after the close
+def test_the_reading_said_before_the_window_after_the_close():
+    """After the close the reading said "before the 09:35 ET window": the slot test is skipped outside the
+    session, so the first branch of the reason always read "before". It is after the close, and the
+    first bar close the rule reads is the NEXT session's."""
+    tape = signal_tape("call")
+    k = tape.fires_at
+    sessions = tape_through(tape, k)
+    session = m.session_for(SIGNAL_DAY)
+    for hour, minute in ((16, 0), (16, 1), (17, 30), (23, 59)):
+        now = dt.datetime.combine(SIGNAL_DAY, dt.time(hour, minute), tzinfo=m.ET)
+        d = _decide(sessions, now)
+        assert d.status == "out-of-window" and not d.is_signal, (hour, minute, d.line())
+        assert "before" not in d.reason, (hour, minute, d.reason)
+        assert "after the close" in d.reason and f"{session.close.astimezone(m.ET):%H:%M} ET" in d.reason, d.reason
+        assert "09:35" in d.reason                       # the window it waits for is still named
+    # the other two cases keep their own words
+    pre = dt.datetime.combine(SIGNAL_DAY, dt.time(8, 0), tzinfo=m.ET)
+    assert "before the 09:35 ET window" in _decide(sessions, pre).reason
+    first_minute = dt.datetime.combine(SIGNAL_DAY, dt.time(9, 31), tzinfo=m.ET)
+    assert "before the 09:35 ET window" in _decide(sessions, first_minute).reason
+    late = replace(P, window_start_min=5.0, window_end_min=60.0)
+    assert "is outside the" in _decide(sessions, now_after_close(SIGNAL_DAY, k), late).reason
+
+
+def test_the_reading_after_an_early_close_names_the_early_close():
+    session = m.session_for(dt.date(2026, 11, 27))
+    assert session is not None and session.is_early_close
+    now = dt.datetime.combine(dt.date(2026, 11, 27), dt.time(14, 0), tzinfo=m.ET)
+    d = m.evaluate_bars([], P, now)
+    assert d.status == "out-of-window" and "before" not in d.reason and "13:00 ET" in d.reason, d.reason

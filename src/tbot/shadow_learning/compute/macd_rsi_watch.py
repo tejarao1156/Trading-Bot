@@ -6,9 +6,15 @@ basic ... main logic and use it for all the different things ... tweak it for ea
 market opens, start from the pre-market, do an analysis on MACD, RSI, and what need to be buying";
 "Things should be real-time data." The basic main logic is ``tbot.shadow_learning.compute.macd_rsi`` (the core:
 ``evaluate_bars``, ``exit_reading``, ``read_five``, one ``MacdRsiProfile`` per symbol). This module
-USES it, unchanged, for symbols that are not traded, and adds only what a record-only watcher
-needs around it. It touches no network, no disk, no clock of its own and no order: it takes bars,
-a profile and a ``now``, and returns plain dictionaries.
+USES it, unchanged, beside the live rule, and adds only what a record-only watcher needs around
+it. It touches no network, no disk, no clock of its own and no order: it takes bars, a profile and
+a ``now``, and returns plain dictionaries.
+
+**SPY and QQQ were removed on 20 Nov 2026 (N13).** The operator, 19 Nov 2026 11:07 ET: "I don't
+want that to trade for spy and qqq, right? Add to a plan, remove it." The watcher watches TSLA
+alone: its pre-market look and its second, record-only profile (``learned_15m``). The stored SPY and
+QQQ day files stay on disk as history. The twelve per-symbol dials (:data:`SYMBOL_DIAL_KEYS`) and
+their config keys are inert and carried: their removal is a separate, reviewed change.
 
 **The core is imported lazily** (:func:`core`), so this module can be read, tested and shipped
 whether or not the core is present; every function takes an optional ``core_module`` so a test can
@@ -17,9 +23,7 @@ hand it a fake with the same names (``evaluate_bars``, ``exit_reading``, ``read_
 
 **NOT CLAIMED: profit, or an edge.** ``docs/audit/research/macd-rsi-2026-10-18.md``: on 8 years of
 TSLA 1-minute bars none of the 12 pre-registered forms of this rule made money net of costs, nine
-lost with intervals wholly below zero, and the full rule lost 19.37 bp a trade. The note of 19 Oct
-2026 on SPY and QQQ (``docs/audit/research/macd-rsi-spy-qqq-2026-10-19.md``, modelled costs, a
-research result this module has not re-derived) found no form that survives. Everything here is a
+lost with intervals wholly below zero, and the full rule lost 19.37 bp a trade. Everything here is a
 paper experiment run because the operator decided to run it: a decision, not a finding. Every
 payload carries :data:`PAPER_EXPERIMENT_LINE`.
 
@@ -32,9 +36,9 @@ bar and filled at the NEXT bar's open (pessimistic by construction), in this ord
 only a trade in profit and is read only on a five-minute boundary. The stop and target are in basis
 points of the UNDERLYING (:class:`ShadowParams`): model choices, not fitted to anything. Each trade
 is also graded at fixed 30 and 60 minute horizons with no exit rule at all, the parameter-free
-number to compare with the core's own grades. There is NO option price: no SPY or QQQ chain is read
-(it would cost 193 to 247 requests a minute against a window of 48), so an option estimate is
-``None`` with a stated reason, never a modelled number dressed as a quote.
+number to compare with the core's own grades. There is NO option price: no option chain is read
+for a shadow trade, so an option estimate is ``None`` with a stated reason, never a modelled number
+dressed as a quote.
 """
 
 from __future__ import annotations
@@ -83,15 +87,18 @@ __all__ = [
     "profile_for",
     "profile_view",
     "scan_exit",
-    "signal_row",
 ]
 
-WATCHED_SYMBOLS = ("TSLA", "SPY", "QQQ")
-"""The three symbols that have a page. TSLA trades (the core's path); SPY and QQQ are shadow."""
+WATCHED_SYMBOLS = ("TSLA",)
+"""The symbols that have a page and a pre-market look: TSLA alone since 20 Nov 2026 (N13; SPY and
+QQQ were removed). TSLA trades (the core's path)."""
 
-SHADOW_SYMBOLS = ("SPY", "QQQ")
-"""The symbols this watcher records shadow trades for. TSLA is never here: it trades for real, on
-paper, through the proposer, risk engine and engine, and a second record of it would be a rival."""
+SHADOW_SYMBOLS: tuple[str, ...] = ()
+"""The symbols this watcher keeps a session bar book and base-profile shadow trades for: none since
+20 Nov 2026 (N13). TSLA is never here: it trades for real, on paper, through the proposer, risk
+engine and engine, and a second record of it would be a rival. Its only shadow trades are the
+second profile's (``learned_15m``), which reads the application's own tape and asks for nothing.
+``test_the_watcher_still_asked_for_spy_and_qqq_bars`` holds both constants."""
 
 EVIDENCE_DOC = "docs/audit/research/macd-rsi-2026-10-18.md"
 
@@ -99,8 +106,7 @@ PAPER_EXPERIMENT_LINE = (
     "PAPER EXPERIMENT, NOT A MEASURED EDGE. The MACD/RSI reversal rule is being run because the "
     "operator decided to run it. On 8 years of TSLA 1-minute bars none of 12 pre-registered forms "
     "of it made money net of costs (nine lost, with intervals wholly below zero; the full rule "
-    "lost 19.37 bp a trade). A research note of 19 Oct 2026 found the same on SPY and QQQ for "
-    "2018 to 2026: no form of it survives modelled costs. No profit is promised."
+    "lost 19.37 bp a trade). No profit is promised."
 )
 """On every payload and on every page. ``test_the_page_called_the_rule_profitable`` holds it."""
 
@@ -187,7 +193,12 @@ SYMBOL_DIAL_KEYS: dict[str, dict[str, str]] = {
 }
 """For each watched symbol that may differ from TSLA: the TSLA dial a per-symbol key overrides.
 Literal strings (not an f-string) so the config-key tests find each key as a constant in the AST;
-TSLA has no entry because its profile IS the base dials."""
+TSLA has no entry because its profile IS the base dials.
+
+**Inert since 20 Nov 2026 (N13).** SPY and QQQ are no longer watched, so no live cycle asks for
+their profile and no setting here changes anything the bot does. The twelve keys stay, with their
+``config.py`` defaults and the tests that pin them (``ZERO_MEANS_TSLA_DIAL``), because removing a
+settings key is its own reviewed change (a row seeded earlier must be cleared by name). Carried."""
 
 _SYMBOL_DIAL_REPORTED: set[tuple[str, float]] = set()
 
@@ -383,21 +394,6 @@ def premarket_analysis(symbol: str, one_minute: Sequence[Bar], profile: Any, now
 
 
 # ------------------------------------------------------------------- the shadow trade
-def signal_row(decision: Any) -> dict[str, Any] | None:
-    """The ``shadow_signal`` payload for a decision that is a signal, else ``None``. The key is
-    the decision's own ``signal_key`` (the bar's open stamp and the side)."""
-    if not getattr(decision, "is_signal", False) or decision.signal_key is None:
-        return None
-    r = decision.reading
-    return {
-        "signal_key": decision.signal_key, "side": decision.side,
-        "slot_ts": _iso(decision.slot_ts), "closes_at": _iso(r.closes_at),
-        "decided_at": _iso(decision.at), "reason": decision.reason,
-        "rsi": r.rsi, "hist": r.hist, "hist_prev": r.hist_prev, "adx": r.adx,
-        "close": r.close,
-    }
-
-
 def entry_for(signal: Mapping[str, Any], one_minute: Sequence[Bar],
               now: dt.datetime) -> tuple[str, dict[str, Any]]:
     """Resolve one pending signal to its entry: ``("open", fields)``, ``("void", {reason})`` or
@@ -678,6 +674,11 @@ def learned_reading(one_minute: Sequence[Bar], now: dt.datetime, *, core_module:
     r = rsi(closes, 14, warmup=LEARNED_WARMUP_BARS)
     m = macd(closes, warmup=LEARNED_WARMUP_BARS)
     a = c.adx([b.high for b in adj], [b.low for b in adj], closes, 14)
+    if len(r) < 2 or not m.histogram or not a:
+        # one or no closed bar: there is no previous RSI to read. Warming, never an exception
+        # (a reading with too few bars used to raise IndexError every cycle until a second bar).
+        return {"state": "warming", "why": f"{len(adj)} closed 15-minute bars; the indicators "
+                                           "publish nothing before their warm-up", **base}
     values = (r[-1], r[-2], m.histogram[-1], a[-1])
     if not _finite(*values):
         return {"state": "warming", "why": f"{len(adj)} closed 15-minute bars; the indicators "

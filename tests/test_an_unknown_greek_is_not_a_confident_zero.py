@@ -391,8 +391,10 @@ def test_the_volatility_leg_is_unmeasured_when_nobody_computed_vega():
                 f"vega ({rendered}); an unknown one is attributed as $0.00")
             sites += 1
     # The drive, the news path, the signal desk, the MACD/RSI strategy's own order meta, and
-    # (LONG-TERM-GREEKS, 9 Nov 2026) the long-term strategy's own order meta.
-    assert sites == 5, f"expected the five known greeks dicts, found {sites}"
+    # (LONG-TERM-GREEKS, 9 Nov 2026) the long-term strategy's own order meta, and
+    # (LONG-TERM-GATE-FIRST-SHADOW, 21 Nov 2026) the gate-first alternatives' order meta, which copies the live
+    # long_term dict's shape and reads `vega_known` the same way (record only: never submitted).
+    assert sites == 6, f"expected the six known greeks dicts, found {sites}"
 
 
 def _bare_vega_handoffs(path: pathlib.Path) -> list[tuple[int, str]]:

@@ -1,0 +1,83 @@
+diff --git a/CLAUDE.md b/CLAUDE.md
+index 732651f1..e80d8766 100644
+--- a/CLAUDE.md
++++ b/CLAUDE.md
+@@ -3662,15 +3662,17 @@ fails if a cited `src/` file is missing.
+   entry no longer hold. (1) "its deny list names every prod-pinned and prod-ceiling key (a test fails if
+   the two lists meet)": `deny_list()` unioned only `PROD_PINNED` and `PROD_CEILINGS`, so 25 keys of the
+   other pin and floor dictionaries were not in it. It now names every key a prod profile pins, floors or
+-  caps, except two, in the dictionaries it finds in `tbot.config` by name: every module-level dictionary whose name
++  caps, except one, in the dictionaries it finds in `tbot.config` by name: every module-level dictionary whose name
+   ends in `_PINNED`, plus `PROD_CEILINGS`, `PROD_FLOORS` and `DRIVE_PROD_FLOORS`. A new `*_PINNED`
+   dictionary is found without an edit; a pin dictionary with another name is not found (the code and its
+-  test share the naming rule, so neither can see it). Two keys that a prod profile pins or floors stay on
+-  the shadow allow-list and are NOT on the deny list, each named with its reason in
++  test share the naming rule, so neither can see it). One key that a prod profile floors stays on
++  the shadow allow-list and is NOT on the deny list, named with its reason in
+   `eod_review.PINNED_KEYS_THE_REVIEW_MAY_TUNE`: `opening_drive_move_threshold` (a prod
+-  floor; `enforce_profile` re-clamps a prod profile) and `macd_rsi_enabled` (the way to switch a failed
+-  shadow strategy off, which is also the value `MACD_RSI_PINNED` forces on prod). A test fails if the
+-  allow-list and a pin ever meet anywhere else. The old sentence contradicted itself for
++  floor; `enforce_profile` re-clamps a prod profile). A second key, `macd_rsi_enabled`, stood on that list
++  until W3-REVIEW (21 Nov 2026) as the way to switch a failed shadow strategy off. The review never
++  switches a shadow strategy off now (his words of 21 Nov, 19:44:20 ET: "Not stopping it"), so no
++  `<strategy>_enabled` key is on the allow-list and `macd_rsi_enabled` is on the deny list. A test fails
++  if the allow-list and a pin ever meet anywhere else. The old sentence contradicted itself for
+   `macd_rsi_enabled`, because this entry's own list of allowed keys holds each `<strategy>_enabled` row.
+   (2) "on branch `ll/i18`, not bot-loaded": the review is in `base_tsla`
+   (`src/tbot/research/eod_review.py`, `scripts/eod_review.py`). It is a script the bot does not load. The
+@@ -3739,7 +3741,7 @@ fails if a cited `src/` file is missing.
+   simulation on the real book). **Treat the restart that loads this build as a break** in any later reader
+   that pools what-if outcomes. `strategy_parameter_version` was not bumped: a bump would erase the window's
+   rows. (6) RULES-7: the review's deny list now names every key a prod profile pins, floors or caps, except
+-  two that stay on the shadow allow-list (the amendment to SHADOW-DAILY-TUNING above says which and why).
++  one that stays on the shadow allow-list (the amendment to SHADOW-DAILY-TUNING above says which and why).
+ 
+   **Not claimed.** That any of it is an edge or changes a decision. The what-if gradient, the break-even
+   and the operator-Sell net are evidence for a record, never a tuning sample (five buckets are a forking
+diff --git a/tests/test_night_21_nov_claude_md_entries.py b/tests/test_night_21_nov_claude_md_entries.py
+index cdc4e7ab..6caa644f 100644
+--- a/tests/test_night_21_nov_claude_md_entries.py
++++ b/tests/test_night_21_nov_claude_md_entries.py
+@@ -716,7 +716,7 @@ def test_the_review_entry_named_a_constant_or_a_key_the_code_does_not_have():
+     assert shadow_db.REFUSAL_DETAIL_CHARS == 1000 and er.CLIP_LIMIT == 1000 and er.LEGACY_CLIP_LIMIT == 400
+     assert hasattr(shadow_db.PredictionRow, "graded_before_hold_ended")
+     assert hasattr(learning_shadow, "independent_windows")
+-    assert set(er.PINNED_KEYS_THE_REVIEW_MAY_TUNE) == {"opening_drive_move_threshold", "macd_rsi_enabled"}
++    assert set(er.PINNED_KEYS_THE_REVIEW_MAY_TUNE) == {"opening_drive_move_threshold"}
+     view = _source("src/tbot/web/trades_view.py")
+     for key in ("lots", "lots_wins", "lots_losses", "lots_net"):
+         assert f'"{key}"' in view, key
+@@ -761,7 +761,7 @@ def test_the_tuning_amendment_said_the_deny_list_named_every_pinned_key():
+                   "`PROD_FLOORS` and `DRIVE_PROD_FLOORS`",
+                   "a pin dictionary with another name is not found",
+                   "`opening_drive_move_threshold` (a prod floor;",
+-                  "`macd_rsi_enabled` (the way to switch a failed shadow strategy off",
++                  "A second key, `macd_rsi_enabled`, stood on that list until W3-REVIEW (21 Nov 2026)",
+                   "A test fails if the allow-list and a pin ever meet anywhere else",
+                   "The old sentence contradicted itself for `macd_rsi_enabled`",
+                   "The text above stays as the record of 18 Nov",
+@@ -1513,16 +1513,18 @@ def test_the_tuning_amendment_said_both_lists_when_it_meant_the_pins_and_the_all
+     the deny list. The old overlap rule (allow and deny never meet) therefore still holds."""
+     from tbot.research import eod_review as er
+ 
+-    keys = {"opening_drive_move_threshold", "macd_rsi_enabled"}
++    keys = {"opening_drive_move_threshold"}
+     assert keys <= er.shadow_allow_list() and not keys & er.deny_list()
++    # W3-REVIEW (21 Nov 2026): the review never switches a strategy off, so `macd_rsi_enabled` moved to the deny list.
++    assert "macd_rsi_enabled" in er.deny_list() and "macd_rsi_enabled" not in er.shadow_allow_list()
+     assert not er.shadow_allow_list() & er.deny_list()
+     entry = NIGHT["tuning_amendment"]
+-    for words in ("names every key a prod profile pins, floors or caps, except two,",
+-                  "Two keys that a prod profile pins or floors stay on the shadow allow-list and are NOT on the "
+-                  "deny list, each named with its reason in `eod_review.PINNED_KEYS_THE_REVIEW_MAY_TUNE`"):
++    for words in ("names every key a prod profile pins, floors or caps, except one,",
++                  "One key that a prod profile floors stays on the shadow allow-list and is NOT on the "
++                  "deny list, named with its reason in `eod_review.PINNED_KEYS_THE_REVIEW_MAY_TUNE`"):
+         assert words in entry, words
+     assert "Two keys are on both lists on purpose" not in entry
+-    assert "except two that stay on the shadow allow-list" in NIGHT["review"]
++    assert "except one that stays on the shadow allow-list" in NIGHT["review"]
+ 
+ 
+ def test_a_title_said_paper_account_only_when_nothing_pins_it():

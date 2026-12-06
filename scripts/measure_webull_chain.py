@@ -17,7 +17,7 @@ Per-row age on HOT rows only (M1); the share of hot rows where the vendor's
 ``quote_time`` equals its own ``last_trade_time``, and field presence --
 volume, open interest, IV and vega known -- among quotable hot rows (M2,
 M3); requests, seconds and any rate-limit ("breaker open") event per cycle
-(M4); the stock print's own age and its gap to Pyth's *actual* dashboard key,
+(M4); the stock print's own age and its gap to the dashboard's consensus spot,
 when the dashboard is reachable (M5); the listing's total size and whether a
 near (<=60 DTE) expiry is present (M6); and the parity spot against the
 stock print at the book's own instant (M7). **What it does NOT measure
@@ -43,6 +43,7 @@ Usage::
 
     ./.venv/bin/python scripts/measure_webull_chain.py --cycles 30
     ./.venv/bin/python scripts/measure_webull_chain.py --cycles 30 --output docs/audit/webull-chain-measure.json
+    ./.venv/bin/python scripts/measure_webull_chain.py --cycles 30 --concurrency 3
 
 Requires ``TBOT_WEBULL_CHAIN`` (or ``TBOT_WEBULL_QUOTES``) and the
 ``WEBULL_DATA_APP_KEY`` / ``WEBULL_DATA_APP_SECRET`` pair, exactly as
@@ -51,6 +52,26 @@ exits without asking anything. They are read from the process environment
 and, inside :func:`main` only, from the repository's ``.env`` through the
 bot's own loader -- never at import, and never with a different parser from
 the one the bot uses (see :func:`_load_env`).
+
+**Parallel batches (``--concurrency N``, LEARNING-LOOP R2).** Default 1 is the
+bot's own serial loop, unchanged: the script then builds the bot's own
+:class:`~tbot.data.webull_chain.WebullChainBuilder`. With N above 1 it builds
+:class:`_ConcurrentChainBuilder`, which overrides ONE private method (``_ask``)
+so that up to N option-snapshot requests are in flight together. It is a
+model of what a later change to the bot would do, and it lives here, in the
+script, because the running bot loads ``webull_chain.py`` and this tool must not
+touch it. Three things stay exactly as in the bot: the checks (budget, request
+cap, the 60-a-window limit) run once per batch, in batch order, before the batch
+leaves; every request is counted in the SAME shared request ledger the bot
+reads (``~/.trading-bot/webull-rate``), so each one is a request the bot cannot
+make; and a spent window stops the loop. **Run it only when the paper book is
+flat** (plan R3): at N above 1 the burst is real traffic on the bot's key, inside the
+bot's own request limit. ``main`` refuses N above 1 unless ``--confirm-flat-book`` is
+given. What
+is NOT verified: whether the credentialed reader and the vendor SDK are safe to
+call from several threads. The reader's breaker counters carry no lock. This
+script serialises the reader's first request so its lazy client build runs once;
+everything after that is the measurement itself.
 
 **Where the listing persists.** By default this writes its (private, never
 the bot's own) listing cache under a temporary directory it removes itself
@@ -62,6 +83,7 @@ that is the point of choosing a real, explicit path).
 from __future__ import annotations
 
 import argparse
+import concurrent.futures as cf
 import contextlib
 import datetime as dt
 import json
@@ -72,12 +94,14 @@ import shutil
 import statistics
 import sys
 import tempfile
+import threading
 import time
+from collections.abc import Callable
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
 from tbot.compute.timeto import market_date
-from tbot.data.webull_chain import SYMBOLS_PER_REQUEST, WebullChainBuilder
+from tbot.data.webull_chain import SYMBOLS_PER_REQUEST, VendorQuote, WebullChainBuilder
 from tbot.market_calendar import ET
 
 log = logging.getLogger("measure_webull_chain")
@@ -107,36 +131,21 @@ REQUIRED_READER_METHODS = ("list_contracts", "stock_snapshot", "breaker_reason")
 they exist, this script has nothing to measure and says so rather than
 guessing at a different shape."""
 
-PYTH_KEY = "realtime_spot"
-"""The key the live ``/api/market`` endpoint actually serves. The prior
-version of this script read ``underlying_realtime`` -- a boolean freshness
-flag on the WEBULL book itself, not a Pyth price -- so this key's own gap was
+DASHBOARD_SPOT_KEY = "realtime_spot"
+"""The key the live ``/api/market`` endpoint actually serves for the bot's own
+real-time spot. An earlier version of this script read ``underlying_realtime`` --
+a boolean freshness flag on the WEBULL book itself, not a price -- so its gap was
 always computed against a number that could never be there (n=0 forever).
 ``test_measure_webull_chain.py::
-test_the_pyth_gap_read_the_freshness_flag_instead_of_the_dashboards_own_spot_key``
+test_the_consensus_gap_read_the_freshness_flag_instead_of_the_dashboards_own_spot_key``
 guards this.
 
-This key is ``RotatingSpot.consensus()`` (``src/tbot/data/spot.py``): the
-MEDIAN of every source that answered fresh this cycle -- today Pyth AND
-stockanalysis -- read off the bot's own last cycle, not fetched at this
-script's instant. It is **not** a Pyth price by itself, so it no longer feeds
-``m5_pyth_gap_usd_median`` (survivor 6, VALIDATE-0927-FINDINGS.json); it now
-feeds only the separately-named, explicitly-labelled
-``m5_consensus_gap_usd_median``, which is informational and never asserted
-against the design's G5 Pyth bar."""
-
-PYTH_GAP_MAX_PAIR_SKEW_S = 10.0
-"""M5's pairing bound between the stock print's own ``quote_time``
-(``ChainSnapshot.underlying_last_ts``) and Pyth's own ``publish_time``. Pyth
-ticks continuously -- this module's docstring elsewhere in the codebase
-(``src/tbot/data/spot.py``) measured a distinct ``publish_time`` on every
-single one of twelve consecutive polls -- so two stamps more than this many
-seconds apart are not describing the same instant, and a gap computed from
-them would be noise dressed as a measurement (CLAUDE.md: "never mix sources
-inside one snapshot" applies to one source read twice at two different
-times, not only to two different sources). An operator's stated assumption,
-not a live measurement; reported alongside every run so it can be revisited
-against real pairing latency."""
+This key is ``RotatingSpot.consensus()`` (``src/tbot/data/spot.py``): the MEDIAN
+of every source that answered fresh this cycle -- since 26 Nov 2026 (P1) the
+stockanalysis quote alone, once the Pyth source was removed -- read off the bot's
+own last cycle, not fetched at this script's instant. It feeds only the
+informational ``m5_consensus_gap_usd_median``. M5 used to hold a second gap, to
+Pyth's own price, with a client of its own; it went with the source."""
 
 NEAR_EXPIRY_MAX_DTE = 60
 """M6's "near expiries present" bar: the design's own warm-band ceiling
@@ -174,44 +183,197 @@ class _CountingReader:
     nothing and never substitutes an answer. It exists because the
     credentialed reader itself has no reason to carry instrumentation for a
     one-off measurement script.
+
+    **Safe to call from several threads** (``--concurrency``). Every counter and
+    list is changed under one lock, held only for the arithmetic and never
+    across the request itself, so the lock does not make the requests take
+    turns. Two things follow from running in parallel: ``*_seconds`` totals are
+    the SUM of per-request times, which exceeds the wall time of a cycle (the
+    cycle's own wall time is ``m4_seconds_per_cycle``); and the FIRST snapshot
+    request of a run goes through alone (:meth:`snapshot`).
     """
 
     def __init__(self, inner) -> None:
         self._inner = inner
+        self._lock = threading.Lock()
+        self._warm_lock = threading.Lock()
+        self._warmed = False
         self.snapshot_requests = 0
         self.snapshot_seconds = 0.0
+        self.snapshot_latencies_s: list[float] = []
+        self.snapshot_empty_answers = 0
         self.list_requests = 0
         self.list_seconds = 0.0
         self.stock_requests = 0
         self.stock_seconds = 0.0
         self.breaker_open_observations = 0
+        self.in_flight = 0
+        self.max_in_flight = 0
 
     def snapshot(self, symbols):
+        if not self._warmed:
+            # The reader builds its SDK client the first time it is used, with no
+            # lock. The first request of a run goes alone so that happens once.
+            with self._warm_lock:
+                if not self._warmed:
+                    try:
+                        return self._timed_snapshot(symbols)
+                    finally:
+                        self._warmed = True
+        return self._timed_snapshot(symbols)
+
+    def _timed_snapshot(self, symbols):
+        with self._lock:
+            self.in_flight += 1
+            self.max_in_flight = max(self.max_in_flight, self.in_flight)
         t0 = time.perf_counter()
-        out = self._inner.snapshot(symbols)
-        self.snapshot_seconds += time.perf_counter() - t0
-        self.snapshot_requests += 1
+        try:
+            out = self._inner.snapshot(symbols)
+        finally:
+            took = time.perf_counter() - t0
+            with self._lock:
+                self.in_flight -= 1
+        with self._lock:
+            self.snapshot_seconds += took
+            self.snapshot_requests += 1
+            self.snapshot_latencies_s.append(took)
+            if not out:
+                self.snapshot_empty_answers += 1
         return out
 
     def list_contracts(self, underlying, pagination_key):
         t0 = time.perf_counter()
         out = self._inner.list_contracts(underlying, pagination_key)
-        self.list_seconds += time.perf_counter() - t0
-        self.list_requests += 1
+        took = time.perf_counter() - t0
+        with self._lock:
+            self.list_seconds += took
+            self.list_requests += 1
         return out
 
     def stock_snapshot(self, symbol):
         t0 = time.perf_counter()
         out = self._inner.stock_snapshot(symbol)
-        self.stock_seconds += time.perf_counter() - t0
-        self.stock_requests += 1
+        took = time.perf_counter() - t0
+        with self._lock:
+            self.stock_seconds += took
+            self.stock_requests += 1
         return out
 
     def breaker_reason(self):
         reason = self._inner.breaker_reason()
         if reason is not None:
-            self.breaker_open_observations += 1
+            with self._lock:
+                self.breaker_open_observations += 1
         return reason
+
+    def summary(self) -> dict:
+        """Every counter, read together under the lock. While requests are in flight a plain
+        read of two attributes can catch one updated and the other not; this cannot."""
+        with self._lock:
+            return {
+                "snapshot_requests": self.snapshot_requests,
+                "snapshot_seconds": self.snapshot_seconds,
+                "snapshot_latencies_s": list(self.snapshot_latencies_s),
+                "snapshot_empty_answers": self.snapshot_empty_answers,
+                "list_seconds": self.list_seconds,
+                "stock_seconds": self.stock_seconds,
+                "max_in_flight": self.max_in_flight,
+            }
+
+
+MAX_CONCURRENCY = 8
+"""The most option-snapshot requests ``--concurrency`` may keep in flight. A value above it
+is refused with a reason, never moved into range. This is a measuring tool, not a load test:
+the plan (R4) models three parallel batches, and more than eight at once on the bot's one
+key is outside anything R3 is meant to try. The count of requests in a window is the
+builder's own limiter's, and is not raised by this."""
+
+
+class _ConcurrentChainBuilder(WebullChainBuilder):
+    """The bot's own builder with ONE method replaced: ``_ask`` keeps up to N requests in flight.
+
+    Only the sending of the option-snapshot batches changes. Everything the bot's
+    ``_ask`` does before a batch leaves still happens once per batch, in batch
+    order, on the calling thread: the budget check, the ``request_cap`` check, the
+    look at the 60-a-window limiter, the stop when the window is spent. Then the
+    send is counted in the limiter (and so in the shared ledger file the bot
+    reads) and handed to a worker. A batch is never dispatched until a slot is
+    free, so the checks see the world as it is when the batch really leaves.
+
+    **The count is one step.** The look at the window and the record of the send
+    are two calls on the limiter, and the limiter has no lock. They run together
+    under ``_ledger_lock``, so two threads cannot both see room for the last
+    request. The test ``test_two_threads_checked_the_window_before_either_recorded``
+    holds this. The lock is for callers that SHARE one builder across threads.
+    ``run`` has one dispatcher thread per builder, and the worker threads only call
+    the reader, so in a measured run the lock is never contended; it is there so the
+    count stays right if a second thread ever asks this builder.
+
+    With ``concurrency=1`` it hands straight to the bot's own ``_ask``.
+    ``run`` does not use this class at 1 at all; the bot's own class runs.
+
+    The signature of ``_ask`` must equal the bot's; a test fails the build if
+    ``webull_chain.py`` changes it.
+    """
+
+    def __init__(self, reader, data_dir, *, concurrency: int, **kwargs) -> None:
+        # An int, and not a bool: ``int(2.5)`` is 2 and ``int(True)`` is 1, so a value that is
+        # not a whole number would run a different experiment from the one asked for.
+        if (not isinstance(concurrency, int) or isinstance(concurrency, bool)
+                or not 1 <= concurrency <= MAX_CONCURRENCY):
+            raise ValueError(
+                f"concurrency must be a whole number from 1 to {MAX_CONCURRENCY}, "
+                f"not {concurrency!r}")
+        super().__init__(reader, data_dir, **kwargs)
+        self._concurrency = concurrency
+        self._ledger_lock = threading.Lock()
+
+    def _ask(
+        self, symbols: list[str], budget_left: Callable[[], float],
+        now: dt.datetime, *, request_cap: int | None,
+    ) -> tuple[dict[str, VendorQuote], list[str]]:
+        if self._concurrency == 1:
+            return super()._ask(symbols, budget_left, now, request_cap=request_cap)
+        out: dict[str, VendorQuote] = {}
+        asked: list[str] = []
+        batches = [symbols[i:i + SYMBOLS_PER_REQUEST]
+                   for i in range(0, len(symbols), SYMBOLS_PER_REQUEST)]
+        in_flight: set[cf.Future] = set()
+
+        def collect(finished: set[cf.Future]) -> None:
+            for fut in finished:
+                in_flight.discard(fut)
+                out.update(fut.result())
+
+        with cf.ThreadPoolExecutor(max_workers=self._concurrency,
+                                   thread_name_prefix="chain-batch") as pool:
+            for requests, batch in enumerate(batches):
+                while len(in_flight) >= self._concurrency:
+                    done, _pending = cf.wait(in_flight, return_when=cf.FIRST_COMPLETED)
+                    collect(done)
+                if budget_left() <= 0:
+                    break
+                if request_cap is not None and requests >= request_cap:
+                    break
+                with self._ledger_lock:
+                    at = self._dispatch_instant(now)
+                    if self._snapshot_limiter.remaining(at) <= 0:
+                        # The builder's own logger, so the report's refusal reason
+                        # (:class:`_ReasonCapture`) still sees it, as it sees the serial one.
+                        logging.getLogger(_WEBULL_CHAIN_LOGGER_NAME).warning(
+                            "webull_chain: option-snapshot endpoint's rolling "
+                            "60s rate limit spent; %d of %d batches left unasked "
+                            "this cycle", len(batches) - requests, len(batches))
+                        break
+                    self._snapshot_limiter.record(at)
+                    self._cycle_requests += 1
+                    self._cycle_option_requests += 1
+                asked.extend(batch)
+                in_flight.add(pool.submit(self._reader.snapshot, batch))
+            while in_flight:
+                done, _pending = cf.wait(in_flight, return_when=cf.FIRST_COMPLETED)
+                collect(done)
+        return out, asked
 
 
 _WEBULL_CHAIN_LOGGER_NAME = "tbot.data.webull_chain"
@@ -256,17 +418,14 @@ def _percentiles(values: list[float], pct: tuple[float, ...]) -> dict[str, float
     return out
 
 
-def _pyth_underlying() -> float | None:
+def _dashboard_spot() -> float | None:
     """The bot's own dashboard consensus spot -- read-only, and absent
     (rather than assumed) when the bot is not reachable or the key is not
     the one the dashboard actually serves.
 
-    Despite the name (kept for the existing tests that pin the key-reading
-    behaviour), this is ``RotatingSpot.consensus()``: the median of every
-    fresh source the dashboard's last cycle saw, not a Pyth reading by
-    itself. It feeds only ``m5_consensus_gap_usd_median`` -- see
-    :func:`_build_pyth_client` and :func:`_m5_pyth_gap_usd` for the actual
-    Pyth-vs-print measurement."""
+    This is ``RotatingSpot.consensus()``: the median of every fresh source the
+    dashboard's last cycle saw (the stockanalysis quote, since P1). It feeds only
+    ``m5_consensus_gap_usd_median``."""
     import urllib.request
 
     try:
@@ -277,44 +436,8 @@ def _pyth_underlying() -> float | None:
         return None
     if not isinstance(body, dict):
         return None
-    v = body.get(PYTH_KEY)
+    v = body.get(DASHBOARD_SPOT_KEY)
     return float(v) if isinstance(v, int | float) and v > 0 else None
-
-
-def _build_pyth_client():
-    """The real Pyth client (``tbot.data.spot.pyth_source``), armed from the
-    process environment, or ``(None, reason)`` when no key is configured.
-
-    This -- not the dashboard's own consensus key above -- is what M5's gap
-    to Pyth must be measured against: a reading fetched at (approximately)
-    this script's own instant, from Pyth alone, never blended with any other
-    source (CLAUDE.md: "never mix sources inside one snapshot")."""
-    from tbot.data.spot import pyth_source
-
-    result = pyth_source(os.environ)
-    if result is None:
-        return None, "no Pyth key configured (PYTH / PYTH_API_KEY unset)"
-    _name, client = result
-    return client, None
-
-
-def _m5_pyth_gap_usd(underlying_last: float, underlying_last_ts: dt.datetime,
-                     pyth_quote, max_skew_s: float,
-                     ) -> tuple[float | None, str | None]:
-    """M5: ``|stock print - Pyth price|``, counted only when the print's own
-    stamp and Pyth's ``publish_time`` are within ``max_skew_s`` of each
-    other. ``(None, reason)`` when no usable pair could be formed --
-    CLAUDE.md's "missing data must never become invented data" applies to a
-    gap computed from two stamps that are not describing the same instant as
-    much as it applies to a gap with nothing on one side at all."""
-    if pyth_quote is None:
-        return None, "no Pyth reading this cycle"
-    skew = abs((pyth_quote.at - underlying_last_ts).total_seconds())
-    if skew > max_skew_s:
-        return None, (
-            f"pyth stamp skew {skew:.1f}s exceeds the {max_skew_s:.0f}s "
-            "pairing bound")
-    return abs(underlying_last - pyth_quote.price), None
 
 
 def _hot_quotes(quotes, hot_symbols: frozenset[str] | None) -> list:
@@ -408,20 +531,27 @@ def _m7_parity_gap_usd(snap) -> float | None:
     return abs(snap.spot - snap.underlying_last)
 
 
-def run(cycles: int, interval_s: float, data_dir: pathlib.Path) -> dict:
+def run(cycles: int, interval_s: float, data_dir: pathlib.Path, *,
+        concurrency: int = 1) -> dict:
+    """Measure ``cycles`` fetches. ``concurrency`` 1 is the bot's own serial loop.
+
+    Above 1 the option-snapshot batches go out up to that many at a time through
+    :class:`_ConcurrentChainBuilder`. Both paths count every request in the same
+    shared ledger the bot reads, because both build the bot's own builder with its
+    default ledger directory."""
     reader, reason = _build_reader()
     if reader is None:
         print(f"nothing measured: {reason}")
         return {"measured": False, "reason": reason}
 
     counting = _CountingReader(reader)
-    builder = WebullChainBuilder(counting, data_dir)
-    pyth_client, pyth_client_reason = _build_pyth_client()
+    if concurrency == 1:
+        builder = WebullChainBuilder(counting, data_dir)
+    else:
+        builder = _ConcurrentChainBuilder(counting, data_dir, concurrency=concurrency)
 
     hot_row_ages_s: list[float] = []
     stock_ages_s: list[float] = []
-    pyth_gaps: list[float] = []
-    pyth_gap_drop_reasons: list[str] = []
     consensus_gaps: list[float] = []
     requests_per_cycle: list[int] = []
     seconds_per_cycle: list[float] = []
@@ -442,8 +572,8 @@ def run(cycles: int, interval_s: float, data_dir: pathlib.Path) -> dict:
     refusals: list[dict[str, object]] = []
     webull_chain_logger = logging.getLogger(_WEBULL_CHAIN_LOGGER_NAME)
 
-    print(f"measuring {cycles} cycles, {interval_s:.0f}s apart -- read-only, "
-         "no order is ever placed")
+    print(f"measuring {cycles} cycles, {interval_s:.0f}s apart, "
+         f"{concurrency} request(s) in flight -- read-only, no order is ever placed")
     for k in range(cycles):
         before = (counting.snapshot_requests, counting.list_requests,
                  counting.stock_requests)
@@ -512,16 +642,7 @@ def run(cycles: int, interval_s: float, data_dir: pathlib.Path) -> dict:
             if snap.underlying_last_ts is not None:
                 stock_ages_s.append(
                     max(0.0, (now - snap.underlying_last_ts).total_seconds()))
-                pyth_quote = (pyth_client.fetch(dt.datetime.now(dt.UTC))
-                             if pyth_client is not None else None)
-                gap, drop_reason = _m5_pyth_gap_usd(
-                    snap.underlying_last, snap.underlying_last_ts,
-                    pyth_quote, PYTH_GAP_MAX_PAIR_SKEW_S)
-                if gap is not None:
-                    pyth_gaps.append(gap)
-                elif drop_reason is not None:
-                    pyth_gap_drop_reasons.append(drop_reason)
-                consensus = _pyth_underlying()
+                consensus = _dashboard_spot()
                 if consensus is not None and consensus > 0:
                     consensus_gaps.append(abs(snap.underlying_last - consensus))
             print(f"  cycle {k}: {len(snap.quotes)} quotes, age "
@@ -538,6 +659,7 @@ def run(cycles: int, interval_s: float, data_dir: pathlib.Path) -> dict:
         return statistics.mean(vals) if vals else None
 
     ceiling = 1 + SYMBOLS_PER_REQUEST + 6  # informational only; hot varies
+    totals = counting.summary()
     report = {
         "measured": True,
         "cycles": cycles,
@@ -570,31 +692,32 @@ def run(cycles: int, interval_s: float, data_dir: pathlib.Path) -> dict:
             [float(r) for r in requests_per_cycle], (0.50, 0.90)),
         "m4_seconds_per_cycle": _percentiles(seconds_per_cycle, (0.50, 0.90)),
         "m4_breaker_open_cycles": breaker_open_cycles,
+        "concurrency": concurrency,
+        "m4_max_in_flight": totals["max_in_flight"],
+        "m4_snapshot_request_seconds": _percentiles(
+            totals["snapshot_latencies_s"], (0.50, 0.90, 0.99)),
+        "m4_snapshot_request_seconds_max": (
+            max(totals["snapshot_latencies_s"]) if totals["snapshot_latencies_s"] else None),
+        "m4_snapshot_requests": totals["snapshot_requests"],
+        "m4_snapshot_empty_answers": totals["snapshot_empty_answers"],
         "m5_stock_age_s": _percentiles(stock_ages_s, (0.50, 0.90)),
-        "m5_pyth_gap_usd_median": statistics.median(pyth_gaps) if pyth_gaps else None,
-        "m5_pyth_gap_n": len(pyth_gaps),
-        "m5_pyth_gap_max_pair_skew_s": PYTH_GAP_MAX_PAIR_SKEW_S,
-        "m5_pyth_gap_reason": (
-            pyth_client_reason if pyth_client is None
-            else (pyth_gap_drop_reasons[-1]
-                 if not pyth_gaps and pyth_gap_drop_reasons else None)),
-        "m5_pyth_gap_pairs_dropped": len(pyth_gap_drop_reasons),
         "m5_consensus_gap_usd_median": (
             statistics.median(consensus_gaps) if consensus_gaps else None),
         "m5_consensus_gap_n": len(consensus_gaps),
-        "m5_consensus_gap_is_not_pyth": (
+        "m5_consensus_gap_note": (
             "this dashboard-served value is RotatingSpot.consensus() -- the "
-            "median of every fresh source (today Pyth and stockanalysis) "
-            "read off the bot's own last cycle, informational only. "
-            "m5_pyth_gap_usd_median above is the real Pyth comparison"),
+            "median of every fresh source (the stockanalysis quote, since the "
+            "Pyth source was removed on 26 Nov 2026) read off the bot's own "
+            "last cycle, informational only, not fetched at this script's "
+            "instant"),
         "m6_listing_size_last": listing_sizes[-1] if listing_sizes else None,
         "m6_near_expiry_present": near_expiry_seen,
         "m7_parity_gap_usd_median": (
             statistics.median(m7_gaps) if m7_gaps else None),
         "m7_n": len(m7_gaps),
-        "snapshot_seconds_total": counting.snapshot_seconds,
-        "list_seconds_total": counting.list_seconds,
-        "stock_seconds_total": counting.stock_seconds,
+        "snapshot_seconds_total": totals["snapshot_seconds"],
+        "list_seconds_total": totals["list_seconds"],
+        "stock_seconds_total": totals["stock_seconds"],
         "spot_last": spots[-1] if spots else None,
         "informational_request_ceiling": ceiling,
         "m8_m9_not_measured": (
@@ -603,6 +726,21 @@ def run(cycles: int, interval_s: float, data_dir: pathlib.Path) -> dict:
             "credentials-only tool; capture one separately per design section 7"),
     }
     return report
+
+
+def _concurrency_arg(text: str) -> int:
+    """``--concurrency``: a whole number from 1 to :data:`MAX_CONCURRENCY`, or a refusal
+    that says why. Never moved into range."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"{text!r} is not a whole number (1 to {MAX_CONCURRENCY})") from None
+    if not 1 <= value <= MAX_CONCURRENCY:
+        raise argparse.ArgumentTypeError(
+            f"{value} is outside 1 to {MAX_CONCURRENCY}: this tool measures, it does "
+            "not load-test the bot's one key")
+    return value
 
 
 def main() -> int:
@@ -618,17 +756,34 @@ def main() -> int:
                          "itself when the run ends.")
     ap.add_argument("--output", type=pathlib.Path, default=None,
                     help="write the report as JSON to this path")
+    ap.add_argument("--concurrency", type=_concurrency_arg, default=1,
+                    help="option-snapshot requests kept in flight together (default 1 = "
+                         "the bot's own serial loop, unchanged). Above 1 it sends real "
+                         "burst traffic on the bot's key and counts every request in the "
+                         f"bot's shared request ledger; 1 to {MAX_CONCURRENCY}. Above 1 "
+                         "it needs --confirm-flat-book.")
+    ap.add_argument("--confirm-flat-book", action="store_true",
+                    help="say that no position is open at the venue or in the paper ledger. "
+                         "Required with --concurrency above 1.")
     args = ap.parse_args()
+    if args.concurrency > 1 and not args.confirm_flat_book:
+        ap.error(
+            f"--concurrency {args.concurrency} shares the live bot's request limit (60 option "
+            "requests in any 60 s, counted on one key) and sends them in bursts. Run it only "
+            "when no position is open, at the venue and in the paper ledger. Pass "
+            "--confirm-flat-book to say that it is true.")
 
     logging.basicConfig(level=logging.WARNING)
     _load_env(ENV_FILE)
 
     if args.data_dir is not None:
-        report = run(args.cycles, args.interval_s, args.data_dir)
+        report = run(args.cycles, args.interval_s, args.data_dir,
+                     concurrency=args.concurrency)
     else:
         tmp = tempfile.mkdtemp(prefix="webull_chain_measure_")
         try:
-            report = run(args.cycles, args.interval_s, pathlib.Path(tmp))
+            report = run(args.cycles, args.interval_s, pathlib.Path(tmp),
+                         concurrency=args.concurrency)
         finally:
             with contextlib.suppress(OSError):
                 shutil.rmtree(tmp)

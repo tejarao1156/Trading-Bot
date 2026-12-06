@@ -298,3 +298,41 @@ It follows the style of the paragraphs around it.
   of 20 cycles. Detail, trace and tests: `docs/r17-same-day.md`.
 ```
 
+
+## 10. Renewed for every report (R17-EVERY-REPORT, 21 Nov 2026)
+
+Written in Simplified Technical English (ASD-STE100). Paper account only.
+
+The operator, Sat 21 Nov 2026, 19:47:11 ET, answering a question about the Q4 2026 report
+(Wed 27 Jan 2027): "anyway we look at all the values right it shouldnt stop trading it have to
+trade whateevr it is". The question said: "(a) Renew the exception: `long_term` may trade Mon 25 -
+Wed 27 Jan, selling the same day, before the report."
+
+Reading (a reading, told to him for correction): renew the allowance for every Tesla earnings
+report from now on, and keep what makes it same-day.
+
+| What | Before | After |
+|---|---|---|
+| `SAME_DAY_AUTHORISED_THROUGH` (22 Oct 2026) | ended the allowance after the Q3 2026 report | deleted |
+| `same_day_cutoff` for a report after 22 Oct 2026 | `None`: the full blackout, on paper too | 14:00 ET of the report's date, as for Q3 |
+| A report inside the session | full blackout | full blackout (unchanged) |
+| Deliveries and macro windows | untouched | untouched |
+| A calendar that cannot answer (the 27 Jan 2027 cliff) | refuses every position | refuses every position (unchanged) |
+| A prod profile | `full` (`R17_PINNED`) | `full` (unchanged; a walk over every window minute proves it) |
+| Release-aware flatten (15:30 on the eve and the report day) | already covered every row | unchanged |
+| `long_term` event flatten (rung 3) for a lot opened today | sold a lot bought on the eve at the next cycle | skipped while the same-day sale is ON and `earnings_blackout_mode` is `same_day`; the 15:30 sale sells it |
+
+The `long_term` change is needed because its own exit function sells any lot inside three calendar
+days of a Tesla report "regardless of profit or loss". Without it the allowance let `long_term` buy
+and the next cycle sold the lot for a round trip of spread.
+
+Rollback: the row `earnings_blackout_mode` `full`, then a restart. It restores R17's refusal and the
+`long_term` event flatten for a lot opened today.
+
+Not changed, and waiting for his word: the "contract lives through the report" half of R17 outside
+the window. On the 16 sessions from Wed 30 Dec 2026 to Fri 22 Jan 2027 the contract `long_term`
+picks (28 days out) lives through the 27 Jan report, so R17 still refuses it.
+
+The one-report text above (sections 1 to 9) stays as the record of 19 Oct 2026. Tests:
+`tests/test_r17_every_report.py`, `tests/test_r17_texts_follow_the_rule.py`,
+`tests/test_long_term_event_flatten_same_day_lot.py`.

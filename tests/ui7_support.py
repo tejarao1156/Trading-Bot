@@ -31,6 +31,12 @@ def status(*, cycle_age_s: float = 5.0, snapshot_is_current: bool = True,
            market_open: bool = True, **extra) -> dict:
     return {
         "live": True, "run_state": "live", "level": "L4",
+        # LEARNING-LOOP T3.5: the live tier the last cycle read. A quiet session has every
+        # strategy acting; without it the strip would (rightly) say the tier is unknown.
+        "strategy_tiers": {
+            "tiers": {"opening_drive": "paper", "macd_rsi": "paper", "signal_desk": "paper",
+                      "long_term": "paper"},
+            "as_of": now_et(seconds=cycle_age_s), "age_s": cycle_age_s, "source": "test"},
         "market_open": market_open, "dry_run": False, "heartbeat_age_s": 3,
         "view": {"cycle_at": now_et(seconds=cycle_age_s),
                  "parts_agree": True, "disagreement": None,

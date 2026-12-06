@@ -617,8 +617,12 @@ def test_the_new_keys_are_read_by_one_module_only():
     chart-agrees key: the desk is not a chart-gated path and its gap is not shortened."""
     # `web/api.py` only DESCRIBES the effective mode on the Switches page (it calls the drive's
     # own `chart_gate_mode`); it makes no decision.
+    # `research/decision_rows.py` (DECISION-ROWS, 25 Nov 2026) is an offline reader: it lists the six settings of the drive's re-fire
+    # rule by NAME (`KEYS`, pinned equal to the drive's own constants by `tests/test_decision_rows.py`) to replay that rule over the
+    # stored rows for the end-of-day review. It makes no decision, nothing in the trading path calls it, and it takes the values from
+    # a configuration it is given. (Found by the full suite of the night build, not by its verifier: join fix J3.)
     allowed = {"config.py", "storage/config_table.py", "shadow_learning/compute/opening_drive.py", "app.py",
-               "web/api.py"}
+               "web/api.py", "research/decision_rows.py"}
     for key in KEYS:
         found = sorted(str(p.relative_to(SRC)) for p in SRC.rglob("*.py")
                        if f'"{key}"' in p.read_text())

@@ -489,20 +489,26 @@ def test_the_feature_registry_states_what_is_running(snapshot, tmp_path):
 def test_a_feature_with_no_call_site_is_not_reported_live(snapshot):
     """This repository's recurring defect is correct code that nothing calls: the
     reflection log had no writer and the LLM panel had zero call sites, and both
-    had passing tests. Built is not live."""
+    had passing tests. Built is not live.
+
+    (D12, 25 Nov 2026: the "LLM rotation" row this test first used went with the model
+    layer. The strategy lab is the same kind of row: derived from the running process.)"""
+    import types
+
     st = dashboard(snapshot)
 
-    # No panel constructed: not switched on. It must not read LIVE.
+    # No board attached: not switched on. It must not read LIVE.
+    st.lab = None
     off = TestClient(create_app(st)).get("/api/features").json()
-    assert {r["name"]: r for r in off["features"]}["LLM rotation"]["state"] != "LIVE"
+    assert {r["name"]: r for r in off["features"]}["strategy lab"]["state"] != "LIVE"
 
-    # A panel present: the row is DERIVED from the running process, so it must
+    # A board present: the row is DERIVED from the running process, so it must
     # follow reality rather than a hand-written constant. This is what the
     # registry got wrong -- it reported the strategy lab as PLANNED while
     # /api/lab served twelve live books.
-    st.agents = object()
+    st.lab = types.SimpleNamespace(books=[object()], cycles_run=3)
     on = TestClient(create_app(st)).get("/api/features").json()
-    assert {r["name"]: r for r in on["features"]}["LLM rotation"]["state"] == "LIVE"
+    assert {r["name"]: r for r in on["features"]}["strategy lab"]["state"] == "LIVE"
 
 
 def test_flow_is_measured_against_the_contracts_own_tenor():

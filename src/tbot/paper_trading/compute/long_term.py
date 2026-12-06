@@ -56,13 +56,14 @@ import datetime as dt
 import logging
 import math
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from tbot.compute.money_gate import real_money_refusal
 from tbot.config import DEFAULTS
 from tbot.data.bars import BarSeries
 from tbot.data.chain import OptionQuote
 from tbot.market_calendar import ET, session_for
+from tbot.risk.long_term_take_profit import TAKE_PROFIT_KEY, TAKE_PROFIT_RANGE, take_profit_fraction
 
 log = logging.getLogger(__name__)
 
@@ -78,11 +79,16 @@ __all__ = [
     "LongTermDirection",
     "LongTermProfile",
     "contract_cost",
+    "event_flatten_skips_same_day_lots_from_config",
     "long_term_budget",
     "passes_long_term_liquidity",
     "pick_contract",
     "profile_from_config",
+    "profit_floor_from_config",
+    "rank_contracts",
     "read_direction",
+    "same_day_only_from_config",
+    "stop_second_reading_from_config",
 ]
 
 LONG_TERM = "long_term"
@@ -148,6 +154,11 @@ class LongTermDirection:
     direction: str | None
     move: float | None
     why: str
+    tape: BarSeries | None = field(default=None, compare=False, repr=False)
+    """The one-minute series this reading was made from, handed on so the entry record of the buy
+    (LONG-TERM-ENTRY-RECORD, 24 Nov 2026) is built from the SAME tape and never asks for a second one. ``None``
+    unless ``tbot.app._long_term_direction`` sets it. Not part of equality and not read by :func:`read_direction`,
+    which is unedited: nothing in a decision depends on it."""
 
 NO_BACKTEST_CAVEAT = (
     "no real backtest of this strategy's multi-week option-hold economics (decay, spread "
@@ -180,6 +191,37 @@ class LongTermProfile:
     max_hold_days: int
     max_fires_per_day: int
     event_flatten_lead_days: int
+    same_day_only: bool = False
+    """Sell every lot the day it is bought (LONG-TERM-SAME-DAY, 18 Nov 2026): ``long_term_exits.
+    decide`` gains its last rung and the engine refuses a new entry in the last minutes before the
+    flatten. **Defaults to False when a profile is built directly** (a test, a replay, a hand-built
+    value: those are the old overnight rule, unchanged); :func:`profile_from_config` reads the
+    configuration, whose paper default is True."""
+    event_flatten_skips_same_day_lots: bool = False
+    """R17-EVERY-REPORT (21 Nov 2026): ``long_term_exits.decide`` does not event-flatten a lot that
+    was opened TODAY (Eastern date), because the same-day sale sells it today. True only while the
+    same-day sale is ON AND ``earnings_blackout_mode`` is ``same_day`` (the R17 same-day allowance,
+    paper only): :func:`profile_from_config` reads both, so ``earnings_blackout_mode`` ``full`` (the
+    rollback row of R17) restores the old flatten with it. **Defaults to False when a profile is
+    built directly** (a test, a replay's hand-made value): the old rule, unchanged. A lot from an
+    earlier day, or with no known fill time, is always flattened as before."""
+    profit_floor_enabled: bool = False
+    """LONG-TERM-PROFIT-FLOOR (24 Nov 2026): ``long_term_exits.decide``'s rung 7a is in play. **Defaults to False when a
+    profile is built directly** (a test, a replay's hand-made value: no floor memory exists there, so the rung is inert
+    anyway); :func:`profile_from_config` reads the configuration (:func:`profit_floor_from_config`)."""
+    profit_floor_arm: float = 0.10
+    """A lot is armed once a fresh printed bid has been at or above this fraction above the price paid."""
+    profit_floor_level: float = 0.0
+    """An armed lot is sold at the first later fresh printed bid at or below this fraction above the price paid (0.0, the
+    built-in level, is the price paid itself; the settings row of 25 Nov 2026 holds 0.05, E2). Below :attr:`profit_floor_arm` by
+    construction in :func:`profit_floor_from_config`."""
+    stop_second_reading: bool = False
+    """LONG-TERM-STOP-2READINGS (27 Nov 2026): ``long_term_exits.decide`` sells at the stop only at the SECOND fresh printed bid in a row
+    at or under the line, or at once at :attr:`stop_hard_fraction`. **Defaults to False when a profile is built directly** (a test, a replay's
+    hand-made value: no reading memory exists there, so the plain stop runs); :func:`profile_from_config` reads the configuration
+    (:func:`stop_second_reading_from_config`), which switches itself OFF when the hard line is not above the stop."""
+    stop_hard_fraction: float = 0.15
+    """The hard line: a fresh printed bid at or under this fraction below the price paid sells at once, with no second reading."""
 
 
 _RANGES: dict[str, tuple[float, float]] = {
@@ -188,10 +230,17 @@ _RANGES: dict[str, tuple[float, float]] = {
     "long_term_min_dte": (1.0, 120.0),
     "long_term_target_dte": (14.0, 90.0),
     "long_term_max_dte": (14.0, 120.0),
-    "long_term_take_profit_fraction": (0.05, 0.30),
+    TAKE_PROFIT_KEY: TAKE_PROFIT_RANGE,
     "long_term_stop_fraction": (0.10, 0.50),
     "long_term_max_hold_days": (14.0, 90.0),
     "long_term_event_flatten_lead_days": (1.0, 10.0),
+    "long_term_profit_floor_arm": (0.03, 0.30),
+    "long_term_profit_floor_level": (0.0, 0.10),
+    "long_term_profit_floor_pause_min": (0.0, 60.0),
+    "long_term_max_stops_per_day": (0.0, 10.0),
+    "long_term_pause_after_stop_min": (0.0, 60.0),
+    "long_term_first_entry_min": (1.0, 60.0),
+    "long_term_stop_hard_fraction": (0.10, 0.50),
 }
 """The reader's own lock, equal to the settings-row bounds (``config_table.BOUNDS``) and the
 environment's (``config.LONG_TERM_RANGES``): a test holds the three together. A hand-built
@@ -200,6 +249,10 @@ never to whatever the bad value would have meant."""
 
 _FIRES_KEY = "long_term_max_fires_per_day"
 _FIRES_BOUND = 10
+_SAME_DAY_KEY = "long_term_same_day_only"
+_FLOOR_KEY = "long_term_profit_floor_enabled"
+_FLOOR_ARM_KEY = "long_term_profit_floor_arm"
+_FLOOR_LEVEL_KEY = "long_term_profit_floor_level"
 
 _REPORTED: set[tuple[str, str]] = set()
 
@@ -218,6 +271,20 @@ def _number(config: Mapping, key: str) -> float:
     return float(raw)
 
 
+def _take_profit(config: Mapping) -> float:
+    """The take-profit fraction, read by the leaf function the cost gate's display shares (one source for the
+    value: ``tbot.risk.long_term_take_profit``). A value it does not use is reported here, once, in the words
+    :func:`_number` uses for every other dial."""
+    def report(raw: object, default: float) -> None:
+        if (TAKE_PROFIT_KEY, repr(raw)) not in _REPORTED:
+            _REPORTED.add((TAKE_PROFIT_KEY, repr(raw)))
+            low, high = _RANGES[TAKE_PROFIT_KEY]
+            log.error("%s=%r is not a number from %s to %s; the long-term strategy uses the "
+                      "shipped %s instead", TAKE_PROFIT_KEY, raw, low, high, default)
+
+    return take_profit_fraction(config, report)
+
+
 def _fires_cap(config: Mapping) -> int:
     """The day's entries cap as a whole number, read as a CEILING: unreadable means 0, not
     default. The same protection ``opening_drive_max_fires_per_day`` and
@@ -233,20 +300,171 @@ def _fires_cap(config: Mapping) -> int:
     return min(int(raw), _FIRES_BOUND)
 
 
+def same_day_only_from_config(config: Mapping) -> bool:
+    """Whether ``config`` says a ``long_term`` lot is sold the day it is bought.
+
+    A strict bool. A key the configuration lacks, or a value that is not a bool, is read as the
+    SHIPPED default (True) and said once: the safer reading, the one that adds a sale, and the one
+    ``config.LONG_TERM_SAME_DAY_PINNED`` holds on a prod profile. ``in`` is asked first so a
+    frozen configuration (which raises on a missing key) answers the default too. Never raises."""
+    default = bool(DEFAULTS[_SAME_DAY_KEY])
+    try:
+        raw = config[_SAME_DAY_KEY] if _SAME_DAY_KEY in config else default  # noqa: SIM401 -- a frozen configuration's .get raises on a missing key
+    except Exception:
+        raw = default
+    if type(raw) is not bool:
+        if (_SAME_DAY_KEY, repr(raw)) not in _REPORTED:
+            _REPORTED.add((_SAME_DAY_KEY, repr(raw)))
+            log.error("%s=%r is not true or false; the long-term strategy uses the shipped %s "
+                      "instead", _SAME_DAY_KEY, raw, default)
+        return default
+    return raw
+
+
+def event_flatten_skips_same_day_lots_from_config(config: Mapping) -> bool:
+    """Whether a lot opened today is exempt from the event flatten under ``config``.
+
+    True only when the same-day sale is ON (:func:`same_day_only_from_config`) AND the effective
+    R17 mode is ``same_day``: the one reader of that key, :func:`tbot.data.events.
+    earnings_blackout_mode`, which answers ``same_day`` for the exact paper profile and the exact
+    word and ``full`` for everything else (a prod profile, a missing profile or key, ``Same_Day``,
+    ``True``, ``None``). Unknown is not permission. The two keys are read with ``in`` first so a
+    frozen configuration (which raises on a missing key) answers ``False`` instead of raising, and
+    the reader is handed a plain two-key mapping. Never raises."""
+    try:
+        if not same_day_only_from_config(config):
+            return False
+        # lazy: `tbot.data.events` imports the news module
+        from tbot.data.events import earnings_blackout_mode
+
+        plain = {key: (config[key] if key in config else None)  # noqa: SIM401 -- a frozen configuration's .get raises on a missing key
+                 for key in ("profile", "earnings_blackout_mode")}
+        mode = earnings_blackout_mode(plain)          # the one reader of the key decides
+        return mode == "same_day"
+    except Exception:
+        log.exception("could not read the R17 same-day mode for the long_term event flatten; the "
+                      "event flatten applies to every lot")
+        return False
+
+
+def _floor_number(key: str, raw: object) -> float | None:
+    """A floor dial as a number, or ``None`` when it is not one in its own range. Silent: the caller says why."""
+    low, high = _RANGES[key]
+    if (isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw)
+            or not low <= raw <= high):
+        return None
+    return float(raw)
+
+
+def _floor_said(key: str, raw: object, why: str) -> None:
+    if (key, repr(raw)) not in _REPORTED:
+        _REPORTED.add((key, repr(raw)))
+        log.error("%s=%r %s", key, raw, why)
+
+
+def profit_floor_from_config(config: Mapping) -> tuple[bool, float, float]:
+    """``(enabled, arm, level)`` of the profit floor under ``config`` (LONG-TERM-PROFIT-FLOOR, 24 Nov 2026).
+
+    **Unknown is not permission.** A configuration without the switch (a rule frozen before this key existed, a hand-built
+    mapping) reads OFF, because the floor needs a memory only the live engine keeps and a replay must replay as frozen.
+    ``in`` is asked first, because a frozen configuration RAISES on a missing key. A switch that is not a bool is the SHIPPED
+    default (True) with one ERROR, as :func:`same_day_only_from_config` reads its own: the engine's second lock needs the
+    exact ``True``, and a prod profile cannot hold it. An arm or a level that is not a number in its own range, or a level
+    that is not below the arm, switches the floor OFF with one ERROR: a floor that sells in the cycle that armed it is not
+    the rule. ``arm`` at or above ``long_term_take_profit_fraction`` is allowed and inert (the target sells first).
+    Never raises."""
+    default_arm = float(DEFAULTS[_FLOOR_ARM_KEY])
+    default_level = float(DEFAULTS[_FLOOR_LEVEL_KEY])
+    try:
+        if _FLOOR_KEY not in config:
+            return False, default_arm, default_level
+        raw = config[_FLOOR_KEY]
+        raw_arm = config[_FLOOR_ARM_KEY] if _FLOOR_ARM_KEY in config else default_arm  # noqa: SIM401 -- a frozen configuration's .get raises on a missing key
+        raw_level = config[_FLOOR_LEVEL_KEY] if _FLOOR_LEVEL_KEY in config else default_level  # noqa: SIM401
+    except Exception:
+        return False, default_arm, default_level
+    arm, level = _floor_number(_FLOOR_ARM_KEY, raw_arm), _floor_number(_FLOOR_LEVEL_KEY, raw_level)
+    if type(raw) is not bool:
+        _floor_said(_FLOOR_KEY, raw, "is not true or false; the long-term profit floor reads the shipped True, and "
+                    "the engine runs it only on the exact boolean on the paper profile")
+        raw = bool(DEFAULTS[_FLOOR_KEY])
+    if raw is not True:
+        return False, default_arm if arm is None else arm, default_level if level is None else level
+    if arm is None:
+        _floor_said(_FLOOR_ARM_KEY, raw_arm, f"is not a number from {_RANGES[_FLOOR_ARM_KEY][0]} to "
+                    f"{_RANGES[_FLOOR_ARM_KEY][1]}; the long-term profit floor is OFF")
+        return False, default_arm, default_level if level is None else level
+    if level is None:
+        _floor_said(_FLOOR_LEVEL_KEY, raw_level, f"is not a number from {_RANGES[_FLOOR_LEVEL_KEY][0]} to "
+                    f"{_RANGES[_FLOOR_LEVEL_KEY][1]}; the long-term profit floor is OFF")
+        return False, arm, default_level
+    if not level < arm:
+        _floor_said(_FLOOR_LEVEL_KEY, raw_level, f"is not below the arm {arm}; the long-term profit floor is OFF")
+        return False, arm, level
+    return True, arm, level
+
+
+_SECOND_KEY = "long_term_stop_second_reading"
+_HARD_KEY = "long_term_stop_hard_fraction"
+
+
+def stop_second_reading_from_config(config: Mapping, stop_fraction: float) -> tuple[bool, float]:
+    """``(on, hard_fraction)`` of the stop's second reading under ``config`` (LONG-TERM-STOP-2READINGS, 27 Nov 2026).
+
+    **Unknown restrains, because the rule DELAYS a sale.** A configuration without the switch (a rule frozen before this key
+    existed, a hand-built mapping) reads OFF: the plain stop. ``in`` is asked first, because a frozen configuration RAISES on a
+    missing key. A switch that is not the exact boolean ``True`` reads OFF with one ERROR (the engine's own lock needs the exact
+    ``True`` on the exact paper profile as well). A hard line that is not a number from 0.10 to 0.50 reads OFF with one ERROR.
+    **A hard line that is not above the stop reads OFF with one ERROR that names both values**, once a boot for each pair: a later
+    settings row for the stop (0.15 or 0.20, after the operator's review of Fri 4 Dec) with the hard line left at 0.15 must not
+    leave a stop that waits at a line no lower than the stop. It is NOT a settings relation: a relation would refuse the row that
+    breaks it, and that row is the operator's own stop row. Never raises."""
+    default_hard = float(DEFAULTS[_HARD_KEY])
+    try:
+        if _SECOND_KEY not in config:
+            return False, default_hard
+        raw = config[_SECOND_KEY]
+        raw_hard = config[_HARD_KEY] if _HARD_KEY in config else default_hard  # noqa: SIM401 -- a frozen configuration's .get raises on a missing key
+    except Exception:
+        return False, default_hard
+    hard = _floor_number(_HARD_KEY, raw_hard)
+    if raw is not True:
+        if raw is not False:
+            _floor_said(_SECOND_KEY, raw, "is not true or false; the long-term stop waits for no second reading (the plain stop runs)")
+        return False, default_hard if hard is None else hard
+    if hard is None:
+        _floor_said(_HARD_KEY, raw_hard, f"is not a number from {_RANGES[_HARD_KEY][0]} to {_RANGES[_HARD_KEY][1]}; the long-term stop "
+                    "waits for no second reading (the plain stop runs)")
+        return False, default_hard
+    if not hard > stop_fraction:
+        _floor_said(f"{_HARD_KEY}/stop", f"{hard!r}/{stop_fraction!r}",
+                    f"({_HARD_KEY}={hard!r}) is not above long_term_stop_fraction={stop_fraction!r}; the long-term stop waits for no "
+                    "second reading (the plain stop runs). Raise the hard line above the stop, or leave the rule off")
+        return False, hard
+    return True, hard
+
+
 def profile_from_config(config: Mapping) -> LongTermProfile:
     """The profile from ``config``. Never raises; a bad dial is the shipped default, a bad fires
     cap is zero entries."""
+    floor_enabled, floor_arm, floor_level = profit_floor_from_config(config)
+    stop_fraction = _number(config, "long_term_stop_fraction")
+    second_on, hard_fraction = stop_second_reading_from_config(config, stop_fraction)
     return LongTermProfile(
         capital_dollars=_number(config, "long_term_capital_dollars"),
         max_cost_per_contract=_number(config, "long_term_max_cost_per_contract"),
         min_dte=int(_number(config, "long_term_min_dte")),
         target_dte=int(_number(config, "long_term_target_dte")),
         max_dte=int(_number(config, "long_term_max_dte")),
-        take_profit_fraction=_number(config, "long_term_take_profit_fraction"),
-        stop_fraction=_number(config, "long_term_stop_fraction"),
+        take_profit_fraction=_take_profit(config),
+        stop_fraction=stop_fraction,
         max_hold_days=int(_number(config, "long_term_max_hold_days")),
         max_fires_per_day=_fires_cap(config),
         event_flatten_lead_days=int(_number(config, "long_term_event_flatten_lead_days")),
+        same_day_only=same_day_only_from_config(config),
+        event_flatten_skips_same_day_lots=event_flatten_skips_same_day_lots_from_config(config),
+        profit_floor_enabled=floor_enabled, profit_floor_arm=floor_arm, profit_floor_level=floor_level,
+        stop_second_reading=second_on, stop_hard_fraction=hard_fraction,
     )
 
 
@@ -450,3 +668,34 @@ def pick_contract(quotes: Sequence[OptionQuote], direction: str, *, asof: dt.dat
         return None
     survivors.sort(key=lambda t: (abs(t[1] - profile.target_dte), abs(t[2] - 0.35)))
     return survivors[0][0]
+
+
+def rank_contracts(quotes: Sequence[OptionQuote], direction: str, *, asof: dt.date,
+                   config: Mapping, profile: LongTermProfile,
+                   held: Collection[str] = (),
+                   cooled_off: Mapping[str, object] | None = None,
+                   limit: int) -> list[OptionQuote]:
+    """The contracts :func:`pick_contract` would pick, in the order it would pick them, at most ``limit`` of
+    them (LONG-TERM-GATE-FIRST-SHADOW, wave 3). Element 0 is the live pick itself.
+
+    **Built on ``pick_contract`` and nothing else.** Each pass calls ``pick_contract`` with every contract
+    ranked so far added to ``held``, so the live picker's hard constraints and its order are the ranking by
+    construction, and ``pick_contract`` is not edited: "the live picker does not change" holds without a
+    differential argument (``tests/test_long_term_rank_contracts.py`` still proves ``rank[0]`` is the pick,
+    over a grid). **Cost, measured by the review of 22 Nov 2026** on synthetic books of live size (1,100 and
+    1,400 quotes, the range ``chain_summary`` recorded on 19 and 20 Nov): the whole proposer costs a median
+    12.6 to 16.5 ms a cycle with the record on, against 0.4 ms with it off. It is paid on every cycle with a live
+    ``long_term`` pick, allowed or refused, because the ranking runs before the engine knows the verdict.
+
+    Never raises (``pick_contract`` does not); ``[]`` when nothing survives, ``direction`` is not ``"up"`` or
+    ``"down"`` or ``limit`` is not positive. ``held`` and ``cooled_off`` are the caller's and are not changed."""
+    ranked: list[OptionQuote] = []
+    seen = set(held or ())
+    for _ in range(max(0, int(limit))):
+        pick = pick_contract(quotes, direction, asof=asof, config=config, profile=profile,
+                             held=seen, cooled_off=cooled_off)
+        if pick is None:
+            break
+        ranked.append(pick)
+        seen.add(pick.occ_symbol)
+    return ranked

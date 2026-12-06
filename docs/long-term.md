@@ -80,6 +80,144 @@ entries elsewhere, CLAUDE.md included, still name the paths they had before.
 | `long_term_max_hold_days` (builder's own addition) | `45` | -- | 14-90 |
 | `long_term_max_fires_per_day` | `2` | moot | 1-5 |
 | `long_term_event_flatten_lead_days` | `3` | -- | 1-10 |
+| `long_term_same_day_only` (18 Nov 2026, section 4b) | `True` | `True` (`LONG_TERM_SAME_DAY_PINNED`) | bool |
+| `long_term_profit_floor_enabled` (24 Nov 2026, section 4c) | `True` | `False` (`LONG_TERM_PROFIT_FLOOR_PINNED`) | bool |
+| `long_term_profit_floor_arm` (24 Nov 2026, section 4c) | `0.10` | moot (off) | 0.03-0.30 |
+| `long_term_profit_floor_level` (24 Nov 2026, section 4c) | `0.0` (the settings row of 25 Nov 2026 holds `0.05`, E2) | moot (off) | 0.0-0.10, and below the arm |
+| `long_term_profit_floor_pause_min` (24 Nov 2026, section 4c) | `15.0` | `0.0` (`LONG_TERM_PROFIT_FLOOR_PAUSE_PINNED`) | 0-60 (0 is off) |
+| `long_term_session_end_stale_ok` (24 Nov 2026, section 4d) | `True` | `False` (`LONG_TERM_SESSION_END_STALE_PINNED`) | bool |
+| `long_term_first_entry_min` (27 Nov 2026, section 4e) | `20.0` (row `1.0`: the old rule; `LONG_TERM_FIRST_ENTRY_ROLLBACK`) | none (moot: `long_term` is off on prod) | 1-60 minutes |
+| `long_term_stop_second_reading` (27 Nov 2026, section 4e) | `True` | `False` (`LONG_TERM_STOP_SECOND_READING_PINNED`) | bool |
+| `long_term_stop_hard_fraction` (27 Nov 2026, section 4e) | `0.15` | moot (off) | 0.10-0.50, and above the stop (else the rule reads itself OFF) |
+
+(The stop and the daily-cap rows above are the 27 Oct build. The shipped defaults are 0.20 and 10; on 24 Nov 2026 a
+settings row held the stop at 0.15 for one week, see CLAUDE.md section 4, LONG-TERM-STOP-15; from the restart for the Fri 27 Nov 2026 open a row holds it at 0.10, his answer of 26 Nov 2026, 20:40:38 ET, see LONG-TERM-STOP-10 in the same entry.)
+
+## 4e. The two Monday rules (LONG-TERM-FIRST-ENTRY and LONG-TERM-STOP-2READINGS, 27 Nov 2026)
+
+Paper account only. Briefs: `docs/audit/research/long-term-first-buy-0950-2026-11-27.md` and
+`docs/audit/research/long-term-stop-2readings-2026-11-27.md`. CLAUDE.md section 4 holds the entries.
+
+* **First buy.** Risk rule R23 (`risk/rules.py`, after R22) refuses a `long_term` BUY before the exchange calendar's open plus
+  `long_term_first_entry_min` minutes on the Eastern date (09:50 ET on a normal day with 20). The direction is read from 09:31; only
+  the buy waits. A refused candidate keeps its prediction row and its refusal row. Row `long_term_first_entry_min` 1.0 is the old rule.
+* **Stop.** `long_term_exits.decide` sells at the stop only at the SECOND fresh printed bid in a row at or under the line (10%), or at
+  once at the hard line (`long_term_stop_hard_fraction`, 15%). A first reading is a HOLD that says so; the same-day sale and the
+  profit floor still decide first; a stale cycle neither counts nor resets; a lot opened before the last restart gets the plain stop.
+  The memory is `Engine._stop_readings` (keyed like the floor's), handed to `decide(stop_previous_bid=..., stop_memory=...)`.
+  Row `long_term_stop_second_reading` false is the old stop.
+
+## 4c. Profit floor (LONG-TERM-PROFIT-FLOOR, 24 Nov 2026)
+
+Paper account only. Brief: `docs/audit/research/long-term-profit-floor-2026-11-24.md`. A lot is **armed** once a fresh
+printed bid has been at or above +10% of the price paid (`long_term_profit_floor_arm`). An armed lot is sold at the first
+later fresh printed bid at or below the floor level, a share of the price paid (`long_term_profit_floor_level`: built in at 0.0,
+the price paid itself, break-even; **+5% since the operator's settings row of Wed 25 Nov 2026**, E2: an armed lot is sold at or below
++5% of the price paid). It is **not** a give-back from the peak.
+
+* **Where it sits.** `long_term_exits.decide`, rung 7a: after the same-day sale and before the final hold, so it can only
+  turn a HOLD into a sale. The target, the stop, the event flatten, the max hold and the same-day sale keep their labels,
+  prices and timing; a lot inside the flatten window is sold as `long_term_session_end` (a must-fill offer) and never as a
+  floor sale. Its reason is `long_term_profit_floor` (not `long_term_floor`, which the nightly loop's `floor_ride` rung uses
+  for a profit sale). It is not a must-fill reason and not a profit sale.
+* **The memory.** The engine keeps each lot's highest fresh printed bid since the fill (`Engine._profit_floor_peaks`, keyed
+  by venue, contract and fill time) and hands it to `decide(floor_peak=...)`. Only a fresh printed bid arms a lot (the 30 s
+  bound, the lower of the sellable and the printed bid: the very bid `decide` reads). A held-read quote arms like a chain
+  quote. **A restart forgets which lots were armed and does not work it out again:** a lot is armed again by the next fresh
+  printed bid at the arm level (today's rules, never an extra sale, until then).
+* **Without a memory the rung is inert:** the replays, the nightly loop and the hypothetical lot of an entry candidate pass
+  no `floor_peak`.
+* **After a floor sale (fix round, 24 Nov 2026).** (a) The sold contract joins the re-buy hold whatever the result
+  (`long_term_exits.REBUY_HOLD_ANY_RESULT`, the `reentry_after_profit_cooloff_minutes` window): a sale filled exactly at the price
+  paid is a gross round trip of 0.0, which the loss cool-off (`< 0.0`) does not hold, and the floor is in neither profit set (a gain
+  reason's in-cycle retry is not sent under the price paid). (b) **No new `long_term` entry at all** (any contract, any side) for
+  `long_term_profit_floor_pause_min` trading minutes, refused in the engine's candidate loop beside the last-entry buffer, same session
+  only, active only while the floor is on, said as a routine note, and seeded across a restart from the ledger's floor sales of the day.
+  Why: in a 24-minute oscillation of 15% every floor sale was answered, in its own cycle, by an entry in the neighbouring strike (5
+  entries and 3 floor sales against 2 entries and none with the floor off); with the pause 4 entries and 2 sales, none in a floor
+  sale's cycle and none inside the 15 minutes. 0 turns the pause off (one row, kept by `standing_rollback_rows`).
+* **Paper only, and enforced:** `LONG_TERM_PROFIT_FLOOR_PINNED` holds a prod profile at False, and the engine checks the exact
+  `True` and the exact `paper` profile again. Rollback is one row to SET: `long_term_profit_floor_enabled` false
+  (`LONG_TERM_PROFIT_FLOOR_ROLLBACK`; kept by `standing_rollback_rows`), then a restart. The level alone goes back with
+  `config_sync --set long_term_profit_floor_level=0.0` (the row is on `tbot.config.OPERATOR_SET_ROWS`, so a bare `--apply` leaves it),
+  then a restart; the configuration is read once at boot.
+* **Not claimed:** any edge. The replay is hindsight on 19 same-day lots (2 changed, one window) and 14 lots of an older
+  era (the floor cost money there).
+
+## 4d. Close sale off the last known bid (LONG-TERM-SESSION-END-STALE, 24 Nov 2026)
+
+Paper account only. Brief: `docs/audit/research/long-term-session-end-stale-bid-2026-11-24.md`. A lot that is **due** for the
+same-day sale (section 4b) and has had **no fresh printed bid** is, in the last 10 minutes before the exchange calendar's close
+(15:50 on a full day, 12:50 on a 13:00 close; `long_term_exits.STALE_SALE_LEAD_MIN`), offered for sale off the **last known printed
+bid of today's session** instead of being held overnight.
+
+* **A stated exception.** Everywhere else `long_term` sells only off a fresh printed bid (the 30 s bound). This one rung strikes a
+  **limit** from an OLD print, because the alternative is a lot carried overnight against the same-day rule. The fill price is the
+  venue's own bid; the print is never the fill. Six ticks under (twice `exit_first_concession_ticks`: it is a must-fill reason), the
+  lower of the printed bid and the corrected bid, and every declined offer is lower than the last (5% of the book a cycle, up to 50%).
+* **Where it sits.** Inside the due branch of `long_term_exits.decide` (the branch that held the lot with "no fresh printed bid ...
+  asked again every cycle"), reached only through the keyword `stale_sale_before_end_min`, which the live exit stage alone passes
+  (`Engine._stale_sale_window_min`: the key exactly `True` and the profile exactly `paper`). The replays, the nightly loop, the
+  parameter-candidate test and the manual-Sell verdict line never pass it. Its reason is `long_term_session_end_stale`; it is in
+  `MUST_FILL_REASONS` and in no re-buy set. The order goes through the same exit loop and the same order path as every other exit.
+* **What it needs.** A print from TODAY's session of known age (never one from before the open, never an unknown age), a finite
+  positive printed bid and corrected bid, and a calendar that answers. With no quote object at all nothing can be sold.
+* **Event flatten and max hold (26 Nov 2026, his answer of 20:33:21 ET).** The event-flatten and max-hold rungs return their own
+  HOLD on "no fresh printed bid" before the same-day rung. Since 26 Nov 2026 each asks the same close sale first
+  (`_stale_sale_for_a_hold`), only when the caller passed the lead AND the lot is due for the same-day sale, so a lot that missed
+  its sale is offered off its last printed bid in the last 10 minutes instead of being carried overnight. The reason is the same
+  (`long_term_session_end_stale`); the detail says which hold it was. With the same-day rule off nothing is due, so nothing changes.
+* **Not covered:** a venue that answered "no two-sided
+  market" this cycle (the old print then prices a limit the venue cannot fill: a non-fill, not a loss); a host asleep; a halted
+  ladder. Nothing can be sold after 16:00.
+* **Paper only, and enforced:** `LONG_TERM_SESSION_END_STALE_PINNED` holds a prod profile at False. Rollback is one row to SET:
+  `long_term_session_end_stale_ok` false (`LONG_TERM_SESSION_END_STALE_ROLLBACK`; kept by `standing_rollback_rows`), then a restart.
+* **Not claimed:** any edge, a probability of the failure (none seen live since the held read went live), or that a deep limit fills
+  on a real venue as it did on the sandbox.
+
+## 4b. Same-day sale (LONG-TERM-SAME-DAY, 18 Nov 2026)
+
+Paper account only. Plan: `docs/PLAN-2026-11-18-EVENING-BUILD.md` section 6.4. This **supersedes,
+for paper `long_term`, the 27 Oct hold of "2 weeks to a month"**: with `long_term_same_day_only`
+True (the paper default) a lot is sold the day it is bought. The 45-day ceiling and the 3-day event
+flatten stay as backstops for a lot whose sale did not fill.
+
+* **Exit side.** `long_term_exits.decide` has a last rung, `LongTermExitReason.SESSION_END`
+  (`long_term_session_end`), after the target and the stop. It is due when the lot opened on an
+  earlier Eastern day (sold at the first fresh printed bid) or when `now` is inside the flatten
+  window (`close_before_end_min`: 20 minutes before the close, 30 on the two days before a
+  release, from the exchange calendar, so 12:40 on a 13:00 half day). A due lot with no fresh
+  printed bid HOLDS and its `exit_detail` says "same-day sale due, no fresh printed bid"; it is
+  asked again every cycle, except in the last 10 minutes before the close while `long_term_session_end_stale_ok` is on (paper
+  only): then it is offered for sale off the last known bid of the day (section 4d). A fault in the rung's own reading holds and says so, and cannot skip
+  the target or the stop. `close_before_end_min=None` means "no window" (only a hand-built context
+  passes none; the parameter-candidate test passes the engine's own window). The sale is a must-fill offer (`MUST_FILL_REASONS`, twice
+  `exit_first_concession_ticks`); the -20% stop keeps its own concession.
+* **Entry side.** No new `long_term` entry in the last `LONG_TERM_LAST_ENTRY_BUFFER_MIN` (10)
+  minutes before the flatten, applied per intent in the engine's candidate loop while the switch is
+  True. With 60-second cycles it refuses from 15:29:00 (15:19:00 before a release, 12:29:00 on a half
+  day). A refused candidate leaves no `long_term_prediction` row.
+* **Learning loop.** `rules/bases.py` writes the `long_term` base from the key (same-day: flat by
+  the flatten's 370 minutes; otherwise the 45-day overnight hold); `long_term_profile_for` takes
+  `same_day_only` from the rule's own `exit.overnight`. `long_term@flat1540` equalled the new base and
+  was deleted; `long_term@overnight` (the rule paper ran before) is an observed rule.
+* **Rollback.** One row to SET: `long_term_same_day_only` false (`LONG_TERM_SAME_DAY_ROLLBACK`,
+  kept by `standing_rollback_rows`), then a restart. A prod profile holds the key at True.
+  **What the rollback does to the learning loop (review note, 18 Nov 2026):** the loop's seed files
+  `rules/seed/long_term@base.json` and `long_term@one_a_day.json` are static and write the SAME-DAY
+  exit (`max_hold_minutes` 370, `overnight` false). With the row set the freeze runs the overnight
+  strategy, so both files are refused at registration ("must be the long_term strategy as the
+  freeze runs it"); `long_term@overnight` is the file that matches the rolled-back strategy. This
+  is by design (a control is the strategy as the freeze runs it), not a defect: after a rollback,
+  register the controls from files written for it.
+* **Display.** The positions panel says "sold the same day ..." for a long_term lot while the rule
+  is on (`hold_note`), not a multi-week hold; the 45-day `max_hold_days` it still serves is the
+  backstop.
+* **Parameter candidates.** The hypothetical lots of the parameter-candidate test resolve against
+  the same flatten window the live engine uses (`Engine.flatten_window_min`,
+  `LongTermCandidateContext.close_before_end_min`), so a candidate lot bought at 10:00 is sold the
+  same day, as the live one is.
+* **Not claimed: any edge.** The replay has no stable sign; this is the operator's risk rule.
 
 ## 5. Rollback
 
@@ -190,3 +328,14 @@ paragraphs around it.
   through a bare `config_sync --apply`), then a restart. All nine keys are new, so nothing needs
   clearing by name at deployment. Detail, files and tests: `docs/long-term.md`.
 ```
+
+## 10. Amended 21 Nov 2026 (R17-EVERY-REPORT): the event flatten and a lot opened today
+
+The 3-calendar-day earnings/deliveries lead-time flatten (`long_term_event_flatten_lead_days`,
+section 9) no longer sells a lot that was opened TODAY (Eastern date) while the same-day sale is on
+(`long_term_same_day_only`) and the R17 same-day allowance is on (`earnings_blackout_mode`
+`same_day`, paper only). The same-day sale sells it before the close: 15:30 ET on the day before
+a report and on the report day. A lot from an earlier day, or with no known fill time, is still
+flattened at the first fresh printed bid. With `earnings_blackout_mode` `full` or
+`long_term_same_day_only` false the flatten is as it was. The sentence above ("WITHOUT the
+same-day-close exemption") describes the 27 Oct 2026 build. See `docs/r17-same-day.md` section 10.

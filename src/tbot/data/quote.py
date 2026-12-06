@@ -42,6 +42,19 @@ Before that, staleness came only from the one-hour bound, so between 20:00 and
 21:00 ET the dashboard painted a live green chip on a session that had closed.
 A stale extended price shown as current is the kind of number that reads as
 information and is not.
+
+**Asked only inside the extended session (N1, 26 Nov 2026).** Outside that
+window the answer is the last close replayed, and nothing reads it: the spot
+rotation ignores a print the window has shut, the mark-correction veto is refused
+outside the regular session anyway, and the pre-market recorder reads it only
+from 09:25 to 09:30 ET. From 14 Nov to 17:22 ET on 26 Nov 2026, 7,973 of the
+14,929 requests the bot made (53.4%) fell outside the window. His answer of Thu 26 Nov 2026,
+13:52:25 ET, was "Yes, 04:00-20:00 only (Recommended)". :func:`quote_ask` is the
+one place that says when the quote is asked: the exchange calendar's own
+``pre``/``post`` of the cycle's EASTERN date, so a weekend and a market holiday
+are never asked and a 13:00 half day ends at the calendar's 17:00 (a reading of
+his 20:00, said in CLAUDE.md). :data:`ASK_ONLY_IN_EXTENDED_SESSION` is the
+rollback.
 """
 
 from __future__ import annotations
@@ -57,10 +70,12 @@ import pandas_market_calendars as mcal
 
 from tbot.compute.timeto import market_date
 from tbot.data.fetch import BOT_USER_AGENT
+from tbot.market_calendar import ET
 
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "ASK_ONLY_IN_EXTENDED_SESSION",
     "EXTENDED_CLOSE_ET",
     "EXTENDED_OPEN_ET",
     "MAX_CLOCK_AHEAD_S",
@@ -70,6 +85,8 @@ __all__ = [
     "ExtendedQuote",
     "StockAnalysisQuoteClient",
     "parse_quote",
+    "quote_ask",
+    "quote_hours_boot_line",
 ]
 
 QUOTE_URL = "https://stockanalysis.com/api/quotes/s/{symbol}"
@@ -87,8 +104,9 @@ MAX_CLOCK_AHEAD_S = 30.0
 
 A stamp from the future is a broken clock on one side or the other, not the
 freshest print there could be, and clamping it to age zero hid exactly that.
-Thirty seconds is Pyth's own bound (``MAX_PYTH_STAMP_AGE_S``); measured on this
-endpoint 2026-09-23 07:31 ET, ``ets`` sat 3s *behind* our clock.
+Thirty seconds was the bound of the Pyth source's stamp rule (removed 26 Nov 2026,
+P1) and is still the one in ``webull_chain.MAX_STOCK_PRINT_REALTIME_AGE_S``;
+measured on this endpoint 2026-09-23 07:31 ET, ``ets`` sat 3s *behind* our clock.
 """
 
 QUOTE_BREAKER_FAILURES = 3
@@ -99,7 +117,8 @@ Every network call has a timeout *and a per-host breaker*. This one had only
 the timeout: the live log shows 28 consecutive per-cycle failures from 23:08 to
 23:35 ET on 2026-09-22, every one dialled, and nine of that night's 104 failures
 a full 10-second ReadTimeout on the serial path before the tick. Same numbers
-as ``PYTH_BREAKER_*`` beside it. A skipped cycle is an absent quote, which is
+as the Pyth source's breaker beside it (three failures, 300 s; removed 26 Nov 2026,
+P1). A skipped cycle is an absent quote, which is
 what a failed one already was.
 """
 
@@ -135,6 +154,97 @@ def _extended_window(day: dt.date) -> tuple[dt.datetime, dt.datetime] | None:
         return None
     row = sched.loc[key]
     return row["pre"].to_pydatetime(), row["post"].to_pydatetime()
+
+
+ASK_ONLY_IN_EXTENDED_SESSION = True
+"""N1 (26 Nov 2026): the loop asks the stockanalysis quote only inside the exchange calendar's extended session of the cycle's Eastern date
+(04:00-20:00 ET on a full trading day, 04:00-17:00 ET on a 13:00 half day), never on a weekend or a market holiday. His answer of 13:52:25 ET was
+"Yes, 04:00-20:00 only (Recommended)".
+
+``False`` is the rollback: the quote is asked every cycle, day and night, as before N1 (then restart). It is a module constant and not a settings
+row on purpose: a new ``DEFAULTS`` key moves the frozen-configuration hash of every unregistered rule, and this is a host's request policy toward
+one vendor, not a trading dial. Only the boolean ``True`` gates; any other value reads as off."""
+
+_CALENDAR_FAULT_LOGGED = False
+"""One WARNING per process when the calendar cannot answer: a cycle must not write one a minute."""
+
+_NEXT_TRADING_DAY_WORDS = "the next trading day's 04:00 ET"
+
+
+def _day_words(day: dt.date) -> str:
+    return f"{day:%a} {day.day} {day:%b}"
+
+
+def _next_ask_words(at: dt.datetime, day: dt.date,
+                    window: tuple[dt.datetime, dt.datetime] | None) -> str:
+    """When the quote is asked again, from the calendar: this morning's ``pre`` if ``at`` is before it, else the first later day (within ten) that
+    has a window. Never raises."""
+    try:
+        pre = None
+        if window is not None and at < window[0]:
+            pre = window[0]
+        else:
+            probe = day
+            for _ in range(10):
+                probe += dt.timedelta(days=1)
+                later = _extended_window(probe)
+                if later is not None:
+                    pre = later[0]
+                    break
+        if pre is None:
+            return _NEXT_TRADING_DAY_WORDS
+        local = pre.astimezone(ET)
+        return f"{local:%H:%M} ET {_day_words(local.date())}"
+    except Exception:
+        return _NEXT_TRADING_DAY_WORDS
+
+
+def quote_ask(at: dt.datetime) -> tuple[bool, str]:
+    """``(asked, sentence)``: whether the cycle at ``at`` asks the quote, and why, in words the log and the page use.
+
+    Asked when ``pre <= at < post`` of the exchange calendar's extended session of ``at``'s EASTERN date (``pre`` inclusive, ``post`` exclusive: the
+    comparison :attr:`ExtendedQuote.session_is_open` makes), and not on a day the calendar calls closed. The Eastern date, never the UTC date: at 19:30
+    ET the UTC date is already tomorrow. It never raises and it fails OPEN: the three cases that cannot be placed (the switch off, a naive clock, a
+    calendar that raises) all say ``asked``, which is what the loop did before N1, so a fault here cannot blind the in-session veto. One function, so
+    the gate, the state line and the boot line cannot say different things."""
+    global _CALENDAR_FAULT_LOGGED
+    if ASK_ONLY_IN_EXTENDED_SESSION is not True:
+        return True, "asked: ASK_ONLY_IN_EXTENDED_SESSION is False"
+    try:
+        aware = isinstance(at, dt.datetime) and at.utcoffset() is not None
+    except Exception:
+        aware = False
+    if not aware:
+        return True, "asked: the cycle clock is not an aware time, so the calendar cannot place it"
+    try:
+        day = market_date(at)
+        window = _extended_window(day)
+    except Exception as exc:
+        if not _CALENDAR_FAULT_LOGGED:
+            _CALENDAR_FAULT_LOGGED = True
+            log.warning("stockanalysis quote: the exchange calendar could not answer (%s); the quote is asked every cycle until it can",
+                        type(exc).__name__)
+        return True, f"asked: the exchange calendar could not answer ({type(exc).__name__})"
+    words = _day_words(day)
+    if window is None:
+        return False, (f"not asked: the exchange is closed on {words} (exchange calendar); "
+                       f"asked again from {_next_ask_words(at, day, None)}")
+    pre, post = window
+    span = f"{pre.astimezone(ET):%H:%M}-{post.astimezone(ET):%H:%M} ET"
+    if pre <= at < post:
+        return True, f"asked: inside the extended session of {words}, {span} (exchange calendar)"
+    return False, (f"not asked: outside the extended session of {words}, {span} (exchange calendar); "
+                   f"asked again from {_next_ask_words(at, day, window)}")
+
+
+def quote_hours_boot_line(now: dt.datetime) -> str:
+    """The one boot line: the rule, what it says now, and the way back."""
+    if ASK_ONLY_IN_EXTENDED_SESSION is not True:
+        return "stockanalysis quote: asked once a cycle, day and night (ASK_ONLY_IN_EXTENDED_SESSION is False)."
+    _asked, why = quote_ask(now)
+    return ("stockanalysis quote: asked once a cycle only inside the exchange calendar's extended session "
+            "(04:00-20:00 ET on a full trading day, 04:00-17:00 ET on a 13:00 half day), never on a weekend or a market holiday; "
+            f"now: {why}. Rollback: set ASK_ONLY_IN_EXTENDED_SESSION to False in src/tbot/data/quote.py, then restart.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -334,6 +444,10 @@ class StockAnalysisQuoteClient:
 
     Never raises to the caller. An absent quote is a missing panel, never a
     failed cycle: this is context, and nothing decides on it.
+
+    Since N1 (26 Nov 2026) the loop asks it only inside the exchange calendar's
+    extended session (:func:`quote_ask`); this client does not know the hour and
+    answers whatever it is asked.
 
     A failed request is counted, and after :data:`QUOTE_BREAKER_FAILURES` in a
     row the host is not dialled for :data:`QUOTE_BREAKER_COOLDOWN_S`. One failed

@@ -40,7 +40,12 @@ EXPIRY = dt.date(2026, 11, 24)
 # (target_dte=28, stop_fraction=0.20, take_profit_fraction=0.15), exactly as the live bot does
 # when no settings row overrides a key.
 CFG: dict = {"max_spread_fraction": 0.05, "min_open_interest": 200,
-            "single_leg_delta_min": 0.08, "single_leg_delta_max": 0.65}
+            "single_leg_delta_min": 0.08, "single_leg_delta_max": 0.65,
+            # LONG-TERM-SAME-DAY (18 Nov 2026): the exit-side fixtures hold a lot for days, and a
+            # config with no `long_term_same_day_only` reads the shipped default (True), which sells
+            # such a lot at the first fresh bid whatever the stop and target keys say. These tests
+            # are about those two keys, so they pin the rollback row.
+            "long_term_same_day_only": False}
 
 
 @pytest.fixture()
@@ -185,6 +190,53 @@ def test_a_resubmitted_fire_replaces_the_rows_own_content_not_just_its_count(con
 
 
 # ======================================================================= entry-side resolution
+
+CFG_DEFAULT = {k: v for k, v in CFG.items() if k != "long_term_same_day_only"}
+"""The paper configuration the live bot runs: no ``long_term_same_day_only`` key, so the reader's
+shipped default (True) applies. (``CFG`` above pins the rollback row for the tests that hold a lot
+for days.)"""
+
+
+def test_a_hypothetical_lot_was_carried_overnight_while_the_live_rule_sells_it_the_same_day(conn):
+    """Review fix 2 (18 Nov 2026): ``decide`` was called with no flatten window here, so a
+    hypothetical lot bought at 10:00 was carried past 15:40 (and sold the next morning) while the
+    live rule sells it the same day -- the candidate test compared against a rule the bot no longer
+    runs. With the window the live engine hands ``decide`` (20 minutes, from ``Engine.
+    flatten_window_min``) the lot resolves at 15:45 the SAME day; without it (a hand-built
+    context) it stays open, which is what the old call did."""
+    near, far = _near_far_quotes()
+    real_pick = pick_contract([near, far], "up", asof=ASOF, config=CFG_DEFAULT,
+                              profile=profile_from_config(CFG_DEFAULT))
+    _call(conn, "long_term_target_dte", 66.0, now=NOW, asof=ASOF, config=CFG_DEFAULT,
+         snapshot=_FakeSnapshot([near, far]), direction="up",
+         real_entry_occ_symbol=real_pick.occ_symbol)
+    assert _rows(conn, key="long_term_target_dte", status="open"), "the fixture's own premise"
+
+    # 15:45 the same day: the bid is +3.3% of the $9.00 paid, inside the target and stop band, so
+    # only the same-day rung can sell it.
+    in_band = _quote(occ_symbol=far.occ_symbol, expiry=far.expiry, right="C", delta=0.33,
+                     ask=9.40, bid=9.30, open_interest=500)
+    late = dt.datetime(2026, 10, 27, 15, 45, tzinfo=ET)
+    _call(conn, "long_term_target_dte", 66.0, now=late, asof=ASOF, config=CFG_DEFAULT,
+         snapshot=_FakeSnapshot([in_band]), direction=None, real_entry_occ_symbol=None,
+         close_before_end_min=None)
+    assert _rows(conn, key="long_term_target_dte", status="open"), (
+        "with no window known the lot is not due the same day (the earlier-day half only)")
+    _call(conn, "long_term_target_dte", 66.0, now=late, asof=ASOF, config=CFG_DEFAULT,
+         snapshot=_FakeSnapshot([in_band]), direction=None, real_entry_occ_symbol=None,
+         close_before_end_min=20.0)
+    (row,) = _rows(conn, key="long_term_target_dte")
+    assert row["status"] == "resolved" and row["resolution"] == "WIN", dict(row)
+    assert row["pnl_dollars"] == pytest.approx((9.30 - 9.00) * 100.0)
+    # ...and the same lot at 15:39 (a minute short of the window) is still open
+    conn.execute("DELETE FROM strategy_parameter_candidate")
+    _call(conn, "long_term_target_dte", 66.0, now=NOW, asof=ASOF, config=CFG_DEFAULT,
+         snapshot=_FakeSnapshot([near, far]), direction="up",
+         real_entry_occ_symbol=real_pick.occ_symbol)
+    _call(conn, "long_term_target_dte", 66.0, now=dt.datetime(2026, 10, 27, 15, 39, tzinfo=ET),
+         asof=ASOF, config=CFG_DEFAULT, snapshot=_FakeSnapshot([in_band]), direction=None,
+         real_entry_occ_symbol=None, close_before_end_min=20.0)
+    assert _rows(conn, key="long_term_target_dte", status="open")
 
 def test_an_open_entry_candidate_resolves_win_against_a_later_cycles_real_bid(conn):
     near, far = _near_far_quotes()

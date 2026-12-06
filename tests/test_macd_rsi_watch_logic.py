@@ -3,6 +3,15 @@
 Each test is named after the way it goes wrong and was mutation-proven (the list of mutants is in
 ``docs/macd-rsi-pages.md``). The core is a local fake (``macd_rsi_watch_support.FakeCore``) with
 the names the real ``tbot.shadow_learning.compute.macd_rsi`` exports.
+
+**N13 (20 Nov 2026) changed this file.** SPY and QQQ were removed from the watcher. The tests that
+drove a SPY session through ``run_cycle`` (the entry minute, a restart, a caught-up restart, a
+blocked second signal, the order-field scan) moved to ``test_macd_rsi_watch_learned.py``, where the
+same state machine (``_advance_shadow``) runs for the one shadow profile left (TSLA's
+``learned_15m``); the pure-function tests here (entry, exits, caps, grades, the pre-market block)
+keep a ``"SPY"`` label only because the functions take any symbol. The pre-market, pin and
+never-raises tests now use TSLA, and a test that needed a request in session now uses the
+pre-market, because in session the watcher sends none.
 """
 from __future__ import annotations
 
@@ -53,7 +62,7 @@ def _bars(price, *, history_sessions: int = 1):
 
 
 def _watcher(tmp_path, bars, core=None, *, config=None, env=None, quotes=None):
-    quotes = quotes or FakeQuotes({"SPY": bars, "QQQ": bars, "TSLA": bars})
+    quotes = quotes or FakeQuotes({"TSLA": bars})
     watcher = MacdRsiWatcher(
         quotes=quotes, data_dir=tmp_path,
         config={"macd_rsi_watch_enabled": True, **(config or {})},
@@ -74,34 +83,7 @@ def _rows(tmp_path, symbol, kind):
 
 
 # ---------------------------------------------------------------------------- the entry
-def test_a_shadow_trade_filled_on_its_signal_bar(tmp_path):
-    """The signal comes from the five-minute bar that closes at 10:00. The entry is the OPEN of
-    the one-minute bar stamped 10:00 (the first minute after the signal bar), read only once that
-    minute is final. It is not the signal bar's close (500.00), not a minute inside the signal bar,
-    and it is not written before the entry minute is final."""
-    watcher, _quotes = _watcher(tmp_path, _bars(_path(GAP_OPEN, 0.0)))
-    first_open_seen = None
-    now = et(MON, 9, 31, 10)
-    while now <= et(MON, 10, 8):
-        watcher.run_cycle(now)
-        if first_open_seen is None and _rows(tmp_path, "SPY", "shadow_open"):
-            first_open_seen = now
-        now += dt.timedelta(seconds=30)
-
-    signals = _rows(tmp_path, "SPY", "shadow_signal")
-    opens = _rows(tmp_path, "SPY", "shadow_open")
-    assert len(signals) == 1 and len(opens) == 1
-    assert signals[0]["side"] == "call" and signals[0]["closes_at"] == SIGNAL_CLOSE.isoformat()
-    row = opens[0]
-    assert row["status"] == "opened"
-    assert row["entry_ts"] == SIGNAL_CLOSE.isoformat(), "the entry is not the minute after the signal bar"
-    assert row["entry_px"] == GAP_OPEN, "the entry used a price other than the next minute's open"
-    assert row["entry_px"] != 500.0                       # the signal bar's close
-    assert first_open_seen is not None and first_open_seen >= et(MON, 10, 1, 5), (
-        f"the entry was written at {first_open_seen}, before its minute was final")
-    assert row["option_estimate"] is None and "no option quote is read" in row["option_note"]
-
-
+# (the end-to-end entry, restart and cap tests moved to test_macd_rsi_watch_learned.py: N13)
 def test_a_signal_whose_entry_minute_was_never_served_was_given_a_price():
     bars = [b for b in full_session(MON, lambda ts: 500.0) if b.ts != SIGNAL_CLOSE]
     sig = {"closes_at": SIGNAL_CLOSE.isoformat()}
@@ -235,96 +217,7 @@ def test_a_horizon_grade_was_given_before_it_was_due_or_after_the_close():
 
 
 # ------------------------------------------------------------------- the whole shadow day
-def test_a_shadow_target_trade_graded_end_to_end_and_survived_a_restart(tmp_path):
-    bars = _bars(_path(GAP_OPEN, 0.05))
-    watcher, quotes = _watcher(tmp_path, bars)
-    _run(watcher, et(MON, 9, 31, 10), et(MON, 10, 4, 10))
-    watcher = None                                                    # the process dies mid-trade
-    again, _ = _watcher(tmp_path, bars, quotes=quotes)
-    _run(again, et(MON, 10, 5, 10), et(MON, 11, 5, 10))
-
-    exits = _rows(tmp_path, "SPY", "shadow_exit")
-    assert len(exits) == 1 and exits[0]["exit_reason"] == "target"
-    grades = {r["horizon_min"]: r for r in _rows(tmp_path, "SPY", "shadow_grade")}
-    assert grades[30]["grade"] == "done" and grades[60]["grade"] == "done"
-    assert grades[30]["ret_bp"] > 0
-
-    # the same clocks again write nothing twice (idempotent natural keys)
-    counts = {k: len(_rows(tmp_path, "SPY", k)) for k in
-              ("bar", "shadow_signal", "shadow_open", "shadow_exit", "shadow_grade", "cycle")}
-    third, _ = _watcher(tmp_path, bars, quotes=quotes)
-    _run(third, et(MON, 10, 5, 10), et(MON, 11, 5, 10))
-    assert {k: len(_rows(tmp_path, "SPY", k)) for k in counts} == counts
-
-    # a single uninterrupted run reaches the same exit
-    solo_dir = tmp_path / "solo"
-    solo, _ = _watcher(solo_dir, bars)
-    _run(solo, et(MON, 9, 31, 10), et(MON, 11, 5, 10))
-    solo_exit = [r for r in WatchLog(solo_dir).read_day("SPY", MON) if r["kind"] == "shadow_exit"]
-    assert solo_exit[0]["exit_px"] == exits[0]["exit_px"]
-    assert solo_exit[0]["exit_ts"] == exits[0]["exit_ts"]
-
-
-def test_a_blocked_and_a_second_signal_are_recorded_not_traded(tmp_path):
-    second = et(MON, 10, 10)
-    core = FakeCore({SIGNAL_CLOSE: "call", second: "call"})
-    watcher, _ = _watcher(tmp_path, _bars(_path(GAP_OPEN, 0.0)), core)
-    _run(watcher, et(MON, 9, 31, 10), et(MON, 10, 14, 10))
-    opens = {r["signal_key"]: r for r in _rows(tmp_path, "SPY", "shadow_open")}
-    assert len(opens) == 2
-    statuses = sorted(r["status"] for r in opens.values())
-    assert statuses == ["blocked", "opened"], statuses
-    blocked = next(r for r in opens.values() if r["status"] == "blocked")
-    assert "already open" in blocked["reason"]
-
-
-def test_a_restart_that_caught_up_blocked_a_signal_behind_a_trade_it_had_already_sold(tmp_path):
-    """A process that was down for 45 minutes finds two pending signals and every minute final.
-    The first trade is stopped out long before the second signal's entry, so the second must be
-    OPENED (its entry is past the cool-off), not blocked as 'a position is already open'. The open
-    trades are settled before the pending signals are resolved."""
-    bars = _bars(_path(GAP_OPEN, -0.05))
-    log = WatchLog(tmp_path)
-    keys = _write_signals(log, (SIGNAL_CLOSE, et(MON, 10, 40)))
-    # the first trade was opened by the process that died; its sale was never decided
-    assert log.append("SPY", MON, "shadow_open", f"open|{keys[0]}", _opened_row(keys[0]))
-    watcher, _ = _watcher(tmp_path, bars, FakeCore())
-    watcher.run_cycle(et(MON, 11, 5, 10))
-    watcher.run_cycle(et(MON, 11, 5, 40))
-    opens = {r["signal_key"]: r for r in _rows(tmp_path, "SPY", "shadow_open")}
-    assert opens[keys[1]]["status"] == "opened", opens[keys[1]]
-    exits = _rows(tmp_path, "SPY", "shadow_exit")
-    assert {r["exit_reason"] for r in exits} == {"stop"} and len(exits) == 2
-
-
-def test_a_second_pending_signal_was_blocked_by_a_trade_opened_in_the_same_cycle(tmp_path):
-    """Both signals are pending and every minute is final. The first is opened, and its stop is
-    decided at once, so the second must find it sold (entry past the cool-off) and be opened too."""
-    log = WatchLog(tmp_path)
-    keys = _write_signals(log, (SIGNAL_CLOSE, et(MON, 10, 40)))
-    watcher, _ = _watcher(tmp_path, _bars(_path(GAP_OPEN, -0.05)), FakeCore())
-    watcher.run_cycle(et(MON, 11, 5, 10))
-    watcher.run_cycle(et(MON, 11, 5, 40))
-    opens = {r["signal_key"]: r["status"] for r in _rows(tmp_path, "SPY", "shadow_open")}
-    assert opens == {keys[0]: "opened", keys[1]: "opened"}, opens
-
-
-def _write_signals(log, closes):
-    keys = []
-    for close in closes:
-        slot = close - dt.timedelta(minutes=5)
-        key = f"{slot.isoformat()}|call"
-        assert log.append("SPY", MON, "shadow_signal", f"sig|{key}",
-                          {"signal_key": key, "side": "call", "profile": "base",
-                           "slot_ts": slot.isoformat(), "closes_at": close.isoformat()})
-        keys.append(key)
-    return keys
-
-
-def _opened_row(key):
-    return {"signal_key": key, "side": "call", "profile": "base", "status": "opened",
-            "entry_ts": SIGNAL_CLOSE.isoformat(), "entry_px": GAP_OPEN, "target_bp": 15.0,
-            "stop_bp": 15.0, "option_estimate": None}
+# (the end-to-end shadow day moved to test_macd_rsi_watch_learned.py: N13, see the header)
 
 
 # ---------------------------------------------------------------------------- pre-market
@@ -392,11 +285,11 @@ def test_the_premarket_look_for_text_states_conditions_and_predicts_nothing():
 
 def test_the_watcher_recorded_the_premarket_once_a_day_and_asked_every_five_minutes(tmp_path):
     bars = _pre_bars((9, 20))
-    quotes = FakeQuotes({"SPY": bars, "QQQ": bars, "TSLA": bars})
+    quotes = FakeQuotes({"SPY": bars, "QQQ": bars, "TSLA": bars})   # the others are served, not asked
     watcher, _ = _watcher(tmp_path, bars, quotes=quotes)
     _run(watcher, et(MON, 8, 0, 5), et(MON, 9, 26, 5), step_s=60)
 
-    for symbol in ("TSLA", "SPY", "QQQ"):
+    for symbol in ("TSLA",):
         pre = [r for r in WatchLog(tmp_path).read_day(symbol, MON) if r["kind"] == "premarket"]
         assert len(pre) == 1, (symbol, len(pre))
         assert pre[0]["status"] == "ok" and pre[0]["look_for"]
@@ -407,22 +300,22 @@ def test_the_watcher_recorded_the_premarket_once_a_day_and_asked_every_five_minu
         assert 18 <= len(asked) <= 20, (symbol, len(asked))   # 08:00 to 09:26, every 5 minutes
         times = [c["now"] for c in asked[1:]]
         assert all((b - a).total_seconds() >= 300 for a, b in itertools.pairwise(times))
-    assert {c["category"] for c in quotes.calls if c["symbol"] == "TSLA"} == {"US_STOCK"}
-    assert {c["category"] for c in quotes.calls if c["symbol"] == "SPY"} == {"US_ETF"}
-    latest = WatchLog(tmp_path).read_latest("SPY")
+    assert {c["category"] for c in quotes.calls} == {"US_STOCK"}
+    assert {c["symbol"] for c in quotes.calls} == {"TSLA"}, "SPY or QQQ was asked for (N13)"
+    latest = WatchLog(tmp_path).read_latest("TSLA")
     assert latest["phase"] == "premarket" and latest["premarket"]["status"] == "ok"
 
     again, _ = _watcher(tmp_path, bars, quotes=quotes)
     _run(again, et(MON, 9, 21, 5), et(MON, 9, 26, 5))
-    assert len([r for r in WatchLog(tmp_path).read_day("SPY", MON) if r["kind"] == "premarket"]) == 1
+    assert len([r for r in WatchLog(tmp_path).read_day("TSLA", MON) if r["kind"] == "premarket"]) == 1
 
 
 def test_a_delayed_feed_was_used_for_the_premarket_look(tmp_path):
     bars = _pre_bars((9, 20))
-    quotes = FakeQuotes({"SPY": bars}, delay=15.0)
+    quotes = FakeQuotes({"TSLA": bars}, delay=15.0)
     watcher, _ = _watcher(tmp_path, bars, quotes=quotes)
     _run(watcher, et(MON, 9, 15, 5), et(MON, 9, 22, 5))
-    pre = [r for r in WatchLog(tmp_path).read_day("SPY", MON) if r["kind"] == "premarket"]
+    pre = [r for r in WatchLog(tmp_path).read_day("TSLA", MON) if r["kind"] == "premarket"]
     assert len(pre) == 1 and pre[0]["status"] == "not-computed", pre
     assert pre[0]["indicators"] is None
 
@@ -458,10 +351,11 @@ def test_the_watcher_ran_with_real_money_credentials(tmp_path):
     a prod profile, or the switch not exactly true, the watcher sends no request and writes no
     file. The same bars and config with a paper environment DO run (the positive control)."""
     bars = _bars(_path(GAP_OPEN, 0.0))
+    at = et(MON, 8, 30, 10)         # the pre-market: the one time the watcher sends a request (N13)
     for env in ({"IBKR_ACCOUNT": "x"}, {"HOOD_USERNAME": "x"}, {"TBOT_PROFILE": "prod"},
                 {"TBOT_PROFILE": "production"}):
         watcher, quotes = _watcher(tmp_path / "pinned", bars, env=env)
-        out = watcher.run_cycle(et(MON, 10, 5, 10))
+        out = watcher.run_cycle(at)
         assert out["ran"] is False and "pinned off" in out["why"], (env, out)
         assert quotes.calls == []
         assert not (tmp_path / "pinned" / "macd_rsi_watch").exists()
@@ -470,40 +364,38 @@ def test_the_watcher_ran_with_real_money_credentials(tmp_path):
             assert "credentials for" in out["why"], out
     for value in (False, "true", 1, None):
         watcher, quotes = _watcher(tmp_path / "off", bars, config={"macd_rsi_watch_enabled": value})
-        assert watcher.run_cycle(et(MON, 10, 5, 10))["ran"] is False
+        assert watcher.run_cycle(at)["ran"] is False
         assert quotes.calls == []
     ok, why = watcher_allowed({}, {})
     assert ok and why == ""
     watcher, quotes = _watcher(tmp_path / "paper", bars, env={})
-    assert watcher.run_cycle(et(MON, 10, 5, 10))["ran"] is True and quotes.calls
+    assert watcher.run_cycle(at)["ran"] is True and quotes.calls
 
 
 # ------------------------------------------------------------------- a cycle never raises
 def test_a_watcher_exception_escaped_the_cycle(tmp_path):
-    """Every failing stage is recorded and the loop carries on: a core that raises for SPY does
-    not stop QQQ; a venue reader that raises does not escape; a naive clock is refused, not
-    guessed."""
+    """Every failing stage is recorded and the loop carries on: a core that raises inside TSLA's
+    pre-market look does not escape; a venue reader that raises does not escape; a naive clock is
+    refused, not guessed; a failure in the switch check itself is caught by the cycle's own try."""
     class Boom(FakeCore):
-        def evaluate_bars(self, one_minute, profile, now):
-            if profile.symbol == "SPY":
-                raise RuntimeError("the core blew up")
-            return super().evaluate_bars(one_minute, profile, now)
+        def read_five(self, five, now, profile):
+            raise RuntimeError("the core blew up")
 
-    bars = _bars(_path(GAP_OPEN, 0.0))
+    bars = _pre_bars((9, 20))
     watcher, _quotes = _watcher(tmp_path, bars, Boom())
-    out = watcher.run_cycle(et(MON, 10, 5, 10))               # must not raise
-    assert out["ran"] is True and out["symbols"]["SPY"] == {"error": "RuntimeError"}
-    assert watcher.last_problem and "SPY" in watcher.last_problem
-    assert [r for r in WatchLog(tmp_path).read_day("QQQ", MON) if r["kind"] == "cycle"], \
-        "QQQ did not run after SPY failed"
+    watcher.run_cycle(et(MON, 8, 30, 10))                        # the history step: no core call
+    out = watcher.run_cycle(et(MON, 8, 31, 20))                  # the look: the core blows up
+    assert out["ran"] is True and out["symbols"]["TSLA"] == {"error": "RuntimeError"}
+    assert watcher.last_problem and "TSLA" in watcher.last_problem
 
     class Raising(FakeQuotes):
         def shadow_bars_fetch(self, *a, **k):
             raise OSError("socket")
 
     broken, _ = _watcher(tmp_path / "b", bars, quotes=Raising({}))
-    broken.run_cycle(et(MON, 10, 5, 10))
-    broken.run_cycle(et(MON, 8, 30))
+    out = broken.run_cycle(et(MON, 8, 30, 10))                   # must not raise
+    assert out["symbols"]["TSLA"] == {"error": "OSError"}
+    broken.run_cycle(et(MON, 10, 5, 10))                         # in session: nothing to ask
     naive = broken.run_cycle(dt.datetime(2026, 10, 19, 10, 5))
     assert naive["ran"] is False and "timezone" in naive["why"]
 
@@ -530,16 +422,17 @@ def test_the_watcher_did_nothing_outside_its_hours(tmp_path):
 def test_a_shadow_trade_sent_an_order():
     """The watcher's import closure reaches no broker, engine, risk rule or app, defines nothing
     that places, cancels or previews an order, and spells no order call. The scan is the one the
-    pre-market probe is held to."""
-    from test_probe_webull_premarket import order_capability_findings, tbot_closure
+    pre-market probe was held to (``tests/_order_scan_support.py`` since S1)."""
+    from tests._order_scan_support import order_capability_findings, tbot_closure
 
     for module in ("shadow_learning/research/macd_rsi_watcher.py", "shadow_learning/compute/macd_rsi_watch.py",
                    "data/watch_bars.py", "storage/watch_log.py", "web/macd_rsi_watch_view.py"):
         path = SRC / "tbot" / module
         assert order_capability_findings(path, SRC) == [], module
     closure = tbot_closure(SRC / "tbot" / "shadow_learning" / "research" / "macd_rsi_watcher.py", SRC)
-    assert "tbot.data.watch_bars" in closure and "tbot.data.webull_bars" in closure
-    assert len(closure) >= 10
+    # (N13: the watcher keeps no bar book, so it no longer reaches ``tbot.data.webull_bars``)
+    assert "tbot.data.watch_bars" in closure and "tbot.data.webull_bars" not in closure
+    assert len(closure) >= 8
     # and, as `test_exactly_one_place_in_the_live_path_reads_this_module` demands, only the
     # application reads the quotes module: no file of the watcher spells its name
     for module in ("shadow_learning/research/macd_rsi_watcher.py", "shadow_learning/compute/macd_rsi_watch.py",
@@ -548,19 +441,8 @@ def test_a_shadow_trade_sent_an_order():
 
 
 def test_the_order_scan_can_say_no(tmp_path):
-    from test_probe_webull_premarket import order_capability_findings
+    from tests._order_scan_support import order_capability_findings
 
     bad = tmp_path / "bad.py"
     bad.write_text("import tbot.broker.base\n\ndef f():\n    client.place_order(1)\n")
     assert order_capability_findings(bad, SRC)
-
-
-def test_a_shadow_row_carried_an_order_intent_field(tmp_path):
-    bars = _bars(_path(GAP_OPEN, 0.05))
-    watcher, _ = _watcher(tmp_path, bars)
-    _run(watcher, et(MON, 9, 31, 10), et(MON, 10, 30, 10))
-    forbidden = {"limit", "limit_price", "quantity", "qty", "order", "order_id", "intent",
-                 "occ_symbol", "contract", "account", "tif"}
-    for kind in ("shadow_signal", "shadow_open", "shadow_exit", "shadow_grade", "bar"):
-        for row in _rows(tmp_path, "SPY", kind):
-            assert not forbidden & set(row), (kind, forbidden & set(row))

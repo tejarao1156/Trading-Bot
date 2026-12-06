@@ -140,7 +140,7 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import math
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -163,7 +163,10 @@ from tbot.research.opra_symbols import ContractIdentity, SymbolResolver
 from tbot.research.readiness import breakeven_win_rate
 from tbot.risk.exits import (
     SESSION_HOURS,
+    ExitDecision,
     ExitRules,
+    GivebackReading,
+    MacdRsiExitVerdict,
     SpotTrail,
     TrendVerdict,
     desired_stop,
@@ -195,6 +198,7 @@ __all__ = [
     "RULES_NOT_APPLIED",
     "RULES_PARTIALLY_APPLIED",
     "BreakEvenFloor",
+    "DecideFn",
     "ExitLadder",
     "LadderStep",
     "MarginArithmetic",
@@ -205,6 +209,7 @@ __all__ = [
     "SessionCalm",
     "SessionReplay",
     "load_underlying_closes",
+    "long_term_decide_fn",
     "margin_arithmetic",
     "measure_break_even_floor",
     "measure_session_calm",
@@ -503,6 +508,16 @@ class LadderStep:
     """
 
 
+DecideFn = Callable[..., ExitDecision]
+"""An exit function a lot may run in place of :func:`tbot.risk.exits.should_exit`.
+
+Called by :meth:`ExitLadder.observe` with these keyword arguments and no others:
+``now``, ``entry_price``, ``mark``, ``sellable``, ``opened_at``, ``expiry``,
+``printed_bid`` and ``quote_age_s``. It returns an
+:class:`tbot.risk.exits.ExitDecision`. :func:`long_term_decide_fn` builds one.
+"""
+
+
 @dataclass(slots=True)
 class ExitLadder:
     """The live exit rules driven over a stream of observations, for one position.
@@ -535,6 +550,15 @@ class ExitLadder:
     :class:`tbot.data.chain.OptionQuote` -- and ``None`` when the observation
     does not carry this contract at all. Nothing is ever carried forward from an
     earlier observation to stand in for it.
+
+    **``decide_fn``** (LEARNING-LOOP T1.4) swaps in another strategy's own exit
+    for :func:`~tbot.risk.exits.should_exit`, under the same discipline: it is
+    called on an observation, a decision is never filled on that observation,
+    and a withdrawn exit does not persist. ``None`` (the default) is exactly
+    the ladder as it was. ``should_exit`` ends every lot's day at the close;
+    ``long_term`` must be carried overnight, so its lot runs
+    :func:`long_term_decide_fn`. With ``decide_fn`` set the trail is not
+    computed (the long-term exit has no trail) and ``rules`` is not read.
     """
 
     entry_price: float
@@ -555,6 +579,9 @@ class ExitLadder:
     :func:`tbot.risk.exits.update_high_water_mark`, so a one-cycle bid flash
     cannot raise the mark on its own (design section 2.3)."""
 
+    decide_fn: DecideFn | None = field(default=None, repr=False, compare=False)
+    """Another strategy's exit, in place of ``should_exit``; see the class docstring."""
+
     def observe(self, now: dt.datetime, quote: object, *,
                 trend: float | None = None,
                 theta: float | None = None,
@@ -565,7 +592,11 @@ class ExitLadder:
                 spread: float | None = None,
                 one_sided: bool | None = None,
                 quote_age_s: float | None = None,
-                trend_verdict: TrendVerdict | None = None) -> LadderStep:
+                trend_verdict: TrendVerdict | None = None,
+                printed_bid: float | None = None,
+                peak_bid: float | None = None,
+                giveback: GivebackReading | None = None,
+                macd_rsi_exit: MacdRsiExitVerdict | None = None) -> LadderStep:
         """Advance the ladder by one recorded observation.
 
         ``theta`` is whatever the observation itself publishes, or ``None``
@@ -601,6 +632,60 @@ class ExitLadder:
         (or leave the default) rather than guess -- guessing fresh is exactly
         how a stale quote ratchets the stop. See
         ``test_the_replay_ratcheted_on_a_quote_the_live_bot_would_have_called_stale``.
+
+        **The four live-rung inputs** (LEARNING-LOOP T1.4; each ``None`` by
+        default, each passed to :func:`tbot.risk.exits.should_exit` under its
+        own parameter name). The quick-profit, give-back, MACD/RSI and
+        loser-cut rungs never acted in a replay, because nothing handed them
+        what they read. The caller owns every piece of state behind them:
+
+        * ``printed_bid`` -- the bid the book printed for this contract. On a
+          recorded book that is ``quote.bid`` itself.
+        * ``peak_bid`` -- the loser cut's. The highest readable printed bid
+          since the fill, from the caller's own
+          :class:`tbot.risk.loser_cut.PeakState`. Pass ``None`` unless
+          ``state.established``: the state goes un-established across a gap of
+          more than 300 s between readable bids, so the cut is withheld across
+          such a gap, as live.
+        * ``giveback`` -- the :class:`~tbot.risk.exits.GivebackReading` that
+          :func:`tbot.risk.exit_arms.giveback_step` returned for this
+          observation. That step needs a per-lot ``ArmState`` the caller keeps
+          and ``process_started_at`` no later than the lot's own ``opened_at``
+          (a later one makes the lot ineligible, as after a live restart).
+        * ``macd_rsi_exit`` -- the lot's
+          :class:`~tbot.risk.exits.MacdRsiExitVerdict`.
+
+        **A printed bid is filled in from the observation when it is missing.**
+        When ``peak_bid``, ``giveback`` or ``macd_rsi_exit`` is given and
+        ``printed_bid`` is not, the quote's own ``bid`` is used as the printed
+        bid, as the engine does on every cycle (``should_exit`` refuses the
+        MACD/RSI sale with no printed bid, so those inputs were inert without
+        it). A ``printed_bid`` the caller gives is never replaced. A quote with
+        no bid leaves it ``None``. With none of the three given and no
+        ``printed_bid``, nothing is filled in, so the old call shapes are
+        unchanged.
+
+        **The quote's age reaches ``should_exit`` only when at least one of
+        the four is given.** Every one of those rungs reads ``quote_age_s`` and
+        withholds itself on an unknown age, so the age must travel with them.
+        It is NOT forwarded otherwise: ``option_book_replay`` has always
+        passed ``quote_age_s`` for the trail, and forwarding it unasked would
+        arm the quick-profit tier in every replay that ever passed it. With
+        none of the four given this method does exactly what it did before
+        they existed (see the test named
+        ``test_the_old_call_shape_gives_the_old_steps_with_the_quote_age_alone``).
+
+        With ``decide_fn`` set, only ``now``, ``quote``, ``printed_bid`` and
+        ``quote_age_s`` are read; the rest, the rung inputs included, are not
+        (``long_term``'s exit has no such rungs and no trail). **Nothing is
+        filled in for a ``decide_fn`` lot, and an unknown ``quote_age_s``
+        (``None``) is a hold.** ``long_term``'s target, stop, max-hold ceiling
+        and event flatten all sell only off a fresh printed bid, and an unknown
+        age is not fresh, so with no age every one of them answers "no fresh
+        printed bid to sell against". That is exactly how the live bot treats
+        an unknown age. A caller that runs a ``decide_fn`` lot must pass
+        ``quote_age_s`` on every observation
+        (``test_a_long_term_lot_with_no_quote_age_was_held_through_its_target_and_its_stop``).
         """
         if self.closed:
             raise RuntimeError(
@@ -630,7 +715,8 @@ class ExitLadder:
                               managed=False, decided=False, unfilled=unfilled)
         sellable = sellable_mark(mark, quote)
         trail_stop: float | None = None
-        if self.rules.trailing_enabled and sellable is not None \
+        if self.decide_fn is None and self.rules.trailing_enabled \
+                and sellable is not None \
                 and math.isfinite(sellable) and sellable > 0:
             # The mark can move the high-water mark; a stale or one-sided
             # reading can still freeze the *sizing* below without losing the
@@ -675,20 +761,42 @@ class ExitLadder:
                 # calls rather than re-checked here.
                 self._last_stop = desired
             trail_stop = self._last_stop
-        decision = should_exit(
-            now=now,
-            entry_price=self.entry_price,
-            mark=mark,
-            sellable=sellable,
-            opened_at=self.opened_at,
-            expiry=self.expiry,
-            theta=theta,
-            occ_symbol=self.occ_symbol,
-            trend=trend,
-            trail_stop=trail_stop,
-            trend_verdict=trend_verdict,
-            rules=self.rules,
-        )
+        if self.decide_fn is not None:
+            decision = self.decide_fn(
+                now=now, entry_price=self.entry_price, mark=mark,
+                sellable=sellable, opened_at=self.opened_at,
+                expiry=self.expiry, printed_bid=printed_bid,
+                quote_age_s=quote_age_s)
+        else:
+            rung_given = any(x is not None for x in
+                             (printed_bid, peak_bid, giveback, macd_rsi_exit))
+            if printed_bid is None and any(
+                    x is not None for x in (peak_bid, giveback, macd_rsi_exit)):
+                # The engine always hands ``should_exit`` the quote's own bid as
+                # the printed bid, and the MACD/RSI rung refuses to sell without
+                # one. A caller who gave one of these inputs and no printed bid
+                # means the same thing; ``None`` stays ``None`` on a quote with
+                # no bid, which is "none printed", never a guess.
+                printed_bid = getattr(quote, "bid", None)
+            decision = should_exit(
+                now=now,
+                entry_price=self.entry_price,
+                mark=mark,
+                sellable=sellable,
+                opened_at=self.opened_at,
+                expiry=self.expiry,
+                theta=theta,
+                occ_symbol=self.occ_symbol,
+                trend=trend,
+                trail_stop=trail_stop,
+                trend_verdict=trend_verdict,
+                rules=self.rules,
+                quote_age_s=quote_age_s if rung_given else None,
+                printed_bid=printed_bid,
+                peak_bid=peak_bid,
+                giveback=giveback,
+                macd_rsi_exit=macd_rsi_exit,
+            )
         if decision.should_close:
             self.pending = (str(decision.reason), decision.detail)
             return LadderStep(filled=False, reason=str(decision.reason),
@@ -699,6 +807,70 @@ class ExitLadder:
                           detail=decision.detail, managed=True,
                           decided=False, unfilled=unfilled,
                           trail_stop=trail_stop)
+
+
+def long_term_decide_fn(*, config: Mapping[str, object],
+                        next_event_date: dt.date | Callable[[dt.datetime], dt.date | None]
+                        | None = None,
+                        profile: object = None,
+                        expiry: dt.date | None = None) -> DecideFn:
+    """An exit function that runs the live ``long_term`` exit on a lot.
+
+    Builds the call to :func:`tbot.paper_trading.risk.long_term_exits.decide`
+    from what :meth:`ExitLadder.observe` has (the clock, the price paid, the
+    mark, the sellable mark, the fill time, the printed bid, the quote's age)
+    and from what only the caller knows:
+
+    * ``config`` -- the configuration the dials are read from. Pass it
+      explicitly; a bare default would read whatever the host's settings are.
+    * ``next_event_date`` -- the next Tesla earnings or deliveries date, or a
+      function from the observation's ``now`` to that date. A lot carried for
+      weeks needs the date as of each day, so a function is accepted. ``None``
+      means no known event, and the event flatten does not run.
+    * ``profile`` -- a ready :class:`~tbot.paper_trading.compute.long_term.LongTermProfile`,
+      when the caller has one built from a hypothetical configuration.
+    * ``expiry`` -- overrides the ladder's own expiry. ``None`` uses it.
+
+    **The lot must be observed with a ``quote_age_s``.** ``decide`` sells (target,
+    stop, max hold, event flatten) only off a fresh printed bid, and an unknown
+    age is not fresh, so a lot observed with ``quote_age_s=None`` is held, as the
+    live bot holds one whose quote age it cannot read. Nothing is filled in.
+
+    ``profile`` must be a :class:`~tbot.paper_trading.compute.long_term.LongTermProfile`
+    or ``None``. ``decide`` would otherwise ignore any other value and use the
+    configuration's dials without a word, so anything else is a ``TypeError``
+    here, at construction.
+
+    **No profit floor here.** The live engine keeps each lot's highest fresh printed bid and hands it to ``decide`` as
+    ``floor_peak`` (LONG-TERM-PROFIT-FLOOR, 24 Nov 2026). A replay keeps no such memory, so the call below passes none and the
+    floor rung is inert: a replay of ``long_term`` is the strategy WITHOUT its floor, and never says otherwise.
+
+    ``decide`` is imported when this is called, not when the module loads, so
+    the replay module keeps loading without the paper-trading package.
+    """
+    from tbot.paper_trading.compute.long_term import LongTermProfile
+    from tbot.paper_trading.risk.long_term_exits import decide
+
+    if profile is not None and not isinstance(profile, LongTermProfile):
+        raise TypeError(
+            f"profile must be a LongTermProfile or None, got "
+            f"{type(profile).__name__}; decide() would silently use the "
+            f"configuration's dials instead")
+    fixed_expiry = expiry
+
+    def _decide(*, now: dt.datetime, entry_price: float, mark: float | None,
+                sellable: float | None, opened_at: dt.datetime,
+                expiry: dt.date | None, printed_bid: float | None,
+                quote_age_s: float | None) -> ExitDecision:
+        event = next_event_date(now) if callable(next_event_date) else next_event_date
+        return decide(
+            now=now, entry_price=entry_price, mark=mark, sellable=sellable,
+            opened_at=opened_at,
+            expiry=fixed_expiry if fixed_expiry is not None else expiry,
+            config=config, next_event_date=event, printed_bid=printed_bid,
+            quote_age_s=quote_age_s, profile=profile)
+
+    return _decide
 
 
 # ------------------------------------------- what a recorded minute can supply
@@ -792,7 +964,7 @@ _NO_DELTA_BAND = (
     "R4's delta band ({delta_lo}-{delta_hi}) is NOT applied: cbbo-1m publishes "
     "no greeks and computing one would be a modelled number inside a recorded "
     "snapshot. This is the one live rule that is skipped outright for want of "
-    "a recorded input (R19, below, is skipped for a different reason).")
+    "a recorded input.")
 _NO_EVENT_KINK = (
     "R10 is run and can never refuse: it needs a front-month against baseline "
     "implied-volatility term structure, which this recording does not carry, so "
@@ -805,12 +977,6 @@ _VACUOUS_FRESHNESS = (
     "bounds ({chain_s}s chain, {lag_s}s relative lag) cannot bind. See the "
     "stale-book divergence below for what that is worth.")
 
-_NO_MODEL_BOARD = (
-    "R19 is NOT applied: it lets a fresh answer from the model sidecar refuse one "
-    "opening-drive entry, it reads a board file the live sidecar writes, and it is "
-    "off by default (llm_jev_lower_enabled). A recording has no such file, so this "
-    "replay is the live system with that switch off.")
-
 _GATE_NOTES: tuple[_GateNote, ...] = (
     # R3's premium and spread terms are applied to the whole universe before
     # anything is ranked, by `_price_eligible`; only its open-interest floor
@@ -821,7 +987,6 @@ _GATE_NOTES: tuple[_GateNote, ...] = (
     _GateNote("r4_single_leg_delta", "R4", False, "skipped", _NO_DELTA_BAND),
     _GateNote("r9_quote_freshness", "R9", True, "partial", _VACUOUS_FRESHNESS),
     _GateNote("r10_event_guard", "R10", True, "partial", _NO_EVENT_KINK),
-    _GateNote("r19_the_model_may_only_lower", "R19", False, "skipped", _NO_MODEL_BOARD),
 )
 
 RULES_APPLIED: tuple[str, ...] = (
@@ -847,6 +1012,17 @@ RULES_APPLIED: tuple[str, ...] = (
     # MACD/RSI candidate in the live engine. No divergence to disclose.
     "r20_long_term_daily_limits",
     "r21_long_term_capital_envelope",
+    # LONG-TERM-ONE-SIDE (wave 3): R22, no opposite-side long_term lot while one is held. The same shape as
+    # R20 and R21: a no-op for every untagged candidate, which is every candidate THIS replay builds. The
+    # rule loop (`shadow_learning.rules.research.replay`) tags its `long_term` plans and hands the rights of
+    # the rule's own open lots to `_ReplayBook.account_state` (`long_term_open_rights`), so R22 binds there as
+    # it does live. No divergence to disclose.
+    "r22_long_term_one_side",
+    # LONG-TERM-FIRST-ENTRY (27 Nov 2026): R23, no long_term buy in the first 20 minutes after the open. The same shape as R20 to R22: a no-op for
+    # every untagged candidate, which is every candidate THIS replay builds. The rule loop (`shadow_learning.rules.research.replay`) tags its
+    # `long_term` plans, so R23 binds there when the rule's frozen configuration holds the key (a rule frozen before it has none: off). No
+    # divergence to disclose.
+    "r23_long_term_first_entry",
 )
 """The live rules run in full on every entry candidate, before anything is taken.
 
@@ -1142,7 +1318,8 @@ def _recorded_quote(quote: MinuteQuote, identity: ContractIdentity) -> OptionQuo
 
 
 def _intent(oq: OptionQuote, *, now: dt.datetime, cfg: ReplayConfig,
-            rules: ExitRules) -> OrderIntent:
+            rules: ExitRules, meta: Mapping[str, object] | None = None
+            ) -> OrderIntent:
     """The order this replay would submit, in the shape the risk engine gates.
 
     The limit is the ask, because that is where the replay fills; a limit
@@ -1154,6 +1331,12 @@ def _intent(oq: OptionQuote, *, now: dt.datetime, cfg: ReplayConfig,
     ``quote_age_s`` and ``underlying_age_s`` are 0.0 and that is the truth here:
     this *is* the recording's own minute. It is also the reason R9 can never
     refuse -- see :data:`_VACUOUS_FRESHNESS` and :data:`_NO_STALE_BOOK`.
+
+    ``meta`` (LEARNING-LOOP T1.4) is the order's tag, copied, never shared. R16's
+    carve-out, R20 and R21 act only on ``{"strategy": "long_term"}``
+    (``risk/rules.py``); without the tag a ``long_term``-sized lot is judged by
+    the general caps and refused. ``None`` (the default) is the untagged order
+    this function has always built.
     """
     return OrderIntent(
         legs=[Leg(quote=oq, side=Side.BUY)],
@@ -1165,6 +1348,7 @@ def _intent(oq: OptionQuote, *, now: dt.datetime, cfg: ReplayConfig,
         horizon="intraday",
         quote_age_s=0.0,
         underlying_age_s=0.0,
+        meta={} if meta is None else dict(meta),
     )
 
 
@@ -1218,6 +1402,10 @@ class _ReplayBook:
     def account_state(self, now: dt.datetime, marks: Mapping[str, float], *,
                       committed: Mapping[str, float] | None = None,
                       committed_friction: Mapping[str, float] | None = None,
+                      long_term_trades_today: int = 0,
+                      long_term_open_cost: float = 0.0,
+                      held_cost_by_occ: Mapping[str, float] | None = None,
+                      long_term_open_rights: Collection[str] = (),
                       ) -> AccountState:
         """The account as the live rules must see it, for **this** candidate.
 
@@ -1242,6 +1430,28 @@ class _ReplayBook:
         friction, so the 2nd through 5th candidate approved in one minute were
         each checked against a friction figure that did not yet include the
         ones just ahead of them in the same minute's ranking.
+
+        **The three long-term inputs** (LEARNING-LOOP T1.4) are the caller's, because
+        this book's own ``entries_by_day`` cannot tell a ``long_term`` fill from
+        another proposer's, and a lot carried from an earlier night is not in
+        today's counts at all. A loop that carries lots sums them across nights and
+        passes them here for each candidate, fresh, never once per minute.
+
+        * ``long_term_trades_today`` -- R20's counter: ``long_term`` entries filled on
+          this Eastern date.
+        * ``long_term_open_cost`` -- R21's sum: the cost basis of every ``long_term``
+          lot open now, in dollars.
+        * ``held_cost_by_occ`` -- R2's per-contract cost already held, by OCC symbol.
+          ``None`` is "not supplied", never "holds nothing": R2 then measures the
+          arriving order alone and says so. A supplied mapping is complete, and is
+          copied, so the caller can go on updating its own.
+        * ``long_term_open_rights`` -- R22's input (LONG-TERM-ONE-SIDE, wave 3): the
+          option rights, ``"C"`` and ``"P"``, of every ``long_term`` lot open now, from the
+          rule's own book across nights; ``tbot.risk.order.UNKNOWN_RIGHT`` for a lot whose
+          right is not known. Copied into a ``frozenset``. The empty default is "no
+          long-term lot is held": R22 then passes.
+
+        The defaults are today's behaviour: counters at zero, no held map and no held side.
         """
         day = market_date(now)
         committed = committed or {}
@@ -1270,6 +1480,11 @@ class _ReplayBook:
             maintenance_excess=equity - held_at_market,
             trades_today=self.entries_by_day.get(day, 0) + len(committed),
             spent_today=spent,
+            long_term_trades_today=long_term_trades_today,
+            long_term_open_cost=long_term_open_cost,
+            long_term_open_rights=frozenset(long_term_open_rights),
+            held_cost_by_occ=(None if held_cost_by_occ is None
+                              else dict(held_cost_by_occ)),
         )
 
 

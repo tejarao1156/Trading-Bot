@@ -81,4 +81,10 @@ def test_the_errors_token_is_lit_on_every_cycle_stays_in_sync_with_the_api() -> 
     they drift, the log line and the dashboard disagree about which cycles are
     routine, silently. Guarded by test rather than memory, like
     ``test_the_protective_config_key_never_drifts_from_the_adapter``."""
+    # M-4 (GA-B1, 21 Nov 2026): the patterns are part of the list. Imported here and not at the top
+    # so that a page that has not been given its half yet fails this one test, not the whole file.
+    from tbot.engine import ROUTINE_CYCLE_PATTERNS
+    from tbot.web.api import NORMAL_CYCLE_PATTERNS
+
     assert ROUTINE_CYCLE_NOTES == NORMAL_CYCLE_NOTES
+    assert ROUTINE_CYCLE_PATTERNS == NORMAL_CYCLE_PATTERNS

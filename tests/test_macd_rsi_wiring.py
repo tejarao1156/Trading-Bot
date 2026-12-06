@@ -500,11 +500,44 @@ BASE_DIGESTS: dict[str, str] = {
     # No other decision changes; every existing report line, `readings_out` entry, and returned
     # intent is unchanged for the un-tuned (default) case. Every other function above still
     # matches.
+    # DESK-SHADOW-BAR (18 Nov 2026, item 19) edited `propose_signal_desk` on purpose: two new
+    # keyword-only out-parameters (`shadow_out`, `shadow_bar`) stage a plain record of a view whose
+    # contract score sits between the shadow bar and the shared act bar, so the recorder can write a
+    # `<tag>_below_bar` what-if row after the tick. The branch is contained (a fault is a
+    # DeskShadowFault record) and never changes the returned intents or note: the same readings with
+    # the switch on and off give identical intents (tests/test_desk_shadow_bar.py). Every other
+    # function above still matches.
+    # S-C7 (21 Nov 2026) edited `propose_signal_desk` on purpose: a record-only list of
+    # `DeskSilence` entries (one per signal per cycle: a reading, off, an error, or why the signal read
+    # nothing) is built beside the loop and staged AFTER the what-if views in `shadow_out`, only
+    # when `shadow_out` is given and the money gate is open. It adds nothing to the returned intents,
+    # the note, `readings_out` or `decision_features_out`: the same readings with the record on and
+    # off give identical results (tests/test_signal_desk_silence.py). Every other function above
+    # still matches.
+    # F10 (24 Nov 2026) edited `propose_signal_desk` on purpose: a record-only list of `DeskFate` entries (one per
+    # directional reading that is not staged as a what-if view: cleared and held, no contract and the furthest stage a
+    # candidate reached, under the shadow bar, a fault of the what-if branch) is built beside the loop and staged AFTER
+    # the silence entries in `shadow_out`, only when `shadow_out` and a shadow bar are given and the money gate is open;
+    # `_best_intent` gets an optional list it only appends to. It adds nothing to the returned intents, the note,
+    # `readings_out` or `decision_features_out`: the same readings with the record on and off give identical results
+    # (tests/test_a_desk_reading_left_no_row_and_no_reason.py, 6,048 calls). Every other function above still matches.
+    # DRIVE-LOCK (21 Nov 2026) edited `_opening_drive_intents` on purpose: the one call of `earned_confidence` now also
+    # passes `judged=`, the last record the drive reached the sample floor with (`Calibration.judged_at_floor`), so a path
+    # judged at 30 windows or more and refused is not returned to its prior by a later count under 30. It can only keep a
+    # refusal; nothing else in the function changed. Every other function above still matches.
+    # DRIVE-LOCK fix round (22 Nov 2026): the same call also passes `judged_unreadable=_drive_lock_unreadable(state)`, the
+    # cause the learning loop gives when it could not read the stored judgement state (the lock then fails closed). One
+    # more keyword; nothing else in the function changed.
+    # ARMS-WHILE-REFUSED (24 Nov 2026) edited `_opening_drive_intents` on purpose: the confidence gate's refusal
+    # branch now also calls `_stage_arms_for_refusal` (record-only: it stages the opening drive's arms N0, L1 and L2
+    # as shadow rows, once per session and direction) right after `_stage_confidence_refusal` and before the same
+    # `return []`, because the one call of `_stage_arms` sits below that gate and the drive has been refused since
+    # 29 Oct. No decision changes; the cycle still returns no intent. Every other function above still matches.
     "select_contract": "751e1a7af8a1c2fe3ae83d4fd89dc77b9438d54af9b1a862d6cdea71d7ec5f90",
     "read_drive": "300f6759cfd62c92bdea96adde1793169c440993fc47672862d3547c8e0ae6b5",
     "DriveFilter": "fdf118a46b65aec72c8caed75d68b0fdb0f18e6639f8edf46dac8c9c6f6d16b4",
-    "propose_signal_desk": "5d442bd683ad931becd36931fc0af8a388bf5b8340101a92f9a056fa992d369f",
-    "_opening_drive_intents": "770fa8bcf636d0de677e440bafb96d01b5786a6b54c483c5ecf357a279a434ff",
+    "propose_signal_desk": "bb097d75af5ee29feda516a8b3069bdc7534bed35c3884463c55ad84611391fc",
+    "_opening_drive_intents": "77de7127b51ff0d78f41cb49344d5f5e54a89ee10ed906f9395c6a4362514ee6",
 }
 
 
@@ -668,9 +701,15 @@ def test_the_boot_line_hid_the_decision(caplog):
     config = load_config({})
     with caplog.at_level(logging.INFO):
         line = app_module._report_macd_rsi(config, dict(config), {}, {}, bar_stage_mode="on")
-    for needle in ("PAPER", "NOT a measured edge", "R17", "set macd_rsi_enabled to false",
+    # LEARN-8 (20 Nov 2026): at the shipped default `macd_rsi_mode` is shadow, so the line says SHADOW and
+    # sends no order; the paper wording and the R17 sentence are for act mode.
+    for needle in ("SHADOW", "NOT a measured edge", "set macd_rsi_enabled to false",
                    "macd_rsi_take_profit_dollars=", "macd_rsi_min_dte=", "[default]"):
         assert needle in line, needle
+    acting = {**config, "macd_rsi_mode": "act"}
+    act_line = app_module._report_macd_rsi(acting, dict(acting), {}, {}, bar_stage_mode="on")
+    for needle in ("PAPER", "R17"):
+        assert needle in act_line, needle
     caplog.clear()
     with caplog.at_level(logging.ERROR):
         app_module._report_macd_rsi(config, dict(config), {}, {}, bar_stage_mode="shadow")

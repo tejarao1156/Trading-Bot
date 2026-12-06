@@ -4,8 +4,8 @@ call -- and no row it writes carries a field that could be mistaken for a price,
 size, a strike or a limit.
 
 Copies the exact scan ``tests/test_macd_rsi_watch_logic.py::test_a_shadow_trade_sent_an_order``
-uses for the MACD/RSI watcher (itself borrowed from
-``tests/test_probe_webull_premarket.py``), over the Kronos module list instead.
+uses for the MACD/RSI watcher (itself borrowed from the
+deleted pre-market probe's test, now ``tests/_order_scan_support.py``), over the Kronos module list instead.
 CLAUDE.md section 3: "A model has no field in which to express a price, size, limit
 or contract. This is enforced structurally by the schemas and by test, not by
 convention."
@@ -15,9 +15,8 @@ from __future__ import annotations
 import dataclasses
 from pathlib import Path
 
-from test_probe_webull_premarket import order_capability_findings, tbot_closure
-
 from tbot.compute.kronos_forecast import KronosReading
+from tests._order_scan_support import order_capability_findings, tbot_closure
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"

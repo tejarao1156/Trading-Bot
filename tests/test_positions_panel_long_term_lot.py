@@ -37,7 +37,7 @@ LADDER_RULES = ExitRules(target_fraction=0.50, stop_fraction=0.50, max_hold_hour
 
 
 def _client(*, held: tuple[str, ...], long_term_occs: tuple[str, ...], entry: float = 5.00,
-           snapshot=None) -> TestClient:
+           snapshot=None, config_extra: dict | None = None) -> TestClient:
     pf = Portfolio(starting_cash=10_000.0)
     for occ in held:
         pf.apply_fill(Fill(occ_symbol=occ, quantity=1, price=entry, fees=0.04,
@@ -47,7 +47,8 @@ def _client(*, held: tuple[str, ...], long_term_occs: tuple[str, ...], entry: fl
         ltlog.note_entry(dt.date(2026, 9, 3), occ=occ, filled_at=OPENED, side="call", qty=1)
     st = DashboardState(
         config={"symbol": "TSLA", "capital": 10_000.0, "dry_run": False,
-               "daily_friction_budget_fraction": 0.025, "target_friction_multiple": 4.0},
+               "daily_friction_budget_fraction": 0.025, "target_friction_multiple": 4.0,
+               **(config_extra or {})},
         portfolio=pf, snapshot=snapshot, exit_rules=LADDER_RULES)
     st.long_term_log = ltlog
     st.marks = {occ: entry for occ in held}
@@ -137,3 +138,52 @@ def test_mutation_with_no_long_term_log_wired_the_lot_was_shown_the_ladders_numb
     assert row["target_fraction"] == pytest.approx(0.50), (
         "the mutation's premise is wrong: the lot was shown its own fraction with no hook wired")
     assert row["strategy"] is None
+
+
+# ===================================== LONG-TERM-SAME-DAY (18 Nov 2026): the hold is not multi-week
+def test_a_long_term_lot_was_shown_as_a_multi_week_hold_while_it_is_sold_the_same_day(snapshot):
+    """Review note 4: the panel served the 45-day ``max_hold_days`` and nothing else about the hold,
+    so a lot the bot sells the day it is bought read as a multi-week one. With the rule on it also
+    serves ``same_day_only`` and the words for the hold column; with the rollback row set it does
+    not claim a same-day sale; a lot that is not long_term's has neither."""
+    on = _row(_client(held=(HELD,), long_term_occs=(HELD,), snapshot=snapshot))
+    assert on["same_day_only"] is True
+    assert "sold the same day" in on["hold_note"] and "last 20 minutes" in on["hold_note"]
+    assert "30 before a release" in on["hold_note"] and "45-day hold is only a backstop" in on[
+        "hold_note"]
+    assert on["max_hold_days"] == 45, "the backstop is still served"
+
+    off = _row(_client(held=(HELD,), long_term_occs=(HELD,), snapshot=snapshot,
+                       config_extra={"long_term_same_day_only": False}))
+    assert off["same_day_only"] is False and off["hold_note"] is None
+
+    plain = _row(_client(held=(ORDINARY,), long_term_occs=(), snapshot=snapshot))
+    assert plain["same_day_only"] is None and plain["hold_note"] is None
+
+
+def test_the_positions_panel_drew_a_question_mark_hours_clock_for_a_same_day_lot(tmp_path):
+    """The real renderer in node: a long_term lot (no hour clock, ``max_hold_hours`` null) drew
+    "/ ? h"; with ``same_day_only`` it draws the server's ``hold_note`` instead, and a lot without
+    the fields (an older API, or the rollback row) draws what it always did."""
+    from tests.page_harness import js, run_page
+
+    base = {"symbol": HELD, "quantity": 1, "dte": 20, "cost_basis": 500.0, "bought_at": 5.0,
+            "mark": 5.1, "unrealised": 10.0, "venue": "webull", "hours_held": 1.5,
+            "max_hold_hours": None, "target_price": 5.75, "target_fraction": 0.15,
+            "stop_price": 4.0, "stop_fraction": 0.2, "progress": 0.1,
+            "target_basis": "+15% from the $5.00 entry", "strategy": "long_term"}
+    note = "sold the same day, inside the last 20 minutes before the close"
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    out = run_page(f"""
+      renderPositions([{js({**base, "same_day_only": True, "hold_note": note})}],
+                      {{available:true}}, null, null, null);
+      const a=__els["positions"].innerHTML;
+      renderPositions([{js({**base, "same_day_only": False, "hold_note": None})}],
+                      {{available:true}}, null, null, null);
+      const b=__els["positions"].innerHTML;
+      renderPositions([{js(base)}], {{available:true}}, null, null, null);
+      __out={{a, b, c:__els["positions"].innerHTML}};
+    """, tmp_path=tmp_path)
+    assert note in out["a"] and "/ ? h" not in out["a"], out["a"][-400:]
+    assert "/ ? h" in out["b"] and note not in out["b"]
+    assert "/ ? h" in out["c"] and note not in out["c"]

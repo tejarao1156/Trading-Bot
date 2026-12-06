@@ -386,6 +386,9 @@ BOOK_COLUMNS: tuple[str, ...] = (
     "snapshot_ts", "ingest_ts", "market_date", "source", "spot",
     "underlying_realtime", "data_age_s", "age_is_measured", "assumed_delay_s",
     "quote_age_s", "field_sources", "recorded_at",
+    # LEARNING-LOOP T1.4: what the recorder wrote and this replay used to drop.
+    "open_interest", "open_interest_known", "iv", "iv_known", "gamma",
+    "vega", "vega_known", "quoted_at", "publisher_stamped",
 )
 """The columns this replay reads. Parquet reads only these chunks off disk.
 
@@ -487,6 +490,31 @@ class BookQuote:
     ``None`` only on a row that does not carry it. Measured read-only on the
     live store 2026-09-23: 0 nulls across all 230 files, read from the parquet
     footers."""
+
+    # ---- LEARNING-LOOP T1.4: columns the recorder writes and this class dropped.
+    #
+    # Each number travels with the flag that qualifies it, exactly as
+    # ``intraday_exit_replay._recorded_quote`` pairs them on an ``OptionQuote``.
+    # ``None`` is "the row does not say" and is never read as zero. A stored 0.0
+    # beside a False flag is the recorder's absent-data placeholder; both are
+    # passed on untouched, because the flag is what says it is not a measurement.
+    # The ``long_term`` picker refuses a quote whose ``open_interest_known`` is
+    # not true, so a replay that drops the pair refuses every recorded row.
+
+    open_interest: float | None = None
+    open_interest_known: bool | None = None
+    iv: float | None = None
+    iv_known: bool | None = None
+    """Whether anybody solved ``iv``. ``None`` on a file written before the column."""
+
+    gamma: float | None = None
+    vega: float | None = None
+    vega_known: bool | None = None
+    quoted_at: dt.datetime | None = None
+    """When the venue says this contract's overlaid fields were true, or ``None``."""
+
+    publisher_stamped: bool | None = None
+    """Whether the quote carries its publisher's own stamp, or ``None`` if not said."""
 
     @property
     def effective_at(self) -> dt.datetime | None:
@@ -636,6 +664,8 @@ def iter_book_snapshots(root: str | Path, *,
                         start: dt.date | None = None,
                         end: dt.date | None = None,
                         skipped: list[tuple[dt.date, Path]] | None = None,
+                        recorded_by: dt.datetime | None = None,
+                        frozen_counts: dict[str, int] | None = None,
                         ) -> Iterator[BookSnapshot]:
     """Stream the recorded book, one snapshot at a time, in **capture** order.
 
@@ -676,8 +706,19 @@ def iter_book_snapshots(root: str | Path, *,
     file that could not be read. A skipped file used to be a log line and
     nothing else, so a study run on part of the book printed exactly what one
     run on all of it prints. :func:`build_study` passes one and reports it.
+
+    ``recorded_by`` (LEARNING-LOOP T3.1, the frozen input) drops every row the
+    recorder wrote AFTER that instant, by the row's own ``recorded_at``. A re-run
+    on the same cutoff then reads the same rows however many rows were appended
+    later. A row with no ``recorded_at`` cannot be shown to be early enough; it
+    is kept (the older files carry none) and counted, never silently trusted.
+    ``frozen_counts``, when given, receives ``rows_after_cutoff`` and
+    ``rows_without_recorded_at``. With ``recorded_by`` left ``None`` nothing
+    changes.
     """
     root = Path(root)
+    if recorded_by is not None and recorded_by.tzinfo is None:
+        raise ValueError("recorded_by must be timezone-aware")
     wanted = list(symbols) if symbols else None
     filters = [("occ_symbol", "in", wanted)] if wanted else None
     for day in book_dates_on_disk(root):
@@ -708,6 +749,16 @@ def iter_book_snapshots(root: str | Path, *,
                 key = (row["snapshot_key"], row["occ_symbol"])
                 previous = rows.get(key)
                 at = row["recorded_at"]
+                if recorded_by is not None:
+                    if at is None:
+                        if frozen_counts is not None:
+                            frozen_counts["rows_without_recorded_at"] = (
+                                frozen_counts.get("rows_without_recorded_at", 0) + 1)
+                    elif at > recorded_by:
+                        if frozen_counts is not None:
+                            frozen_counts["rows_after_cutoff"] = (
+                                frozen_counts.get("rows_after_cutoff", 0) + 1)
+                        continue
                 if previous is None or _newer(at, previous[0]):
                     rows[key] = (at, row)
         yield from _snapshots_from(rows.values(), day)
@@ -782,6 +833,16 @@ def _quote(row: Mapping[str, object]) -> BookQuote:
         field_sources=row["field_sources"],         # type: ignore[arg-type]
         ingest_ts=(None if row.get("ingest_ts") is None
                    else _utc(row["ingest_ts"])),     # type: ignore[arg-type]
+        open_interest=row.get("open_interest"),       # type: ignore[arg-type]
+        open_interest_known=row.get("open_interest_known"),   # type: ignore[arg-type]
+        iv=row.get("iv"),                             # type: ignore[arg-type]
+        iv_known=row.get("iv_known"),                 # type: ignore[arg-type]
+        gamma=row.get("gamma"),                       # type: ignore[arg-type]
+        vega=row.get("vega"),                         # type: ignore[arg-type]
+        vega_known=row.get("vega_known"),             # type: ignore[arg-type]
+        quoted_at=(None if row.get("quoted_at") is None
+                   else _utc(row["quoted_at"])),      # type: ignore[arg-type]
+        publisher_stamped=row.get("publisher_stamped"),   # type: ignore[arg-type]
     )
 
 

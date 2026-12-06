@@ -92,7 +92,15 @@ def test_long_term_intents_attaches_its_own_reading_to_the_intent_meta():
     lt = intent.meta.get("long_term")
     assert lt is not None, "long_term handed the feature writer no reading"
     assert set(lt) == {"direction", "dte", "target_dte", "delta", "cost", "spread_fraction",
-                       "fires_today", "fires_cap", "why"}
+                       "fires_today", "fires_cap", "why",
+                       # RD20-4 (20 Nov 2026): what the order was priced from, record only
+                       # (`tests/test_an_entry_order_left_no_trace_of_the_quote_it_was_priced_from.py`).
+                       "quote_age_s", "quote_stamp", "carried", "book_tier",
+                       # LONG-TERM-ENTRY-RECORD (24 Nov 2026): what the market looked like at this buy (the gap, the
+                       # climb, the needed move, the IV context and a copy of three other readings), record only.
+                       # `long_term_decision_features` does NOT read it (v1: the order payload only), so `decision_features`
+                       # and the table stay as they were; 13 keys became 14 with the switch at its shipped default.
+                       "entry_record"}
     assert lt["direction"] == "up"
     assert lt["dte"] == 28
     assert lt["target_dte"] == int(config["long_term_target_dte"])
@@ -103,9 +111,11 @@ def test_long_term_intents_attaches_its_own_reading_to_the_intent_meta():
     assert lt["fires_cap"] == int(config["long_term_max_fires_per_day"])
     # STRATEGY-DATA-MAXIMAL-CAPTURE (13 Nov 2026): `why` is `LongTermDirection.why`, this
     # strategy's own reasoning sentence for `direction` -- a non-empty string whenever a
-    # direction fired, never fabricated. `quote_age_s`/`underlying_age_s` are NOT duplicated
-    # inside `meta["long_term"]`: they live on the real `OrderIntent` itself, exactly as the
-    # opening drive's own `od_quote_age_s`/`od_underlying_age_s` read them.
+    # direction fired, never fabricated. `underlying_age_s` is NOT duplicated inside
+    # `meta["long_term"]`: it lives on the real `OrderIntent` itself, exactly as the opening
+    # drive's own `od_underlying_age_s` reads it. RD20-4 (20 Nov 2026) does copy `quote_age_s`
+    # into the meta (the intent's attribute never reached `order_events.payload_json`, which the
+    # end-of-day review reads); `decision_features` still reads the intent's own attribute.
     assert isinstance(lt["why"], str) and lt["why"]
     assert isinstance(intent.quote_age_s, float)
     assert isinstance(intent.underlying_age_s, float)

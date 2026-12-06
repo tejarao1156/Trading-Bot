@@ -160,18 +160,26 @@ having two answers.
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import logging
 import math
 import os
 import sys
+import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from tbot.compute.timeto import market_date
 from tbot.data.bars import Bar, BarSeries, _finite_or_nan
 from tbot.data.chain import OptionQuote, parse_occ_symbol
+from tbot.data.held_read import (
+    HELD_AUTH_RETRY_S,
+    HELD_RATE_LIMIT_LADDER_S,
+    HELD_RATE_LIMIT_WAIT_WORDS,
+    held_refusal_words,
+)
 from tbot.data.quote_overlay import Overlay
 from tbot.market_calendar import ET, session_for
 
@@ -180,6 +188,14 @@ __all__ = [
     "BREAKER_COOLDOWN_S",
     "BREAKER_THRESHOLD",
     "DEFAULT_DATA_ENDPOINT",
+    "HELD_AUTH_RETRY_S",
+    "HELD_EPISODE_ERROR_AFTER_S",
+    "HELD_EPISODE_ERROR_EVERY_S",
+    "HELD_EPISODE_GAP_S",
+    "HELD_EPISODE_SUMMARY_S",
+    "HELD_RATE_LIMIT_FORGET_S",
+    "HELD_RATE_LIMIT_LADDER_S",
+    "HELD_READ_THROUGH_TIMEOUT_PAUSE",
     "MAX_SYMBOLS_PER_REQUEST",
     "OPEN_READING_MAX_AGE_S",
     "RATE_LIMIT_HTTP_STATUS",
@@ -189,6 +205,7 @@ __all__ = [
     "TIMEOUT_COOLDOWN_BASE_S",
     "WATCH_BACKOFF_S",
     "BarFetch",
+    "HeldSnapshotOutcome",
     "OpenBasis",
     "StockPrint",
     "VendorOpen",
@@ -199,6 +216,7 @@ __all__ = [
     "classify_failure",
     "cutoff_after_failure",
     "endpoint_problem",
+    "held_read_pause_words",
     "open_basis",
     "open_basis_from_reader",
     "overlay_from_snapshot",
@@ -505,9 +523,9 @@ own ladder. Over a persistent two-hour outage with 60 s cycles: a whole host
 timing out sends 15 requests (the old rule 10), at most 3 in any 60 s; the option
 endpoint alone sends 48 (old 32), at most 4 in any 60 s; the bars send 14 (old 10),
 at most 1 in any 60 s. All far inside the 60 per 60 s that the builder's limiter
-enforces (``webull_chain.SNAPSHOT_REQUESTS_PER_60S``, vendor limit 60; the cap and
-the vendor limit are now the same number, operator decision 27/28 Oct 2026 --
-see that constant's own docstring).
+enforces (``webull_chain.SNAPSHOT_REQUESTS_PER_60S``; at the time of this note the vendor
+limit was 60 and the cap was the same number, operator decision 27/28 Oct 2026, and on
+17 Nov 2026 the cap became 240 -- see that constant's own docstring).
 
 **The partly answering endpoint, measured through the REAL builder (round 3, the
 second review's concern C2).** The stock print answers, the first option batch of
@@ -640,6 +658,63 @@ full :data:`BREAKER_COOLDOWN_S`. The names ``only_timeouts``,
 ``_non_timeout_sources`` and ``_bar_run_timeouts_only`` below keep their original
 spelling and now mean "only these kinds"."""
 
+HELD_READ_THROUGH_TIMEOUT_PAUSE = True
+"""Whether the engine's in-cycle held read may go while the SHARED breaker is open, when that pause
+was opened by a run of TIMEOUTS alone (row 19 of the plan, N23 part P2, 21 Nov 2026).
+
+**Named after what it cost.** On 19 and 20 Nov 2026 the held read (HELD-WATCH-ACT) was wanted 49
+times in session and sent 6 times: all 43 skips had an open shared pause as the reason, each opened
+by "N consecutive timeouts", with 5 to 29 s of the 30 s left. At 12:02:34 ET on 19 Nov a skip was
+followed two seconds later by a manual Sell priced off a quote 119 s old.
+
+**The rule.** :meth:`WebullQuotes.held_hold_reason` lets the read go while the shared deadline was
+set by an opening whose log head reads "N consecutive timeouts": no connection error (DNS, refused,
+reset: plan line 60), no 5xx, no 401, nothing unclassified, no 429, anywhere in the run that opened
+it (the kind of EVERY failure of the run counts, not only the last: a stale connection mark on
+another endpoint keeps the read shut). Everything else keeps today's rule and holds the read.
+
+**What the held request does to the breakers (S2 and S4 of the review of 22 Nov 2026).** A held
+answer never touches the shared failure count, deadline, cut-off, ladder or marks, so R4's
+send-order counting is what it was. A held TIMEOUT or connection error counts on the held path's own
+ladder (the watch breaker: 3 in a row, then 30 s, 60, 120 ... 900 s), and a hold it sets through a
+pause ends no later than that pause (:meth:`WebullQuotes._record_watch_failure`), so after the host
+is back the held read is shut no more cycles than it was before row 19 (the review's probe: a
+40-minute outage then a healthy host left it shut 14 cycles against 10 with the constant False,
+because the held path's own pause had climbed to 900 s and outlived the shared one; modelled for
+outages of 20 to 120 minutes, with the host answering at once or with one slow answer first, and
+for flapping hosts: never more cycles shut than with the constant False; see the paragraph on the
+held path's climb below, which the clip alone did not cover). In a
+persistent outage the held read sends about one request for each shared pause (8 in the first 20
+minutes, 10 in the first hour, 14 in two hours), and the scan sends exactly what it sends without it.
+A held SERVER ERROR (5xx) through a pause is the held path's alone: it holds the held read for
+:data:`WATCH_BACKOFF_S` and does not extend the shared pause or mark the run. A held 429 is STOP, as
+for any request: it opens the shared pause for 900 s, for the scan, the watch and the held read. A
+held 401 or an unclassified error is also counted by the shared reader, as for any request: it makes
+the run a full-cooldown run (about 900 s, not 30 s) and every later failure of that run a full
+cooldown until the scan gets a full answer. **The held path's climb is forgotten when the host is
+back (fix round 2, verifier note 1).** The failure count and rung that held requests climbed through
+the pauses of an outage are reset when the option endpoint answers the scan
+(:meth:`WebullQuotes._record_success`, only if a held request went through a pause), or when a held
+or watch request is answered. Without it ONE timeout of the first request after an outage of 20
+minutes or more re-opened the held path's pause at the rung the outage reached (900 s) with the
+shared reader healthy, and a wanted held read was shut 13 to 15 of the next 20 cycles where the code
+before row 19 shut it 0 or 1; now it is shut no more cycles than with the constant False. Only the
+held path's own state moves: R4's counting, the deadline, the cut-off, the ladder and the marks do
+not. The held path's pause that is already open ends with the reset (a stock-only recovery cycle
+could otherwise leave a 900 s pause set by one slow held request after the climb). **Residual:** the
+climb survives an answer on the stock-print endpoint alone until the option endpoint answers (the
+option endpoint is the one the held request asks), and a ladder the watch climbed on its own, with no
+held request through a pause, is left as it was.
+
+**It sends MORE requests during a pause, not fewer:** one held request for each held read. A held
+request into a slow host blocks the exit stage for up to the reader's socket timeouts (2 s connect,
+3 s read) and for longer in theory, because those bound each socket operation and not the request
+(the N4 correction in CLAUDE.md section 2). Not locked to paper in code: a module constant, no
+settings row. It cannot act on a prod profile because :meth:`held_hold_reason` has ONE caller,
+``HeldReader``, which is not built there (``HELD_READ_PINNED``). ``False`` is today's gate exactly;
+it is also the rollback, with a restart (:func:`held_read_pause_words` says which rule is in force).
+"""
+
 WATCH_BACKOFF_S = 60.0
 """How long the held-position watch stays quiet after a request the VENUE refused (a 429, a 5xx,
 a 401 or anything unclassified), on top of whatever the shared breaker decides (HELD-WATCH-A).
@@ -649,6 +724,76 @@ breaker first, so the figure only matters for a refusal that did NOT open it (th
 run): without it the watch, ticking every five seconds, would draw the shared failure count to its
 threshold of three in fifteen seconds and open the scan's breaker for 900 s over a blip the scan,
 asking once a minute, would have outlived. The scan's own next request is the probe."""
+
+
+HELD_RATE_LIMIT_FORGET_S = 1800.0
+"""A rate-limit streak is forgotten when the previous wait ended more than this long ago (twice the top rung): a
+429 at 10:00 with no held read for hours must not make a 429 at 14:00 wait 120 s."""
+
+HELD_EPISODE_SUMMARY_S = 60.0
+HELD_EPISODE_ERROR_AFTER_S = 300.0
+HELD_EPISODE_ERROR_EVERY_S = 900.0
+HELD_EPISODE_GAP_S = 300.0
+"""The held read's log is one line per EPISODE of failures, not one per request: a WARNING when it starts, an INFO
+summary every :data:`HELD_EPISODE_SUMMARY_S`, ONE ERROR once it has gone :data:`HELD_EPISODE_ERROR_AFTER_S` with no answer
+(and one every :data:`HELD_EPISODE_ERROR_EVERY_S` after), an INFO when it ends. At 12 reads a minute a per-request line
+would be 700 lines an hour (CLAUDE.md, the 56,669-warnings rule). No line starts with ``held read:`` (the board counts
+those) and none holds a phrase the monitor, the digest or ``why_no_order.sh`` reads.
+
+**An episode also ends after a quiet gap** (fix round 1, S3): when no held read failed for :data:`HELD_EPISODE_GAP_S` (the book
+went flat, the session ended, nothing was held). A failure after the gap starts a NEW episode (a WARNING, not the old episode's
+ERROR "no answer for 180m"), and the page words (:meth:`WebullQuotes.held_status_words`) clear. The gap is measured from the
+LAST failure, so reads that fail every minute for an hour are one episode. 300 s is the ERROR threshold: a gap that long is a
+different episode by any reading."""
+
+
+@dataclass(slots=True)
+class HeldSnapshotOutcome:
+    """What one held read did, for the in-cycle retry (HELD-READ-EVERY-5S). ``answers`` is what :meth:`WebullQuotes.
+    held_snapshot` returns; ``sent`` the requests sent; ``failed`` whether a request RAISED (a venue that ANSWERED with
+    no row is not a failure); ``kind`` its :func:`classify_failure` word. With ``held_read_keep_trying`` OFF it is
+    ``answers`` alone (``sent`` 0, ``failed`` False: not measured)."""
+
+    answers: dict = field(default_factory=dict)
+    sent: int = 0
+    failed: bool = False
+    kind: str | None = None
+
+
+def held_read_pause_words(keep_trying: bool | None = None) -> str:
+    """The clause the held-read boot line and the log say about which open pause stops the in-cycle
+    held read, read from :data:`HELD_READ_THROUGH_TIMEOUT_PAUSE` so it stays true after the rollback
+    (S3 of the review of 22 Nov 2026; completed in fix round 2). It names the held read's own pause
+    (it opens on timeouts of held OR watch requests, 3 in a row, then 30 s and longer, and a refused
+    held or watch request holds it 60 s) and every kind of failure that keeps the shared pause shut:
+    a 401 and an unclassified error as well as a 429, a server error and a connection error, and
+    the 15 s hold after a slow request. Never raises.
+
+    **The state argument (fix round 1, S1).** ``False``: that rule alone (``held_read_keep_trying`` OFF, the rollback).
+    ``True``: the other rule alone (a rate-limit wait or a refused-access hold is open; the shared pause and the held read's
+    own pause no longer hold it). ``None`` (the default: the state is not known, as in the reader's own boot line, which
+    is written before the key is applied): row 19's rule AND the sentence that with the key ON only a rate-limit wait or a
+    refused-access hold skips the read, so the sentence is true in both states. The ``None`` text has no "401", so the
+    pins of row 19 (``("401" in words) is through``) hold."""
+    if keep_trying is True:
+        return ("a rate-limit wait (HTTP 429) or a refused-access hold (HTTP 401 or 403) is open; with "
+                "held_read_keep_trying on the shared pause and the held read's own pause no longer hold it")
+    own = ("the held read's own pause is open (timeouts of held or watch requests, 3 in a row, then "
+           "30 s and longer")
+    if HELD_READ_THROUGH_TIMEOUT_PAUSE is True:
+        off = (own + ", except that a hold set through a shared pause ends with that pause; a "
+               "refused held or watch request holds it 60 s), or the shared pause is open and "
+               "timeouts alone did not open it (a rate limit (HTTP 429), a server error, a 401, a "
+               "connection error or an unclassified error in the run that opened it, or the 15 s "
+               "hold after a slow request, keeps the read shut)")
+    else:
+        off = (own + "; a refused held or watch request holds it 60 s), or the shared pause is open, "
+               "whatever opened it")
+    if keep_trying is False:
+        return off
+    return (off + " (with held_read_keep_trying on, the paper default, only a rate-limit wait or a "
+            "refused-access hold skips the read)")
+
 
 _TIMEOUT_TYPE_NAMES = frozenset({
     "Timeout", "ReadTimeout", "ConnectTimeout", "ReadTimeoutError",
@@ -961,6 +1106,11 @@ def _f(row: dict, key: str) -> float | None:
         return float(raw)
     except (TypeError, ValueError):
         return None
+
+
+def _published(value: float | None) -> bool:
+    """Whether the vendor published a usable number: present, and neither NaN nor infinite."""
+    return value is not None and math.isfinite(value)
 
 
 def _when(row: dict, key: str) -> dt.datetime | None:
@@ -1373,6 +1523,12 @@ def quote_from_snapshot(row: dict) -> Snapshot | None:
     oi = _f(row, "open_interest")
     vega = _f(row, "vega")
     iv = _f(row, "imp_vol")
+    # DATA-8: the three greeks that had no flag. Presence, exactly as `vega` and `iv` above: a key the
+    # vendor omitted (or sent with no value) is absent, and a published zero is a measurement.
+    delta, gamma, theta = _f(row, "delta"), _f(row, "gamma"), _f(row, "theta")
+    # ... and a published NaN or infinity is not a published greek (`_f` returns float("nan") for the
+    # text "nan"); the float itself is unchanged.
+    price = _f(row, "price")
     # `*_known` is how this book distinguishes "the vendor said zero" from "the
     # vendor did not say". Both render as 0.0 in the float; only the flag can
     # tell a downstream reader which it is looking at.
@@ -1382,19 +1538,28 @@ def quote_from_snapshot(row: dict) -> Snapshot | None:
             strike=strike, bid=bid, ask=ask,
             # The two fields this whole module exists for.
             bid_size=_f(row, "bid_size"), ask_size=_f(row, "ask_size"),
-            last=_f(row, "price") or _f(row, "close") or 0.0,
+            last=price or _f(row, "close") or 0.0,
             volume=volume or 0.0,
             open_interest=oi or 0.0,
             iv=iv or 0.0,
-            delta=_f(row, "delta") or 0.0,
-            gamma=_f(row, "gamma") or 0.0,
-            theta=_f(row, "theta") or 0.0,
+            delta=delta or 0.0,
+            gamma=gamma or 0.0,
+            theta=theta or 0.0,
             vega=vega or 0.0,
             volume_known=volume is not None,
             open_interest_known=oi is not None,
             iv_known=iv is not None,
             vega_known=vega is not None,
+            # The vendor's price stamp: `last_trade_time` moves with the quote on this venue
+            # (DATA-8), so it is stored as it came, under its old name.
             last_trade_at=_when(row, "last_trade_time"),
+            delta_known=_published(delta),
+            gamma_known=_published(gamma),
+            theta_known=_published(theta),
+            # DATA-8 review S5: `last` above is `price or close or 0.0`, so with no usable trade price
+            # it is yesterday's close (or the stand-in 0.0), which is not a last trade. The float is
+            # left alone for every reader of a quote; the option book stores NULL when this is False.
+            last_known=price is not None and math.isfinite(price) and price > 0,
         ),
         quote_time=_when(row, "quote_time"),
         delay_minutes=_f(row, "delay_minutes"),
@@ -1910,10 +2075,26 @@ is 1200"; Webull's raw reference says 1200 "(M1 supports up to 1650)". The two
 sources disagree (design F4), so the LOWER one is used until a read-only probe
 settles it (CLAUDE.md section 8)."""
 
-SHADOW_BARS_CATEGORIES = ("US_STOCK", "US_ETF")
-"""The venue categories the record-only bars lane may ask for. ``US_ETF`` is SPY and QQQ
-(`docs/audit/webull-premarket-probe-2026-10-05.json`: HTTP 200, ``delay_minutes`` 0, 200 rows
-each); ``US_STOCK`` is TSLA. Anything else is not asked."""
+SHADOW_BARS_CATEGORIES = ("US_STOCK",)
+"""The venue categories the record-only bars lane may ask for. ``US_STOCK`` is TSLA, the one
+symbol the MACD/RSI watcher still asks about (its pre-market look). ``US_ETF``, which was SPY and
+QQQ (`docs/audit/webull-premarket-probe-2026-10-05.json`), was removed on 20 Nov 2026 (N13): the
+operator does not want the watcher on SPY or QQQ, and a category that is not listed is not asked,
+whoever calls. Anything else is not asked.
+
+*24 Nov 2026 (F16), removed 25 Nov 2026 (S1):* a record-only market lane asked ``US_ETF`` through a method of its
+own (``market_bars_fetch``, with its own list and its own breaker) for one day. The operator removed it the next
+evening (his words are in CLAUDE.md, section 2, the entry of S1): no code asks ``US_ETF`` now, and this door,
+``shadow_bars_fetch``, is still closed to the ETF category."""
+
+SHADOW_BARS_SYMBOLS = ("TSLA",)
+"""The symbols the record-only bars lane may ask for: TSLA, the one symbol the MACD/RSI watcher
+still watches (N13, 20 Nov 2026). The lane had a list of categories and no list of symbols, so
+``shadow_bars_fetch("SPY", category="US_STOCK")`` would still have reached the SDK, and the
+operator does not want SPY or QQQ requests. Matched exactly, with no case folding or trimming: a
+symbol that is not on the list is refused, never corrected. To watch another symbol, add it here in
+a reviewed change; ``tbot.data.watch_bars.SYMBOL_CATEGORY`` is the watcher's own map and must agree
+(``tests/test_the_watcher_lane_asked_for_a_symbol_other_than_tsla.py``)."""
 
 SHADOW_BARS_SESSIONS = ("RTH", "PRE,RTH")
 """``RTH`` sends exactly the request the TSLA bars book sends (no session field). ``PRE,RTH``
@@ -1976,6 +2157,51 @@ def _clamp_bar_count(count: Any) -> int:
     return max(1, min(BAR_COUNT_MAX, n))
 
 
+def _under_the_breaker_lock(method):
+    """Run a breaker method with ``self._breaker_lock`` held.
+
+    R4 (17 Nov 2026): the chain builder keeps several option-snapshot requests in flight,
+    so the counters below can be reached from more than one thread. The lock is re-entrant
+    and is held for the whole method, so a count, the escalation sets and the deadline
+    always change together. The dispatcher still counts outcomes from ONE thread, in
+    dispatch order (:meth:`WebullQuotes.settle_snapshot_attempt`); this lock is what keeps
+    the other callers (the listing, the stock print, the watch) from interleaving with it.
+    """
+    @functools.wraps(method)
+    def locked(self, *args, **kwargs):
+        with self._breaker_lock:
+            return method(self, *args, **kwargs)
+    return locked
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotAttempt:
+    """ONE option-snapshot request, sent and read, and NOT yet counted toward the breaker.
+
+    Made by :meth:`WebullQuotes.snapshot_attempt` on a worker thread, counted by
+    :meth:`WebullQuotes.settle_snapshot_attempt` on the dispatcher thread, in the order the
+    requests were SENT. Why the two are apart is in the docstring of the second.
+
+    ``n`` is how many symbols were asked. ``sent_at`` is the breaker clock at the moment the
+    request left, or ``None`` when it never left (the breaker was open): an attempt that was
+    never sent is never counted. ``answers`` holds the rows the venue answered, keyed by
+    symbol, empty when the request failed or answered nothing readable. ``error`` is the
+    request's own failure and ``kind`` its class (``timeout``, ``rate_limit``,
+    ``connection``, ``server`` or ``unclassified``), both ``None`` when the venue answered.
+    """
+
+    n: int
+    sent_at: float | None
+    answers: dict[str, Snapshot]
+    error: BaseException | None = None
+    kind: str | None = None
+
+    @property
+    def timed_out(self) -> bool:
+        """True when the request failed by timing out: the only failure worth asking again."""
+        return self.kind == FAILURE_TIMEOUT
+
+
 class WebullQuotes:
     """Option quotes from Webull. Reads; cannot trade.
 
@@ -2008,6 +2234,10 @@ class WebullQuotes:
         self._region = region
         self._connect_timeout_s = float(connect_timeout_s)
         self._read_timeout_s = float(read_timeout_s)
+        # R4: the SDK clients are built once, under this lock, however many threads ask first.
+        self._build_lock = threading.RLock()
+        # R4: held for the whole of `_record_failure` and `_record_success`.
+        self._breaker_lock = threading.RLock()
         self._api: Any = None
         # `_instrument_api` (listing) and `_market_api` (equity snapshot) are
         # the two new operations G1 adds. Each is cached separately, exactly
@@ -2060,6 +2290,14 @@ class WebullQuotes:
         # No opening except a 429 keeps the breaker shut past it. One per
         # breaker, not per endpoint; ``None`` while no run is outstanding.
         self._cutoff: float | None = None
+        # Row 19: True only while `_open_until` was set by an OPENING whose head reads "N consecutive
+        # timeouts" (no connection error, no 5xx/401/unclassified, no 429). Set in `_record_failure`
+        # beside the deadline it describes, cleared at every other opening and every success; a straddle
+        # hold that is not an opening leaves it as it was (False: a success cleared it); a straddle hold
+        # that is an opening is marked by that opening, from its own cause. A deadline set by hand reads
+        # False. `held_hold_reason` reads the two together under
+        # `_breaker_lock`. In memory only: a restart starts False.
+        self._open_transient = False
         # When this breaker last recorded a failure (``_clock`` reading), so that
         # a silence longer than :data:`QUIET_RUN_GAP_S` (a sleep) ends the run
         # instead of letting DarkWake probes climb the ladder (BRK-AWAKE round 2).
@@ -2091,6 +2329,13 @@ class WebullQuotes:
         self._watch_failures: dict[str, int] = {}
         self._watch_open_until: float | None = None
         self._watch_openings = 0
+        # Row 19, fix round 2: True once a held request has been sent through a shared pause, until the
+        # option endpoint answers the scan or a held or watch request is answered. It says that the
+        # held path's failure count and rung were climbed by requests sent through a pause, which the
+        # scan's next option answer (the host is back) forgets (`_record_success`). In memory only.
+        self._held_through_pause = False
+        # HELD-READ-EVERY-5S: one held request in flight at a time (try-acquire, never waited for).
+        self._held_inflight = threading.Lock()
         # The wall clock, read for exactly two purposes: `BarFetch.requested_at`
         # (and the reopen time `bar_breaker_reason` prints), and the instant a
         # stock snapshot was read (`_stock_prints`, the open record). Never used
@@ -2102,9 +2347,9 @@ class WebullQuotes:
         # lives at the vendor and is re-read by the first chain build after a
         # restart. Written by `stock_snapshot`, read by `vendor_open`.
         self._stock_prints: dict[str, tuple[StockPrint, dt.datetime]] = {}
-        # The record-only bars lane (MACD-RSI watcher: SPY, QQQ and TSLA's pre-market) gets its
+        # The record-only bars lane (the MACD-RSI watcher's TSLA pre-market look) gets its
         # OWN breaker, apart from `_bar_*` (the TSLA bars book) and `_failures` (the chain). A 429
-        # sent for a symbol nobody trades must never silence the bars the TSLA exits and the
+        # sent for a record-only look must never silence the bars the TSLA exits and the
         # MACD/RSI rule read: `test_a_watcher_429_opened_the_tsla_breaker` guards this.
         self._shadow_bars_failures = 0
         self._shadow_bars_open_until: float | None = None
@@ -2163,6 +2408,9 @@ class WebullQuotes:
                 "unaffected.",
                 problem, endpoint[:120])
             return None
+        # Row 19: say once at boot which pause rule the held read runs under (S3 of the review of
+        # 22 Nov 2026). Read from the constant, so the line is true after its rollback.
+        log.info("webull quotes: the in-cycle held read is skipped when %s", held_read_pause_words())
         return cls(
             app_key=key, app_secret=secret,
             endpoint=endpoint,
@@ -2178,8 +2426,12 @@ class WebullQuotes:
         endpoint, so the only thing separating a quote from a real-money order
         is which class is constructed.
         """
+        # Built once, under a lock (R4): two worker threads asking at the same moment must
+        # not each build a client (two token checks, one client thrown away mid-request).
         if self._api is None:
-            self._api = self._build_data_client().option_market_data
+            with self._build_lock:
+                if self._api is None:
+                    self._api = self._build_data_client().option_market_data
         return self._api
 
     def _instrument_client(self) -> Any:
@@ -2191,7 +2443,9 @@ class WebullQuotes:
         second feature.
         """
         if self._instrument_api is None:
-            self._instrument_api = self._build_data_client().instrument
+            with self._build_lock:
+                if self._instrument_api is None:
+                    self._instrument_api = self._build_data_client().instrument
         return self._instrument_api
 
     def _market_client(self) -> Any:
@@ -2199,7 +2453,9 @@ class WebullQuotes:
         client). Same client as :meth:`_client` and :meth:`_instrument_client`.
         """
         if self._market_api is None:
-            self._market_api = self._build_data_client().market_data
+            with self._build_lock:
+                if self._market_api is None:
+                    self._market_api = self._build_data_client().market_data
         return self._market_api
 
     def _build_data_client(self) -> Any:
@@ -2208,10 +2464,19 @@ class WebullQuotes:
         One ``ApiClient`` -- one per-host breaker, one silenced logger, one
         pinned retry policy -- no matter how many of :meth:`_client`,
         :meth:`_instrument_client` and :meth:`_market_client` a caller ends up
-        using in a cycle.
+        using in a cycle, and no matter how many threads ask at once (R4: the
+        build runs under :attr:`_build_lock`, and a thread that waited for it
+        finds the client already built).
         """
         if self._sdk_data is not None:
             return self._sdk_data
+        with self._build_lock:
+            if self._sdk_data is not None:
+                return self._sdk_data
+            return self._make_data_client()
+
+    def _make_data_client(self) -> Any:
+        """The body of :meth:`_build_data_client`. Call it only with the lock held."""
         try:
             from webull.core.client import ApiClient
             from webull.data.data_client import DataClient
@@ -2271,8 +2536,10 @@ class WebullQuotes:
         return text[:200]
 
     def _breaker_open(self) -> bool:
-        return (self._open_until is not None
-                and self._clock() < self._open_until)
+        # One read of the deadline, then the clock. Two reads of `_open_until` let a close on
+        # another thread land between them and compare the clock with `None` (R4).
+        until = self._open_until
+        return until is not None and self._clock() < until
 
     def breaker_reason(self) -> str | None:
         """``"<host>: breaker open (Ns)"``, or ``None`` while it is closed.
@@ -2282,11 +2549,13 @@ class WebullQuotes:
         quiet cycle from a tripped one without asking separately, and the
         chain builder logs one line a cycle that needs to say which.
         """
-        if not self._breaker_open():
+        until = self._open_until
+        if until is None or not self._clock() < until:
             return None
-        remaining = max(0.0, self._open_until - self._clock())
+        remaining = max(0.0, until - self._clock())
         return f"{self._endpoint}: breaker open ({remaining:.0f}s)"
 
+    @_under_the_breaker_lock
     def _record_failure(self, exc: BaseException, n: int,
                         source: str = "snapshot", *,
                         sent: float | None = None) -> None:
@@ -2336,6 +2605,12 @@ class WebullQuotes:
         # waiting for `BREAKER_THRESHOLD` more failures would mean asking
         # again inside the very cycle the venue just refused.
         rate_limited = kind == FAILURE_RATE_LIMIT
+        if rate_limited:
+            self._rate_limits_seen += 1          # R1 step 1, fix round 1: read by the chain builder, decides nothing here
+        # Row 19. ONE expression feeds the flag and the head (`_opening_cause`), so a pause the log calls
+        # "N consecutive timeouts" is the only one the held read may enter. `only_timeouts` alone would
+        # be wrong: it means "only the transient kinds" and includes connection errors (BRK-CONN).
+        transient_open = only_timeouts and not connection_errors and not rate_limited
         straddle = straddled(now, now if sent is None else sent, self._cutoff)
         self._cutoff = cutoff_after_failure(
             now, now if sent is None else sent, self._cutoff)
@@ -2345,12 +2620,18 @@ class WebullQuotes:
             # have sent, and a failure of one would re-arm the cut-off a cycle
             # late. The hold keeps them out; the next cycle's probe is the old
             # rule's own. When this failure also opens the breaker, the opening
-            # below sets its own (capped) deadline over this one.
+            # below sets its own (capped) deadline over this one. The flag is not touched here: a
+            # straddle hold that is not an opening only exists while the count is under the
+            # threshold, and a success (which cleared the flag) put it there; a straddle hold that IS
+            # an opening is marked by the opening below, from its own cause (N1 of the review).
             self._open_until = now + STRADDLE_HOLD_S
         if rate_limited or self._failures >= BREAKER_THRESHOLD:
+            if not transient_open:
+                self._open_transient = False         # first, so no reader sees the new deadline marked
             self._open_until, self._cutoff = breaker_deadline(
                 now, now if sent is None else sent, rate_limited,
                 only_timeouts, openings, self._cutoff)
+            self._open_transient = transient_open
             cooldown = self._open_until - now
             self._openings[source] = openings + 1
             log.warning(
@@ -2362,7 +2643,12 @@ class WebullQuotes:
                                connection_errors),
                 self._endpoint, cooldown,
                 _opening_note(rate_limited, only_timeouts, connection_errors))
+        if rate_limited and self._held_keep_trying:
+            # HELD-READ-EVERY-5S: ANY 429 (the scan's, the listing's, a stock print's, the entry read's or a
+            # held request's) also sets the held read's own short wait; the shared 900 s above is unchanged.
+            self._note_held_rate_limit(now)
 
+    @_under_the_breaker_lock
     def _record_success(self, source: str = "snapshot", *,
                         forget: bool = True,
                         sent: float | None = None) -> None:
@@ -2382,8 +2668,31 @@ class WebullQuotes:
         if self._open_until is not None:
             log.info("webull quotes: %s answered again; breaker closed",
                      self._endpoint)
+        if self._held_keep_trying and source == "snapshot":
+            self._held_429_streak = 0            # an answered option request ends a run of 429s
         self._failures = 0
+        self._open_transient = False
         self._open_until = None
+        if source == "snapshot" and self._held_through_pause:
+            # Row 19, fix round 2 (verifier note 1). Held requests went through a pause of this run and
+            # climbed the held path's failure count and rung; the option endpoint has now answered the
+            # scan, so the host is back and that climb is forgotten. Left in place, ONE timeout of the
+            # first request after the outage re-opened the pause at the rung the outage reached
+            # (900 s) with the shared reader healthy, and a wanted held read was shut 13 to 15 of the
+            # next 20 cycles where the code before row 19 shut it 0 or 1. Only the HELD path's own
+            # state moves: R4's counting, the deadline, the cut-off, the ladder and the marks are not
+            # touched, and a ladder the watch climbed on its own (no held request through a pause)
+            # is left alone.
+            self._watch_failures.pop("snapshot", None)
+            self._watch_openings = 0
+            # And the held path's pause that is ALREADY open ends with its climb (re-verification of
+            # fix round 2): a stock-only recovery cycle (the stock print answered, the scan sent one or
+            # two slow option requests, no pause opened) let the held read go, not through a pause; its
+            # timeout opened the held pause at the climbed rung (900 s), and the option answers of the
+            # next cycles reset the count but not that pause: a wanted held read was shut 15 of 20
+            # cycles where the code before row 19 shut it 0 or 1.
+            self._watch_open_until = None
+            self._held_through_pause = False
         if forget:
             # Only the endpoint that answered forgets its escalation; another
             # endpoint that is still timing out keeps climbing toward the cap.
@@ -2529,22 +2838,87 @@ class WebullQuotes:
             self._record_success(
                 "snapshot", forget=every_batch_answered
                 and i + MAX_SYMBOLS_PER_REQUEST >= len(wanted), sent=sent_at)
-            try:
-                body = resp.json() if hasattr(resp, "json") else resp
-            except Exception:
-                log.warning("webull quotes: snapshot body was not readable JSON")
-                continue
-            if not isinstance(body, list):
-                log.warning("webull quotes: snapshot returned %s, not a list",
-                            type(body).__name__)
-                continue
-            for row in body:
-                if not isinstance(row, dict):
-                    continue
-                snap = quote_from_snapshot(row)
-                if snap is not None:
-                    out[snap.quote.occ_symbol] = snap
+            out.update(self._snapshot_rows(resp))
         return out
+
+    @staticmethod
+    def _snapshot_rows(resp: Any) -> dict[str, Snapshot]:
+        """The rows of one answered snapshot request, keyed by symbol. Empty, with a warning,
+        when the body is not readable JSON or not a list. Reads only its argument."""
+        out: dict[str, Snapshot] = {}
+        try:
+            body = resp.json() if hasattr(resp, "json") else resp
+        except Exception:
+            log.warning("webull quotes: snapshot body was not readable JSON")
+            return out
+        if not isinstance(body, list):
+            log.warning("webull quotes: snapshot returned %s, not a list",
+                        type(body).__name__)
+            return out
+        for row in body:
+            if not isinstance(row, dict):
+                continue
+            snap = quote_from_snapshot(row)
+            if snap is not None:
+                out[snap.quote.occ_symbol] = snap
+        return out
+
+    def snapshot_attempt(self, symbols: list[str]) -> SnapshotAttempt:
+        """ONE option-snapshot request, with no breaker bookkeeping. Safe from several threads.
+
+        This is the worker half of R4's parallel batches. It sends one request of at most
+        :data:`MAX_SYMBOLS_PER_REQUEST` symbols and reads the answer. It never changes a
+        failure count, an opening or a deadline: counting is :meth:`settle_snapshot_attempt`,
+        done by ONE thread in the order the requests were sent. What it touches, all safe from
+        several threads: :meth:`_breaker_open` (one read of one attribute and the clock),
+        :meth:`_client` (built once, under :attr:`_build_lock`), the SDK's per-request path
+        (each call builds its own request, headers and ``requests`` session; read from the
+        installed SDK 3.0.0, never run from several threads against the venue before R4) and
+        :func:`classify_failure` (pure).
+
+        Never raises for a venue state: a failed request comes back as an attempt with
+        ``error`` set. A caller bug, more symbols than one request may carry, raises
+        ``ValueError`` (the venue answers 417 past the cap).
+        """
+        wanted = list(symbols)
+        if len(wanted) > MAX_SYMBOLS_PER_REQUEST:
+            raise ValueError(
+                f"webull quotes: one snapshot attempt is one request of at most "
+                f"{MAX_SYMBOLS_PER_REQUEST} symbols, not {len(wanted)}")
+        if not wanted or self._breaker_open():
+            # Honour the breaker by not asking, never by waiting. Never sent, so never counted.
+            return SnapshotAttempt(len(wanted), None, {})
+        sent_at = self._clock()
+        try:
+            resp = self._client().get_option_snapshot(wanted, _CATEGORY)
+        except Exception as exc:
+            return SnapshotAttempt(len(wanted), sent_at, {}, exc, classify_failure(exc))
+        return SnapshotAttempt(len(wanted), sent_at, self._snapshot_rows(resp))
+
+    def settle_snapshot_attempt(self, attempt: SnapshotAttempt) -> None:
+        """Count one attempt toward the breaker. Call it from ONE thread, in SEND order.
+
+        **The rule for the breaker under parallel batches.** Counting in the order the answers
+        happen to ARRIVE let parallelism open the breaker where one request at a time would
+        not: a slow timeout finishes after the fast answers that were sent behind it, so
+        ``timeout, ok, timeout, timeout`` (a failure count of 1, 0, 1, 2 in send order, never
+        open) arrived as ``ok, timeout, timeout, timeout`` (0, 1, 2, 3, open for 30 s).
+        Counted in send order the breaker is told exactly the sequence it was told before R4,
+        for the same sequence of answers, so it opens on the same third failure in a row and
+        no sooner. The caller stops counting once the breaker opens (a request that was
+        already in flight behind the opening request answers later; the old loop would never
+        have sent it, and a stray answer must not close a 429's 900 seconds).
+
+        An attempt that was never sent is not counted. The counting is the same as one
+        :meth:`snapshot` call of one request: a failure is recorded with the instant it was
+        SENT, an answer closes the breaker and clears the endpoint's escalation.
+        """
+        if attempt.sent_at is None:
+            return
+        if attempt.error is not None:
+            self._record_failure(attempt.error, attempt.n, "snapshot", sent=attempt.sent_at)
+        else:
+            self._record_success("snapshot", forget=True, sent=attempt.sent_at)
 
     def list_contracts(self, underlying: str, pagination_key: str | None = None
                         ) -> tuple[list[dict], str | None] | None:
@@ -2608,8 +2982,8 @@ class WebullQuotes:
         :meth:`list_contracts`.
 
         This is the reference spot the chain builder corrects marks toward
-        (design §3) -- **not** a duplicate of Pyth, which stays the
-        independent veto. `quote_time` is read exactly as
+        (design §3) -- **not** a duplicate of the independent veto (Pyth, until it was
+        removed on 26 Nov 2026; now the stockanalysis quote). `quote_time` is read exactly as
         :func:`quote_from_snapshot` reads an option row's: aware UTC or
         `None`, never naive and never a zero epoch standing in for "absent".
         `test_the_stock_print_was_stamped_naive_or_read_as_zero` guards both
@@ -2741,6 +3115,58 @@ class WebullQuotes:
             return "the reader's breaker state could not be read"
         return None
 
+    def watch_loop_hold_reason(self) -> str | None:
+        """Why the idle-gap watch's OPTION request must not go right now, or ``None`` (HELD-READ-EVERY-5S).
+
+        With ``held_read_keep_trying`` OFF it is :meth:`watch_hold_reason`, exactly (any open shared breaker, any
+        counting failure and the watch pause hold it). With it ON it is the held read's own gate
+        (:meth:`held_hold_reason`: a rate-limit wait or a refused-access hold, nothing else). The watch's stock
+        print and the entry read keep :meth:`watch_hold_reason` and :meth:`entry_hold_reason`. Never raises."""
+        if self._held_keep_trying:
+            return self.held_hold_reason()
+        return self.watch_hold_reason()
+
+    def held_hold_reason(self) -> str | None:
+        """Why the engine's in-cycle held read must not ask the venue right now, or ``None``.
+
+        HELD-WATCH-ACT (17 Nov 2026). The sibling of :meth:`watch_hold_reason` with ONE reason
+        fewer, and the missing one is the point. The watch holds whenever the shared reader is
+        counting failures ("the cycle's own request is the probe"); the held read IS a cycle
+        request, sent right before the exit stage, and the cycles that need it are exactly the
+        ones whose scan has just timed out (75 scan timeouts in the 68 minutes the research
+        measured, 25 of 68 idle gaps with no watch tick at all). So it holds for the two reasons
+        that mean the host is saying no: the shared breaker is open, or the watch's own transient
+        breaker is open. Never raises -- an unreadable state is a reason to wait.
+
+        **Row 19 (21 Nov 2026): a pause that timeouts alone opened does not hold it.** A shared
+        breaker opened by "N consecutive timeouts" (:attr:`_open_transient`; no connection error, no
+        5xx, no 401, nothing unclassified, no 429) is a slow host, not a host that said no, and the
+        exit stage runs inside it (43 of 49 reads on 19 and 20 Nov). The read goes, while
+        :data:`HELD_READ_THROUGH_TIMEOUT_PAUSE` is True; the watch breaker still applies, and the
+        request's outcome is counted on the watch breaker only (:meth:`_record_watch_failure`), so the
+        shared count, deadline and cut-off are not touched. The deadline and the flag are read
+        together under :attr:`_breaker_lock`: a failure being recorded on another thread (the
+        background chain read of F-N4 will do that) cannot leave a 429's 900 s marked as a timeout
+        pause. A 429, a 5xx, a connection error and an unknown cause keep the read shut.
+
+        **HELD-READ-EVERY-5S (22 Nov 2026, ``held_read_keep_trying`` ON).** The gate is only: the held read's own
+        wait after a rate limit, its 60 s hold after a refusal of access, and "state unreadable"
+        (:meth:`_keep_trying_hold_reason`). The shared pause and the held path's own ladder do not hold it.
+        """
+        if self._held_keep_trying:
+            return self._keep_trying_hold_reason()
+        try:
+            with self._breaker_lock:
+                if self._breaker_open() and not (
+                        HELD_READ_THROUGH_TIMEOUT_PAUSE and self._open_transient):
+                    return self.breaker_reason() or "the reader's breaker is open"
+            if self._watch_breaker_open():
+                remaining = max(0.0, (self._watch_open_until or 0.0) - self._clock())
+                return f"{self._endpoint}: watch breaker open ({remaining:.0f}s)"
+        except Exception:
+            return "the reader's breaker state could not be read"
+        return None
+
     def _record_watch_success(self, source: str = "snapshot") -> None:
         """The host answered a watch request to ``source``. Closes the WATCH breaker only: an
         answer to a request the scan did not send is not evidence the shared reader's run is
@@ -2752,9 +3178,12 @@ class WebullQuotes:
         self._watch_failures.pop(source, None)
         self._watch_open_until = None
         self._watch_openings = 0
+        if source == "snapshot":
+            self._held_through_pause = False
 
     def _record_watch_failure(self, exc: BaseException, n: int, source: str, *,
-                              sent: float | None = None) -> None:
+                              sent: float | None = None,
+                              through_pause: bool = False) -> None:
         """A watch request failed.
 
         A timeout or a connection error is transient and is the watch's alone: it counts toward
@@ -2762,9 +3191,25 @@ class WebullQuotes:
         shared breaker's failure count). Anything else is the venue answering and refusing, so
         the shared machinery decides -- and the watch itself then stays quiet for
         :data:`WATCH_BACKOFF_S`, so it cannot be the request that re-probes a refusing host.
+
+        ``through_pause`` is True for a held request that was sent while the shared breaker was
+        open (row 19: only a pause that timeouts alone opened lets one go). Two things differ then.
+        (1) A hold the failure sets on the watch ladder ends no later than the shared pause the
+        request was sent through (S2: a long outage drove the held path to 900 s, and it outlasted
+        the shared pause after the host was back). (2) A server error (5xx) is counted
+        on the held path only: it holds the held read for :data:`WATCH_BACKOFF_S` and does not
+        touch the shared count, the run's marks or the shared deadline (S4: one held 503 had added
+        about 870 s to a 30 s pause and made every later failure of the run a full cooldown). A 429,
+        a 401 and an unclassified error still go to the shared machinery, as for any request: a
+        429 means STOP, and an answer nobody can classify is the conservative case.
         """
         now = self._clock()
         kind = classify_failure(exc)
+        if through_pause and kind == FAILURE_SERVER:
+            log.warning("webull quotes: watch request for %d symbol(s) failed (%s: %s)",
+                        n, type(exc).__name__, self._redacted(exc))
+            self._watch_open_until = max(self._watch_open_until or 0.0, now + WATCH_BACKOFF_S)
+            return
         if kind in _TRANSIENT_KINDS:
             failures = self._watch_failures.get(source, 0) + 1
             self._watch_failures[source] = failures
@@ -2773,7 +3218,14 @@ class WebullQuotes:
                             n, type(exc).__name__, self._redacted(exc))
             if failures >= BREAKER_THRESHOLD:
                 cooldown = breaker_cooldown_s(True, self._watch_openings)
-                self._watch_open_until = now + cooldown
+                until = now + cooldown
+                if through_pause:
+                    # Never past the end of the shared pause the request was sent through (S2).
+                    # The ladder itself is not changed.
+                    shared_until = self._open_until
+                    until = min(until, max(now, shared_until if shared_until is not None else now))
+                    cooldown = until - now
+                self._watch_open_until = until
                 self._watch_openings += 1
                 log.warning("webull quotes: %d consecutive watch timeouts or connection errors "
                             "against %s (%s); the watch is not asking again for %.0fs. The chain "
@@ -2793,39 +3245,145 @@ class WebullQuotes:
         for a row with no bid or no ask): unknown is not a price. ONE failed request ends the
         call, so a struggling host is asked once per tick and never in a burst.
         """
+        return self._held_batches(symbols, self.watch_loop_hold_reason)
+
+    def held_snapshot(self, symbols: list[str]) -> dict[str, Snapshot]:
+        """Quotes for these held OCC symbols, for the engine's in-cycle read. Never raises.
+
+        HELD-WATCH-ACT (17 Nov 2026). :meth:`watch_snapshot`'s request, byte for byte (the same
+        SDK call, the same row reader, the same watch-breaker bookkeeping: a timeout is this
+        path's alone, anything else goes through :meth:`_record_failure`, so a 429 still opens
+        the shared breaker for its full cooldown), behind :meth:`held_hold_reason` instead of
+        :meth:`watch_hold_reason`. That is the whole reason this method exists: the watch's gate
+        refuses while the shared reader is counting failures, which is the state of every cycle
+        whose scan has just timed out -- the cycles that need a price for a held lot. A symbol
+        the venue did not answer, or answered one-sidedly, is absent: unknown is not a price.
+        """
+        return self._held_batches(symbols, self.held_hold_reason)
+
+    def _held_batches(self, symbols: list[str],
+                      hold_reason: Callable[[], str | None], *,
+                      outcome: HeldSnapshotOutcome | None = None) -> dict[str, Snapshot]:
+        """The one request loop behind :meth:`watch_snapshot` and :meth:`held_snapshot`: one batch
+        of at most :data:`MAX_SYMBOLS_PER_REQUEST` at a time, each checked against ``hold_reason``
+        first, ONE failed request ending the call. Two gates, one loop, so the two paths cannot
+        drift in what they send or how a failure is booked.
+
+        With ``held_read_keep_trying`` ON the loop is :meth:`_held_batches_keep_trying` (one gate, the
+        held one, and a failure that is booked by kind); OFF it is the row-19 loop below, unchanged."""
         if not symbols:
             return {}
+        if self._held_keep_trying:
+            return self._held_batches_keep_trying(symbols, outcome)
         wanted = list(symbols)
         out: dict[str, Snapshot] = {}
         for i in range(0, len(wanted), MAX_SYMBOLS_PER_REQUEST):
-            if self.watch_hold_reason() is not None:
+            if hold_reason() is not None:
                 break
             batch = wanted[i:i + MAX_SYMBOLS_PER_REQUEST]
+            through_pause = self._note_sent_through_a_pause(len(batch))
+            if through_pause:
+                with self._breaker_lock:
+                    self._held_through_pause = True
             sent_at = self._clock()
             try:
-                resp = self._client().get_option_snapshot(batch, _CATEGORY)
+                resp = self._held_request(batch)
             except Exception as exc:
                 # The scan's own source key, deliberately: a refusal recorded here must be
                 # forgotten by the scan's next answer, not stranded under a watch-only name.
-                self._record_watch_failure(exc, len(batch), "snapshot", sent=sent_at)
+                self._record_watch_failure(exc, len(batch), "snapshot", sent=sent_at,
+                                           through_pause=through_pause)
                 break
             self._record_watch_success("snapshot")
-            try:
-                body = resp.json() if hasattr(resp, "json") else resp
-            except Exception:
-                log.warning("webull quotes: watch snapshot body was not readable JSON")
-                continue
-            if not isinstance(body, list):
-                log.warning("webull quotes: watch snapshot returned %s, not a list",
-                            type(body).__name__)
-                continue
-            for row in body:
-                if not isinstance(row, dict):
-                    continue
-                snap = quote_from_snapshot(row)
-                if snap is not None:
-                    out[snap.quote.occ_symbol] = snap
+            self._held_rows_into(resp, out)
         return out
+
+    def _held_request(self, batch: list[str]) -> Any:
+        """The ONE option-snapshot request site of the held path (the watch's read and the engine's
+        read, with ``held_read_keep_trying`` ON or OFF): raises what the SDK raises."""
+        return self._client().get_option_snapshot(batch, _CATEGORY)
+
+    @staticmethod
+    def _held_rows_into(resp: Any, out: dict[str, Snapshot]) -> None:
+        """Read one answered held request's rows into ``out``. A body that is not readable JSON or not
+        a list is logged and adds nothing (the request answered: it is not a failure)."""
+        try:
+            body = resp.json() if hasattr(resp, "json") else resp
+        except Exception:
+            log.warning("webull quotes: watch snapshot body was not readable JSON")
+            return
+        if not isinstance(body, list):
+            log.warning("webull quotes: watch snapshot returned %s, not a list",
+                        type(body).__name__)
+            return
+        for row in body:
+            if not isinstance(row, dict):
+                continue
+            snap = quote_from_snapshot(row)
+            if snap is not None:
+                out[snap.quote.occ_symbol] = snap
+
+    def held_snapshot_checked(self, symbols: list[str]) -> HeldSnapshotOutcome:
+        """:meth:`held_snapshot`, and whether a request FAILED (HELD-READ-EVERY-5S). The engine's in-cycle
+        read (``HeldReader``) uses it to ask once more after a timeout, a connection error or a server error,
+        and never after a venue that ANSWERED with no row. Never raises. With the flag OFF it is the plain
+        answers and nothing is known about failure (``sent`` 0, ``failed`` False)."""
+        out = HeldSnapshotOutcome()
+        out.answers = self._held_batches(symbols, self.held_hold_reason, outcome=out)
+        return out
+
+    def _held_batches_keep_trying(self, symbols: list[str],
+                                  outcome: HeldSnapshotOutcome | None) -> dict[str, Snapshot]:
+        """The held loop with ``held_read_keep_trying`` ON: the gate is :meth:`held_hold_reason` (the held
+        read's own wait after a rate limit and its hold after a refusal of access, nothing else), one request
+        in flight at a time, and a failure is booked by kind (:meth:`_record_held_failure`): a timeout, a
+        connection error or a server error is the held path's alone and holds nothing; the next read is the
+        next step. The SDK call is :meth:`_held_request`, the same single site the old loop uses."""
+        wanted = list(symbols)
+        out: dict[str, Snapshot] = {}
+        for i in range(0, len(wanted), MAX_SYMBOLS_PER_REQUEST):
+            if self.held_hold_reason() is not None:
+                break
+            batch = wanted[i:i + MAX_SYMBOLS_PER_REQUEST]
+            if not self._held_inflight.acquire(blocking=False):
+                break                               # one held request in flight: never a second, never waited for
+            try:
+                sent_at = self._clock()
+                if outcome is not None:
+                    outcome.sent += 1
+                try:
+                    resp = self._held_request(batch)
+                except Exception as exc:
+                    kind = self._record_held_failure(exc, len(batch), sent_at)
+                    if outcome is not None:
+                        outcome.failed, outcome.kind = True, kind
+                    break
+                self._record_held_success()
+            finally:
+                self._held_inflight.release()
+            self._held_rows_into(resp, out)
+        return out
+
+    def _note_sent_through_a_pause(self, n: int) -> bool:
+        """True when a held request is about to go while the shared breaker is open: only possible
+        through the row-19 exemption (the watch's gate holds on any open breaker). Writes one INFO
+        line then. The words are chosen so no parser of the log reads them: no "consecutive", no
+        "not asking again", no "breaker", no 429 phrase
+        (``tests/test_held_read_through_timeout_pause.py`` holds the list). The sentence says only
+        what is true for every kind of answer: a timeout, a connection error or a server error is
+        counted on the held path alone; a rate limit, an authorisation refusal or an unclassified
+        error is counted by the shared reader as for any request. Never raises; False on a fault."""
+        try:
+            until = self._open_until
+            if until is None or not self._clock() < until:
+                return False
+            log.info("webull quotes: held request for %d symbol(s) sent through a timeout-only pause "
+                     "(%.0fs of it left); a timeout, a connection error or a server error is counted "
+                     "on the held path only",
+                     n, max(0.0, until - self._clock()))
+            return True
+        except Exception:
+            return False
 
     def watch_stock_snapshot(self, symbol: str) -> StockPrint | None:
         """The equity print for the watch, or ``None``. Never raises.
@@ -2843,6 +3401,322 @@ class WebullQuotes:
             return None
         self._record_watch_success("stock_snapshot")
         return self._stock_print_from(resp, symbol)
+
+    # --- R1 step 1, fix round 1 (26 Nov 2026): a count of the HTTP 429 answers this process has recorded -------------
+    # One integer, changed under ``_breaker_lock`` by :meth:`_record_failure` only, which every option-data request
+    # of this host reaches (the scan, the listing, the stock print, a held request and an entry read). The chain
+    # builder reads it (:attr:`rate_limits_seen`) to keep its extra warm batches off after ANY 429, whoever asked.
+    # It decides nothing here, is never reset, and a restart forgets it. The bars lanes have their own breakers and
+    # are not counted: they are another endpoint with another window.
+    _rate_limits_seen: int = 0
+
+    @property
+    def rate_limits_seen(self) -> int:
+        """How many HTTP 429 answers this process recorded on the option-data endpoint (read only; never reset)."""
+        return self._rate_limits_seen
+
+    # --- HELD-READ-EVERY-5S (22 Nov 2026; ``held_read_keep_trying``) -----------------------------------------------
+    # The held read that keeps trying. Class defaults, so a reader nobody switched on (every test, every prod
+    # profile, a rollback) runs the row-19 code: ``_held_keep_trying`` is False and every changed function takes
+    # its old branch. Only :meth:`set_held_keep_trying` (``tbot.ops.held_keep_trying``, paper only) turns it on.
+    # All state is in memory and changes under ``_breaker_lock``; a restart forgets it (the vendor's window is
+    # not forgotten: the shared rate ledger carries it).
+    _held_keep_trying: bool = False
+    _held_rate_limit_until: float | None = None
+    _held_429_streak: int = 0
+    _held_refused_until: float | None = None
+    _held_refused_words: str = ""
+    _held_ep_start: float | None = None
+    _held_ep_attempts: int = 0
+    _held_ep_last: str = ""
+    _held_ep_summary_at: float | None = None
+    _held_ep_error_at: float | None = None
+    _held_ep_last_at: float | None = None
+    # F11 (24 Nov 2026): the wall-clock instant (aware UTC) of the last ANSWER to a held request in this process, or None.
+    # The held path only: a scan answer says nothing about a held request. Memory only; a restart forgets it, and so does
+    # switching the mode off. It exists for one reason: the words of a refusal of access say when the held path last got an
+    # answer, so the reader sees at once that the key was working (:func:`tbot.data.held_read.held_refusal_words`).
+    _held_last_answer_at: dt.datetime | None = None
+
+    @property
+    def held_keep_trying(self) -> bool:
+        """Whether the held read keeps trying (a real ``True`` only)."""
+        return self._held_keep_trying is True
+
+    def set_held_keep_trying(self, on: object) -> None:
+        """Switch the held read's keep-trying mode. Only a real ``True`` turns it on (a ``1`` or a string does
+        not); turning it off forgets the held state. Called once at boot by ``tbot.ops.held_keep_trying``, which
+        is where the paper-only locks are; this method has none of its own."""
+        with self._breaker_lock:
+            self._held_keep_trying = on is True
+            if on is not True:
+                self._held_rate_limit_until = None
+                self._held_429_streak = 0
+                self._held_refused_until = None
+                self._held_ep_start = None
+                self._held_ep_attempts = 0
+                self._held_ep_last_at = None
+                self._held_last_answer_at = None
+
+    @staticmethod
+    def _fmt_span(seconds: float) -> str:
+        """``18s`` or ``3m10s``: a span for a log line or a reading."""
+        whole = max(0, int(seconds))
+        return f"{whole}s" if whole < 60 else f"{whole // 60}m{whole % 60:02d}s"
+
+    def _resume_clock(self, remaining_s: float) -> str:
+        """The wall-clock time a wait of ``remaining_s`` seconds ends, in Eastern time: ``10:02:10 ET``."""
+        at = self._wall_clock().astimezone(dt.UTC) + dt.timedelta(seconds=max(0.0, remaining_s))
+        return f"{at.astimezone(ET).strftime('%H:%M:%S')} ET"
+
+    def _note_held_rate_limit(self, now: float) -> None:
+        """A 429 was recorded at ``now`` (any request: :meth:`_record_failure` calls this, under the lock): the
+        held read waits :data:`HELD_RATE_LIMIT_LADDER_S`, counted from NOW (the instant it was recorded, never the
+        send). A 429 recorded inside a wait that is already running is the same event (a request that was in flight
+        when the venue said stop): it does not climb the ladder, and keeps the wait at least one rung of the current
+        rung from now. A streak whose last wait ended more than :data:`HELD_RATE_LIMIT_FORGET_S` ago is forgotten."""
+        ladder = HELD_RATE_LIMIT_LADDER_S
+        until = self._held_rate_limit_until
+        if until is not None and now < until:
+            rung = ladder[min(max(self._held_429_streak - 1, 0), len(ladder) - 1)]
+            self._held_rate_limit_until = max(until, now + rung)
+            return
+        if until is not None and now - until > HELD_RATE_LIMIT_FORGET_S:
+            self._held_429_streak = 0
+        streak = self._held_429_streak
+        rung = ladder[min(streak, len(ladder) - 1)]
+        self._held_429_streak = streak + 1
+        self._held_rate_limit_until = now + rung
+        level = logging.ERROR if self._held_429_streak > len(ladder) - 1 else logging.WARNING
+        log.log(level, "webull quotes: held keep-trying: Webull rate limit (HTTP 429) answered a request "
+                       "(%d in a row with no answer between); the held read waits %.0fs, counted from the "
+                       "answer, and then reads again. The chain scan, the listing, the stock print and the "
+                       "entry read keep their own pause.", self._held_429_streak, rung)
+
+    def _keep_trying_hold_reason(self) -> str | None:
+        """The held gate with ``held_read_keep_trying`` ON: the rate-limit wait, the refused-access hold, and
+        an unreadable state. Nothing else holds the held read. Never raises."""
+        try:
+            with self._breaker_lock:
+                now = self._clock()
+                until = self._held_rate_limit_until
+                if until is not None and now < until:
+                    left = until - now
+                    return (f"{self._endpoint}: {HELD_RATE_LIMIT_WAIT_WORDS}, {left:.0f}s more, and then the held "
+                            f"read goes back to every read (resumes at {self._resume_clock(left)}; "
+                            f"{self._held_429_streak} rate limit(s) in a row)")
+                until = self._held_refused_until
+                if until is not None and now < until:
+                    left = until - now
+                    return (f"{self._endpoint}: {self._held_refused_words}; trying again in {left:.0f}s "
+                            f"(at {self._resume_clock(left)})")
+        except Exception:
+            return "the reader's breaker state could not be read"
+        return None
+
+    @_under_the_breaker_lock
+    def _record_held_failure(self, exc: BaseException, n: int, sent: float | None) -> str:
+        """A held request failed, with ``held_read_keep_trying`` ON. Returns its :func:`classify_failure` word.
+
+        * A timeout, a connection error or a server error is the held path's ALONE: nothing is held, the shared
+          reader's count, deadline, cut-off, ladder and marks do not move, and the held path's old pause is not
+          set (the next read is the next step). It counts in the failure EPISODE (:meth:`_held_note_failure`).
+        * A 429 reaches the shared reader as for any request (it opens or extends the 900 s every other reader
+          keeps), and :meth:`_record_failure` sets the held wait.
+        * A refusal of access (HTTP 401 or 403) reaches the shared reader as today, holds the held read
+          :data:`HELD_AUTH_RETRY_S` and is an ERROR.
+        * Anything else (another status, an exception of our own) reaches the shared reader as today
+          (unknown is the conservative case) and holds the held read :data:`WATCH_BACKOFF_S`.
+        """
+        now = self._clock()
+        kind = classify_failure(exc)
+        status = getattr(exc, "http_status", None)
+        auth = isinstance(status, int) and not isinstance(status, bool) and status in (401, 403)
+        if kind == FAILURE_RATE_LIMIT:
+            self._record_failure(exc, n, "snapshot", sent=sent)
+        elif auth:
+            self._record_failure(exc, n, "snapshot", sent=sent)
+            self._held_refused_until = now + HELD_AUTH_RETRY_S
+            # F11 (24 Nov 2026): the words state facts and claim no cause. A 401 used to say "the credentials ... until the
+            # API key is fixed", which the code cannot know and which was false on 23 Nov (the key had answered 43 s
+            # before and answered again six minutes after). One function builds them (tbot.data.held_read).
+            try:
+                wall_now = self._wall_clock()
+            except Exception:
+                wall_now = None
+            self._held_refused_words = held_refusal_words(status, getattr(exc, "error_code", None), n,
+                                                          self._held_last_answer_at, wall_now,
+                                                          message=getattr(exc, "error_msg", None))
+            log.error("webull quotes: held keep-trying: %s. It tries again in %.0fs and every %.0fs after.",
+                      self._held_refused_words, HELD_AUTH_RETRY_S, HELD_AUTH_RETRY_S)
+        elif kind == FAILURE_UNCLASSIFIED:
+            self._record_failure(exc, n, "snapshot", sent=sent)
+            self._held_refused_until = now + WATCH_BACKOFF_S
+            self._held_refused_words = (f"the held read failed in a way nobody classified "
+                                        f"({type(exc).__name__})")
+            log.warning("webull quotes: held keep-trying: the held read failed in a way nobody classified (%s); "
+                        "it tries again in %.0fs", type(exc).__name__, WATCH_BACKOFF_S)
+        else:
+            self._held_note_failure(now, kind, status)
+        return kind
+
+    @_under_the_breaker_lock
+    def _record_held_success(self) -> None:
+        """A held request was answered (ONE answer, whatever it held), with ``held_read_keep_trying`` ON. It ends
+        the run of rate limits and the refused-access hold, and the failure episode. It closes nothing on
+        the shared reader and extends nothing there: a held answer is no evidence the scan's pause is over."""
+        self._held_429_streak = 0
+        self._held_refused_until = None
+        try:
+            self._held_last_answer_at = self._wall_clock()
+        except Exception:                       # a clock that fails must not fail the held read
+            self._held_last_answer_at = None
+        if self._held_ep_start is not None:
+            log.info("webull quotes: held keep-trying: answered again after %s and %d failed attempt(s)",
+                     self._fmt_span(self._clock() - self._held_ep_start), self._held_ep_attempts)
+            self._held_ep_start = None
+            self._held_ep_attempts = 0
+            self._held_ep_error_at = None
+            self._held_ep_last_at = None
+
+    def _held_note_failure(self, now: float, kind: str, status: object) -> None:
+        """One failed attempt in the held read's failure episode: a WARNING when it starts, an INFO summary
+        every :data:`HELD_EPISODE_SUMMARY_S`, an ERROR after :data:`HELD_EPISODE_ERROR_AFTER_S` (and every
+        :data:`HELD_EPISODE_ERROR_EVERY_S` after). Never one line per request."""
+        label = {FAILURE_TIMEOUT: "read timeout", FAILURE_CONNECTION: "connection error",
+                 FAILURE_SERVER: f"server error (HTTP {status})"}.get(kind, kind)
+        last_at = self._held_ep_last_at
+        if (self._held_ep_start is not None and last_at is not None
+                and now - last_at > HELD_EPISODE_GAP_S):
+            # S3: no held read failed for a quiet gap (a flat book, the close): that episode is over, with no answer.
+            # A failure now is a NEW episode, not the old one's "no answer for 180m".
+            log.info("webull quotes: held keep-trying: the failure episode ended with no answer: no held read failed for "
+                     "%s (it lasted %s, %d attempt(s))", self._fmt_span(now - last_at),
+                     self._fmt_span(last_at - self._held_ep_start), self._held_ep_attempts)
+            self._held_ep_start = None
+            self._held_ep_attempts = 0
+            self._held_ep_error_at = None
+        self._held_ep_attempts += 1
+        self._held_ep_last = label
+        self._held_ep_last_at = now
+        start = self._held_ep_start
+        if start is None:
+            self._held_ep_start = now
+            self._held_ep_summary_at = now
+            self._held_ep_error_at = None
+            log.warning("webull quotes: held keep-trying: no answer from %s for the held read (%s); it tries "
+                        "again at every read while a lot is held. One summary a minute follows.",
+                        self._endpoint, label)
+            return
+        elapsed = now - start
+        if self._held_ep_summary_at is None or now - self._held_ep_summary_at >= HELD_EPISODE_SUMMARY_S:
+            self._held_ep_summary_at = now
+            log.info("webull quotes: held keep-trying: still no answer after %s and %d attempt(s); last: %s",
+                     self._fmt_span(elapsed), self._held_ep_attempts, label)
+        if elapsed >= HELD_EPISODE_ERROR_AFTER_S and (
+                self._held_ep_error_at is None or now - self._held_ep_error_at >= HELD_EPISODE_ERROR_EVERY_S):
+            self._held_ep_error_at = now
+            log.error("webull quotes: held keep-trying: no answer for the held read for %s with a lot held "
+                      "(%d attempts); last: %s", self._fmt_span(elapsed), self._held_ep_attempts, label)
+
+    def held_status_words(self) -> str | None:
+        """The held read's failure episode in words (``no answer for 18s, 4 attempt(s); last: read timeout``), or
+        ``None`` when it is not failing or the mode is OFF. The idle-gap read puts it on its reading so the page can
+        say how long and why the held price is old. Never raises."""
+        try:
+            if not self._held_keep_trying:
+                return None
+            with self._breaker_lock:
+                start, last_at = self._held_ep_start, self._held_ep_last_at
+                if start is None:
+                    return None
+                if last_at is not None and self._clock() - last_at > HELD_EPISODE_GAP_S:
+                    return None               # S3: no held read failed for a quiet gap, so the words are not true now
+                return (f"no answer for {self._fmt_span(self._clock() - start)}, {self._held_ep_attempts} "
+                        f"attempt(s); last: {self._held_ep_last}")
+        except Exception:
+            return None
+
+    # --- LONG-TERM-ENTRY-READ (wave 3, plan row 16; fix round of 22 Nov 2026, review S2) ---------------------
+    # The ENTRY read's own path on the shared reader. Class defaults, so no ``__init__`` line is needed.
+    _entry_failures: int = 0
+    _entry_open_until: float | None = None
+
+    def entry_hold_reason(self) -> str | None:
+        """Why the engine's read before a ``long_term`` ENTRY must not ask the venue right now, or ``None``.
+
+        **It yields to the exit read.** Held while the shared breaker is open, whatever opened it (the row-19
+        exemption that lets the HELD read go through a pause that timeouts alone opened does not apply here: an
+        entry read adds load to a slow host and gains a price, the held read protects a lot), while the held
+        path's own breaker is open, and for :data:`WATCH_BACKOFF_S` after three entry reads in a row failed.
+        Never raises -- an unreadable state is a reason to wait.
+        """
+        try:
+            if self._breaker_open():
+                return self.breaker_reason() or "the reader's breaker is open"
+            if self._watch_breaker_open():
+                remaining = max(0.0, (self._watch_open_until or 0.0) - self._clock())
+                return f"{self._endpoint}: watch breaker open ({remaining:.0f}s)"
+            until = self._entry_open_until
+            if until is not None and self._clock() < until:
+                return f"{self._endpoint}: entry read paused ({max(0.0, until - self._clock()):.0f}s)"
+        except Exception:
+            return "the reader's breaker state could not be read"
+        return None
+
+    def entry_snapshot(self, symbols: list[str]) -> dict[str, Snapshot]:
+        """Quotes for the contract the engine is about to BUY, one request, keyed by symbol. Never raises.
+
+        The request :meth:`snapshot_attempt` sends (R4's one-request call, which counts nothing: the same SDK
+        call site, the same row reader, so no new request site; a row with no bid or no ask is absent, a
+        published zero is a measurement), with the failure bookkeeping of the entry path
+        (:meth:`_record_entry_failure`): a failure here never touches the held path's ladder, its back-off or
+        the shared failure count, so a failed entry read cannot hold the next cycle's stop and target read.
+        An answer is not counted on the shared breaker either (the scan's own answers close it; an entry read
+        is not evidence the scan's run is over). The caller (``HeldReader``) asks :meth:`entry_hold_reason`
+        first. A symbol the venue did not answer is absent: unknown is not a price.
+        """
+        if not symbols:
+            return {}
+        try:
+            attempt = self.snapshot_attempt(list(symbols)[:MAX_SYMBOLS_PER_REQUEST])
+            if attempt.sent_at is None:                       # the breaker opened since the gate was asked
+                return {}
+            if attempt.error is not None:
+                self._record_entry_failure(attempt.error, attempt.n, sent=attempt.sent_at)
+                return {}
+            self._entry_failures = 0
+            return attempt.answers
+        except Exception:
+            log.exception("webull quotes: the entry snapshot raised; no price")
+            return {}
+
+    def _record_entry_failure(self, exc: BaseException, n: int, *, sent: float | None = None) -> None:
+        """An entry read failed. Two kinds reach the shared machinery, as for any request, because they say
+        something about the host or the account that every reader needs to hear: a rate limit (HTTP 429: the vendor
+        said stop) and an authorisation refusal (HTTP 401 or 403: our credentials are refused, for the scan and the
+        held read as much as for this read). Everything else is the entry path's alone: a timeout, a connection
+        error, a server error, a refusal of THIS request (any other HTTP status: a bad contract, a caller bug) and an
+        exception with no HTTP status at all (a fault in our own code or in reading the answer). The CLAUDE.md R4
+        rule is that a code fault "says nothing about whether the host answers" and is not counted against it.
+        These count on the entry path's own failure count, and three in a row pause the ENTRY read for
+        :data:`WATCH_BACKOFF_S`. Neither the held path's ladder or back-off nor the shared count, deadline and
+        cut-off is touched (review S2: one 503 on an entry read used to hold the next cycle's exit read; fix round 2,
+        N1: with row 19, one unclassified error turned a timeouts-only pause into a full one)."""
+        status = getattr(exc, "http_status", None)
+        auth = isinstance(status, int) and not isinstance(status, bool) and status in (401, 403)
+        if classify_failure(exc) == FAILURE_RATE_LIMIT or auth:
+            self._record_failure(exc, n, "snapshot", sent=sent)
+            return
+        self._entry_failures += 1
+        log.warning("webull quotes: entry read for %d symbol(s) failed (%s: %s)",
+                    n, type(exc).__name__, self._redacted(exc))
+        if self._entry_failures >= BREAKER_THRESHOLD:
+            self._entry_open_until = self._clock() + WATCH_BACKOFF_S
+            self._entry_failures = 0
+            log.warning("webull quotes: %d entry reads in a row failed against %s; the entry read is not asking "
+                        "again for %.0fs. The exit read and the chain scan are unaffected.",
+                        BREAKER_THRESHOLD, self._endpoint, WATCH_BACKOFF_S)
 
     def stock_bars_fetch(self, symbol: str, count: int = 200, *,
                          now: dt.datetime,
@@ -3069,18 +3943,19 @@ class WebullQuotes:
     def shadow_bars_fetch(self, symbol: str, count: int = 200, *,
                           now: dt.datetime, category: str = "US_STOCK",
                           sessions: str = "RTH") -> BarFetch | None:
-        """One 1-minute bars request for the RECORD-ONLY watcher: any symbol, its own breaker.
+        """One 1-minute bars request for the RECORD-ONLY watcher: TSLA only, its own breaker.
 
         **Why a method of its own and not ``stock_bars_fetch``.** ``stock_bars_fetch`` is the
         TSLA bars book's reader, with the TSLA bars breaker: one HTTP 429 on it shuts the bars
-        the exits and the MACD/RSI rule read for 900 s. The watcher asks about SPY and QQQ,
-        which nothing trades, so it must be able to fail without ever touching that breaker.
+        the exits and the MACD/RSI rule read for 900 s. The watcher's pre-market look is a
+        record-only request, so it must be able to fail without ever touching that breaker.
         This method shares the credentialed client, the host and the body parser (one HTTP
         client, no new host) and shares NO failure state:
         ``test_a_watcher_429_opened_the_tsla_breaker``.
 
-        ``category`` is the venue's (``US_ETF`` for SPY and QQQ); anything outside
-        :data:`SHADOW_BARS_CATEGORIES` is not asked. ``sessions`` ``RTH`` is the request the TSLA
+        ``symbol`` must be on :data:`SHADOW_BARS_SYMBOLS` (TSLA) and ``category`` is the venue's
+        (``US_STOCK`` for TSLA); anything outside :data:`SHADOW_BARS_CATEGORIES` is not asked, and
+        a symbol that is not listed is refused before any request. ``sessions`` ``RTH`` is the request the TSLA
         book sends; ``PRE,RTH`` adds the venue's ``trading_sessions`` and keeps the rows the
         venue tags ``PRE`` as well (the pre-market analysis; the series then holds extended-hours
         minutes, which the rule itself never reads). ``None`` when nothing was read: an empty
@@ -3089,7 +3964,8 @@ class WebullQuotes:
         never retries.
         """
         _require_aware(now, "now")
-        if not symbol or category not in SHADOW_BARS_CATEGORIES \
+        if not symbol or symbol not in SHADOW_BARS_SYMBOLS \
+                or category not in SHADOW_BARS_CATEGORIES \
                 or sessions not in SHADOW_BARS_SESSIONS:
             return None
         if self._shadow_bars_breaker_open():

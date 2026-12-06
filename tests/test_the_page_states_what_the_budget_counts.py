@@ -69,8 +69,11 @@ def test_the_simulated_trip_was_labelled_paper(tmp_path):
     ({"venue": "webull", "is_webull": True, "connection": "connected", "halted": True},
      "NOT TRADING: Webull unavailable (no other venue is used)", "dead",
      ("orders →", "Webull paper")),
+    # Layout C, step 7 (26 Nov 2026, his answer 4: "Header of 6 plain items: yes"): when the orders go to Webull paper, the chip is normal, so
+    # it is hidden and grey (it was amber "orders → Webull paper"; amber is for "look", and there is nothing to look at). The text stays in
+    # the chip, in plain words, for the day it shows.
     ({"venue": "webull", "is_webull": True, "connection": "connected", "halted": False},
-     "orders → Webull paper", "warn", ("NOT",)),
+     "orders go to: Webull paper", "", ("NOT",)),
     ({"venue": "webull", "is_webull": True, "connection": "unknown", "halted": False},
      "(venue not confirmed)", "warn", ("NOT TRADING",)),
     ({"venue": "simulator", "is_webull": False, "connection": "connected",
@@ -80,9 +83,13 @@ def test_the_simulated_trip_was_labelled_paper(tmp_path):
 def test_the_header_said_orders_go_to_webull_while_the_desk_was_halted(
         tmp_path, webull, expect, cls, forbidden):
     out = run(tmp_path, {"/api/status": status(), "/api/webull": webull},
-              "{t:__els['c-mode'].textContent, c:__els['c-mode'].className}")
+              "{t:__els['c-mode'].textContent, c:__els['c-mode'].className, h:__els['c-mode'].hidden}")
     assert expect in out["t"], out
-    assert cls in out["c"].split(), out
+    if cls:
+        assert cls in out["c"].split(), out
+    else:
+        assert out["c"].split() == ["chip"], f"a normal chip carries a colour class: {out}"
+    assert out["h"] is expect.startswith("orders go to:"), f"the chip is hidden only while it is normal: {out}"
     for word in forbidden:
         assert word not in out["t"], f"{word!r} on a chip that reads {out['t']!r}"
 

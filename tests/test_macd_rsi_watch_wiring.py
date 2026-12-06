@@ -197,7 +197,7 @@ def test_the_watcher_ran_before_the_tsla_exits_or_raised_into_the_cycle(tmp_path
             return real_record(result)
 
         class Stub:
-            def run_cycle(self, at):
+            def run_cycle(self, at, **kw):          # N3a: the loop may pass ``room_s`` (join hunk)
                 order.append(("watcher", at))
                 return {}
 
@@ -213,7 +213,7 @@ def test_the_watcher_ran_before_the_tsla_exits_or_raised_into_the_cycle(tmp_path
         assert order.index("record") < order.index(watcher_calls[0])
 
         class Boom:
-            def run_cycle(self, at):
+            def run_cycle(self, at, **kw):
                 raise RuntimeError("the watcher blew up")
 
         app.macd_rsi_watcher = Boom()
@@ -227,8 +227,111 @@ def test_a_watcher_that_placed_an_order_sat_in_the_application():
     """The application holds the watcher only as something with ``run_cycle``; nothing about the
     broker or the engine is handed to it."""
     params = set(inspect.signature(MacdRsiWatcher.__init__).parameters)
+    # N13 dropped ``bar_recorder`` (the watcher keeps no bar book); N3b added ``bars_deadline_s``
     assert params == {"self", "quotes", "data_dir", "config", "env", "gate", "watch_log",
-                      "bar_recorder", "core_module", "tsla_bars"}
+                      "core_module", "tsla_bars", "bars_deadline_s"}
     build_fn = inspect.getsource(app_module._build_macd_rsi_watcher)
     for forbidden in ("broker", "engine", "portfolio", "submit"):
         assert forbidden not in build_fn.lower().replace("record only", ""), forbidden
+
+
+# ------------------------------------------------------------------ what app.py SAYS (N13, N14)
+def _boot_lines(fn, *args, **kw) -> list[str]:
+    """Every message the application's own logger writes while ``fn`` runs (``build`` can drop a
+    caplog handler, so this listens on the logger itself)."""
+    import logging
+
+    seen: list[str] = []
+
+    class _Keep(logging.Handler):
+        def emit(self, record):
+            seen.append(record.getMessage())
+
+    keep = _Keep(level=logging.DEBUG)
+    old = app_module.log.level
+    app_module.log.addHandler(keep)
+    app_module.log.setLevel(logging.DEBUG)
+    try:
+        fn(*args, **kw)
+    finally:
+        app_module.log.removeHandler(keep)
+        app_module.log.setLevel(old)
+    return seen
+
+
+def _watcher_config(tmp_path):
+    from tbot.config import load_config
+
+    return {**load_config({}), "data_dir": str(tmp_path / "data")}
+
+
+def test_the_watcher_boot_line_still_said_spy_and_qqq(tmp_path):
+    """N13 (20 Nov 2026): the operator's words, 19 Nov 11:07 ET, "I don't want that to trade for spy and
+    qqq". The watcher watches TSLA only; the boot line said "SPY and QQQ shadow trades ... a pre-market
+    look for TSLA, SPY and QQQ", which is the first thing the operator reads after the restart."""
+    from types import SimpleNamespace
+
+    lines = _boot_lines(app_module._build_macd_rsi_watcher, _watcher_config(tmp_path), Reader(), None,
+                        SimpleNamespace(mode="on"), read_only=False, env={})
+    on = [m for m in lines if m.startswith("macd_rsi watcher: ON")]
+    assert len(on) == 1, lines
+    line = on[0]
+    assert "TSLA only" in line and "record only" in line, line
+    assert "SPY and QQQ shadow" not in line and "TSLA, SPY and QQQ" not in line, line
+    assert "SPY and QQQ were removed" in line, line
+
+
+def test_the_watcher_no_reader_warning_still_named_the_spy_and_qqq_pages(tmp_path):
+    """With no Webull data reader the watcher has nothing to ask: the warning said the SPY and QQQ pages
+    would say NO DATA. After N13 the page that goes quiet is TSLA's."""
+    lines = _boot_lines(app_module._build_macd_rsi_watcher, _watcher_config(tmp_path), None, None,
+                        None, read_only=False, env={})
+    warned = [m for m in lines if "no Webull data reader was built" in m]
+    assert len(warned) == 1, lines
+    assert "SPY" not in warned[0] and "QQQ" not in warned[0], warned[0]
+    assert "TSLA" in warned[0], warned[0]
+
+
+def test_app_py_still_said_the_watcher_watches_spy_and_qqq():
+    """Every sentence in ``app.py`` that names SPY or QQQ says they were REMOVED (N13): the field
+    docstring, the cycle's comment and the boot lines were the places that said otherwise."""
+    import pathlib
+    import re
+
+    text = pathlib.Path(app_module.__file__).read_text()
+    bad = []
+    for number, line in enumerate(text.splitlines(), 1):
+        line = line.replace("REMOVE-SPY-QQQ-PYTH", "")        # a file name is not a sentence
+        if re.search(r"\b(SPY|QQQ)\b", line) and not re.search(r"removed|N13", line):
+            bad.append((number, line.strip()))
+    # a name in a longer sentence is read with its neighbours: the sentence must say it somewhere
+    for number, _line in list(bad):
+        window = " ".join(text.splitlines()[max(0, number - 3):number + 2])
+        if re.search(r"removed|N13", window):
+            bad = [b for b in bad if b[0] != number]
+    assert not bad, f"app.py still describes a watcher that asks for SPY or QQQ: {bad}"
+
+
+def _boot_pyth(tmp_path, env):
+    import respx
+
+    seen: list[str] = []
+    with respx.mock(assert_all_called=False):
+        seen = _boot_lines(build, {"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true", **env})
+    return seen
+
+
+def test_the_n14_pyth_warning_was_still_written_after_the_source_was_removed(tmp_path):
+    """N14 (20 Nov 2026): with ``TBOT_STANDBY_PYTH=0`` the boot wrote "Pyth's independent spot vote is removed entirely", and the coordinator's
+    go-live check counted its prefix. The Pyth source itself was removed on 26 Nov 2026 (P1), so that sentence describes a switch that no
+    longer exists. The prefix is never written again, with the variable at ``0``, at ``1`` or unset and whatever the stockanalysis switch says;
+    a host that still sets the variable gets the one "set but IGNORED" line instead (``tests/test_pyth_is_gone.py`` pins its words)."""
+    prefix = "TBOT_STANDBY_PYTH=0: Pyth's independent spot vote is removed entirely"
+    for name, env in (("a", {"TBOT_STANDBY_PYTH": "0"}),
+                      ("b", {"TBOT_STANDBY_PYTH": "0", "TBOT_STANDBY_STOCKANALYSIS": "0"}),
+                      ("c", {"TBOT_STANDBY_PYTH": "1"}),
+                      ("d", {})):
+        lines = _boot_pyth(tmp_path / name, env)
+        assert not [m for m in lines if m.startswith(prefix)], (env, [m for m in lines if "yth" in m])
+        told = [m for m in lines if m.startswith("TBOT_STANDBY_PYTH is set but IGNORED")]
+        assert len(told) == (1 if "TBOT_STANDBY_PYTH" in env else 0), (env, told)

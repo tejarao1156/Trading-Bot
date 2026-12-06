@@ -1,0 +1,128 @@
+    from tbot.paper_trading.compute.long_term import LongTermProfile, profile_from_config
+
+    _require_aware(now, "now")
+    _require_aware(opened_at, "opened_at")
+    prof = profile if isinstance(profile, LongTermProfile) else profile_from_config(config)
+
+    # 1. Already expired -- the same date-only check `should_exit` makes first, on the Eastern
+    # date (CLAUDE.md section 1: the market's date is Eastern, never UTC), duplicated rather than
+    # called.
+    if expiry is not None:
+        days_left = (expiry - now.astimezone(ET).date()).days
+        if days_left < 0:
+            return ExitDecision(ExitReason.EXPIRY, "already expired", urgency="immediate")
+
+    # 2. No usable mark. Exiting blind is bad; holding blind is worse. The same guard
+    # `should_exit` makes second, duplicated rather than called.
+    if (mark is None or not math.isfinite(mark) or mark <= 0.0
+            or entry_price is None or not math.isfinite(entry_price) or entry_price <= 0.0):
+        return ExitDecision(ExitReason.UNPRICEABLE, "no mark available", urgency="immediate")
+
+    # 3. Event flatten: a continuing check, every cycle, independent of R17's entry-side refusal.
+    # Not for a lot opened today while the R17 same-day allowance is on: the same-day sale (rung 7)
+    # sells it before the close (R17-EVERY-REPORT, 21 Nov 2026).
+    if next_event_date is not None:
+        lead_days = (next_event_date - now.astimezone(ET).date()).days
+        if (0 <= lead_days <= prof.event_flatten_lead_days
+                and not _lot_opened_today_is_sold_today(prof, now, opened_at)):
+            bid = fresh_printed_bid(sellable, printed_bid, quote_age_s, _STALE_QUOTE)
+            if bid is not None:
+                return ExitDecision(
+                    LongTermExitReason.EVENT_FLATTEN,
+                    f"{lead_days} calendar day(s) from a known Tesla earnings/deliveries date, "
+                    f"inside the {prof.event_flatten_lead_days}-day lead; flattened regardless "
+                    f"of profit or loss", urgency="immediate")
+            return ExitDecision(
+                ExitReason.HOLD,
+                f"event flatten due ({lead_days} day(s) out) but no fresh printed bid to sell "
+                f"against this cycle")
+
+    # 4. Max-hold ceiling: calendar days, not trading hours -- "2 weeks to a month, or more" is
+    # the operator's own calendar framing, and this is his stated upper bound made concrete
+    # (the builder's own addition, bounded 14-90, default 45).
+    if opened_at is not None:
+        held_days = (now - opened_at).total_seconds() / 86400.0
+        if held_days >= prof.max_hold_days:
+            bid = fresh_printed_bid(sellable, printed_bid, quote_age_s, _STALE_QUOTE)
+            if bid is not None:
+                return ExitDecision(
+                    LongTermExitReason.MAX_HOLD,
+                    f"held {held_days:.1f} calendar days, at or past the "
+                    f"{prof.max_hold_days}-day ceiling", urgency="immediate")
+            return ExitDecision(
+                ExitReason.HOLD,
+                f"max-hold reached ({held_days:.1f} days) but no fresh printed bid to sell "
+                f"against this cycle")
+
+    # 5/6. Take-profit, then stop -- both read off the SAME fresh, printed bid (never the mark
+    # alone, and never a stale or modelled price): CLAUDE.md section 4, "the tier sells only off
+    # a fresh, printed bid". Both are decided BEFORE the same-day rung below is even read, so a
+    # fault in that rung cannot skip them (`test_a_fault_in_the_new_rung_skipped_the_stop`).
+    bid = fresh_printed_bid(sellable, printed_bid, quote_age_s, _STALE_QUOTE)
+    if bid is not None:
+        gain_fraction = (bid - entry_price) / entry_price
+        if _reached_target(gain_fraction, prof.take_profit_fraction):
+            return ExitDecision(
+                LongTermExitReason.TARGET,
+                f"fresh printed bid ${bid:.2f} is {gain_fraction:+.1%} of the ${entry_price:.2f} "
+                f"paid, at or above the {prof.take_profit_fraction:.0%} target")
+        if _reached_stop(gain_fraction, prof.stop_fraction):
+            return ExitDecision(
+                LongTermExitReason.STOP,
+                f"fresh printed bid ${bid:.2f} is {gain_fraction:+.1%} of the ${entry_price:.2f} "
+                f"paid, at or below the -{prof.stop_fraction:.0%} stop", urgency="immediate")
+
+    # 7. Same-day sale (LONG-TERM-SAME-DAY): the LAST rung. A reading that raises is a HOLD that
+    # says so, never an exception out of this function: the engine's per-position `try` would
+    # otherwise skip this lot's whole exit check for the cycle.
+    due: str | None = None
+    unreadable = ""
+    try:
+        due = _same_day_due(prof, now, opened_at, close_before_end_min)
+    except Exception as exc:
+        log.exception("long_term same-day rule could not be read; the lot is held this cycle "
+                      "(the target and the stop were already decided)")
+        unreadable = (f"; the same-day rule could not be read ({type(exc).__name__}: {exc}), so "
+                      f"it did not sell this cycle")
+    if due is not None:
+        if bid is None:
+            stale = None
+            if stale_sale_before_end_min is not None:
+                try:
+                    stale = _stale_close_sale(now, entry_price, sellable, printed_bid, quote_age_s,
+                                              stale_sale_before_end_min, due)
+                except Exception:
+                    log.exception("long_term close sale off an old print could not be read; the lot is held this cycle "
+                                  "(the target and the stop were already decided)")
+            if stale is not None:
+                return stale
+            return ExitDecision(
+                ExitReason.HOLD,
+                f"same-day sale due ({due}), no fresh printed bid to sell against this cycle; "
+                f"held, and asked again every cycle")
+        return ExitDecision(
+            LongTermExitReason.SESSION_END,
+            f"same-day sale: {due}; sold at the fresh printed bid ${bid:.2f}, "
+            f"{(bid - entry_price) / entry_price:+.1%} of the ${entry_price:.2f} paid",
+            urgency="immediate")
+    if bid is None:
+        return ExitDecision(ExitReason.HOLD,
+                            "no fresh printed bid to sell against this cycle" + unreadable)
+    gain_fraction = (bid - entry_price) / entry_price
+    # 7a. Profit floor (LONG-TERM-PROFIT-FLOOR): after EVERY other rung, so it can only turn a HOLD into a sale. An armed lot
+    # (a fresh printed bid has been at or above the arm since the fill) is sold at the first fresh printed bid at or below
+    # the level. `floor_peak` None, not a real number or a lot never armed is inert: unknown is not armed. The same fresh
+    # printed bid that arms a lot in one cycle cannot sell it in that cycle, because the level is below the arm.
+    if (prof.profit_floor_enabled and _real_price(floor_peak)
+            and _reached_arm((float(floor_peak) - entry_price) / entry_price, prof.profit_floor_arm)
+            and _at_floor(gain_fraction, prof.profit_floor_level)):
+        return ExitDecision(
+            LongTermExitReason.PROFIT_FLOOR,
+            f"profit floor: the highest fresh printed bid since the fill was ${float(floor_peak):.2f}, "
+            f"{(float(floor_peak) - entry_price) / entry_price:+.1%} of the ${entry_price:.2f} paid, at or above the "
+            f"{prof.profit_floor_arm:.0%} arm; the fresh printed bid ${bid:.2f} is {gain_fraction:+.1%}, at or below "
+            f"the {prof.profit_floor_level:+.0%} floor" + unreadable, urgency="immediate")
+    return ExitDecision(
+        ExitReason.HOLD,
+        f"fresh printed bid ${bid:.2f} is {gain_fraction:+.1%} of the ${entry_price:.2f} paid; "
+        f"inside the target/stop band" + unreadable)

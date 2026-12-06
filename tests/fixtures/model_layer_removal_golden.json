@@ -1,0 +1,2262 @@
+{
+ "paper/entry/clean_drive": {
+  "candidates": 1,
+  "decisions": [
+   {
+    "allowed": true,
+    "verdicts": [
+     [
+      "R13",
+      true,
+      ""
+     ],
+     [
+      "R8",
+      true,
+      ""
+     ],
+     [
+      "R12",
+      true,
+      ""
+     ],
+     [
+      "R9",
+      true,
+      ""
+     ],
+     [
+      "R3",
+      true,
+      ""
+     ],
+     [
+      "R1",
+      true,
+      ""
+     ],
+     [
+      "R2",
+      true,
+      ""
+     ],
+     [
+      "R4",
+      true,
+      ""
+     ],
+     [
+      "R5",
+      true,
+      "not a spread"
+     ],
+     [
+      "R6",
+      true,
+      ""
+     ],
+     [
+      "R7",
+      true,
+      ""
+     ],
+     [
+      "R10",
+      true,
+      "no volatility term structure available"
+     ],
+     [
+      "R11",
+      true,
+      ""
+     ],
+     [
+      "R17",
+      true,
+      ""
+     ],
+     [
+      "R18",
+      true,
+      ""
+     ],
+     [
+      "R15",
+      true,
+      ""
+     ],
+     [
+      "R16",
+      true,
+      ""
+     ],
+     [
+      "R14",
+      true,
+      ""
+     ],
+     [
+      "R20",
+      true,
+      ""
+     ],
+     [
+      "R21",
+      true,
+      ""
+     ],
+     [
+      "R22",
+      true,
+      ""
+     ]
+    ]
+   }
+  ],
+  "errors": [],
+  "exit_look": {},
+  "exits": [],
+  "level": "L4",
+  "market_open": true,
+  "open_after": [],
+  "orders": []
+ },
+ "paper/entry/clean_long_term": {
+  "candidates": 1,
+  "decisions": [
+   {
+    "allowed": true,
+    "verdicts": [
+     [
+      "R13",
+      true,
+      ""
+     ],
+     [
+      "R8",
+      true,
+      ""
+     ],
+     [
+      "R12",
+      true,
+      ""
+     ],
+     [
+      "R9",
+      true,
+      ""
+     ],
+     [
+      "R3",
+      true,
+      ""
+     ],
+     [
+      "R1",
+      true,
+      ""
+     ],
+     [
+      "R2",
+      true,
+      ""
+     ],
+     [
+      "R4",
+      true,
+      ""
+     ],
+     [
+      "R5",
+      true,
+      "not a spread"
+     ],
+     [
+      "R6",
+      true,
+      ""
+     ],
+     [
+      "R7",
+      true,
+      ""
+     ],
+     [
+      "R10",
+      true,
+      "no volatility term structure available"
+     ],
+     [
+      "R11",
+      true,
+      ""
+     ],
+     [
+      "R17",
+      true,
+      ""
+     ],
+     [
+      "R18",
+      true,
+      ""
+     ],
+     [
+      "R15",
+      true,
+      ""
+     ],
+     [
+      "R16",
+      true,
+      ""
+     ],
+     [
+      "R14",
+      true,
+      ""
+     ],
+     [
+      "R20",
+      true,
+      ""
+     ],
+     [
+      "R21",
+      true,
+      ""
+     ],
+     [
+      "R22",
+      true,
+      ""
+     ]
+    ]
+   }
+  ],
+  "errors": [],
+  "exit_look": {},
+  "exits": [],
+  "level": "L4",
+  "market_open": true,
+  "open_after": [
+   "TSLA260918C00380000"
+  ],
+  "orders": [
+   {
+    "fills": [
+     [
+      "TSLA260918C00380000",
+      1,
+      1.41,
+      0.05750000000000001
+     ]
+    ],
+    "legs": [
+     [
+      "TSLA260918C00380000",
+      "buy"
+     ]
+    ],
+    "limit": 1.42,
+    "qty": 1,
+    "reject": null,
+    "status": "filled"
+   }
+  ]
+ },
+ "paper/entry/clean_macd": {
+  "candidates": 1,
+  "decisions": [
+   {
+    "allowed": true,
+    "verdicts": [
+     [
+      "R13",
+      true,
+      ""
+     ],
+     [
+      "R8",
+      true,
+      ""
+     ],
+     [
+      "R12",
+      true,
+      ""
+     ],
+     [
+      "R9",
+      true,
+      ""
+     ],
+     [
+      "R3",
+      true,
+      ""
+     ],
+     [
+      "R1",
+      true,
+      ""
+     ],
+     [
+      "R2",
+      true,
+      ""
+     ],
+     [
+      "R4",
+      true,
+      ""
+     ],
+     [
+      "R5",
+      true,
+      "not a spread"
+     ],
+     [
+      "R6",
+      true,
+      ""
+     ],
+     [
+      "R7",
+      true,
+      ""
+     ],
+     [
+      "R10",
+      true,
+      "no volatility term structure available"
+     ],
+     [
+      "R11",
+      true,
+      ""
+     ],
+     [
+      "R17",
+      true,
+      ""
+     ],
+     [
+      "R18",
+      true,
+      ""
+     ],
+     [
+      "R15",
+      true,
+      ""
+     ],
+     [
+      "R16",
+      true,
+      ""
+     ],
+     [
+      "R14",
+      true,
+      ""
+     ],
+     [
+      "R20",
+      true,
+      ""
+     ],
+     [
+      "R21",
+      true,
+      ""
+     ],
+     [
+      "R22",
+      true,
+      ""
+     ]
+    ]
+   }
+  ],
+  "errors": [],
+  "exit_look": {},
+  "exits": [],
+  "level": "L4",
+  "market_open": true,
+  "open_after": [],
+  "orders": []
+ },
+ "paper/entry/clean_untagged": {
+  "candidates": 1,
+  "decisions": [
+   {
+    "allowed": true,
+    "verdicts": [
+     [
+      "R13",
+      true,
+      ""
+     ],
+     [
+      "R8",
+      true,
+      ""
+     ],
+     [
+      "R12",
+      true,
+      ""
+     ],
+     [
+      "R9",
+      true,
+      ""
+     ],
+     [
+      "R3",
+      true,
+      ""
+     ],
+     [
+      "R1",
+      true,
+      ""
+     ],
+     [
+      "R2",
+      true,
+      ""
+     ],
+     [
+      "R4",
+      true,
+      ""
+     ],
+     [
+      "R5",
+      true,
+      "not a spread"
+     ],
+     [
+      "R6",
+      true,
+      ""
+     ],
+     [
+      "R7",
+      true,
+      ""
+     ],
+     [
+      "R10",
+      true,
+      "no volatility term structure available"
+     ],
+     [
+      "R11",
+      true,
+      ""
+     ],
+     [
+      "R17",
+      true,
+      ""
+     ],
+     [
+      "R18",
+      true,
+      ""
+     ],
+     [
+      "R15",
+      true,
+      ""
+     ],
+     [
+      "R16",
+      true,
+      ""
+     ],
+     [
+      "R14",
+      true,
+      ""
+     ],
+     [
+      "R20",
+      true,
+      ""
+     ],
+     [
+      "R21",
+      true,
+      ""
+     ],
+     [
+      "R22",
+      true,
+      ""
+     ]
+    ]
+   }
+  ],
+  "errors": [],
+  "exit_look": {},
+  "exits": [],
+  "level": "L4",
+  "market_open": true,
+  "open_after": [
+   "TSLA260918C00380000"
+  ],
+  "orders": [
+   {
+    "fills": [
+     [
+      "TSLA260918C00380000",
+      1,
+      1.41,
+      0.05750000000000001
+     ]
+    ],
+    "legs": [
+     [
+      "TSLA260918C00380000",
+      "buy"
+     ]
+    ],
+    "limit": 1.42,
+    "qty": 1,
+    "reject": null,
+    "status": "filled"
+   }
+  ]
+ },
+ "paper/entry/stale_quote": {
+  "candidates": 1,
+  "decisions": [
+   {
+    "allowed": true,
+    "verdicts": [
+     [
+      "R13",
+      true,
+      ""
+     ],
+     [
+      "R8",
+      true,
+      ""
+     ],
+     [
+      "R12",
+      true,
+      ""
+     ],
+     [
+      "R9",
+      true,
+      ""
+     ],
+     [
+      "R3",
+      true,
+      ""
+     ],
+     [
+      "R1",
+      true,
+      ""
+     ],
+     [
+      "R2",
+      true,
+      ""
+     ],
+     [
+      "R4",
+      true,
+      ""
+     ],
+     [
+      "R5",
+      true,
+      "not a spread"
+     ],
+     [
+      "R6",
+      true,
+      ""
+     ],
+     [
+      "R7",
+      true,
+      ""
+     ],
+     [
+      "R10",
+      true,
+      "no volatility term structure available"
+     ],
+     [
+      "R11",
+      true,
+      ""
+     ],
+     [
+      "R17",
+      true,
+      ""
+     ],
+     [
+      "R18",
+      true,
+      ""
+     ],
+     [
+      "R15",
+      true,
+      ""
+     ],
+     [
+      "R16",
+      true,
+      ""
+     ],
+     [
+      "R14",
+      true,
+      ""
+     ],
+     [
+      "R20",
+      true,
+      ""
+     ],
+     [
+      "R21",
+      true,
+      ""
+     ],
+     [
+      "R22",
+      true,
+      ""
+     ]
+    ]
+   }
+  ],
+  "errors": [],
+  "exit_look": {},
+  "exits": [],
+  "level": "L4",
+  "market_open": true,
+  "open_after": [],
+  "orders": []
+ },
+ "paper/entry/too_dear": {
+  "candidates": 1,
+  "decisions": [
+   {
+    "allowed": false,
+    "verdicts": [
+     [
+      "R13",
+      true,
+      ""
+     ],
+     [
+      "R8",
+      true,
+      ""
+     ],
+     [
+      "R12",
+      true,
+      ""
+     ],
+     [
+      "R9",
+      true,
+      ""
+     ],
+     [
+      "R3",
+      true,
+      ""
+     ],
+     [
+      "R1",
+      true,
+      ""
+     ],
+     [
+      "R2",
+      false,
+      "would hold $912 of this contract ($0 already plus $912 now), over 40% of equity ($250; capped at the $250 per-position limit (max_cost_per_contract), whatever the float)"
+     ],
+     [
+      "R4",
+      true,
+      ""
+     ],
+     [
+      "R5",
+      true,
+      "not a spread"
+     ],
+     [
+      "R6",
+      false,
+      "target $12 a contract (the quick-profit tier of $12) below 4x friction ($80)"
+     ],
+     [
+      "R7",
+      true,
+      ""
+     ],
+     [
+      "R10",
+      true,
+      "no volatility term structure available"
+     ],
+     [
+      "R11",
+      true,
+      ""
+     ],
+     [
+      "R17",
+      true,
+      ""
+     ],
+     [
+      "R18",
+      true,
+      ""
+     ],
+     [
+      "R15",
+      true,
+      ""
+     ],
+     [
+      "R16",
+      false,
+      "TSLA260918C00380000 costs $910, over the $250 per-contract limit"
+     ],
+     [
+      "R14",
+      true,
+      ""
+     ],
+     [
+      "R20",
+      true,
+      ""
+     ],
+     [
+      "R21",
+      true,
+      ""
+     ],
+     [
+      "R22",
+      true,
+      ""
+     ]
+    ]
+   }
+  ],
+  "errors": [],
+  "exit_look": {},
+  "exits": [],
+  "level": "L4",
+  "market_open": true,
+  "open_after": [],
+  "orders": []
+ },
+ "paper/entry/wide_spread": {
+  "candidates": 1,
+  "decisions": [
+   {
+    "allowed": false,
+    "verdicts": [
+     [
+      "R13",
+      true,
+      ""
+     ],
+     [
+      "R8",
+      true,
+      ""
+     ],
+     [
+      "R12",
+      true,
+      ""
+     ],
+     [
+      "R9",
+      true,
+      ""
+     ],
+     [
+      "R3",
+      false,
+      "TSLA260918C00380000 spread 46.2% above 5.0%"
+     ],
+     [
+      "R1",
+      true,
+      ""
+     ],
+     [
+      "R2",
+      true,
+      ""
+     ],
+     [
+      "R4",
+      true,
+      ""
+     ],
+     [
+      "R5",
+      true,
+      "not a spread"
+     ],
+     [
+      "R6",
+      false,
+      "target $12 a contract (the quick-profit tier of $12) below 4x friction ($240)"
+     ],
+     [
+      "R7",
+      true,
+      ""
+     ],
+     [
+      "R10",
+      true,
+      "no volatility term structure available"
+     ],
+     [
+      "R11",
+      true,
+      ""
+     ],
+     [
+      "R17",
+      true,
+      ""
+     ],
+     [
+      "R18",
+      true,
+      ""
+     ],
+     [
+      "R15",
+      true,
+      ""
+     ],
+     [
+      "R16",
+      true,
+      ""
+     ],
+     [
+      "R14",
+      true,
+      ""
+     ],
+     [
+      "R20",
+      true,
+      ""
+     ],
+     [
+      "R21",
+      true,
+      ""
+     ],
+     [
+      "R22",
+      true,
+      ""
+     ]
+    ]
+   }
+  ],
+  "errors": [],
+  "exit_look": {},
+  "exits": [],
+  "level": "L4",
+  "market_open": true,
+  "open_after": [],
+  "orders": []
+ },
+ "paper/entry/zero_dte": {
+  "candidates": 1,
+  "decisions": [
+   {
+    "allowed": false,
+    "verdicts": [
+     [
+      "R13",
+      true,
+      ""
+     ],
+     [
+      "R8",
+      true,
+      ""
+     ],
+     [
+      "R12",
+      true,
+      ""
+     ],
+     [
+      "R9",
+      true,
+      ""
+     ],
+     [
+      "R3",
+      true,
+      ""
+     ],
+     [
+      "R1",
+      true,
+      ""
+     ],
+     [
+      "R2",
+      true,
+      ""
+     ],
+     [
+      "R4",
+      true,
+      ""
+     ],
+     [
+      "R5",
+      true,
+      "not a spread"
+     ],
+     [
+      "R6",
+      true,
+      ""
+     ],
+     [
+      "R7",
+      true,
+      ""
+     ],
+     [
+      "R10",
+      true,
+      "no volatility term structure available"
+     ],
+     [
+      "R11",
+      true,
+      ""
+     ],
+     [
+      "R17",
+      true,
+      ""
+     ],
+     [
+      "R18",
+      false,
+      "buying an option expiring today: measured -4.71% per trade against other option trades, t=-10.09"
+     ],
+     [
+      "R15",
+      true,
+      ""
+     ],
+     [
+      "R16",
+      true,
+      ""
+     ],
+     [
+      "R14",
+      true,
+      ""
+     ],
+     [
+      "R20",
+      true,
+      ""
+     ],
+     [
+      "R21",
+      true,
+      ""
+     ],
+     [
+      "R22",
+      true,
+      ""
+     ]
+    ]
+   }
+  ],
+  "errors": [],
+  "exit_look": {},
+  "exits": [],
+  "level": "L4",
+  "market_open": true,
+  "open_after": [],
+  "orders": []
+ },
+ "paper/exit/long_term_at_stop": {
+  "candidates": 0,
+  "decisions": [],
+  "errors": [],
+  "exit_look": {
+   "TSLA260918C00380000": [
+    "long_term_stop",
+    "fresh printed bid $7.90 is -21.0% of the $10.00 paid, at or below the -20% stop"
+   ]
+  },
+  "exits": [
+   "TSLA260918C00380000 long_term_stop: fresh printed bid $7.90 is -21.0% of the $10.00 paid, at or below the -20% stop [closed] @simulator (book cboe 0s measured)"
+  ],
+  "level": "L4",
+  "market_open": true,
+  "open_after": [],
+  "orders": []
+ },
+ "paper/exit/long_term_at_target": {
+  "candidates": 0,
+  "decisions": [],
+  "errors": [],
+  "exit_look": {
+   "TSLA260918C00380000": [
+    "long_term_target",
+    "fresh printed bid $11.60 is +16.0% of the $10.00 paid, at or above the 15% target"
+   ]
+  },
+  "exits": [
+   "TSLA260918C00380000 long_term_target: fresh printed bid $11.60 is +16.0% of the $10.00 paid, at or above the 15% target [closed] @simulator (book cboe 0s measured)"
+  ],
+  "level": "L4",
+  "market_open": true,
+  "open_after": [],
+  "orders": []
+ },
+ "paper/exit/long_term_holding": {
+  "candidates": 0,
+  "decisions": [],
+  "errors": [],
+  "exit_look": {
+   "TSLA260918C00380000": [
+    "hold",
+    "fresh printed bid $10.10 is +1.0% of the $10.00 paid; inside the target/stop band | profit floor: not armed (peak $10.10, +1.0%; arms at a fresh printed bid of $11.00)"
+   ]
+  },
+  "exits": [],
+  "level": "L4",
+  "market_open": true,
+  "open_after": [
+   "TSLA260918C00380000"
+  ],
+  "orders": []
+ },
+ "paper/exit/shared_at_stop": {
+  "candidates": 0,
+  "decisions": [],
+  "errors": [],
+  "exit_look": {
+   "TSLA260918C00380000": [
+    "hold",
+    "-31%, held 1.0 trading hours"
+   ]
+  },
+  "exits": [],
+  "level": "L4",
+  "market_open": true,
+  "open_after": [
+   "TSLA260918C00380000"
+  ],
+  "orders": []
+ },
+ "paper/exit/shared_at_target": {
+  "candidates": 0,
+  "decisions": [],
+  "errors": [],
+  "exit_look": {
+   "TSLA260918C00380000": [
+    "target",
+    "+66% against a +50% target"
+   ]
+  },
+  "exits": [
+   "TSLA260918C00380000 target: +66% against a +50% target [closed] @simulator (book cboe 0s measured)"
+  ],
+  "level": "L4",
+  "market_open": true,
+  "open_after": [],
+  "orders": []
+ },
+ "paper/exit/shared_holding": {
+  "candidates": 0,
+  "decisions": [],
+  "errors": [],
+  "exit_look": {
+   "TSLA260918C00380000": [
+    "hold",
+    "+2%, held 1.0 trading hours"
+   ]
+  },
+  "exits": [],
+  "level": "L4",
+  "market_open": true,
+  "open_after": [
+   "TSLA260918C00380000"
+  ],
+  "orders": []
+ },
+ "prod/entry/clean_drive": {
+  "candidates": 1,
+  "decisions": [
+   {
+    "allowed": true,
+    "verdicts": [
+     [
+      "R13",
+      true,
+      ""
+     ],
+     [
+      "R8",
+      true,
+      ""
+     ],
+     [
+      "R12",
+      true,
+      ""
+     ],
+     [
+      "R9",
+      true,
+      ""
+     ],
+     [
+      "R3",
+      true,
+      ""
+     ],
+     [
+      "R1",
+      true,
+      ""
+     ],
+     [
+      "R2",
+      true,
+      ""
+     ],
+     [
+      "R4",
+      true,
+      ""
+     ],
+     [
+      "R5",
+      true,
+      "not a spread"
+     ],
+     [
+      "R6",
+      true,
+      ""
+     ],
+     [
+      "R7",
+      true,
+      ""
+     ],
+     [
+      "R10",
+      true,
+      "no volatility term structure available"
+     ],
+     [
+      "R11",
+      true,
+      ""
+     ],
+     [
+      "R17",
+      true,
+      ""
+     ],
+     [
+      "R18",
+      true,
+      ""
+     ],
+     [
+      "R15",
+      true,
+      ""
+     ],
+     [
+      "R16",
+      true,
+      ""
+     ],
+     [
+      "R14",
+      true,
+      ""
+     ],
+     [
+      "R20",
+      true,
+      ""
+     ],
+     [
+      "R21",
+      true,
+      ""
+     ],
+     [
+      "R22",
+      true,
+      ""
+     ]
+    ]
+   }
+  ],
+  "errors": [],
+  "exit_look": {},
+  "exits": [],
+  "level": "L4",
+  "market_open": true,
+  "open_after": [],
+  "orders": []
+ },
+ "prod/entry/clean_long_term": {
+  "candidates": 1,
+  "decisions": [
+   {
+    "allowed": true,
+    "verdicts": [
+     [
+      "R13",
+      true,
+      ""
+     ],
+     [
+      "R8",
+      true,
+      ""
+     ],
+     [
+      "R12",
+      true,
+      ""
+     ],
+     [
+      "R9",
+      true,
+      ""
+     ],
+     [
+      "R3",
+      true,
+      ""
+     ],
+     [
+      "R1",
+      true,
+      ""
+     ],
+     [
+      "R2",
+      true,
+      ""
+     ],
+     [
+      "R4",
+      true,
+      ""
+     ],
+     [
+      "R5",
+      true,
+      "not a spread"
+     ],
+     [
+      "R6",
+      true,
+      ""
+     ],
+     [
+      "R7",
+      true,
+      ""
+     ],
+     [
+      "R10",
+      true,
+      "no volatility term structure available"
+     ],
+     [
+      "R11",
+      true,
+      ""
+     ],
+     [
+      "R17",
+      true,
+      ""
+     ],
+     [
+      "R18",
+      true,
+      ""
+     ],
+     [
+      "R15",
+      true,
+      ""
+     ],
+     [
+      "R16",
+      true,
+      ""
+     ],
+     [
+      "R14",
+      true,
+      ""
+     ],
+     [
+      "R20",
+      true,
+      ""
+     ],
+     [
+      "R21",
+      true,
+      ""
+     ],
+     [
+      "R22",
+      true,
+      ""
+     ]
+    ]
+   }
+  ],
+  "errors": [],
+  "exit_look": {},
+  "exits": [],
+  "level": "L4",
+  "market_open": true,
+  "open_after": [
+   "TSLA260918C00380000"
+  ],
+  "orders": [
+   {
+    "fills": [
+     [
+      "TSLA260918C00380000",
+      1,
+      1.41,
+      0.05750000000000001
+     ]
+    ],
+    "legs": [
+     [
+      "TSLA260918C00380000",
+      "buy"
+     ]
+    ],
+    "limit": 1.42,
+    "qty": 1,
+    "reject": null,
+    "status": "filled"
+   }
+  ]
+ },
+ "prod/entry/clean_macd": {
+  "candidates": 1,
+  "decisions": [
+   {
+    "allowed": true,
+    "verdicts": [
+     [
+      "R13",
+      true,
+      ""
+     ],
+     [
+      "R8",
+      true,
+      ""
+     ],
+     [
+      "R12",
+      true,
+      ""
+     ],
+     [
+      "R9",
+      true,
+      ""
+     ],
+     [
+      "R3",
+      true,
+      ""
+     ],
+     [
+      "R1",
+      true,
+      ""
+     ],
+     [
+      "R2",
+      true,
+      ""
+     ],
+     [
+      "R4",
+      true,
+      ""
+     ],
+     [
+      "R5",
+      true,
+      "not a spread"
+     ],
+     [
+      "R6",
+      true,
+      ""
+     ],
+     [
+      "R7",
+      true,
+      ""
+     ],
+     [
+      "R10",
+      true,
+      "no volatility term structure available"
+     ],
+     [
+      "R11",
+      true,
+      ""
+     ],
+     [
+      "R17",
+      true,
+      ""
+     ],
+     [
+      "R18",
+      true,
+      ""
+     ],
+     [
+      "R15",
+      true,
+      ""
+     ],
+     [
+      "R16",
+      true,
+      ""
+     ],
+     [
+      "R14",
+      true,
+      ""
+     ],
+     [
+      "R20",
+      true,
+      ""
+     ],
+     [
+      "R21",
+      true,
+      ""
+     ],
+     [
+      "R22",
+      true,
+      ""
+     ]
+    ]
+   }
+  ],
+  "errors": [],
+  "exit_look": {},
+  "exits": [],
+  "level": "L4",
+  "market_open": true,
+  "open_after": [],
+  "orders": []
+ },
+ "prod/entry/clean_untagged": {
+  "candidates": 1,
+  "decisions": [
+   {
+    "allowed": true,
+    "verdicts": [
+     [
+      "R13",
+      true,
+      ""
+     ],
+     [
+      "R8",
+      true,
+      ""
+     ],
+     [
+      "R12",
+      true,
+      ""
+     ],
+     [
+      "R9",
+      true,
+      ""
+     ],
+     [
+      "R3",
+      true,
+      ""
+     ],
+     [
+      "R1",
+      true,
+      ""
+     ],
+     [
+      "R2",
+      true,
+      ""
+     ],
+     [
+      "R4",
+      true,
+      ""
+     ],
+     [
+      "R5",
+      true,
+      "not a spread"
+     ],
+     [
+      "R6",
+      true,
+      ""
+     ],
+     [
+      "R7",
+      true,
+      ""
+     ],
+     [
+      "R10",
+      true,
+      "no volatility term structure available"
+     ],
+     [
+      "R11",
+      true,
+      ""
+     ],
+     [
+      "R17",
+      true,
+      ""
+     ],
+     [
+      "R18",
+      true,
+      ""
+     ],
+     [
+      "R15",
+      true,
+      ""
+     ],
+     [
+      "R16",
+      true,
+      ""
+     ],
+     [
+      "R14",
+      true,
+      ""
+     ],
+     [
+      "R20",
+      true,
+      ""
+     ],
+     [
+      "R21",
+      true,
+      ""
+     ],
+     [
+      "R22",
+      true,
+      ""
+     ]
+    ]
+   }
+  ],
+  "errors": [],
+  "exit_look": {},
+  "exits": [],
+  "level": "L4",
+  "market_open": true,
+  "open_after": [
+   "TSLA260918C00380000"
+  ],
+  "orders": [
+   {
+    "fills": [
+     [
+      "TSLA260918C00380000",
+      1,
+      1.41,
+      0.05750000000000001
+     ]
+    ],
+    "legs": [
+     [
+      "TSLA260918C00380000",
+      "buy"
+     ]
+    ],
+    "limit": 1.42,
+    "qty": 1,
+    "reject": null,
+    "status": "filled"
+   }
+  ]
+ },
+ "prod/entry/stale_quote": {
+  "candidates": 1,
+  "decisions": [
+   {
+    "allowed": true,
+    "verdicts": [
+     [
+      "R13",
+      true,
+      ""
+     ],
+     [
+      "R8",
+      true,
+      ""
+     ],
+     [
+      "R12",
+      true,
+      ""
+     ],
+     [
+      "R9",
+      true,
+      ""
+     ],
+     [
+      "R3",
+      true,
+      ""
+     ],
+     [
+      "R1",
+      true,
+      ""
+     ],
+     [
+      "R2",
+      true,
+      ""
+     ],
+     [
+      "R4",
+      true,
+      ""
+     ],
+     [
+      "R5",
+      true,
+      "not a spread"
+     ],
+     [
+      "R6",
+      true,
+      ""
+     ],
+     [
+      "R7",
+      true,
+      ""
+     ],
+     [
+      "R10",
+      true,
+      "no volatility term structure available"
+     ],
+     [
+      "R11",
+      true,
+      ""
+     ],
+     [
+      "R17",
+      true,
+      ""
+     ],
+     [
+      "R18",
+      true,
+      ""
+     ],
+     [
+      "R15",
+      true,
+      ""
+     ],
+     [
+      "R16",
+      true,
+      ""
+     ],
+     [
+      "R14",
+      true,
+      ""
+     ],
+     [
+      "R20",
+      true,
+      ""
+     ],
+     [
+      "R21",
+      true,
+      ""
+     ],
+     [
+      "R22",
+      true,
+      ""
+     ]
+    ]
+   }
+  ],
+  "errors": [],
+  "exit_look": {},
+  "exits": [],
+  "level": "L4",
+  "market_open": true,
+  "open_after": [],
+  "orders": []
+ },
+ "prod/entry/too_dear": {
+  "candidates": 1,
+  "decisions": [
+   {
+    "allowed": false,
+    "verdicts": [
+     [
+      "R13",
+      true,
+      ""
+     ],
+     [
+      "R8",
+      true,
+      ""
+     ],
+     [
+      "R12",
+      true,
+      ""
+     ],
+     [
+      "R9",
+      true,
+      ""
+     ],
+     [
+      "R3",
+      true,
+      ""
+     ],
+     [
+      "R1",
+      true,
+      ""
+     ],
+     [
+      "R2",
+      false,
+      "would hold $912 of this contract ($0 already plus $912 now), over 25% of equity ($250; capped at the $250 per-position limit (max_cost_per_contract), whatever the float)"
+     ],
+     [
+      "R4",
+      true,
+      ""
+     ],
+     [
+      "R5",
+      true,
+      "not a spread"
+     ],
+     [
+      "R6",
+      true,
+      ""
+     ],
+     [
+      "R7",
+      true,
+      ""
+     ],
+     [
+      "R10",
+      true,
+      "no volatility term structure available"
+     ],
+     [
+      "R11",
+      true,
+      ""
+     ],
+     [
+      "R17",
+      true,
+      ""
+     ],
+     [
+      "R18",
+      true,
+      ""
+     ],
+     [
+      "R15",
+      true,
+      ""
+     ],
+     [
+      "R16",
+      false,
+      "TSLA260918C00380000 costs $910, over the $250 per-contract limit"
+     ],
+     [
+      "R14",
+      true,
+      ""
+     ],
+     [
+      "R20",
+      true,
+      ""
+     ],
+     [
+      "R21",
+      true,
+      ""
+     ],
+     [
+      "R22",
+      true,
+      ""
+     ]
+    ]
+   }
+  ],
+  "errors": [],
+  "exit_look": {},
+  "exits": [],
+  "level": "L4",
+  "market_open": true,
+  "open_after": [],
+  "orders": []
+ },
+ "prod/entry/wide_spread": {
+  "candidates": 1,
+  "decisions": [
+   {
+    "allowed": false,
+    "verdicts": [
+     [
+      "R13",
+      true,
+      ""
+     ],
+     [
+      "R8",
+      true,
+      ""
+     ],
+     [
+      "R12",
+      true,
+      ""
+     ],
+     [
+      "R9",
+      true,
+      ""
+     ],
+     [
+      "R3",
+      false,
+      "TSLA260918C00380000 spread 46.2% above 5.0%"
+     ],
+     [
+      "R1",
+      true,
+      ""
+     ],
+     [
+      "R2",
+      true,
+      ""
+     ],
+     [
+      "R4",
+      true,
+      ""
+     ],
+     [
+      "R5",
+      true,
+      "not a spread"
+     ],
+     [
+      "R6",
+      false,
+      "target $81 a contract (the exit ladder's +50% of a $1.62 premium) below 10x friction ($600)"
+     ],
+     [
+      "R7",
+      true,
+      ""
+     ],
+     [
+      "R10",
+      true,
+      "no volatility term structure available"
+     ],
+     [
+      "R11",
+      true,
+      ""
+     ],
+     [
+      "R17",
+      true,
+      ""
+     ],
+     [
+      "R18",
+      true,
+      ""
+     ],
+     [
+      "R15",
+      true,
+      ""
+     ],
+     [
+      "R16",
+      true,
+      ""
+     ],
+     [
+      "R14",
+      true,
+      ""
+     ],
+     [
+      "R20",
+      true,
+      ""
+     ],
+     [
+      "R21",
+      true,
+      ""
+     ],
+     [
+      "R22",
+      true,
+      ""
+     ]
+    ]
+   }
+  ],
+  "errors": [],
+  "exit_look": {},
+  "exits": [],
+  "level": "L4",
+  "market_open": true,
+  "open_after": [],
+  "orders": []
+ },
+ "prod/entry/zero_dte": {
+  "candidates": 1,
+  "decisions": [
+   {
+    "allowed": false,
+    "verdicts": [
+     [
+      "R13",
+      true,
+      ""
+     ],
+     [
+      "R8",
+      true,
+      ""
+     ],
+     [
+      "R12",
+      true,
+      ""
+     ],
+     [
+      "R9",
+      true,
+      ""
+     ],
+     [
+      "R3",
+      true,
+      ""
+     ],
+     [
+      "R1",
+      true,
+      ""
+     ],
+     [
+      "R2",
+      true,
+      ""
+     ],
+     [
+      "R4",
+      true,
+      ""
+     ],
+     [
+      "R5",
+      true,
+      "not a spread"
+     ],
+     [
+      "R6",
+      true,
+      ""
+     ],
+     [
+      "R7",
+      true,
+      ""
+     ],
+     [
+      "R10",
+      true,
+      "no volatility term structure available"
+     ],
+     [
+      "R11",
+      true,
+      ""
+     ],
+     [
+      "R17",
+      true,
+      ""
+     ],
+     [
+      "R18",
+      false,
+      "buying an option expiring today: measured -4.71% per trade against other option trades, t=-10.09"
+     ],
+     [
+      "R15",
+      true,
+      ""
+     ],
+     [
+      "R16",
+      true,
+      ""
+     ],
+     [
+      "R14",
+      true,
+      ""
+     ],
+     [
+      "R20",
+      true,
+      ""
+     ],
+     [
+      "R21",
+      true,
+      ""
+     ],
+     [
+      "R22",
+      true,
+      ""
+     ]
+    ]
+   }
+  ],
+  "errors": [],
+  "exit_look": {},
+  "exits": [],
+  "level": "L4",
+  "market_open": true,
+  "open_after": [],
+  "orders": []
+ },
+ "prod/exit/long_term_at_stop": {
+  "candidates": 0,
+  "decisions": [],
+  "errors": [],
+  "exit_look": {
+   "TSLA260918C00380000": [
+    "long_term_stop",
+    "fresh printed bid $7.90 is -21.0% of the $10.00 paid, at or below the -20% stop"
+   ]
+  },
+  "exits": [
+   "TSLA260918C00380000 long_term_stop: fresh printed bid $7.90 is -21.0% of the $10.00 paid, at or below the -20% stop [closed] @simulator (book cboe 0s measured)"
+  ],
+  "level": "L4",
+  "market_open": true,
+  "open_after": [],
+  "orders": []
+ },
+ "prod/exit/long_term_at_target": {
+  "candidates": 0,
+  "decisions": [],
+  "errors": [],
+  "exit_look": {
+   "TSLA260918C00380000": [
+    "long_term_target",
+    "fresh printed bid $11.60 is +16.0% of the $10.00 paid, at or above the 15% target"
+   ]
+  },
+  "exits": [
+   "TSLA260918C00380000 long_term_target: fresh printed bid $11.60 is +16.0% of the $10.00 paid, at or above the 15% target [closed] @simulator (book cboe 0s measured)"
+  ],
+  "level": "L4",
+  "market_open": true,
+  "open_after": [],
+  "orders": []
+ },
+ "prod/exit/long_term_holding": {
+  "candidates": 0,
+  "decisions": [],
+  "errors": [],
+  "exit_look": {
+   "TSLA260918C00380000": [
+    "hold",
+    "fresh printed bid $10.10 is +1.0% of the $10.00 paid; inside the target/stop band"
+   ]
+  },
+  "exits": [],
+  "level": "L4",
+  "market_open": true,
+  "open_after": [
+   "TSLA260918C00380000"
+  ],
+  "orders": []
+ },
+ "prod/exit/shared_at_stop": {
+  "candidates": 0,
+  "decisions": [],
+  "errors": [],
+  "exit_look": {
+   "TSLA260918C00380000": [
+    "hold",
+    "-31%, held 1.0 trading hours"
+   ]
+  },
+  "exits": [],
+  "level": "L4",
+  "market_open": true,
+  "open_after": [
+   "TSLA260918C00380000"
+  ],
+  "orders": []
+ },
+ "prod/exit/shared_at_target": {
+  "candidates": 0,
+  "decisions": [],
+  "errors": [],
+  "exit_look": {
+   "TSLA260918C00380000": [
+    "target",
+    "+66% against a +50% target"
+   ]
+  },
+  "exits": [
+   "TSLA260918C00380000 target: +66% against a +50% target [closed] @simulator (book cboe 0s measured)"
+  ],
+  "level": "L4",
+  "market_open": true,
+  "open_after": [],
+  "orders": []
+ },
+ "prod/exit/shared_holding": {
+  "candidates": 0,
+  "decisions": [],
+  "errors": [],
+  "exit_look": {
+   "TSLA260918C00380000": [
+    "hold",
+    "+2%, held 1.0 trading hours"
+   ]
+  },
+  "exits": [],
+  "level": "L4",
+  "market_open": true,
+  "open_after": [
+   "TSLA260918C00380000"
+  ],
+  "orders": []
+ }
+}

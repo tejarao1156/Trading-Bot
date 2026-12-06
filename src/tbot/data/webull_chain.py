@@ -94,11 +94,13 @@ four fields differently, :func:`_listing_kept` is the one place that changes.
 from __future__ import annotations
 
 import collections
+import concurrent.futures as cf
 import contextlib
 import datetime as dt
 import fcntl
 import json
 import logging
+import math
 import os
 import stat
 import statistics
@@ -106,7 +108,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -116,18 +118,24 @@ from tbot.compute.timeto import market_date, years_to_expiry
 from tbot.data.chain import ChainSnapshot, OptionQuote, parse_occ_symbol
 from tbot.data.chain_router import SourceNotDue
 from tbot.data.quote import MAX_CLOCK_AHEAD_S
-from tbot.data.spot import MAX_PYTH_STAMP_AGE_S
 
 log = logging.getLogger(__name__)
 
 __all__ = [
     "BUDGET_S",
+    "CHAIN_CONCURRENCY",
+    "CHAIN_RETRIES",
+    "CHAIN_TIMING_RECORD",
     "COLD_IV",
     "COLD_SKEW_MARGIN_IV",
     "DELTA_CACHE_MAX_AGE_S",
     "HOT_MIN_COVERAGE",
+    "LATE_WAKE_S",
     "LISTING_MAX_AGE_S",
     "LISTING_REQUESTS_PER_60S",
+    "LONG_REQUEST_S",
+    "MAX_STOCK_PRINT_REALTIME_AGE_S",
+    "SLOW_READ_LINE_S",
     "SNAPSHOT_REQUESTS_PER_60S",
     "SOURCE_NAME",
     "STAMPED",
@@ -135,10 +143,16 @@ __all__ = [
     "STOCK_SNAPSHOT_REQUESTS_PER_60S",
     "SYMBOLS_PER_REQUEST",
     "UNSTAMPED",
+    "WAKE_TICK_S",
+    "WARM_CLEAN_MAX_PRE_WARM_S",
     "WARM_MAX_AGE_S",
+    "WARM_PRIORITY_BATCHES",
+    "WARM_PRIORITY_FALLBACK",
+    "WARM_REQUESTS_FALLBACK",
     "WARM_REQUESTS_PER_CYCLE",
     "WATCH_NOISE_RESERVE",
     "WATCH_SCANS_REMEMBERED",
+    "WATCH_UNKNOWN_SCAN_REQUESTS",
     "ChainReader",
     "HeldQuoteVerdict",
     "ListingRow",
@@ -231,21 +245,217 @@ is broken, which is how an unnoticed change here would surface before the
 news poll started being dropped.
 """
 
+CHAIN_CONCURRENCY = 6
+"""How many option-snapshot requests one :meth:`WebullChainBuilder._ask` call keeps in flight
+at once (LEARNING-LOOP R4, 17 Nov 2026).
+
+**Why.** Since 10 Nov the live chain refused 79 to 92 percent of the in-session minutes. A
+cycle has 15 to 19 batches of :data:`SYMBOLS_PER_REQUEST`, the batches went one after another,
+a batch took 0.6 to 0.7 s and a read timeout took 3.0 s, and the cycle's budget is
+:data:`BUDGET_S` (10 s). The loop ran out of time before it asked the whole hot band: the log's
+"c of the selected symbols were actually dispatched" had c at 60 to 200 of about 365. With 6 in
+flight, 19 batches at 0.8 s need about 3 s, not 15.
+
+**3 became 6 at 15:41 ET the same day.** The operator, buying Webull's Premium plan, wrote at
+15:41 ET "I'll get you the premium with that. Maybe you can hit multiple times and get most of the
+things right." (see :data:`SNAPSHOT_REQUESTS_PER_60S`, raised from 60 to 240 by the same words;
+an earlier version of this note said "15:25 ET", which was wrong). The first design was 3 in flight
+and one retry.
+
+**What it does.** The dispatcher (the thread that runs ``_ask``) sends the batches in their
+existing order, up to this many at a time, each on a worker thread. The dispatcher alone checks
+the budget, checks and records in the rate limiter, and counts each outcome toward the reader's
+breaker, IN SEND ORDER. A worker only sends one request. A batch that came back with nothing
+because it TIMED OUT is asked again, up to :data:`CHAIN_RETRIES` times, after every fresh batch
+has gone, each retry counted in the window like any request, and only while the budget, the
+window, ``request_cap`` and the breaker allow. Nothing new is sent once the window is spent or
+the breaker is open. The book is assembled in batch order, so the same answers give the same
+book as one request at a time.
+
+**The wait is bounded.** A request is dispatched only while ``budget_left() > 0``, checked
+right before it leaves and after any wait for a free lane. Every request ends by its own read
+timeout. So the call returns at most one request's worst case after the last dispatch, the
+same bound as before (the budget plus one timeout); requests in flight overlap, their times do
+not add.
+
+**Rollback.** R4 is removed completely: a fast-forward of the live branch to the prepared revert
+branch ``ll/r4-rollback`` (it takes back every R4 commit, the caps included), then a restart. The
+command and its conditions: ``docs/PLAN-2026-11-17-NIGHT-REVIEW-AND-NEXT.md`` section 5.3. It is
+NOT "set this constant to 1": at 1, ``_ask`` is the old loop (one request at a time, on the loop's
+own thread, no pool and no retry; tests run at 1 unless they ask), but the pool code, the breaker
+lock, the reader's two new calls, the two log lines and the 240 caps stay in the build.
+
+**Not locked to paper in code.** The operator authorised R4 on a paper account; nothing enforces
+it. This is a module-level constant, not a config dial: no settings-table row, no ``TBOT_*``
+variable, and nothing in ``enforce_profile``, ``PROD_PINNED`` or ``PROD_CEILINGS`` reads it, like
+:data:`SNAPSHOT_REQUESTS_PER_60S`. A prod profile or a real-money venue's credentials would run the
+6 exactly as paper does. The builder's ``concurrency`` argument overrides it per builder (a whole
+number from 1 to 8; anything else is refused with a reason, never moved into range).
+
+**Not claimed:** that it restores 90 percent hot coverage. Nothing here has run against the
+vendor from more than one thread; the 3 s timeouts cluster in life and the model assumes they
+do not; the vendor may queue or throttle parallel requests on one key. The measurement is the
+next session, by the data-quality monitor. The window is :data:`SNAPSHOT_REQUESTS_PER_60S`
+(240 a minute, 80 percent of 300), and a 429 still opens the breaker for 900 s.
+"""
+
+CHAIN_RETRIES = 2
+"""How many times a batch whose request TIMED OUT and returned nothing is asked again (LEARNING-
+LOOP R4; 2 from 15:41 ET on 17 Nov 2026, the first design was 1). Each retry is a request: it is
+counted in the window and the cycle's counters, and goes only while the budget, the window,
+``request_cap`` and the breaker allow. No other failure is retried. Retries run only when
+:data:`CHAIN_CONCURRENCY` is above 1; at 1 the old loop runs and asks nothing twice. The worst
+cycle sends 19 hot batches and 2 retries of each, 57 requests, inside :data:`SNAPSHOT_REQUESTS_
+PER_60S`. The rollback is R4's complete removal (see :data:`CHAIN_CONCURRENCY`), not this
+constant; 0 keeps the pool and drops the retries. A module constant with no settings row and no
+prod pin, so NOT locked to paper in code, like :data:`CHAIN_CONCURRENCY`."""
+
+_MAX_CHAIN_CONCURRENCY = 8
+"""The most requests a builder may keep in flight. A value above it is refused. More than a
+handful in flight is outside anything R4 was reasoned for, whatever the window allows."""
+
+CHAIN_TIMING_RECORD = True
+"""Record the chain read's timing, and nothing else (F-N4 step 1, 21 Nov 2026).
+
+**Named after what nobody could say.** On 18 Nov 2026 at 15:03 ET one read took 103.9 s and stopped the
+loop for 118 s with no line from any thread. Three requests of nine failed in the same second, which
+fits a paused process and fits a resolver that recovered. No per-request time exists. The record is
+one INFO line a read (``webull_chain: snapshot timing: ...``): the read seconds, the pool seconds,
+the per-request seconds, the slowest request, and the WAKE LAG -- the dispatcher's blocking wait is
+cut into :data:`WAKE_TICK_S` slices, and a slice that returns late means no thread of this process
+ran for about that long (the wall clock column tells a sleep from a pause).
+
+**It sends no request, changes no decision and edits no existing line.** The recorder is a proxy
+around the lanes whose every call returns what the wrapped call returned; its own bookkeeping sits
+inside ``try/except``. The sliced wait returns the set the plain wait returns. ``False`` is the plain
+code: no proxy, no line, ``cf.wait`` called once with no timeout, as R4 wrote it (it is also the
+rollback, with a restart). A module constant, not a settings row: not locked to paper in code.
+
+**Not claimed:** that it bounds any read (nothing does); that one night shows a hang (the log has
+one in about four sessions); that a pause outside the pool wait is seen (the listing, the stock print,
+the bars step and the held read are not covered).
+"""
+
+WAKE_TICK_S = 1.0
+"""How long one slice of the dispatcher's wait is (see :data:`CHAIN_TIMING_RECORD`). ``None`` or 0 is
+the plain wait."""
+
+LATE_WAKE_S = 1.5
+"""A slice that returns more than this many seconds later than its tick is a LATE WAKE: counted, and
+written as one WARNING at once. The measured lag is the pause less up to one tick."""
+
+LONG_REQUEST_S = 5.0
+"""One request's worst case on paper (2 s connect + 3 s read): the line counts requests over it."""
+
+SLOW_READ_LINE_S = 15.0
+"""A read with no option request is still written when it took longer than this (the engine's own
+"ingest over budget" line says only the total)."""
+
+_MAX_CHAIN_RETRIES = 4
+"""The most retries a builder may be given per batch. A value above it is refused."""
+
+_RATE_LIMIT_KIND = "rate_limit"
+"""The ``kind`` the reader gives a request the venue answered with HTTP 429. This module may not import
+the credentialed reader, so it keeps its own copy of the word; ``tests/test_webull_chain_rate_limit_stop.py``
+fails the build if the copy and the reader's own constant ever differ. Read by :meth:`WebullChainBuilder.
+_ask_parallel`: a finished request of this kind stops every further send of that call (item 13, 18 Nov 2026)."""
+
 HOT_MIN_COVERAGE = 0.90
 """Below this fraction of the hot band answered, the cycle is refused outright
 rather than shipped as a partial book. A half-answered hot band is not "the
 chain minus some rows" -- the missing rows are exactly the ones a slow or
 struggling venue is least able to answer, which is not a random sample."""
 
-WARM_REQUESTS_PER_CYCLE = 6
-"""The most warm batches (of :data:`SYMBOLS_PER_REQUEST`) asked per cycle,
-stalest first. A ceiling, not a rate: warm gets only what the hot band leaves
-of :data:`SNAPSHOT_REQUESTS_PER_60S`. At 582 measured warm contracts (F4) that
-is 30 batches -- about five cycles at the full six. Under the sandbox figure
-of 24 a 60 s window, a 21-batch hot band left 3, so the same sweep took
-about ten cycles (WB-2 verifier round 4 measured 21 hot + 3 warm in steady
-state on the fixture); at 60 it leaves 39 and the six-batch ceiling still
-binds (39 well above 6, same as the 27 it left at the previous cap of 48)."""
+WARM_REQUESTS_PER_CYCLE = 9
+"""The most warm batches (of :data:`SYMBOLS_PER_REQUEST`) asked on a CLEAN read, stalest first
+(**R1 step 1, 26 Nov 2026: 9, it was 6**). A ceiling, not a rate: warm gets only what the hot band leaves
+of :data:`SNAPSHOT_REQUESTS_PER_60S` and of the read's budget. A read is CLEAN when every option-snapshot
+request it sent before the warm pass (the cold probe and the hot band, retries included) was answered
+and the builder read each outcome (no timeout, connection error, server error, unclassified failure, 429 or worker
+that raised; at least one outcome read), the stock print and the listing page, if asked, came back, no 429 has been
+seen by this process (fix round 1), and the read has not used more than :data:`WARM_CLEAN_MAX_PRE_WARM_S` before the warm pass.
+On any other read the warm pass is :data:`WARM_REQUESTS_FALLBACK` batches, split
+:data:`WARM_PRIORITY_FALLBACK` to the window, exactly as before step 1 (a slow day's limit is the
+vendor, not the cap, and more requests there go into a host that is failing). **Rollback, ONE edit (fix round 1,
+26 Nov 2026):** this one number back to 6, then a restart. :data:`WARM_PRIORITY_BATCHES` may stay at 7: a cap that is
+not above :data:`WARM_REQUESTS_FALLBACK` means step 1 is off, the builder says so once at INFO when it is made, and every read
+asks today's 6 and 4 (the code of 25 Nov). The first build bounded the share by the cap and raised ``ValueError`` at
+boot for that one edit. A pair that does not fit in any other way (a share above the cap, a value that is not a whole number)
+is said once at WARNING and the fallback counts are used. Module-level, not a config dial: no settings row, no ``TBOT_*``
+variable, and not locked to paper in code. History: at 582 measured warm contracts (F4) the warm tier is 30 batches --
+about five cycles at six. Under the sandbox figure of 24 a 60 s window, a 21-batch hot band left 3, so the same
+sweep took about ten cycles (WB-2 verifier round 4 measured 21 hot + 3 warm in steady state on the
+fixture); at 60 it left 39 and the six-batch ceiling still bound."""
+
+WARM_REQUESTS_FALLBACK = 6
+"""The warm batches a read asks when it is NOT known to be clean (**R1 step 1, 26 Nov 2026**): an option request
+failed before the warm pass, or an outcome could not be read (the one-at-a-time path, a reader without the
+ordered calls, a replaced ``_ask``). Today's 6 exactly: the count of every read before step 1. Never above
+:data:`WARM_REQUESTS_PER_CYCLE` (the smaller of the two applies, so a rollback of that constant to 6 leaves
+both equal). Unknown is not clean."""
+
+WARM_PRIORITY_FALLBACK = 4
+"""Of the :data:`WARM_REQUESTS_FALLBACK` batches, how many go to the priority window on a read that is not
+known to be clean: today's 4/2 of the 20 Nov 2026 build (N5), **never 5/1**. The priority share is an absolute
+number of batches, not a fraction of the cap: scaled from 7 of 9, six batches would split 5/1 and quietly move
+the old split (the review brief of step 1, section 6.2)."""
+
+WARM_CLEAN_MAX_PRE_WARM_S = 4.0
+"""The most seconds a read may have used BEFORE its warm pass and still get the clean counts (**R1 step 1, fix round 1, 26 Nov 2026**).
+The guard counted failed requests only, and a read whose answers were all slow but all arrived paid a whole extra round for the 3
+extra batches (25 Nov 2026, 09:58 to 10:32 ET: 35 reads, none with a failed request, read time median 5.3 s and at most 16.6 s; the review's
+model: the extras add up to 4.7 s on such a read, 0.2 s on a fast one). A read that has used more than this (the clock of the builder, from the start of the read to the
+moment the warm pass is decided, the listing, the stock print and the probe included) keeps :data:`WARM_REQUESTS_FALLBACK` and
+:data:`WARM_PRIORITY_FALLBACK`, and the record says ``slow_read``. **Where 4.0 comes from:** the bot's log of 24 and 25 Nov 2026 (the two normal days,
+388 and 389 reads): read time p50 1.65 and 1.70 s, p90 3.5 and 4.7 s; the time before the warm pass, estimated as the read less the
+warm round (the log has no time for the hot pass alone), was over 4.0 s on 1.5 to 3.9 percent (24 Nov) and 7.5 to 10.8 percent (25 Nov) of the reads, and over
+3.0 s on 3.6 to 13.7 and 12.1 to 19.8 percent: 3.0 would hold back the step on too many normal reads, 4.0 is 40 percent of the 10 s budget. A read at
+exactly this number is clean (the test is ``>``). **Rollback of this gate alone:** a very large number (the gate never fires). Module-level: no
+settings row, no ``TBOT_*`` variable, not locked to paper in code."""
+
+_BUILTIN_WARM_FALLBACK = (6, 4)
+"""Today's warm counts (the batches, and how many are for the priority window), kept as a literal that no module constant can change: the builder
+uses it when :data:`WARM_REQUESTS_FALLBACK` or :data:`WARM_PRIORITY_FALLBACK` is not a usable pair (fix round 1, SF1)."""
+
+WARM_PRIORITY_BATCHES = 7
+"""Of the :data:`WARM_REQUESTS_PER_CYCLE` (9) warm batches a CLEAN read may ask, how many are RESERVED for the
+priority class of the warm tier (item 9b, 18 Nov 2026): the contracts a caller's own window names, today
+``long_term``'s pick window (:class:`SelectionBand` ``priority_*``). The other two go to the rest of the
+warm tier. Both classes are still asked stalest first, an empty class gives its slots to the other, and the
+total never exceeds the warm cap.
+
+**7 since R1 step 1 (26 Nov 2026), on a clean read only.** The priority share goes from 4 to 7 and the cap from 6 to 9;
+the rest keeps its two batches. A read that is not clean asks :data:`WARM_PRIORITY_FALLBACK` (4) of
+:data:`WARM_REQUESTS_FALLBACK` (6) as before. Why: on a normal day (24 and 25 Nov) the window (``long_term``'s 14 to 90 days, which in the warm tier
+is 22 days out and more, ``abs(delta)`` 0.08 to 0.65, a last cached ask up to $12.50) is more than four batches of 20 once the
+dear contracts are moved out of it, so it was read every second read and 40 to 47 percent of its rows in the recorded
+book were a copy from the read before
+(``docs/audit/research/more-tesla-data-2026-11-26.md``, sections 4 and 7). Seven batches (140 symbols) cover it each read.
+**Rollback:** :data:`WARM_REQUESTS_PER_CYCLE` back to 6 is the one edit (then a restart); this number may stay.
+**Not claimed: that it lowers the age of the rows a trade reads** (the picker's quote was already 3 to 5 s old at the median);
+it is aimed at the learning record, and the live figure is the first session's ``warm counts`` and ``warm priority`` lines.
+
+**4 since the 20 Nov 2026 build (N5), 3 before.** Item 9b shipped 3/3 on 18 Nov and named 4/2 as the
+fallback (R3's advice: change this one number). Measured on 19 Nov (09:31 to 10:49, 70 ``warm priority``
+lines): the median of the per-read 90th percentile of the window's age by the vendor stamp was 487 s (367 s
+before 10:06, 605 s after), against R9's 300 s; the ``fetched p90`` followed it within 10 s, so the cause is the
+rotation and not a vendor stamp that stopped moving; and 42 percent of the reads after 10:06 asked no priority
+symbol at all, because the hot band took the whole 10 s budget before the warm pass. The brief's model
+(``docs/audit/research/chain-read-deadline-and-warm-split-2026-11-19.md`` section 4.3; calibrated at 3/3: 360 s
+against 367 s measured, 645 s against 605 s) puts the window's 90th percentile at about 265 s at 4/2 when
+every read asks the warm tier, and about 480 s when only 58 percent do. **Not claimed: that 4/2 clears 300 s.**
+It is expected to help, not to clear 300 s in the minutes the hot band takes the budget (the binding input is
+the share of reads that reach the warm pass, which no split changes). **The price:** the rest class (about 724
+symbols: wings and GEX strikes) is swept 40 a read instead of 60, so the model holds about 62 to 36 percent of it
+inside the 15 minute retention (:data:`WARM_MAX_AGE_S`) against 77 to 54 percent at 3/3. A row the cache dropped
+is a missing strike, not a stale one. **What reads the warm rows** (traced 18 Nov 2026): GEX
+(``gex.priced_rows``) takes each row's own implied volatility, strike, side, expiry and the T-1 open interest
+and recomputes gamma at the book's spot; the volatility surface (``repricer.build_surface``) takes each row's
+implied volatility and moneyness; neither reads the quote stamp or filters on age, and the builder's own
+at-the-money volatility per expiry is a median over the cached rows within 10 percent of spot. **Rollback:** this
+one number back to 3, then a restart (two pinned tests move with it). Module-level, not a config dial, and not
+locked to paper in code (a prod profile pins ``long_term_enabled`` off, so the priority window is empty there,
+but nothing here reads the profile)."""
 
 WARM_MAX_AGE_S = 900.0
 """A warm row is dropped from the cache once we have held it this long,
@@ -258,9 +468,40 @@ A dropped row is never shown younger than it is either way: the row a
 caller reads still carries its true vendor stamp via :func:`_stamped`,
 which this constant's retention decision never touches."""
 
-SNAPSHOT_REQUESTS_PER_60S = 60
+SNAPSHOT_REQUESTS_PER_60S = 240
 """Requests to the option-SNAPSHOT endpoint permitted in any rolling
-60-second window, hot and warm combined. Webull's confirmed production limit
+60-second window, hot and warm combined.
+
+**Raised from 60 to 240, 17 Nov 2026, words written at 15:41 ET, by operator decision,
+authorised on a paper account (LEARNING-LOOP R4).** The operator, told the limits (this
+code's own cap of 60 a minute from his 27/28 Oct instruction, 300 on his current plan, 1,500
+on Premium) and asked at 15:29 ET whether to raise the cap step by step (60, then 120, then
+300), wrote at 15:41 ET: "I'll get you the premium with that. Maybe you can hit multiple
+times and get most of the things right." (an earlier version of this note said "about 15:25
+ET", which was wrong). 240 is 80 percent of Webull's documented production limit of 300 per
+60 s per endpoint for the Non-Display tier, raised on 17 Oct 2026
+(https://developer.webull.com/apis/docs/changelog/), reached in one step, not 120 first.
+**Evidence added, 17 Nov 2026, 17:04 ET:** the operator's own Webull rate-limit page shows
+1,500 requests a minute for option snapshots and for the option contract list. **The cap stays
+240 anyway.** This is the FIRST step; the next step needs a measured day with no 429 (the
+data-quality monitor reads it from the bot's own log) and the operator's word. **Rollback:** R4
+is removed completely by a fast-forward of the live branch to the prepared revert branch
+``ll/r4-rollback`` (caps included: they go back to 60, the 27/28 Oct state described below; 48
+is the state before it), then a restart; setting this constant back to 60 by hand would leave
+the rest of R4 in. It is a module-level constant: no settings-table row, no ``TBOT_*`` variable
+and no prod pin, so it is NOT locked to paper in code and a real-money venue's credentials
+would inherit the 240 unless this is revisited. **The risk is
+the same one, only further from zero:** a 429 opens the reader's breaker for
+900 s, a quarter hour with no option book and every held position unpriced; with
+:data:`CHAIN_CONCURRENCY` requests in flight and retries, the cap is a ceiling the
+scan can now reach in seconds, and a second process on the key (a restart's
+outgoing process, a blue-green candidate) still sums past it. Nothing here has run
+against the vendor at this rate.
+
+What follows is the 27/28 Oct 2026 text, kept as the history of the decision it
+records; where it says 60 or 48, read "the value at that date".
+
+The earlier statement of the figure: Webull's confirmed production limit
 is 60 per 60 s per ``app_key`` per endpoint
 (``docs/audit/webull-rate-limits-2026-09-27.md``, quoting the vendor's rate
 limit page; 30 in sandbox).
@@ -351,11 +592,24 @@ WATCH_SCANS_REMEMBERED = 3
 short cycle (a breaker, a timeout, a cut batch) says little about what the next full one will ask,
 so a single small count must not open the door to the watch."""
 
-LISTING_REQUESTS_PER_60S = 60
+WATCH_UNKNOWN_SCAN_REQUESTS = 40
+"""The scan's own request count the held read assumes while no scan has asked yet, with ``held_read_keep_trying`` ON
+(HELD-READ-EVERY-5S, 22 Nov 2026). After a restart the count is unknown, and the idle-gap watch skipped every tick
+until a scan had asked ("the watch is not asked to guess"). Now it assumes the scan's measured worst case, about 40
+requests (27 median, 33 at the 99th percentile on 20 Nov), so the watch's share is still sized from what the scan needs
+and the held read does not wait for a scan. With the flag OFF the watch skips, as before."""
+
+LISTING_REQUESTS_PER_60S = 240
 """The same cap, tracked independently, for the option-contract-LIST
-endpoint (confirmed 60 per 60 s in production as well), raised to the full
-confirmed 60 by the same operator decision (27/28 Oct 2026) that raised
-:data:`SNAPSHOT_REQUESTS_PER_60S`, and with the same margin removed -- see
+endpoint. Raised from 60 to 240 on 17 Nov 2026 by the same operator decision that
+raised :data:`SNAPSHOT_REQUESTS_PER_60S` (see that constant's own docstring for his
+words, the 300-per-endpoint production limit it is 80 percent of, the risk, the
+fact that this is the first step, the 17:04 ET page that shows 1,500 a minute for this
+endpoint while the cap stays 240, and the rollback, R4's complete removal; both
+constants move together). The text below is the 27/28 Oct 2026 record, kept as
+history: it was confirmed 60 per 60 s in production then, and was raised to the full
+confirmed 60 by the operator decision (27/28 Oct 2026) that first raised
+:data:`SNAPSHOT_REQUESTS_PER_60S`, with the same margin removed -- see
 that constant's own docstring for the operator's words, the risk this drops,
 and the rollback (both constants move together). Webull limits each endpoint
 separately (design section 10), so a busy cold listing page-through must
@@ -387,6 +641,17 @@ _WARM_LISTING_PAGES_PER_CYCLE = 2
 """Pages of a listing refresh fetched per cycle while an older listing keeps
 serving requests. Small on purpose: a warm refresh must never compete with the
 hot band for the cycle's budget."""
+
+MAX_STOCK_PRINT_REALTIME_AGE_S = 30.0
+"""How old the stock print's own stamp may be, in seconds, and still be labelled real-time (``ChainSnapshot.underlying_realtime``).
+
+True at or under this age, False past it, None when the vendor sent no usable stamp. That label sets ``correction_available``, so it decides
+whether a held mark may be corrected toward the book's own print; the number is the exits' 30-second bound for a fresh quote.
+
+History: this module used to import the number as ``MAX_PYTH_STAMP_AGE_S`` from ``tbot.data.spot``, where it was the age bound of a Pyth
+price (measured 14 Sep 2026: p50 0.56 s, max 1.09 s, so 30 s is about 27 times the worst reading seen). The Pyth source was removed on
+26 Nov 2026 (P1). The value did not change and is kept here under a name of its own, so removing the source did not move the label
+(``tests/test_pyth_is_gone.py`` pins the label at 30.0 s and at 30.001 s)."""
 
 _AGE_CONTRADICTION_S = 60.0
 """A measured stamp age and a declared delay further apart than this are a
@@ -890,7 +1155,17 @@ class VendorQuote(Protocol):
 class ChainReader(Protocol):
     """The four operations this builder needs, exactly as design section 6
     names them. G1 implements this on the credentialed reader; every test here
-    implements it on a fake."""
+    implements it on a fake.
+
+    **Two more calls, optional (R4, 17 Nov 2026).** ``snapshot_attempt(symbols)`` sends ONE
+    request of at most :data:`SYMBOLS_PER_REQUEST` symbols and returns an attempt (it has
+    ``answers``, a dict keyed by symbol, and ``timed_out``, a bool) without counting anything
+    toward the reader's breaker; it must be safe from several threads. ``settle_snapshot_
+    attempt(attempt)`` counts one attempt toward the breaker; the builder calls it from ONE
+    thread, in the order the requests were sent. A reader that has both can be asked several
+    batches at once (:data:`CHAIN_CONCURRENCY`). A reader without them is always asked one
+    batch at a time, by ``snapshot`` alone. They are not part of the structural type below
+    because a duck-typed fake with the four calls above must keep satisfying it."""
 
     def snapshot(self, symbols: list[str]) -> dict[str, VendorQuote]:
         """Quotes for these OCC symbols, keyed by symbol. Never raises."""
@@ -1024,6 +1299,58 @@ class SelectionBand:
     warm_delta_min: float = 0.007
     warm_delta_max: float = 0.70
     warm_max_dte: int = 60
+    priority_min_dte: int | None = None
+    priority_max_dte: int | None = None
+    priority_delta_min: float | None = None
+    priority_delta_max: float | None = None
+    priority_max_ask: float | None = None
+    """**The priority class of the warm tier (item 9b, 18 Nov 2026).** A window of days to expiry and
+    ``abs(delta)`` inside the warm tier, handed in by the caller (``app.py`` passes ``long_term``'s pick
+    window: ``long_term_min_dte`` to ``long_term_max_dte`` and ``single_leg_delta_min`` to ``_max``); this
+    module reads no config. A warm contract inside it is asked before the rest of the warm tier, with a
+    reserved share of the warm batches (:data:`WARM_PRIORITY_BATCHES`). All four, or none: none is the
+    tier as it was (one class, stalest first). A partial window is refused with a reason, never
+    completed; an inverted one (min above max) holds no contract, which is the tier as it was. The
+    delta is the builder's best known ``abs(delta)``: the vendor delta it still holds (it keeps one
+    :data:`DELTA_CACHE_MAX_AGE_S`, 600 s, after the answer arrived), else the Black-Scholes estimate. It
+    changes the ORDER of warm requests only: never the hot band, never what is a hot contract, never
+    the request count.
+
+    **``priority_max_ask`` (N23 P3, 20 Nov 2026): the class leaves out contracts the account cannot afford.**
+    A price a share (``app.py`` passes ``long_term_max_cost_per_contract / 100 x 1.25``, 12.5 for the 1,000
+    dollar cap; this module reads no config). A window contract whose LAST CACHED answer, received within
+    :data:`WARM_MAX_AGE_S`, had an ask above it goes to the rest class instead of the priority one. A contract
+    with no cached answer, a row older than the retention, and a row with no ask stay in: unknown is not dear.
+    On 19 Nov about 107 of the window's 215 symbols were at or under 12.5. It changes the ORDER of warm
+    requests only: no new request, never the hot band, never the 90 percent floor. A contract that was dear a
+    few minutes ago and is cheap now waits for the rest class to reach it (about 12 reads) or for its row to
+    pass 900 s. ``None`` (the default) is the 9b order. Valid only with the window."""
+
+    def __post_init__(self) -> None:
+        window = (self.priority_min_dte, self.priority_max_dte,
+                  self.priority_delta_min, self.priority_delta_max)
+        given = [v is not None for v in window]
+        if any(given) and not all(given):
+            raise ValueError("SelectionBand: the priority window is all four of priority_min_dte, "
+                             "priority_max_dte, priority_delta_min, priority_delta_max, or none")
+        if isinstance(self.priority_min_dte, bool) or isinstance(self.priority_max_dte, bool):
+            raise ValueError("SelectionBand: priority_min_dte and priority_max_dte are whole days")
+        if self.priority_max_ask is not None:
+            cap = self.priority_max_ask
+            if (isinstance(cap, bool) or not isinstance(cap, (int, float))
+                    or not math.isfinite(cap) or not cap > 0):
+                raise ValueError("SelectionBand: priority_max_ask is a positive, finite price a share, "
+                                 f"not {cap!r}")
+            if not any(given):
+                raise ValueError("SelectionBand: priority_max_ask needs the priority window")
+        # An INVERTED window (min above max) is not refused: nothing can be inside it, so it names no
+        # contract and the warm tier is as it was. A boot must not fail on two dials that each pass
+        # their own bounds (`long_term_min_dte` 100, `long_term_max_dte` 14 find no contract either).
+
+    @property
+    def has_priority(self) -> bool:
+        """True when a priority window was given."""
+        return self.priority_min_dte is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1272,6 +1599,28 @@ def _stamped(answer: VendorQuote,
     return replace(answer.quote, quoted_at=stamp)
 
 
+def _provenance(quote: OptionQuote, fetched_at: dt.datetime | None, carried: bool) -> OptionQuote:
+    """``quote`` with N22 (a)'s record-only provenance: the start instant of the read that fetched the
+    answer (:attr:`OptionQuote.fetched_at`), and whether the row is a copy carried from an earlier read.
+    Changes no price, size, greek or stamp."""
+    if quote.fetched_at == fetched_at and quote.carried == carried:
+        return quote
+    return replace(quote, fetched_at=fetched_at, carried=carried)
+
+
+def _book_scope(selected: Iterable[str], held: Iterable[str]) -> str:
+    """``"full"`` when every symbol the read selected (hot band and warm tier) is held in the book it
+    shipped, ``"partial"`` when any is not (DATA-2, record only).
+
+    Held means answered in this read or carried from an earlier one, the book's own rows: a symbol
+    asked and not answered, or never asked this read and not cached, is missing. Out of session the
+    warm cache is empty and one 120-symbol slice is asked, so the book is partial; in session the cache
+    makes it partial less often, not never. The word describes the book and carries no threshold: how
+    partial is ``contracts_seen`` beside it. Symbols are compared as strings, so a malformed row cannot
+    raise into the cycle."""
+    return "full" if set(selected) <= set(held) else "partial"
+
+
 # ------------------------------------------------------- the held-position watch
 @dataclass(frozen=True, slots=True)
 class WatchRefresh:
@@ -1409,6 +1758,292 @@ def judge_held_quote(answer: VendorQuote, received_at: dt.datetime,
     return HeldQuoteVerdict(float(mid), stamp, stamp_at, age_s, None)
 
 
+# ------------------------------------------------------------------ parallel batches
+_UNSET: Any = object()
+
+
+class _ThreadLanes:
+    """Up to ``width`` option-snapshot requests in flight, each on a worker thread.
+
+    The one place this module starts threads. A new one is made for each ``_ask`` call and
+    closed before it returns, so no worker outlives the call: the held-position watch (the
+    same thread, between cycles) never shares the rate limiter or the reader with one. Tests
+    replace it with a stand-in that runs on a clock they move by hand
+    (:attr:`WebullChainBuilder._new_lanes`).
+
+    **The wake lag (F-N4 step 1).** With :data:`CHAIN_TIMING_RECORD` on, :meth:`wait_first` blocks in
+    slices of :data:`WAKE_TICK_S` and returns exactly the set the plain wait returns. A slice that
+    TIMED OUT is one sample: how much later than its tick it returned, on the monotonic clock and on
+    the wall clock; so is a slice that ended on a finished request but returned later than its tick
+    (a pause that ended with an answer), while one that ended inside its tick is not a sample. This
+    thread is the dispatcher, so a slice that returns 90 s late is the whole process not running
+    (nothing else could have kept it from waking); a slow request leaves the wake on time. With the
+    record off, or ``tick_s`` None or 0, the wait is the plain
+    ``cf.wait(futures, return_when=FIRST_COMPLETED)`` with no timeout, as R4 wrote it.
+    """
+
+    def __init__(self, width: int, *, tick_s: Any = _UNSET,
+                 now: Callable[[], float] = time.monotonic,
+                 wall: Callable[[], float] = time.time,
+                 waiter: Callable[..., Any] | None = None) -> None:
+        self._pool = cf.ThreadPoolExecutor(max_workers=width, thread_name_prefix="chain-batch")
+        if tick_s is _UNSET:
+            tick_s = WAKE_TICK_S if CHAIN_TIMING_RECORD else None
+        self._tick_s = tick_s
+        self._now = now
+        self._wall = wall
+        self._wait = waiter or cf.wait
+        self._samples = 0
+        self._lag_max: float | None = None
+        self._wall_max: float | None = None
+        self._late = 0
+
+    def start(self, fn: Callable[..., Any], *args: Any) -> cf.Future:
+        return self._pool.submit(fn, *args)
+
+    def wait_first(self, futures: set[cf.Future]) -> set[cf.Future]:
+        """Block until at least one of these is done, and return the ones that are."""
+        tick = self._tick_s
+        if not tick:
+            done, _pending = self._wait(futures, return_when=cf.FIRST_COMPLETED)
+            return done
+        while True:
+            m0, w0 = self._now(), self._wall()
+            done, pending = self._wait(futures, timeout=tick, return_when=cf.FIRST_COMPLETED)
+            # Every slice is timed, the one that ends on an answer too (S1 of the review of 22 Nov
+            # 2026): a pause that ended with a request finishing in the same instant is the 18 Nov
+            # shape, and returning before the sample hid it in a quarter of real stops.
+            self._note_wake(m0, w0, tick, answered=bool(done) or not pending)
+            if done or not pending:
+                return done
+
+    def _note_wake(self, m0: float, w0: float, tick: float, *, answered: bool = False) -> None:
+        """One slice: how late it returned. A fault here costs the sample and nothing else.
+
+        A slice that TIMED OUT is always a sample. A slice that ended because a request finished
+        (``answered``) is a sample only when it returned later than its tick: ended inside the tick
+        no wake was due, so there is nothing to be late for and no false positive."""
+        try:
+            lag = max(0.0, (self._now() - m0) - tick)
+            wall_lag = max(0.0, (self._wall() - w0) - tick)
+            if answered and lag == 0.0 and wall_lag == 0.0:
+                return
+            self._samples += 1
+            self._lag_max = lag if self._lag_max is None else max(self._lag_max, lag)
+            self._wall_max = wall_lag if self._wall_max is None else max(self._wall_max, wall_lag)
+            if max(lag, wall_lag) > LATE_WAKE_S:
+                self._late += 1
+                log.warning("webull_chain: the dispatcher's wait returned %.1fs late (wall clock %.1fs "
+                            "late); the process did not run for about that long (a pause or a sleep)",
+                            lag, wall_lag)
+        except Exception:
+            pass
+
+    def wake_report(self) -> tuple[int, float | None, float | None, int]:
+        """``(samples, monotonic lag max, wall lag max, late wakes)``; the lags are ``None`` with no
+        sample: unknown is not zero."""
+        return self._samples, self._lag_max, self._wall_max, self._late
+
+    def close(self) -> None:
+        """Wait for every request in flight (each ends by its own read timeout), then stop."""
+        self._pool.shutdown(wait=True)
+
+
+@dataclass
+class _ReadTiming:
+    """What one read's option requests cost, kept for the one timing line (F-N4 step 1).
+
+    Written by :class:`_TimedLanes` on the dispatcher thread only (a worker only sends a request) and
+    read by :meth:`WebullChainBuilder._snapshot_timing_text`. In memory, reset at the top of every
+    read; never stored, never read by a decision."""
+
+    started: float
+    sent: int = 0
+    pool_s: float | None = None
+    watched: bool = False
+    wake_samples: int = 0
+    wake_lag_max_s: float | None = None
+    wake_wall_max_s: float | None = None
+    late_wakes: int = 0
+    # (ticket, symbols, kind, attempt, sent offset in s, seconds), one per request picked up
+    picked: list[tuple[int, int, str, int, float, float]] = field(default_factory=list)
+
+
+class _TimedLanes:
+    """A proxy around the lanes ``_ask_parallel`` uses: it stamps each request when it is sent and
+    when the dispatcher picks it up, and changes nothing.
+
+    Every method returns exactly what the wrapped call returned (and raises what it raises). The
+    proxy's own bookkeeping sits inside ``try/except``, so a fault in it (a clock that raises, a
+    result it cannot read) loses a sample and cannot reach the read: it is a proxy, and not three
+    edits inside the dispatcher, because a fault inside the dispatcher would raise into ``fetch`` and
+    cost the cycle its book. It owns no pool and submits nothing."""
+
+    def __init__(self, inner: Any, clock: Callable[[], float], sink: _ReadTiming) -> None:
+        self._inner = inner
+        self._clock = clock
+        self._sink = sink
+        self._sent_at: dict[cf.Future, tuple[int, int, int, float]] = {}
+        self._attempts: dict[int, int] = {}
+        try:
+            self._opened = clock()
+            sink.watched = True
+        except Exception:
+            self._opened = None
+
+    def start(self, fn: Callable[..., Any], *args: Any) -> cf.Future:
+        future = self._inner.start(fn, *args)
+        try:
+            batch = args[0] if args else ()
+            attempt = self._attempts.get(id(batch), 0) + 1
+            self._attempts[id(batch)] = attempt
+            self._sink.sent += 1
+            self._sent_at[future] = (self._sink.sent, len(batch), attempt, self._clock())
+        except Exception:
+            pass
+        return future
+
+    def wait_first(self, futures: set[cf.Future]) -> set[cf.Future]:
+        done = self._inner.wait_first(futures)
+        try:
+            seen = self._clock()
+            for future in done:
+                ticket, n, attempt, sent_at = self._sent_at.pop(future)
+                try:
+                    attempt_result = future.result()
+                except Exception:
+                    attempt_result = None
+                self._sink.picked.append(
+                    (ticket, n, _outcome_kind(attempt_result), attempt,
+                     max(0.0, sent_at - self._sink.started), max(0.0, seen - sent_at)))
+        except Exception:
+            pass
+        return done
+
+    def close(self) -> None:
+        try:
+            self._inner.close()
+        finally:
+            self._note_close()
+
+    def _note_close(self) -> None:
+        try:
+            if self._opened is not None:
+                self._sink.pool_s = (self._sink.pool_s or 0.0) + max(0.0, self._clock() - self._opened)
+            report = getattr(self._inner, "wake_report", None)
+            if callable(report):
+                samples, lag_max, wall_max, late = report()
+                sink = self._sink
+                sink.wake_samples += samples
+                sink.late_wakes += late
+                if lag_max is not None:
+                    sink.wake_lag_max_s = max(sink.wake_lag_max_s or 0.0, lag_max)
+                if wall_max is not None:
+                    sink.wake_wall_max_s = max(sink.wake_wall_max_s or 0.0, wall_max)
+        except Exception:
+            pass
+
+
+def _outcome_kind(attempt: Any) -> str:
+    """The reader's own word for how a request ended: ``ok``, ``empty``, ``raised`` (a worker that
+    raised returned ``None``), or the failure's ``kind`` (``timeout``, ``rate_limit``,
+    ``connection``, ``server``, ``unclassified``). Never exception text."""
+    if attempt is None:
+        return "raised"
+    kind = getattr(attempt, "kind", None)
+    if isinstance(kind, str) and kind:
+        return kind
+    return "ok" if getattr(attempt, "answers", None) else "empty"
+
+
+def _checked_chain_retries(value: object) -> int:
+    """``value`` as a whole number from 0 to :data:`_MAX_CHAIN_RETRIES`, or ``ValueError``.
+    Refused with a reason, never clamped."""
+    if (not isinstance(value, int) or isinstance(value, bool)
+            or not 0 <= value <= _MAX_CHAIN_RETRIES):
+        raise ValueError(
+            f"webull chain: retries must be a whole number from 0 to "
+            f"{_MAX_CHAIN_RETRIES}, not {value!r}")
+    return value
+
+
+def _checked_warm_priority_batches(value: object) -> int:
+    """``value`` as a whole number from 0 to :data:`WARM_REQUESTS_PER_CYCLE`, or ``ValueError``.
+    Refused with a reason, never clamped."""
+    if (not isinstance(value, int) or isinstance(value, bool)
+            or not 0 <= value <= WARM_REQUESTS_PER_CYCLE):
+        raise ValueError(
+            f"webull chain: warm priority batches must be a whole number from 0 to "
+            f"{WARM_REQUESTS_PER_CYCLE}, not {value!r}")
+    return value
+
+
+def _whole_count(value: object) -> bool:
+    """A whole number of batches: an int that is not a bool, and not negative."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _resolve_warm_counts() -> tuple[int, int, int, int, list[tuple[int, str]]]:
+    """The four warm-count constants, read once, as ``(clean cap, clean priority, fallback cap, fallback priority, notes)``.
+
+    **Fix round 1 (26 Nov 2026, SF1): no setting of these constants may stop the boot.** The first build bounded the priority share by the
+    clean cap and raised ``ValueError`` from :class:`WebullChainBuilder` (which ``build()`` makes with no ``try``), so the one edit the
+    rollback names (``WARM_REQUESTS_PER_CYCLE`` back to 6, with the share left at 7) left a bot that could not start. Now: a fallback
+    pair that is not whole numbers with the share inside the cap is replaced by :data:`_BUILTIN_WARM_FALLBACK` (6 and 4), with a
+    WARNING; a clean pair that is not whole numbers, or whose share is above its cap while the cap is above the fallback cap, is replaced
+    by the fallback pair, with a WARNING; a clean cap that is not above the fallback cap is step 1 OFF (the documented rollback): the
+    fallback pair, clipped to that cap, applies to every read, with an INFO. A pair that fits is used as written, and the fallback is
+    then never above it (``min`` of each), as before. ``notes`` is ``(logging level, text)`` for the builder to write once."""
+    notes: list[tuple[int, str]] = []
+    fb_cap, fb_prio = WARM_REQUESTS_FALLBACK, WARM_PRIORITY_FALLBACK
+    if not (_whole_count(fb_cap) and _whole_count(fb_prio) and fb_prio <= fb_cap):
+        notes.append((logging.WARNING,
+                      f"WARM_REQUESTS_FALLBACK {fb_cap!r} and WARM_PRIORITY_FALLBACK {fb_prio!r} are not whole numbers with the share "
+                      f"inside the cap; today's {_BUILTIN_WARM_FALLBACK[0]} and {_BUILTIN_WARM_FALLBACK[1]} are used for them"))
+        fb_cap, fb_prio = _BUILTIN_WARM_FALLBACK
+    cap, prio = WARM_REQUESTS_PER_CYCLE, WARM_PRIORITY_BATCHES
+    if not (_whole_count(cap) and _whole_count(prio)):
+        notes.append((logging.WARNING,
+                      f"WARM_REQUESTS_PER_CYCLE {cap!r} and WARM_PRIORITY_BATCHES {prio!r} are not whole numbers; step 1 is off: every "
+                      f"read asks {fb_cap} batches, {fb_prio} for the window"))
+        return fb_cap, fb_prio, fb_cap, fb_prio, notes
+    if cap <= fb_cap and prio > cap:
+        notes.append((logging.INFO,
+                      f"WARM_REQUESTS_PER_CYCLE ({cap}) is not above WARM_REQUESTS_FALLBACK ({fb_cap}): step 1 is off. Every read asks "
+                      f"{cap} batches, {min(fb_prio, cap)} for the window (the code of 25 Nov)"))
+        return cap, min(fb_prio, cap), cap, min(fb_prio, cap), notes
+    if prio > cap:
+        notes.append((logging.WARNING,
+                      f"WARM_PRIORITY_BATCHES ({prio}) is above WARM_REQUESTS_PER_CYCLE ({cap}); step 1 is off until the file is fixed: every "
+                      f"read asks {fb_cap} batches, {fb_prio} for the window"))
+        return fb_cap, fb_prio, fb_cap, fb_prio, notes
+    return cap, prio, min(fb_cap, cap), min(fb_prio, prio), notes
+
+
+def _percentile(sorted_values: Sequence[float], q: float) -> float | None:
+    """The nearest-rank ``q`` quantile (0 < q <= 1) of an already sorted list, or ``None`` when it
+    is empty. Nearest rank, so the figure is always a value that was observed."""
+    if not sorted_values:
+        return None
+    permille = round(q * 1000)               # whole numbers: no float error in ceil(q * n)
+    rank = max(1, (permille * len(sorted_values) + 999) // 1000)
+    return sorted_values[min(rank, len(sorted_values)) - 1]
+
+
+def _checked_chain_concurrency(value: object) -> int:
+    """``value`` as a whole number from 1 to :data:`_MAX_CHAIN_CONCURRENCY`, or ``ValueError``.
+
+    An int and not a bool: ``int(2.5)`` is 2 and ``int(True)`` is 1, so a value that is not a
+    whole number would run a different setting from the one written. Refused with a reason,
+    never clamped."""
+    if (not isinstance(value, int) or isinstance(value, bool)
+            or not 1 <= value <= _MAX_CHAIN_CONCURRENCY):
+        raise ValueError(
+            f"webull chain: concurrency must be a whole number from 1 to "
+            f"{_MAX_CHAIN_CONCURRENCY}, not {value!r}")
+    return value
+
+
 # ------------------------------------------------------------------ builder
 class WebullChainBuilder:
     """Builds one :class:`~tbot.data.chain.ChainSnapshot` per cycle from a
@@ -1430,7 +2065,7 @@ class WebullChainBuilder:
         warm_suspend_held_provider: Callable[[], Iterable[str]] | None = None,
         budget_s: float = BUDGET_S,
         hot_min_coverage: float = HOT_MIN_COVERAGE,
-        warm_requests_per_cycle: int = WARM_REQUESTS_PER_CYCLE,
+        warm_requests_per_cycle: int | None = None,
         warm_max_age_s: float = WARM_MAX_AGE_S,
         listing_max_age_s: float = LISTING_MAX_AGE_S,
         snapshot_requests_per_60s: int = SNAPSHOT_REQUESTS_PER_60S,
@@ -1442,8 +2077,40 @@ class WebullChainBuilder:
         watch_max_requests_per_60s: int = 12,
         watch_noise_reserve: int = WATCH_NOISE_RESERVE,
         stock_requests_per_60s: int = STOCK_SNAPSHOT_REQUESTS_PER_60S,
+        concurrency: int | None = None,
+        retries: int | None = None,
+        warm_priority_batches: int | None = None,
     ) -> None:
         self._reader = reader
+        # 9b: of the warm batches a cycle may ask, how many are reserved for the band's priority
+        # class (`band.has_priority`). `None` reads the module constant NOW, like the two above.
+        #
+        # R1 step 1 (26 Nov 2026): TWO pairs of warm counts. The CLEAN pair (cap, priority share) is for a read
+        # whose option requests before the warm pass all succeeded and were all read; the FALLBACK pair is
+        # today's 6 and 4, for every other read (see `_warm_counts_for_this_read`). A number handed to the
+        # constructor is the caller's own: it applies to BOTH pairs and the guard never widens it (the tests and
+        # the research tools pass them). With the module constants rolled back to 6 and 4, the two pairs are
+        # equal. All four are read NOW, so the rollback (edit the constants, restart) needs nothing else.
+        #
+        # Fix round 1 (SF1): the four constants are resolved by `_resolve_warm_counts`, which never raises: a pair that does not
+        # fit is said ONCE here (INFO for the documented one-edit rollback, WARNING for anything else) and the fallback counts
+        # apply. A number handed to the constructor is still checked and still raises: that is a caller's mistake, not a file edit.
+        clean_cap, clean_priority, fallback_cap, fallback_priority, constant_notes = _resolve_warm_counts()
+        for level, text in constant_notes:
+            log.log(level, "webull_chain: warm constants: %s", text)
+        self._warm_priority_batches = (
+            clean_priority if warm_priority_batches is None else _checked_warm_priority_batches(warm_priority_batches))
+        self._warm_priority_fallback = (
+            self._warm_priority_batches if warm_priority_batches is not None else fallback_priority)
+        # R4: how many option-snapshot requests `_ask` keeps in flight. `None` reads the module
+        # constant NOW, so the rollback (the constant at 1, then a restart) needs nothing else.
+        self._chain_concurrency = _checked_chain_concurrency(
+            CHAIN_CONCURRENCY if concurrency is None else concurrency)
+        # The lanes `_ask` uses when more than one request may be in flight; a test sets it.
+        self._chain_retries = _checked_chain_retries(
+            CHAIN_RETRIES if retries is None else retries)
+        self._new_lanes: Callable[[int], Any] = _ThreadLanes
+        self._ordered_warned = False
         self._data_dir = Path(data_dir)
         self._underlying = underlying
         self._band = band
@@ -1455,7 +2122,9 @@ class WebullChainBuilder:
         self._warm_suspend_held_provider = warm_suspend_held_provider
         self._budget_s = float(budget_s)
         self._hot_min_coverage = float(hot_min_coverage)
-        self._warm_requests_per_cycle = int(warm_requests_per_cycle)
+        self._warm_requests_per_cycle = int(clean_cap if warm_requests_per_cycle is None else warm_requests_per_cycle)
+        self._warm_requests_fallback = (
+            self._warm_requests_per_cycle if warm_requests_per_cycle is not None else fallback_cap)
         self._warm_max_age_s = float(warm_max_age_s)
         self._listing_max_age_s = float(listing_max_age_s)
         self._clock = clock
@@ -1481,6 +2150,7 @@ class WebullChainBuilder:
         # the shared ledger still carries the window, the first scan re-teaches the reservation
         # its request count, and until then the watch is not asked to guess. --
         self._snapshot_cap = int(snapshot_requests_per_60s)
+        self._log_snapshot_boot()
         self._stock_limiter = _RollingRequestLimiter(
             stock_requests_per_60s,
             None if ledger_dir is None else ledger_dir / "stock_snapshot.json")
@@ -1493,6 +2163,30 @@ class WebullChainBuilder:
         # `_cycle_requests` but counting only that endpoint (the stock print and the listing are
         # other endpoints, other windows); `_scan_seq` says which scan the count belongs to.
         self._cycle_option_requests = 0
+        # R1 step 1: this read's own account of how its option-snapshot requests ENDED, for the warm pass's guard:
+        # how many outcomes the dispatcher read and how many of them were failures (anything but an answer, an empty
+        # answer included as an answer: the timing line's own "failed" count). A read whose requests were not all read
+        # (the one-at-a-time path, a replaced `_ask`) is not known to be clean. Zeroed with `_cycle_option_requests`;
+        # independent of CHAIN_TIMING_RECORD (the record's proxy is never read here).
+        self._cycle_outcomes_seen = 0
+        self._cycle_failed_requests = 0
+        # R1 step 1, fix round 1 (N9): requests of the SAME host that are not option snapshots and failed in this read: the stock print that
+        # did not come back (the read then goes on with the previous book's spot) and a page of the listing refresh that could not be read.
+        # They count as failed requests of the read, for the guard only. Zeroed per read.
+        self._cycle_other_failed = 0
+        # R1 step 1, fix round 1 (SF2): once ANY request of this host was answered "too many requests" (HTTP 429), the extra warm batches stay off
+        # for the life of the process: the warm pass asks the fallback counts on every later read. Memory only; a restart forgets it. Set by the
+        # dispatcher when one of this builder's own option requests ends in a 429 (`_note_request_outcome`), and by `_check_reader_rate_limits`
+        # when the shared reader's own count of 429s (any request: a held read, an entry read, the stock print, the listing) has risen since
+        # the builder was made. `_rate_limits_seen_at_boot` is that count then (None: the reader keeps none).
+        self._rate_limit_latched = False
+        self._rate_limits_seen_at_boot = self._reader_rate_limits()
+        # R4: this scan's own account of how its option-snapshot requests went, for the one log line a
+        # read writes (`_log_snapshot_read`): the most requests in flight at once, and the retries sent.
+        self._cycle_peak_in_flight = 0
+        self._cycle_retries_used = 0
+        # F-N4 step 1: this read's request timings, for the one timing line. Record only.
+        self._timing = _ReadTiming(0.0)
         self._scan_seq = 0
         self._k_seen_seq = 0
         self._scan_requests: collections.deque[int] = collections.deque(
@@ -1560,6 +2254,8 @@ class WebullChainBuilder:
         self._warm_cache: dict[str, VendorQuote] = {}
         self._warm_last_asked: dict[str, dt.datetime] = {}
         self._warm_received_at: dict[str, dt.datetime] = {}
+        # N23 P3: how many window contracts the last `_priority_symbols` left to the rest class as dear.
+        self._last_prio_dear = 0
 
         # -- the per-cycle memo (design section 1, "a second fetch(now) with
         # the same now asks nothing") --
@@ -1589,9 +2285,16 @@ class WebullChainBuilder:
             if self._memo_exc is not None:
                 raise self._memo_exc
             return self._memo_result
+        read_started = self._clock()                 # F-N4 step 1: for the timing line only
+        self._timing = _ReadTiming(read_started)
         self.last_cycle_stats = None
         self._cycle_requests = 0
         self._cycle_option_requests = 0
+        self._cycle_outcomes_seen = 0
+        self._cycle_failed_requests = 0
+        self._cycle_other_failed = 0
+        self._cycle_peak_in_flight = 0
+        self._cycle_retries_used = 0
         self._scan_seq += 1
         try:
             result = self._fetch_uncached(now)
@@ -1619,6 +2322,10 @@ class WebullChainBuilder:
                 f"fetch failed unexpectedly ({type(exc).__name__}); "
                 "see the log")
             result = None
+        finally:
+            # R4: one line a read, whatever the read's outcome (a book, a refusal, a raise).
+            self._log_snapshot_read()
+            self._log_snapshot_timing(read_started)
         self._memo_now = now
         self._memo_result = result
         self._memo_exc = None
@@ -1733,6 +2440,65 @@ class WebullChainBuilder:
             "hot_symbols": frozenset(hot_answers),
             "warm_asked": 0,
             "warm_answered": 0,
+            # 9b, the warm tier's priority class. `prio_size` is how many warm contracts the band's
+            # priority window named this read (0: it named none, or no window was given), `prio_asked`
+            # and `prio_answered` how many of them were asked and answered. All `None`, never `0`,
+            # until the warm pass has run (unknown is not zero). `prio_rows` is how many of them
+            # the book holds, and the three ages are over those rows by the VENDOR's own stamp at
+            # this read's ingest instant, which is what R9 reads (`None` when no row carries a usable
+            # stamp). `prio_fetched_p90_s` is the 90th percentile of how long ago those rows
+            # ARRIVED (this builder's own clock, `_warm_received_at`), so a vendor stamp that stopped
+            # moving (old stamp, recent arrival) can be told from a slow rotation (both old).
+            # `prio_unstamped` counts the rows whose stamp could not be used.
+            "prio_size": None,
+            "prio_asked": None,
+            "prio_answered": None,
+            "prio_rows": None,
+            "prio_age_p50_s": None,
+            "prio_age_p90_s": None,
+            "prio_age_max_s": None,
+            "prio_fetched_p90_s": None,
+            "prio_unstamped": None,
+            # N23 P3: how many window contracts were left to the rest class because their last cached
+            # answer was above the band's `priority_max_ask` (0 with no cap or no window; `None` until
+            # the warm pass has run).
+            "prio_dear": None,
+            # R1 (gap audit rank 7, record only): the warm batches this read sent, how many were
+            # answered (at least one row came back) and how many returned NO ROW (a timed-out request,
+            # an empty vendor answer or a worker that raised: not told apart), in all and by class. A class counts a batch once if the batch holds any of its
+            # symbols, so a batch that straddles the two classes is counted in both and once in the
+            # totals. All `None` until the warm pass has run and a book is being shipped (unknown is
+            # not zero); see `_log_warm_batches`.
+            "warm_batches_sent": None,
+            "warm_batches_answered": None,
+            "warm_batches_no_row": None,
+            "prio_batches_sent": None,
+            "prio_batches_no_row": None,
+            "rest_asked": None,
+            "rest_answered": None,
+            "rest_batches_sent": None,
+            "rest_batches_no_row": None,
+            "rest_rows": None,
+            # C5 (review, 20 Nov 2026): what the 4/2 split costs the REST of the warm tier. `warm_tier_size`
+            # is how many contracts the selected warm tier has, `warm_rows_held` how many of them the
+            # shipped book carries (cached rows included, fresh or carried). Both `None` until the warm pass
+            # has run and a book is being shipped; set whether or not the band names a priority window.
+            "warm_tier_size": None,
+            "warm_rows_held": None,
+            # R1 step 1 (26 Nov 2026), record only: which counts this read's warm pass used, and why. `warm_cap_used` is the
+            # most warm batches it could ask and `warm_priority_used` how many of them were reserved for the priority window;
+            # `warm_regime` is `clean` (9 and 7), `failed_read` (a request failed before the warm pass: an option request, the stock
+            # print or a listing page: 6 and 4), `unknown_outcomes` (a request's outcome was not read, or none was: 6 and 4),
+            # `slow_read` (every request answered, but the read had already used more than WARM_CLEAN_MAX_PRE_WARM_S: 6 and 4),
+            # `rate_limited` (a 429 was seen, in this read or an earlier one, by this builder or by the shared reader: 6 and 4 until
+            # the process restarts) or `suspended` (0: the sweep yields to a held lot); `pre_warm_failed_requests` is how many requests
+            # failed before the pass, `None` when the outcomes were not all read; `pre_warm_s` is the seconds the read had used before
+            # the pass. All `None` until the warm pass is reached (a read the hot floor refuses never reaches it).
+            "warm_cap_used": None,
+            "warm_priority_used": None,
+            "warm_regime": None,
+            "pre_warm_failed_requests": None,
+            "pre_warm_s": None,
             "listing_size": len(listing),
             # `None`, never `0` (FU-2 round-2 verifier N1, "unknown is not
             # zero"): populated below, once this cycle's own answers have
@@ -1774,9 +2540,17 @@ class WebullChainBuilder:
         # answered: a probe symbol landing in the wider warm band -- an
         # expiry inside both the hot and warm DTE windows -- must not be
         # asked a second time here (point 3 again, from the warm side).
-        warm_targets = self._stalest_first(
-            [r.occ_symbol for r in universe.warm
-             if r.occ_symbol not in hot_answers], now)
+        #
+        # 9b (18 Nov 2026): the warm candidates are split into the band's PRIORITY class (a window
+        # the caller names; `long_term`'s pick window in app.py) and the rest, each stalest first.
+        # With no priority window the first class is empty and `rest_targets` is exactly the old
+        # `warm_targets`, so nothing changes for a caller that names none.
+        warm_open = [r for r in universe.warm if r.occ_symbol not in hot_answers]
+        prio_syms = self._priority_symbols(warm_open, ref_spot, now)
+        prio_targets = self._stalest_first(
+            [r.occ_symbol for r in warm_open if r.occ_symbol in prio_syms], now)
+        rest_targets = self._stalest_first(
+            [r.occ_symbol for r in warm_open if r.occ_symbol not in prio_syms], now)
         # HELD-WATCH-A: while a lot is held the warm sweep (wings and GEX only; no exit reads it)
         # yields its batches to the watch, which reads that lot between cycles from the same
         # window. Off by default in the constructor, so every other construction -- the tests, the
@@ -1799,17 +2573,20 @@ class WebullChainBuilder:
         # a long-term lot is held, and still suspends -- exactly as before -- the moment any
         # short-dated lot (opening_drive/macd_rsi/strategy_space) is open, preserving the
         # held-watch record for the holds it was actually measured against.
-        warm_cap = self._warm_requests_per_cycle
+        pre_warm_s = self._clock() - started
+        warm_cap, warm_priority_batches, warm_regime, warm_failed = self._warm_counts_for_this_read(pre_warm_s)
         if self._suspend_warm_while_held:
             suspended = bool(warm_suspend_held)
             if suspended:
                 warm_cap = 0
+                warm_regime = "suspended"
             if suspended != self._warm_suspended:
                 self._warm_suspended = suspended
                 log.info("webull_chain: warm sweep %s (held_watch_suspend_warm): the held "
                          "position is read between cycles from the same request window",
                          "suspended while a lot is held" if suspended else "resumed, the book is flat")
-        warm_to_ask = warm_targets[: warm_cap * SYMBOLS_PER_REQUEST]
+        self._log_warm_counts(warm_cap, warm_priority_batches, warm_regime, warm_failed, pre_warm_s)
+        warm_to_ask = self._warm_slice(prio_targets, rest_targets, warm_cap, warm_priority_batches)
         warm_answers, warm_asked = self._ask(
             warm_to_ask, budget_left, now,
             request_cap=warm_cap)
@@ -1832,6 +2609,11 @@ class WebullChainBuilder:
                                now)
         self.last_cycle_stats["warm_asked"] = len(warm_asked)
         self.last_cycle_stats["warm_answered"] = len(warm_answers)
+        self.last_cycle_stats["prio_size"] = len(prio_syms)
+        self.last_cycle_stats["prio_dear"] = self._last_prio_dear
+        self.last_cycle_stats["warm_tier_size"] = len(universe.warm)
+        self.last_cycle_stats["prio_asked"] = sum(1 for s in warm_asked if s in prio_syms)
+        self.last_cycle_stats["prio_answered"] = sum(1 for s in warm_answers if s in prio_syms)
 
         # `hot_answers` was already learned from above, before the coverage
         # check. The warm cache is re-read every cycle, not only when freshly
@@ -1876,6 +2658,7 @@ class WebullChainBuilder:
             if a.quote_time is not None
             and _usable_stamp(a.quote_time, ingest_ts) is None]
         self.last_cycle_stats["unusable_stamps_dropped"] = len(unusable_stamps)
+        self.last_cycle_stats["warm_rows_held"] = len(warm_only)
         if unusable_stamps:
             aware = [s for s in unusable_stamps if s.tzinfo is not None]
             log.warning(
@@ -1949,8 +2732,21 @@ class WebullChainBuilder:
         # not the quote alone -- is what a later cycle re-reads, and this
         # function is the only place that turns an answer into a stamped
         # quote.
-        hot_quotes = [_stamped(a, ingest_ts) for a in hot_answers.values()]
-        warm_quotes = [_stamped(a, ingest_ts) for a in warm_only.values()]
+        #
+        # N22 (a), 20 Nov 2026, record only: each row also says whether it was FETCHED in this read or is
+        # a copy CARRIED from the warm cache. A hot row, and a warm row answered in this read, were
+        # fetched at this read's own START instant (`now`, as `_warm_received_at` is, not the moment the
+        # answer arrived); a cached warm row that was not answered now is a copy, and its `fetched_at` is
+        # the start of the read that fetched it (`_warm_received_at`, `None` when that is not known:
+        # never this read's instant). The vendor stamp above is untouched, and nothing in the decision path
+        # reads the two fields.
+        hot_quotes = [_provenance(_stamped(a, ingest_ts), now, False)
+                      for a in hot_answers.values()]
+        warm_quotes = [
+            _provenance(_stamped(a, ingest_ts),
+                        now if sym in warm_answers else self._warm_received_at.get(sym),
+                        sym not in warm_answers)
+            for sym, a in warm_only.items()]
         all_quotes = [q for q in (*hot_quotes, *warm_quotes) if q.is_standard]
 
         spot = implied_spot(hot_quotes, snapshot_ts, reference=ref_spot)
@@ -2018,7 +2814,7 @@ class WebullChainBuilder:
                         "of this machine's clock; it is not labelled "
                         "real-time", -stock_age_s)
                 else:
-                    underlying_realtime = stock_age_s <= MAX_PYTH_STAMP_AGE_S
+                    underlying_realtime = stock_age_s <= MAX_STOCK_PRINT_REALTIME_AGE_S
 
         self._last_book_spot = (spot, now)
         # A book is shipping: any refusal reason from an earlier cycle is
@@ -2049,6 +2845,21 @@ class WebullChainBuilder:
             (f"{stock_age_s:.0f}s" if stock_age_s is not None
              else "unstamped" if stock_print is not None else "none"),
             spot)
+        # 9b: the age of the priority rows, on its OWN line. The line above is the data-quality
+        # monitor's (`webull_quality_monitor.py`, READ_OK, read for its hot/warm counts, request count
+        # and age) and keeps its exact format; this one starts differently and matches none of the
+        # monitor's patterns.
+        self._log_warm_priority(prio_syms, warm_only, ingest_ts, now)
+        # R1: the warm batches this read sent, answered and returned no row, by class, on a line of their own.
+        # Record only: it reads what the pass already did and sends nothing.
+        self._log_warm_batches(warm_asked, warm_answers, prio_syms, warm_only)
+
+        # DATA-2 (21 Nov 2026), record only: how much of what this read SELECTED the book holds. Pure
+        # set arithmetic over symbols already in hand: no request, no clock, nothing the book's rows or
+        # any decision reads.
+        book_scope = _book_scope(
+            (*(r.occ_symbol for r in universe.hot), *(r.occ_symbol for r in universe.warm)),
+            (*hot_answers, *warm_only))
 
         return ChainSnapshot(
             source=SOURCE_NAME,
@@ -2063,6 +2874,7 @@ class WebullChainBuilder:
             underlying_last_ts=underlying_last_ts,
             underlying_realtime=underlying_realtime,
             greeks_source="vendor",
+            book_scope=book_scope,
         )
 
     # --------------------------------------------------- the held-position watch
@@ -2079,6 +2891,39 @@ class WebullChainBuilder:
             if not callable(getattr(self._reader, "watch_hold_reason", None)):
                 return None
             return self._reader.watch_hold_reason()
+        except Exception:
+            return "the reader's breaker state could not be read"
+
+    def _keeps_trying(self) -> bool:
+        """Is the reader's ``held_read_keep_trying`` mode ON (HELD-READ-EVERY-5S)? A reader without the flag, a fake
+        or an older one, reads as OFF. Never raises."""
+        try:
+            reader = self._reader
+            return hasattr(reader, "held_keep_trying") and reader.held_keep_trying is True
+        except Exception:
+            return False
+
+    def watch_gate_reason(self) -> str | None:
+        """Why the idle-gap loop must stop for the rest of this gap, or ``None`` (HELD-READ-EVERY-5S).
+
+        With ``held_read_keep_trying`` OFF it is :meth:`hold_reason`, exactly: one open breaker stops the watch for
+        the whole gap. With it ON it is ``None``: the loop keeps its 5 s step through a pause and through a wait,
+        and a tick that may not send says why on its reading (:meth:`refresh` returns the reader's words as
+        ``skipped``), so the held price keeps being asked for the moment the reader lets a request go. The stock
+        print keeps the strict gate (:meth:`hold_reason`), and so does the MACD/RSI watcher's chain gate.
+        Never raises."""
+        if self._keeps_trying():
+            return None
+        return self.hold_reason()
+
+    def _loop_hold_reason(self) -> str | None:
+        """The gate of the held option request in :meth:`refresh`: the reader's watch-loop gate
+        (:meth:`WebullQuotes.watch_loop_hold_reason`: the strict one with the mode OFF, the held read's own wait and
+        refused-access hold with it ON), or :meth:`hold_reason` for a reader that has none. Never raises."""
+        try:
+            if callable(getattr(self._reader, "watch_loop_hold_reason", None)):
+                return self._reader.watch_loop_hold_reason()
+            return self.hold_reason()
         except Exception:
             return "the reader's breaker state could not be read"
 
@@ -2184,13 +3029,16 @@ class WebullChainBuilder:
             return result(skipped="the reader has no watch path")
         if not wanted:
             return result(skipped="nothing is held")
-        why = self.hold_reason()
+        keep = self._keeps_trying()
+        why = self._loop_hold_reason()
         if why is not None:
             return result(skipped=why)
         k_last = self._scan_reserve()
         if k_last is None:
-            return result(skipped="no scan has asked yet, so the scan's own request count, "
-                                  "which the reservation is sized from, is unknown")
+            if not keep:
+                return result(skipped="no scan has asked yet, so the scan's own request count, "
+                                      "which the reservation is sized from, is unknown")
+            k_last = WATCH_UNKNOWN_SCAN_REQUESTS      # HELD-READ-EVERY-5S: assume the scan's worst case
         share = watch_share(k_last, self._watch_cap, self._snapshot_cap, self._watch_noise)
         batches = [wanted[i:i + SYMBOLS_PER_REQUEST]
                    for i in range(0, len(wanted), SYMBOLS_PER_REQUEST)]
@@ -2212,10 +3060,17 @@ class WebullChainBuilder:
                            f"{self._watch_noise}, ceiling {self._watch_cap})")
                 break
             left = self._snapshot_limiter.remaining(at)
-            if left < 1 + self._watch_noise:
-                skipped = (f"the shared option window has {left} of {self._snapshot_cap} left, "
-                           f"under the {1 + self._watch_noise} the watch needs to leave the "
-                           f"scan its jitter")
+            # HELD-READ-EVERY-5S: with the mode ON the held request needs ONE request of the shared window (the
+            # window's own cap is absolute); OFF it leaves the scan its jitter as before.
+            needs = 1 if keep else 1 + self._watch_noise
+            if left < needs:
+                if keep:
+                    skipped = (f"the shared option window has {left} of {self._snapshot_cap} left, "
+                               f"and a held request needs one")
+                else:
+                    skipped = (f"the shared option window has {left} of {self._snapshot_cap} left, "
+                               f"under the {needs} the watch needs to leave the "
+                               f"scan its jitter")
                 break
             # Counted BEFORE the request, in memory first, exactly as `_ask` does: nothing
             # below may fail in a way that forgets this send.
@@ -2233,7 +3088,15 @@ class WebullChainBuilder:
             batch_asked.update(batch)
             answers.update({sym: ans for sym, ans in got.items() if sym in batch_asked})
             received_at = elapsed_at()
-            if self.hold_reason() is not None:
+            if keep and not got:
+                # HELD-READ-EVERY-5S: a request that failed says how long and why the held price is old
+                # (the failure episode), or why the next one waits (a rate limit, a refusal of access)
+                words = self._reader.held_status_words() if hasattr(
+                    self._reader, "held_status_words") else None
+                words = words or self._loop_hold_reason()
+                if words:
+                    skipped = words
+            if self._loop_hold_reason() is not None:
                 break                           # that answer failed and shut a breaker: stop
         self._watch_sends = [s for s in self._watch_sends
                              if s.timestamp() > wall_now.timestamp() - 120.0]
@@ -2310,7 +3173,30 @@ class WebullChainBuilder:
         first claim on whatever the endpoint's rolling window still allows
         this cycle, and warm gets only what is left (design section 10's
         B1 fix: "hot takes priority, warm gets whatever remains").
+
+        **R4 (17 Nov 2026): one request at a time, or up to** :data:`CHAIN_CONCURRENCY`
+        **in flight.** At 1, or with a reader that lacks ``snapshot_attempt`` and
+        ``settle_snapshot_attempt``, this is :meth:`_ask_serial`, the loop as it always
+        was. Above 1 it is :meth:`_ask_parallel`. The signature and the two return values
+        are the same either way (``scripts/measure_webull_chain.py`` overrides this method
+        and a test fails the build if the signature drifts).
         """
+        if self._chain_concurrency > 1 and self._reader_counts_in_order():
+            return self._ask_parallel(symbols, budget_left, now, request_cap=request_cap)
+        before = self._cycle_option_requests
+        try:
+            return self._ask_serial(symbols, budget_left, now, request_cap=request_cap)
+        finally:
+            # For the read line only; `_ask_serial` itself is untouched by R4.
+            if self._cycle_option_requests > before:
+                self._cycle_peak_in_flight = max(self._cycle_peak_in_flight, 1)
+
+    def _ask_serial(
+        self, symbols: list[str], budget_left: Callable[[], float],
+        now: dt.datetime, *, request_cap: int | None,
+    ) -> tuple[dict[str, VendorQuote], list[str]]:
+        """The loop as it was before R4: one request at a time, on this thread. The rollback
+        (:data:`CHAIN_CONCURRENCY` at 1) runs exactly this."""
         out: dict[str, VendorQuote] = {}
         asked: list[str] = []
         batches = [symbols[i:i + SYMBOLS_PER_REQUEST]
@@ -2337,6 +3223,359 @@ class WebullChainBuilder:
             answered = self._reader.snapshot(batch)
             for sym, ans in answered.items():
                 out[sym] = ans
+        return out, asked
+
+    def _note_request_outcome(self, attempt: Any) -> None:
+        """Count one finished option request for the warm pass's guard (R1 step 1): read, and a failure when it did not
+        end in an answer. The rule is the timing line's own (:func:`_outcome_kind`): an ``ok`` answer and an ``empty`` answer
+        (a valid reply with nothing in it) are not failures; a timeout, a connection error, a server error, a 429, an
+        unclassified failure and a worker that raised (``None``) are. A 429 also latches the extra warm batches off for the life of the
+        process (fix round 1, SF2). Called on the dispatcher thread, once per request, for every request ``_ask_parallel`` sends,
+        retries included. Never raises: a fault here leaves the outcome UNREAD, which the guard reads as "not known to be clean"."""
+        try:
+            kind = _outcome_kind(attempt)
+            self._cycle_outcomes_seen += 1
+            if kind not in ("ok", "empty"):
+                self._cycle_failed_requests += 1
+            if kind == _RATE_LIMIT_KIND:
+                self._latch_rate_limit("one of this read's option requests")
+        except Exception:
+            pass
+
+    def _reader_rate_limits(self) -> int | None:
+        """How many HTTP 429 answers the shared reader says it recorded (``rate_limits_seen``), or ``None`` when it keeps no count (a fake,
+        an older reader). Never raises."""
+        try:
+            count = getattr(self._reader, "rate_limits_seen", None)
+        except Exception:
+            return None
+        return count if isinstance(count, int) and not isinstance(count, bool) else None
+
+    def _check_reader_rate_limits(self) -> None:
+        """Latch when the shared reader's count of 429s has risen since this builder was made: a request of ANOTHER caller (a held read, an
+        entry read, the stock print, the listing) was told "too many requests", and he was told the extra reading "stops at once on any" such answer."""
+        seen, boot = self._reader_rate_limits(), self._rate_limits_seen_at_boot
+        if seen is not None and (boot is None or seen > boot):
+            self._latch_rate_limit("a request of the shared reader")
+
+    def _latch_rate_limit(self, source: str) -> None:
+        """From now on every warm pass asks the fallback counts, until the process restarts; one WARNING when it starts. Never raises."""
+        if self._rate_limit_latched:
+            return
+        self._rate_limit_latched = True
+        with contextlib.suppress(Exception):          # a fault in the log must never stop a read
+            log.warning("webull_chain: warm counts: Webull answered 'too many requests' (HTTP 429) to %s; from this read on every warm pass asks "
+                        "%d batches, %d for the window, and not the clean read's %d and %d, until the process restarts (R1 step 1: the extra "
+                        "reading stops at once on any such answer and stays off)", source, self._warm_requests_fallback,
+                        self._warm_priority_fallback, self._warm_requests_per_cycle, self._warm_priority_batches)
+
+    def _warm_counts_for_this_read(self, pre_warm_s: float = 0.0) -> tuple[int, int, str, int | None]:
+        """The warm pass's counts for THIS read, decided before it runs: ``(batches, priority batches, regime, failed)``.
+
+        **R1 step 1 (26 Nov 2026), with fix round 1.** In this order. ``rate_limited``: a 429 was seen by this builder or by the shared reader, in
+        this read or any earlier one (the latch): today's 6 with 4, until the process restarts. ``unknown_outcomes``: some request's outcome was
+        not read, or none was (the one-at-a-time path, which cannot see one; a reader without the ordered calls; an ``_ask`` that is replaced and
+        counts nothing): today's 6 with 4, and ``failed`` is ``None``, never 0. Unknown is not clean: a read is clean only on POSITIVE evidence,
+        at least one outcome read and every request sent read. ``failed_read``: a request failed before the pass (an option request, the stock
+        print that did not come back, a listing page that could not be read): today's 6 with 4. ``slow_read``: nothing failed, but the read had
+        already used more than :data:`WARM_CLEAN_MAX_PRE_WARM_S`: today's 6 with 4. ``clean``: the clean pair, 9 with 7. Pure over this read's
+        counters and the time it was given; the failures of the warm pass itself change nothing here (they come after), and the next read
+        starts from zero (the latch aside)."""
+        self._check_reader_rate_limits()
+        fallback = (self._warm_requests_fallback, self._warm_priority_fallback)
+        known = self._cycle_outcomes_seen > 0 and self._cycle_outcomes_seen == self._cycle_option_requests
+        failed = (self._cycle_failed_requests + self._cycle_other_failed) if known else None
+        if self._rate_limit_latched:
+            return fallback[0], fallback[1], "rate_limited", failed
+        if not known:
+            return fallback[0], fallback[1], "unknown_outcomes", None
+        if failed:
+            return fallback[0], fallback[1], "failed_read", failed
+        if not pre_warm_s <= WARM_CLEAN_MAX_PRE_WARM_S:      # `not <=`: a time that is not a number is not fast
+            return fallback[0], fallback[1], "slow_read", 0
+        return self._warm_requests_per_cycle, self._warm_priority_batches, "clean", 0
+
+    def _reader_has_ordered_calls(self) -> bool:
+        """True when the reader has ``snapshot_attempt`` and ``settle_snapshot_attempt``. Says
+        nothing and changes nothing (the boot line asks it; :meth:`_reader_counts_in_order`
+        adds the one-time warning)."""
+        reader = self._reader
+        return (callable(getattr(reader, "snapshot_attempt", None))
+                and callable(getattr(reader, "settle_snapshot_attempt", None)))
+
+    def _log_snapshot_boot(self) -> None:
+        """The boot line (R4): what this builder will really do with option-snapshot requests.
+
+        Written from the builder's OWN values, once, as the builder is made, so a log reader can
+        tell a build that runs the pool from one that fell back to one request at a time.
+        ``in flight`` is the number the dispatcher will keep, which is 1 when
+        :data:`CHAIN_CONCURRENCY` is 1 or the reader lacks ``snapshot_attempt`` and
+        ``settle_snapshot_attempt``; ``retries`` is the number of retries that can really happen,
+        which is 0 at 1 in flight (the old loop asks nothing twice); ``cap`` is the option-snapshot
+        window, requests a minute. Never raises: a log line must not stop a build."""
+        try:
+            wide = self._chain_concurrency > 1 and self._reader_has_ordered_calls()
+            in_flight = self._chain_concurrency if wide else 1
+            retries = self._chain_retries if wide else 0
+            note = ""
+            if self._chain_concurrency > 1 and not wide:
+                note = (f" (configured {self._chain_concurrency}; the reader cannot count in "
+                        "send order, so one request at a time)")
+            log.info("webull_chain: option snapshots at boot: in flight %d, retries %d, "
+                     "cap %d a minute%s", in_flight, retries, self._snapshot_cap, note)
+        except Exception:
+            log.warning("webull_chain: could not write the option-snapshot boot line")
+
+    def _log_snapshot_read(self) -> None:
+        """The read line (R4): how this read's option-snapshot requests went.
+
+        One line a read, written by :meth:`fetch` however the read ended: the most requests in
+        flight at once (sent and not yet collected by the dispatcher; 1 on the one-at-a-time
+        path), the retries the read used and the option requests it sent, retries included. Without it a log reader cannot tell the pool from the
+        old loop. A read that sent no option request (the breaker was open, the listing was
+        unreadable) has none to describe and writes nothing. Never raises."""
+        try:
+            if self._cycle_option_requests <= 0:
+                return
+            log.info("webull_chain: option snapshots this read: in flight %d, retries used %d, "
+                     "requests %d", self._cycle_peak_in_flight, self._cycle_retries_used,
+                     self._cycle_option_requests)
+        except Exception:
+            log.warning("webull_chain: could not write the option-snapshot read line")
+
+    def _snapshot_timing_text(self, elapsed: float) -> str:
+        """The timing line's words (F-N4 step 1). Pure over this read's :class:`_ReadTiming`; every
+        figure the read did not measure is ``none`` or ``n/a``, never zero."""
+        t = self._timing
+        picked = sorted(t.picked)
+        took = sorted(p[5] for p in picked)
+        requests = self._cycle_option_requests
+        if t.watched:
+            failed = str(sum(1 for p in picked if p[2] not in ("ok", "empty")))
+        else:
+            failed = "0" if requests <= 0 else "n/a"
+        pool = "n/a" if t.pool_s is None else f"{t.pool_s:.2f}s"
+        if took:
+            spread = (f"p50 {_percentile(took, 0.5):.2f} p90 {_percentile(took, 0.9):.2f} "
+                      f"max {took[-1]:.2f}")
+            ticket, n, kind, attempt, offset, _secs = max(picked, key=lambda p: (p[5], -p[0]))
+            slowest = (f"ticket {ticket} of {t.sent} ({n} symbols, {kind}, attempt {attempt}, "
+                       f"sent +{offset:.1f}s)")
+        else:
+            spread, slowest = "none", "none"
+        over = sum(1 for secs in took if secs > LONG_REQUEST_S)
+        lag = "none" if t.wake_lag_max_s is None else f"{t.wake_lag_max_s:.2f}s"
+        wall = "none" if t.wake_wall_max_s is None else f"{t.wake_wall_max_s:.2f}s"
+        return (f"webull_chain: snapshot timing: read {elapsed:.2f}s, pool {pool}, requests {requests} "
+                f"(failed {failed}), request seconds {spread}, slowest {slowest}, over "
+                f"{LONG_REQUEST_S:g}s {over}, wake samples {t.wake_samples} lag max {lag} wall {wall} "
+                f"late {t.late_wakes}")
+
+    def _log_snapshot_timing(self, read_started: float) -> None:
+        """The timing line (F-N4 step 1): one INFO line for a read that sent an option request, or
+        took more than :data:`SLOW_READ_LINE_S`. It starts ``webull_chain: snapshot timing`` and
+        matches none of the data-quality monitor's, the board's, the digest's or the scripts'
+        patterns; the three lines they read are not edited. Record only. Never raises."""
+        try:
+            if not CHAIN_TIMING_RECORD:
+                return
+            elapsed = max(0.0, self._clock() - read_started)
+            if self._cycle_option_requests <= 0 and elapsed <= SLOW_READ_LINE_S:
+                return
+            log.info("%s", self._snapshot_timing_text(elapsed))
+        except Exception:
+            log.warning("webull_chain: could not write the snapshot timing line")
+
+    def _reader_counts_in_order(self) -> bool:
+        """Does the reader have the two calls the breaker rule needs?
+
+        ``snapshot_attempt`` (send one request, count nothing) and
+        ``settle_snapshot_attempt`` (count it, from one thread, in send order). A reader
+        without them (a wrapper, a test fake) is asked one request at a time, and the log
+        says so once: parallel requests counted in the order they arrive can open the breaker
+        where one at a time would not."""
+        if self._reader_has_ordered_calls():
+            return True
+        if not self._ordered_warned:
+            self._ordered_warned = True
+            log.warning(
+                "webull_chain: CHAIN_CONCURRENCY is %d but the reader has no "
+                "snapshot_attempt/settle_snapshot_attempt; asking one batch at a time",
+                self._chain_concurrency)
+        return False
+
+    def _ask_parallel(
+        self, symbols: list[str], budget_left: Callable[[], float],
+        now: dt.datetime, *, request_cap: int | None,
+    ) -> tuple[dict[str, VendorQuote], list[str]]:
+        """:meth:`_ask` with up to :attr:`_chain_concurrency` requests in flight (R4).
+
+        **Threads.** This thread, the dispatcher, does everything except the request itself:
+        the budget check, the ``request_cap`` check, the breaker check, :attr:`_snapshot_limiter`
+        (``remaining`` then ``record``, one step, before the request leaves), the cycle's
+        counters, the retry decision and the counting of outcomes toward the reader's breaker.
+        A worker thread runs :meth:`ChainReader.snapshot_attempt` and nothing else. So the
+        limiter, the counters and every local below are touched by one thread; the worker's
+        own state is the reader's (its breaker lock, its client lock).
+
+        **Order.** Fresh batches are dispatched in batch order. A retry waits until every fresh
+        batch has gone, so a slow vendor never delays the rest of the band for one batch. Each
+        request gets a ticket in dispatch order. Outcomes are counted toward the breaker in
+        TICKET order, whatever order they arrive in, and counting stops once the breaker
+        opens: what is still in flight behind the opening request keeps its rows but is not
+        counted (the old loop would never have sent it, and a stray answer must not close a
+        429's 900 seconds). The breaker is therefore told what it was told one request at a
+        time, for the same sequence of answers.
+
+        **Retry.** A batch whose request TIMED OUT and returned nothing is asked again, up to
+        :attr:`_chain_retries` times (:data:`CHAIN_RETRIES`). A retry is a request: it is
+        counted in the window and the cycle's counters like any other, and only goes while the
+        budget, the window, ``request_cap`` and the breaker allow. Any other failure, an empty
+        answer included, is not retried.
+
+        **Stops.** Nothing new is dispatched once the budget is gone, the window is spent,
+        ``request_cap`` requests have gone, the breaker is open, or a finished request was
+        answered with a rate limit (HTTP 429). Requests already in flight finish on their own read
+        timeout, so the call returns at most one request's worst case after the last dispatch.
+
+        **A rate-limit answer stops the sending at once (item 13, 18 Nov 2026).** The breaker is
+        told in TICKET order, so a 429 on request k is not counted until every request before it
+        has come back, and until then the breaker is still shut. Before this stop the dispatcher
+        sent fresh batches and queued retries in that gap, after the vendor had said stop. Now the
+        moment a finished request is a 429, nothing more is dispatched in this call and nothing is
+        retried (a retry queued earlier stays unsent). The requests already in flight finish, keep
+        their rows, and every outcome, the 429 included, is still counted in send order exactly as
+        before, so the breaker is told what it was always told. Not locked to paper in code, like
+        the rest of R4.
+
+        **A worker that raises** (``snapshot_attempt`` itself raising: the real reader turns every
+        venue failure into an attempt with ``error`` set, so this is a fault in our own code, in
+        reading an answer, or an oversize batch) returns no rows for that batch, is not asked
+        again and is NOT counted toward the reader's breaker: the breaker means "this host is not
+        answering", and a code fault says nothing about the host. Counting would let three such
+        faults open a pause that the dashboard reports as an outage. The other tickets are counted
+        in send order around it. The log line says so.
+
+        **The result** is assembled in batch order, so the same answers give the same book as
+        :meth:`_ask_serial`.
+        """
+        out: dict[str, VendorQuote] = {}
+        asked: list[str] = []
+        batches = [symbols[i:i + SYMBOLS_PER_REQUEST]
+                   for i in range(0, len(symbols), SYMBOLS_PER_REQUEST)]
+        if not batches:
+            return out, asked
+        width = self._chain_concurrency
+
+        def send(batch: list[str]) -> Any:
+            # The worker's whole job. A raise stops here: that batch returns no rows and is NOT
+            # counted toward the reader's breaker (see the docstring's "A worker that raises"). Only
+            # the type is logged, because the text of an exception from a credentialed call may
+            # carry a credential (the reader redacts its own).
+            try:
+                return self._reader.snapshot_attempt(batch)
+            except Exception as exc:
+                log.warning("webull_chain: a snapshot batch of %d raised %s; the batch returns "
+                            "no rows and is not counted toward the reader's breaker",
+                            len(batch), type(exc).__name__)
+                return None
+
+        answers: dict[int, dict[str, VendorQuote]] = {}      # batch index -> its rows
+        in_flight: dict[cf.Future, tuple[int, int]] = {}     # future -> (ticket, batch index)
+        finished: dict[int, Any] = {}                        # ticket -> attempt (None: raised)
+        retries: collections.deque[int] = collections.deque()
+        retried: dict[int, int] = {}   # batch index -> retries queued so far
+        next_fresh = 0          # the next batch that has not been sent
+        sent = 0                # requests this call has dispatched, retries included
+        next_count = 0          # the next ticket to count toward the breaker
+        breaker_opened = False  # once true, nothing more is counted and nothing more is sent
+        rate_limited = False    # once true (a finished request was a 429), nothing more is sent
+        stop = False
+        lanes = self._new_lanes(width)
+        if CHAIN_TIMING_RECORD:
+            # F-N4 step 1: a proxy that stamps each request and changes nothing (see `_TimedLanes`).
+            lanes = _TimedLanes(lanes, self._clock, self._timing)
+        try:
+            while True:
+                while (not stop and len(in_flight) < width
+                       and (next_fresh < len(batches) or retries)):
+                    # Checked right before the request leaves, after any wait for a free lane.
+                    if budget_left() <= 0:
+                        stop = True
+                        break
+                    if request_cap is not None and sent >= request_cap:
+                        stop = True
+                        break
+                    if breaker_opened or self._reader.breaker_reason() is not None:
+                        stop = True
+                        break
+                    at = self._dispatch_instant(now)
+                    if self._snapshot_limiter.remaining(at) <= 0:
+                        # Honoured by not asking, never by sleeping (see `_ask_serial`).
+                        log.warning(
+                            "webull_chain: option-snapshot endpoint's rolling "
+                            "60s rate limit spent; %d of %d batches left unasked "
+                            "this cycle%s", len(batches) - next_fresh, len(batches),
+                            f" (and {len(retries)} retries not sent)" if retries else "")
+                        stop = True
+                        break
+                    if next_fresh < len(batches):
+                        index = next_fresh
+                        next_fresh += 1
+                        asked.extend(batches[index])
+                    else:
+                        index = retries.popleft()
+                        self._cycle_retries_used += 1
+                    self._snapshot_limiter.record(at)
+                    self._cycle_requests += 1
+                    self._cycle_option_requests += 1
+                    in_flight[lanes.start(send, batches[index])] = (sent, index)
+                    sent += 1
+                    self._cycle_peak_in_flight = max(self._cycle_peak_in_flight, len(in_flight))
+                if not in_flight:
+                    break
+                done = lanes.wait_first(set(in_flight))
+                for fut in sorted(done, key=lambda f: in_flight[f][0]):
+                    ticket, index = in_flight.pop(fut)
+                    try:
+                        attempt = fut.result()
+                    except Exception:     # `send` already turns a raise into None
+                        attempt = None
+                    finished[ticket] = attempt
+                    self._note_request_outcome(attempt)
+                    if attempt is None:
+                        continue
+                    if getattr(attempt, "kind", None) == _RATE_LIMIT_KIND and not rate_limited:
+                        # The vendor said stop. It is counted later, in send order, like any
+                        # outcome; but the sending stops NOW, not when the count reaches it.
+                        rate_limited = True
+                        stop = True
+                        log.warning(
+                            "webull_chain: a snapshot request was answered with a rate limit "
+                            "(HTTP 429); nothing more is sent this read (%d request(s) still "
+                            "in flight, %d retr%s not sent)", len(in_flight), len(retries),
+                            "y" if len(retries) == 1 else "ies")
+                    if attempt.answers:
+                        answers.setdefault(index, {}).update(attempt.answers)
+                    elif (attempt.timed_out and not rate_limited
+                          and retried.get(index, 0) < self._chain_retries):
+                        retried[index] = retried.get(index, 0) + 1
+                        retries.append(index)
+                while next_count in finished:
+                    attempt = finished.pop(next_count)
+                    next_count += 1
+                    if attempt is None or breaker_opened:
+                        continue
+                    try:
+                        self._reader.settle_snapshot_attempt(attempt)
+                        breaker_opened = self._reader.breaker_reason() is not None
+                    except Exception as exc:
+                        log.warning("webull_chain: could not count a snapshot outcome toward "
+                                    "the breaker (%s)", type(exc).__name__)
+        finally:
+            lanes.close()
+        for index in sorted(answers):
+            out.update(answers[index])
         return out, asked
 
     # --------------------------------------------------------- cold probe
@@ -2436,6 +3675,222 @@ class WebullChainBuilder:
                 COLD_IV)
         return answers
 
+    def _priority_symbols(self, warm_rows: Sequence[ListingRow], ref_spot: float,
+                          now: dt.datetime) -> frozenset[str]:
+        """The warm rows inside the band's priority window, or an empty set when it has none.
+
+        Inside the window when the days to expiry (from the market's own date, Eastern) are between
+        ``priority_min_dte`` and ``priority_max_dte`` and the best known ``abs(delta)`` is between
+        ``priority_delta_min`` and ``priority_delta_max``. The delta is the best one the builder has: the
+        vendor delta its cache still holds, else the Black-Scholes estimate at the learned at-the-money
+        volatility. The cache is not unlimited: :meth:`_prune_memory` drops each cached delta
+        :data:`DELTA_CACHE_MAX_AGE_S` (600 s) after its answer arrived, at the start of every read, so a row
+        last answered more than ten minutes ago is classified by the estimate, as :func:`select_universe`
+        classifies it. ``max_age_s=None`` here only means this method adds no age limit of its own to what
+        the cache holds (the way :meth:`_tradeable_band` reads it). A window row is asked every few
+        minutes, so its cached delta is normally the vendor's; a rest row's is often the estimate. A row
+        whose delta cannot be estimated is not in the class: unknown is not inside the window (and
+        :func:`select_universe` keeps such a row out of both tiers anyway). Never a hot row: the caller
+        passes only rows the hot band did not take. Pure."""
+        band = self._band
+        self._last_prio_dear = 0
+        if not band.has_priority:
+            return frozenset()
+        asof = market_date(now)
+        cap = band.priority_max_ask
+        out: set[str] = set()
+        dear = 0
+        for row in warm_rows:
+            dte = (row.expiry - asof).days
+            if not (band.priority_min_dte <= dte <= band.priority_max_dte):
+                continue
+            delta = _estimate_delta(row, ref_spot, now, self._last_delta,
+                                    self._atm_iv_by_expiry, max_age_s=None)
+            if delta is None:
+                continue
+            if band.priority_delta_min <= delta <= band.priority_delta_max:
+                if cap is not None and self._known_dear(row.occ_symbol, cap, now):
+                    dear += 1          # N23 P3: it goes to the rest class
+                    continue
+                out.add(row.occ_symbol)
+        self._last_prio_dear = dear
+        return frozenset(out)
+
+    def _known_dear(self, symbol: str, cap: float, now: dt.datetime) -> bool:
+        """True only when this builder HOLDS an answer for ``symbol`` that arrived within the warm cache's
+        retention (:attr:`_warm_max_age_s`, measured from when WE received it, as the prune does) and whose
+        ask is above ``cap`` (N23 P3). No cached answer, an answer older than the retention, an arrival we
+        did not record, an ask that is not a number and an ask of zero (a one-sided quote) are all UNKNOWN,
+        never dear. The cache is pruned after the classification of a read, so a row past the retention can
+        still be in it here: its age is checked, not assumed. Pure."""
+        answer = self._warm_cache.get(symbol)
+        got = self._warm_received_at.get(symbol)
+        if answer is None or got is None:
+            return False
+        if (now - got).total_seconds() > self._warm_max_age_s:
+            return False
+        ask = getattr(getattr(answer, "quote", None), "ask", None)
+        if isinstance(ask, bool) or not isinstance(ask, (int, float)) or not math.isfinite(ask):
+            return False
+        return ask > cap
+
+    def _warm_slice(self, prio: list[str], rest: list[str], warm_cap: int,
+                    priority_batches: int | None = None) -> list[str]:
+        """The warm symbols to ask this cycle: at most ``warm_cap`` batches, the priority class first.
+
+        ``prio`` and ``rest`` are each already stalest first. The priority class gets up to its reserved
+        share of the batches, the rest gets the others, and an empty or short class gives its unused
+        symbols to the other, so the total is ``warm_cap`` batches, never one more. The priority symbols
+        come first in the list, so a budget that ends mid-pass cuts the rest before it cuts the priority
+        class. With no priority class this is the old ``rest[:warm_cap * SYMBOLS_PER_REQUEST]``.
+
+        **The share is an absolute number of batches** (R1 step 1, 26 Nov 2026): ``priority_batches``, at most
+        ``warm_cap``. It is NOT scaled from a pair of constants any more: scaled from 7 of 9, a read of 6 batches
+        would split 5/1 and quietly move today's 4/2. ``None`` is today's share on a read that is not known to be
+        clean (:attr:`_warm_priority_fallback`: 4, or the caller's own number), so a caller that passes no share
+        gets the split every read had before step 1."""
+        cap_syms = warm_cap * SYMBOLS_PER_REQUEST
+        share = self._warm_priority_fallback if priority_batches is None else priority_batches
+        reserved = max(0, min(share, warm_cap))
+        prio_take = min(len(prio), reserved * SYMBOLS_PER_REQUEST)
+        rest_take = min(len(rest), cap_syms - prio_take)
+        prio_take = min(len(prio), cap_syms - rest_take)
+        return prio[:prio_take] + rest[:rest_take]
+
+    def _log_warm_priority(self, prio_syms: frozenset[str], warm_only: Mapping[str, VendorQuote],
+                           ingest_ts: dt.datetime, now: dt.datetime) -> None:
+        """Record, and log on its own line, how old the priority rows in this book are (9b).
+
+        Two ages. The VENDOR-stamp age is ``ingest_ts`` minus the row's own stamp, the age R9 reads for
+        the contract; a row that carries no usable stamp is counted as unstamped and left out of the
+        percentiles (never zero). The FETCHED age is ``now`` minus the instant this builder received the
+        row (``_warm_received_at``): it says how long the rotation left the row, whatever its stamp says,
+        so a vendor stamp that stopped moving (old stamp, recent fetch) can be told from a slow rotation
+        (both old). A row with no recorded arrival has no fetched age and is left out of that figure.
+        Written once a read that shipped a book, and only when the band names a priority window and some
+        warm row is inside it. Never raises."""
+        try:
+            stats = self.last_cycle_stats
+            if stats is None or not prio_syms:
+                return
+            rows = {s: a for s, a in warm_only.items() if s in prio_syms}
+            ages: list[float] = []
+            for a in rows.values():
+                stamp = _usable_stamp(a.quote_time, ingest_ts)
+                if stamp is not None:
+                    ages.append(max(0.0, (ingest_ts - stamp).total_seconds()))
+            ages.sort()
+            fetched = sorted(max(0.0, (now - got).total_seconds()) for s in rows
+                             if (got := self._warm_received_at.get(s)) is not None)
+            p50, p90 = _percentile(ages, 0.5), _percentile(ages, 0.9)
+            oldest = ages[-1] if ages else None
+            fetched_p90 = _percentile(fetched, 0.9)
+            stats["prio_rows"] = len(rows)
+            stats["prio_age_p50_s"], stats["prio_age_p90_s"], stats["prio_age_max_s"] = p50, p90, oldest
+            stats["prio_fetched_p90_s"] = fetched_p90
+            stats["prio_unstamped"] = len(rows) - len(ages)
+
+            def show(v: float | None) -> str:
+                return "none" if v is None else f"{v:.0f}s"
+
+            # Appended (C5): the line keeps every earlier field in its place; the last two say how many
+            # warm rows the whole book holds of the tier, the price of the split to the rest class.
+            held, tier = stats.get("warm_rows_held"), stats.get("warm_tier_size")
+            log.info(
+                "webull_chain: warm priority: asked %d of %d, rows held %d of %d, age (vendor "
+                "stamp) p50 %s p90 %s max %s, fetched p90 %s, unstamped %d, warm rows held %s of %s",
+                stats["prio_asked"] or 0, len(prio_syms), len(rows), len(prio_syms), show(p50),
+                show(p90), show(oldest), show(fetched_p90), len(rows) - len(ages),
+                "none" if held is None else held, "none" if tier is None else tier)
+        except Exception:
+            log.warning("webull_chain: could not write the warm priority line")
+
+    def _log_warm_counts(self, warm_cap: int, priority_batches: int, regime: str, failed: int | None,
+                         pre_warm_s: float | None = None) -> None:
+        """Record, and log on its own line, which counts this read's warm pass used and why (R1 step 1, record only).
+
+        Written once a read that reaches the warm pass, before the pass runs, and kept in ``last_cycle_stats``
+        (``warm_cap_used``, ``warm_priority_used``, ``warm_regime``, ``pre_warm_failed_requests``). The line starts
+        ``webull_chain: warm counts this read`` and matches none of the data-quality monitor's patterns; the three lines
+        the monitor reads and ``hot coverage`` are untouched. It sends no request and decides nothing: the counts were
+        decided by :meth:`_warm_counts_for_this_read`. Never raises."""
+        try:
+            stats = self.last_cycle_stats
+            if stats is not None:
+                stats["warm_cap_used"] = warm_cap
+                stats["warm_priority_used"] = min(priority_batches, warm_cap)
+                stats["warm_regime"] = regime
+                stats["pre_warm_failed_requests"] = failed
+                stats["pre_warm_s"] = pre_warm_s
+            log.info("webull_chain: warm counts this read: batches %d, priority %d, regime %s, option requests "
+                     "before the warm pass %d, failed %s, elapsed before the warm pass %.1fs", warm_cap,
+                     min(priority_batches, warm_cap), regime, self._cycle_option_requests,
+                     "n/a" if failed is None else failed, pre_warm_s if pre_warm_s is not None else float("nan"))
+        except Exception:
+            log.warning("webull_chain: could not write the warm counts line")
+
+    def _log_warm_batches(self, warm_asked: Sequence[str], warm_answers: Mapping[str, VendorQuote],
+                          prio_syms: frozenset[str], warm_only: Mapping[str, VendorQuote]) -> None:
+        """Record, and log on its own line, which warm batches returned no row (R1, record only).
+
+        The warm pass asks its symbols in batches of :data:`SYMBOLS_PER_REQUEST`, the priority class
+        first. ``warm_asked`` is every symbol of every batch that was really sent, in batch order, so
+        slicing it by the batch size gives the batches back. A batch is ANSWERED when any of its
+        symbols came back, and returned NO ROW when none did. That is the shape of a timed-out request,
+        but it is also an empty (valid) vendor answer and a worker that raised: this method cannot tell
+        them apart, so the line says "no row returned" and not "lost" or "timed out". A batch with at
+        least one row is answered, however many of its symbols are missing. The existing
+        ``warm priority`` line says how many priority symbols were asked and how many rows are held;
+        it cannot say whether the ones not answered came from a batch that returned nothing, which is
+        the question the rotation and the 4/2 split are judged on (``docs/research/stale-candidates-and-between-cycle-exits-
+        2026-11-19.md``, R1). A class counts a batch once if the batch holds any of its symbols, so a
+        batch that straddles the two classes is counted in both, and once in the totals.
+        ``rest rows`` and ``priority rows`` are the warm rows the shipped book holds of each class.
+
+        The three lines the data-quality monitor reads and ``hot coverage`` are untouched, and this one
+        starts ``webull_chain: warm batches`` and matches none of the monitor's patterns. It sends no
+        request, changes no order of asking and never raises."""
+        try:
+            stats = self.last_cycle_stats
+            if stats is None:
+                return
+            batches = [list(warm_asked[i:i + SYMBOLS_PER_REQUEST])
+                       for i in range(0, len(warm_asked), SYMBOLS_PER_REQUEST)]
+            sent = empty = 0
+            by_class = {"priority": {"asked": 0, "answered": 0, "batches": 0, "empty": 0},
+                        "rest": {"asked": 0, "answered": 0, "batches": 0, "empty": 0}}
+            for batch in batches:
+                got = sum(1 for sym in batch if sym in warm_answers)
+                sent += 1
+                empty += 0 if got else 1
+                for name in ("priority", "rest"):
+                    mine = [sym for sym in batch if (sym in prio_syms) == (name == "priority")]
+                    if not mine:
+                        continue
+                    row = by_class[name]
+                    row["asked"] += len(mine)
+                    row["answered"] += sum(1 for sym in mine if sym in warm_answers)
+                    row["batches"] += 1
+                    row["empty"] += 0 if got else 1
+            prio, rest = by_class["priority"], by_class["rest"]
+            held_prio = sum(1 for sym in warm_only if sym in prio_syms)
+            stats["warm_batches_sent"] = sent
+            stats["warm_batches_answered"] = sent - empty
+            stats["warm_batches_no_row"] = empty
+            stats["prio_batches_sent"], stats["prio_batches_no_row"] = prio["batches"], prio["empty"]
+            stats["rest_asked"], stats["rest_answered"] = rest["asked"], rest["answered"]
+            stats["rest_batches_sent"], stats["rest_batches_no_row"] = rest["batches"], rest["empty"]
+            stats["rest_rows"] = len(warm_only) - held_prio
+            log.info(
+                "webull_chain: warm batches: sent %d, answered %d, no row returned %d; priority: "
+                "asked %d, answered %d, batches %d, no row returned %d; rest: asked %d, answered %d, "
+                "batches %d, no row returned %d; rows held: priority %d, rest %d",
+                sent, sent - empty, empty, prio["asked"], prio["answered"], prio["batches"],
+                prio["empty"], rest["asked"], rest["answered"], rest["batches"], rest["empty"],
+                held_prio, len(warm_only) - held_prio)
+        except Exception:
+            log.warning("webull_chain: could not write the warm batches line")
+
     def _stalest_first(self, symbols: list[str], now: dt.datetime) -> list[str]:
         """Warm symbols ordered stalest-asked first; never-asked sorts as the
         stalest of all, so a fresh sweep starts with contracts the builder has
@@ -2528,9 +3983,11 @@ class WebullChainBuilder:
             # `q.delta == q.delta` excludes NaN. `q.delta != 0.0` excludes
             # the reader's own "field omitted" sentinel (CLAUDE.md, "unknown
             # is not zero"): G1's reader builds `delta=_f(row, "delta") or
-            # 0.0` with no `delta_known` flag, so an omitted vendor delta and
-            # a genuinely-zero delta are indistinguishable at this boundary
-            # -- and a real option's delta is never exactly 0.0 while it has
+            # 0.0`, so an omitted vendor delta and a genuinely-zero delta
+            # are the same FLOAT at this boundary. (Since DATA-8, 21 Nov
+            # 2026, the quote also carries `delta_known`, and says which it
+            # was; this cache rule reads the float, as it always did, and
+            # is unchanged.) A real option's delta is never exactly 0.0 while it has
             # any time value. Caching the sentinel would let ONE cycle's
             # missing field silently demote a still-near-the-money contract
             # out of the hot band on the NEXT cycle (`_estimate_delta` prefers
@@ -2691,6 +4148,9 @@ class WebullChainBuilder:
                 snap = None
             if snap is not None and snap.price == snap.price and snap.price > 0:
                 return snap.price, snap
+        # R1 step 1, fix round 1 (N9): this cycle's stock print did not come back (a failed request of the same host, or no budget
+        # left to ask): the read may go on with the previous book's spot, but it is not a read with no failed request.
+        self._cycle_other_failed += 1
         if self._last_book_spot is not None:
             prior_spot, shipped_at = self._last_book_spot
             if (now - shipped_at).total_seconds() <= _PRIOR_SPOT_MAX_AGE_S:
@@ -2891,6 +4351,7 @@ class WebullChainBuilder:
             self._listing_limiter.record(at)
             self._cycle_requests += 1
             if result is None:
+                self._cycle_other_failed += 1       # R1 step 1, fix round 1 (N9): a failed request of the same host, for the guard
                 # An unreadable page must never latch this refresh shut for
                 # the rest of the market date. Setting `_warm_refresh_started`
                 # BEFORE this check (the B1 defect) meant a page that failed

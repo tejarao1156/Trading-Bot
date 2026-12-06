@@ -13,6 +13,7 @@ losing money.
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import math
 import statistics
 from collections.abc import Callable, Sequence
@@ -25,10 +26,11 @@ from tbot.data.events import (
     same_day_cutoff,
 )
 from tbot.market_calendar import ET, can_submit_order, session_for
-from tbot.risk import jev_hook
 from tbot.risk.cost_gate import LADDER_TARGET_FRACTION, cost_gate
-from tbot.risk.order import AccountState, OrderIntent, OrderType, Side
+from tbot.risk.order import UNKNOWN_RIGHT, AccountState, OrderIntent, OrderType, Side
 from tbot.risk.portfolio import per_contract_ceiling
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "LONG_TERM",
@@ -81,6 +83,14 @@ class RuleContext:
     # than only the term structure's own front -- which may be an expiry
     # nobody can buy. See `Engine._term_structure`.
     iv_curve: tuple[tuple[dt.date, float], ...] | None = None
+    # PAPER-LOSS-HALTS-OFF (18 Nov 2026): False only for a real-tier `long_term` BUY on a paper
+    # profile whose `paper_friction_budget_enabled` switch is off. `Engine._rule_context` sets it
+    # from the live config. Since REPLAY-R7 (24 Nov 2026) so does the nightly rule loop's replay,
+    # for a `long_term` rule only, from the rule's own frozen config (`replay._r7_is_off_for`, a
+    # copy of the engine's predicate). The Strategy Lab, the older exit replay and every hand-built
+    # context keep the default True, so they keep the old gate: ``tests/test_paper_loss_halts_off.py``.
+    # R7 then passes with "not enforced on paper" instead of judging the day's spend.
+    r7_enforced: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -606,6 +616,11 @@ def r7_friction_budget(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     ``daily_trading_budget`` so a drawn-down book can actually spend it is a
     ``config.py`` decision and belongs with the measurements there.
     """
+    if not ctx.r7_enforced:
+        # PAPER-LOSS-HALTS-OFF: a pass that SAYS it was not evaluated, like the other
+        # "not evaluated: ..." verdicts, so a refusal log or a shadow row never reads it as a
+        # budget that was checked and met.
+        return Verdict.ok("R7", "not enforced on paper")
     frac = ctx.config["daily_friction_budget_fraction"]
     # `capital` is the float, which never grows; `equity` is what is left of
     # it, marked. Whichever is smaller is the honest basis for a day's churn.
@@ -1086,6 +1101,194 @@ def r21_long_term_capital_envelope(intent: OrderIntent, ctx: RuleContext) -> Ver
     return Verdict.ok("R21")
 
 
+LONG_TERM_ONE_SIDE_KEY = "long_term_one_side_only"
+"""The settings key of R22's switch (LONG-TERM-ONE-SIDE, wave 3). A plain string literal, not an import of
+``tbot.config``, as :data:`LONG_TERM` is not an import of the compute package: this module stays free of the
+dependency. ``tests/test_long_term_one_side.py`` holds it equal to the ``DEFAULTS`` key."""
+
+LONG_TERM_ONE_SIDE_DEFAULT = True
+"""What R22 does when its key is absent from a configuration: ON, the shipped default and the safe direction for a
+rule that only refuses. A test holds it equal to ``DEFAULTS[LONG_TERM_ONE_SIDE_KEY]``."""
+
+_RIGHT_WORDS = {"C": "call", "P": "put"}
+
+
+def _one_side_enforced(config) -> bool:
+    """Whether R22 is ON in ``config``. Never raises.
+
+    The key is asked with ``in`` FIRST. The rule loop's ``FrozenConfig`` raises ``MissingConfigKey`` (a
+    ``LookupError``, not a ``KeyError``) from ``.get`` for a key the freeze did not record, and a rule registered
+    before this key existed has no such key: it means the shipped default, ON. Only the real boolean ``False``
+    switches the rule off; a ``0``, a string or ``None`` is read as ON (this rule only refuses)."""
+    try:
+        if LONG_TERM_ONE_SIDE_KEY not in config:
+            return LONG_TERM_ONE_SIDE_DEFAULT
+        return config[LONG_TERM_ONE_SIDE_KEY] is not False
+    except Exception:
+        return LONG_TERM_ONE_SIDE_DEFAULT
+
+
+def _right_words(rights) -> str:
+    """``call``, ``put`` or ``call and put`` for a set of option rights, call first."""
+    return " and ".join(_RIGHT_WORDS[r] for r in ("C", "P") if r in rights)
+
+
+def r22_long_term_one_side(intent: OrderIntent, ctx: RuleContext) -> Verdict:
+    """No opposite-side ``long_term`` lot while one is held (LONG-TERM-ONE-SIDE, wave 3, plan row 18, L-C4).
+
+    The direction reading changes while a lot is held (5, 8 and 26 times on 19, 20 and 18 Nov 2026) and nothing
+    in the rules knew about sides: only the float and the cost gate kept a call away from a held put, and the
+    19 Nov replay with a gate-first picker opened a call beside a put. A ``long_term`` call is not bought while a
+    ``long_term`` put lot is open, and the reverse. A second lot on the SAME side stays allowed (R20 and R21 cap
+    the count and the cost). Hysteresis on the direction is NOT built.
+
+    **A no-op for every intent that is not ``long_term``'s own BUY** (``meta["strategy"] == LONG_TERM``; every
+    leg a BUY): the shape of R20 and R21. A SELL is an exit and is never refused here.
+
+    **Only refuses.** It can remove an entry and never add one, so it holds on every profile
+    (``config.LONG_TERM_ONE_SIDE_PINNED``): ``long_term`` itself is pinned off on prod.
+
+    The held sides are ``ctx.account.long_term_open_rights`` (``Engine._account_state``): the OCC right of every
+    open lot the engine's one long-term hook counts, read fresh for every candidate. An empty set means no
+    long-term lot is held. :data:`tbot.risk.order.UNKNOWN_RIGHT` in the set is a held lot whose right could not be
+    read: unknown is not "no lot", so every ``long_term`` buy is refused beside it. A candidate whose own right
+    cannot be read, or with no BUY leg to read it from, is refused when any lot is held, and passes when none is
+    (nothing to be beside). This rule never raises: a raise here would end the whole entry loop for the cycle.
+
+    The refusal says "long-term" and names the switch: the blockers panel labels a refusal "does not say which
+    strategy" unless it contains "long-term" or "long_term" (``web/api.py``, ``_refusal_names_long_term``).
+
+    **Carried limits (not built; review of 22 Nov 2026).** (a) A lot the long_term log does not know (a venue
+    order discovered with no tag, a mixed position) is not counted, as for R21. (b) An entry order that RESTS at
+    the venue, or whose outcome is unknown, is not a held side yet: ``Engine._account_state`` reads only the
+    open positions, and ``Engine._lost_order_on`` blocks only the same contract and side. So "a call is lost,
+    the direction flips, a put is sent" passes R22. The ledger holds 0 ``submission_unknown`` events (30
+    ``long_term`` entry orders were cancelled and 29 filled, 4 to 20 Nov 2026), so this is a carried limit, not a
+    measured loss. (c) A pending manual Sell still counts its lot as a held side until the sale fills: intended.
+    """
+    if (intent.meta or {}).get("strategy") != LONG_TERM:
+        return Verdict.ok("R22")
+    legs = list(intent.legs or [])
+    buys = [leg for leg in legs if not leg.is_short]
+    if legs and not buys:
+        return Verdict.ok("R22")
+    if not _one_side_enforced(ctx.config):
+        return Verdict.ok("R22", f"not enforced: {LONG_TERM_ONE_SIDE_KEY} is off")
+    held = frozenset(getattr(ctx.account, "long_term_open_rights", None) or ())
+    if not held:
+        return Verdict.ok("R22")
+    cand = set()
+    for leg in buys:
+        right = getattr(leg.quote, "right", None)
+        right = right.upper() if isinstance(right, str) else None
+        cand.add(right if right in _RIGHT_WORDS else UNKNOWN_RIGHT)
+    if not cand or UNKNOWN_RIGHT in cand:
+        return Verdict.fail(
+            "R22",
+            f"this long-term buy has no readable side and a long-term lot is open, so it is not bought "
+            f"beside it ({LONG_TERM_ONE_SIDE_KEY})")
+    if UNKNOWN_RIGHT in held:
+        return Verdict.fail(
+            "R22",
+            f"a long-term lot is open and its side could not be read, so no long-term buy is made beside "
+            f"it ({LONG_TERM_ONE_SIDE_KEY})")
+    conflicting = {h for h in held if any(h != c for c in cand)}
+    if conflicting:
+        return Verdict.fail(
+            "R22",
+            f"a long-term {_right_words(conflicting)} lot is already open, so a long-term "
+            f"{_right_words(cand)} is not bought beside it ({LONG_TERM_ONE_SIDE_KEY})")
+    return Verdict.ok("R22")
+
+
+LONG_TERM_FIRST_ENTRY_KEY = "long_term_first_entry_min"
+"""The settings key of R23's number (LONG-TERM-FIRST-ENTRY, 27 Nov 2026). A plain string literal, not an import of ``tbot.config``, as
+:data:`LONG_TERM` is not an import of the compute package. ``tests/test_long_term_first_entry.py`` holds it equal to the ``DEFAULTS`` key."""
+
+LONG_TERM_FIRST_ENTRY_DEFAULT_MIN = 20.0
+"""What R23 does when its key holds something it cannot use: the SHIPPED 20.0 minutes (the rule only refuses, so unknown restrains). A test holds it
+equal to ``DEFAULTS[LONG_TERM_FIRST_ENTRY_KEY]``."""
+
+_FIRST_ENTRY_RANGE = (1.0, 60.0)
+"""The closed range of the key, held equal to ``config.LONG_TERM_RANGES`` and ``config_table.BOUNDS`` by a test. At 1.0 the rule refuses nothing."""
+
+_FIRST_ENTRY_REPORTED: set[str] = set()
+
+
+def _first_entry_minutes(config) -> float | None:
+    """Minutes after the exchange's open before a ``long_term`` buy may be made, read from ``config``; ``None`` when the key is absent (a rule frozen
+    before it existed, a hand-built mapping: R23 is off there).
+
+    ``in`` is asked FIRST, because the rule loop's ``FrozenConfig`` raises (``MissingConfigKey``, a ``LookupError``) from ``.get`` for a key the
+    freeze did not record. A value that is not a number from 1.0 to 60.0 (a bool, a string, ``None``, NaN, infinity, a sign typo) is the SHIPPED
+    20.0 with one ERROR: the rule only ever refuses a buy, so unknown restrains. Never raises."""
+    try:
+        if LONG_TERM_FIRST_ENTRY_KEY not in config:
+            return None
+        raw = config[LONG_TERM_FIRST_ENTRY_KEY]
+    except Exception:
+        return None
+    low, high = _FIRST_ENTRY_RANGE
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or not low <= raw <= high:
+        if repr(raw) not in _FIRST_ENTRY_REPORTED:
+            _FIRST_ENTRY_REPORTED.add(repr(raw))
+            log.error("%s=%r is not a number from %s to %s; R23 uses the shipped %s minutes instead",
+                      LONG_TERM_FIRST_ENTRY_KEY, raw, low, high, LONG_TERM_FIRST_ENTRY_DEFAULT_MIN)
+        return LONG_TERM_FIRST_ENTRY_DEFAULT_MIN
+    return float(raw)
+
+
+def r23_long_term_first_entry(intent: OrderIntent, ctx: RuleContext) -> Verdict:
+    """No ``long_term`` BUY in the first ``long_term_first_entry_min`` minutes after the exchange's open (LONG-TERM-FIRST-ENTRY, 27 Nov 2026).
+
+    On the six sessions of 19 to 27 Nov 2026 the five buys decided before 09:50 ET (19 Nov 09:32:59, 23 Nov 09:37:55, 24 Nov 09:34:53, 25 Nov
+    09:35:17, 27 Nov 09:33:17) were 4 stops and 1 target: -$560.66 after fees (M, five lots: far under the floor of 30, one regime, and a rule on the
+    clock alone is in the dead family ``time_of_day_alone``). His dialog answer of Fri 27 Nov 2026, 14:27:50 ET, "Live from Monday", is the
+    reason it is built; the 20 minutes was chosen after the data was seen (a forking path), so the key is not tunable.
+
+    **Why a risk rule and not a later direction window or a ``continue`` in the entry loop.** Only a risk refusal leaves the record the evening
+    table needs: the refused candidate stays in ``result.priced_candidates`` with its decision, so the existing writers record its
+    ``long_term_prediction`` row (``risk_allowed`` 0, ``refusing_rule`` holding ``R23``) and a refusal row with these words. A row refused ONLY by
+    R23 is a buy the bot would have made at 09:31.
+
+    **A no-op for every intent that is not ``long_term``'s own BUY** (``meta["strategy"] == LONG_TERM``; at least one BUY leg): the shape of R20,
+    R21 and R22. A SELL is an exit and is never refused here. **Only refuses**, so there is no prod pin: ``long_term`` itself is pinned off on prod.
+
+    The day is the EASTERN date of ``ctx.now`` (the cycle clock the engine stamps before ``evaluate``), never the UTC date; the open is
+    ``session_for(day).open`` (09:30 ET, a 13:00 half day too), never a typed 09:30; the edge is strict (09:49:59.999 is refused, 09:50:00 is
+    allowed). A day with no session passes (R13 refuses outside a session). A calendar that raises, or a clock that is not timezone-aware,
+    REFUSES with words that say so (unknown restrains), and this rule never raises: a raise would end the whole entry loop for the cycle.
+
+    The refusal says "long-term" and names the key: the blockers panel labels a refusal "does not say which strategy" unless it does.
+    """
+    if (intent.meta or {}).get("strategy") != LONG_TERM:
+        return Verdict.ok("R23")
+    buys = [leg for leg in (intent.legs or []) if not leg.is_short]
+    if not buys:
+        return Verdict.ok("R23")
+    minutes = _first_entry_minutes(ctx.config)
+    if minutes is None:
+        return Verdict.ok("R23", f"not enforced: {LONG_TERM_FIRST_ENTRY_KEY} is not in this configuration")
+    try:
+        if ctx.now.tzinfo is None or ctx.now.utcoffset() is None:
+            raise ValueError("the cycle clock is not timezone-aware")
+        session = session_for(ctx.now.astimezone(ET).date())
+        if session is None:
+            return Verdict.ok("R23")
+        start = session.open + dt.timedelta(minutes=minutes)
+        if ctx.now < start:
+            return Verdict.fail(
+                "R23",
+                f"no long-term buy before {start.astimezone(ET):%H:%M} ET: the first {minutes:g} minutes after the open are skipped "
+                f"({LONG_TERM_FIRST_ENTRY_KEY})")
+    except Exception as exc:
+        return Verdict.fail(
+            "R23",
+            f"no long-term buy: the exchange calendar or the clock could not be read ({type(exc).__name__}), so the first minutes after the "
+            f"open cannot be told apart from the rest ({LONG_TERM_FIRST_ENTRY_KEY})")
+    return Verdict.ok("R23")
+
+
 def r15_concurrent_exposure(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     """Cap how many positions may be open, and total exposure across them.
 
@@ -1357,40 +1560,6 @@ def r18_no_zero_dte_premium(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     return Verdict.ok("R18")
 
 
-def r19_the_model_may_only_lower(intent: OrderIntent, ctx: RuleContext) -> Verdict:
-    """A model's word may stop one opening-drive entry; it can never make one.
-
-    Off by default (``llm_jev_lower_enabled`` is a host-only key, False in
-    ``DEFAULTS``), and when off this rule passes without reading a file. When on
-    it reads ONE thing, the board file the sidecar writes atomically, and refuses
-    only when that file holds a FRESH answer about THIS fire whose word
-    contradicts the entry's side: ``no`` to "will TSLA be higher in an hour" against
-    a call, ``yes`` against a put. Everything else -- a missing, bad, stale or
-    for-another-subject board, an ``unclear``, agreement -- is NO EFFECT, with a
-    MISSED row in ``llm_hook.jsonl``. It never waits on a model, never opens a
-    database and never makes an entry larger, earlier or more likely. See
-    :mod:`tbot.risk.jev_hook` for the latch that keeps a refused fire refused.
-
-    It runs LAST and only when every other rule has passed (see ``evaluate``): a
-    "cancel" of an order another rule had already refused cancels nothing, and
-    must not consume the fire's latch.
-    """
-    meta = intent.meta or {}
-    rights = [leg.quote.right for leg in intent.legs if not leg.is_short]
-    d = jev_hook.decide(config=ctx.config, strategy=meta.get("strategy"),
-                        is_exit=bool(meta.get("exit")), rights=rights, now=ctx.now,
-                        market_day=ctx.asof)
-    if d.refuses:
-        return Verdict.fail("R19", d.reason)
-    if d.outcome in (jev_hook.Outcome.OFF, jev_hook.Outcome.NOT_APPLICABLE):
-        return Verdict.ok("R19")
-    return Verdict.ok("R19", f"{d.outcome}: {d.reason}"[:300])
-
-
-r19_the_model_may_only_lower.after_the_others = True        # type: ignore[attr-defined]
-r19_the_model_may_only_lower.rule_code = "R19"              # type: ignore[attr-defined]
-
-
 RULES: list[RuleFn] = [
     r13_session_gate,        # cheapest and most often decisive, so first
     r8_limit_orders_only,
@@ -1412,7 +1581,8 @@ RULES: list[RuleFn] = [
     r14_buying_power,
     r20_long_term_daily_limits,     # LONG-TERM: a no-op for every other strategy
     r21_long_term_capital_envelope,  # B3: a no-op for every other strategy
-    r19_the_model_may_only_lower,   # last, and only if every rule above passed
+    r22_long_term_one_side,         # LONG-TERM-ONE-SIDE: a no-op for every other strategy; only refuses
+    r23_long_term_first_entry,      # LONG-TERM-FIRST-ENTRY: a no-op for every other strategy; only refuses
 ]
 
 
@@ -1434,13 +1604,6 @@ def evaluate(intent: OrderIntent, ctx: RuleContext, *, stop_early: bool = False,
     """
     verdicts: list[Verdict] = []
     for rule in (RULES if rules is None else rules):
-        if getattr(rule, "after_the_others", False) and any(not v.passed for v in verdicts):
-            # A rule that can only CANCEL an approved order has nothing to cancel
-            # once another rule has refused it. Recorded, so the verdict count is
-            # still one per rule and the skip is visible.
-            verdicts.append(Verdict.ok(getattr(rule, "rule_code", rule.__name__),
-                                       "not evaluated: another rule already refused"))
-            continue
         v = rule(intent, ctx)
         verdicts.append(v)
         if stop_early and not v.passed:

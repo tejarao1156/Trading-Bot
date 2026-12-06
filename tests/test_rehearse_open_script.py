@@ -205,11 +205,29 @@ def test_the_command_line_wrote_into_the_repository_or_the_live_data_dir(ro, tmp
 
 
 def test_the_default_fixtures_and_out_folders(ro):
+    """``ns.out`` is returned resolved (``check_out_dir``) and ``ns.fixtures`` is not, so the two are
+    compared by resolved path. On macOS ``/tmp`` is a link to ``/private/tmp``: with HOME under
+    ``/tmp`` the old comparison of ``ns.out`` with ``ns.fixtures / "out"`` failed on the spelling of
+    the same folder (row 55, 20 Nov 2026; the suite's one test-environment failure)."""
     ns = ro.parse_args(["cycle", "2026-10-01"])
     assert ns.fixtures == pathlib.Path.home() / ".trading-bot" / "rehearsal"
-    assert ns.out == ns.fixtures / "out"
+    assert ns.out == (ns.fixtures / "out").resolve()
     ns = ro.parse_args(["cycle", "2026-10-01", "--fixtures", "/x/fx"])
-    assert ns.out == pathlib.Path("/x/fx/out")
+    assert ns.out == pathlib.Path("/x/fx/out").resolve()
+
+
+def test_the_default_out_folder_was_compared_unresolved_under_a_linked_home(ro, tmp_path, monkeypatch):
+    """The failing environment itself: a HOME that is spelled through a symbolic link."""
+    real = tmp_path / "real_home"
+    real.mkdir()
+    linked = tmp_path / "linked_home"
+    linked.symlink_to(real, target_is_directory=True)
+    monkeypatch.setenv("HOME", str(linked))
+
+    ns = ro.parse_args(["cycle", "2026-10-01"])
+
+    assert ns.out == (ns.fixtures / "out").resolve()
+    assert ns.out == (real / ".trading-bot" / "rehearsal" / "out").resolve()
 
 
 # =========================================================================== the command line

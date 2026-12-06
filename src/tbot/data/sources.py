@@ -39,11 +39,13 @@ from tbot.data.fetch import (
     BOT_USER_AGENT,
     BROWSER_COMPATIBLE_USER_AGENT,
     SEC_USER_AGENT,
+    TIER_ONE_FORBIDDEN_HOLD_S,
     Fetcher,
     FetchResult,
 )
 from tbot.data.news import (
     _REDIRECTOR_HOSTS,
+    TIER1,
     NewsItem,
     TimestampKind,
     TimestampPrecision,
@@ -1465,6 +1467,14 @@ class SourceSpec:
 #   Nothing has been read that either permits or forbids these, so none is
 #   built. That is the same treatment `nasdaq_halts` already carries.
 #
+#   * www.globenewswire.com   HTTP/2 403 "Access Denied" from AkamaiGHost on
+#     /robots.txt itself (one request, 24 Nov 2026, 23:53 ET, neutral agent),
+#     and 403 on the feed since 9 Oct 2026. Unlike the hosts above it WAS built
+#     and enabled (the list held it by 8 Sep 2026, before this standard was
+#     written down on 20 Sep), so the same treatment is applied late:
+#     `globe_newswire` is `enabled=False` below (CAPABILITY-LEVEL-SRC, 25 Nov
+#     2026).
+#
 #   PERMITTED BUT MEASURED AND NOT WORTH BUILDING
 #
 #   * federalregister.gov   robots.txt allows everything except /documents/
@@ -1623,11 +1633,46 @@ NEWS_SOURCES: list[SourceSpec] = [
                "https://www.globenewswire.com/RssFeed/orgclass/1/feedTitle/"
                "GlobeNewswire%20-%20News%20about%20Public%20Companies",
                parse_rss, expected_gap_s=3600,
-               note="primary wire for public-company releases"),
+               enabled=False,
+               note=("DISABLED, with the reason in code: HTTP 403 to every "
+                     "request since 9 Oct 2026, and its robots.txt cannot be "
+                     "read from here either (24 Nov 2026, 23:53 ET: HTTP/2 403 "
+                     "'Access Denied' from AkamaiGHost). Its terms are unread, "
+                     "which is neither permission nor prohibition: the 'CANNOT "
+                     "BE CLEARED' standard of the first-party block above, and "
+                     "an unknown ships off, as ir_tesla does. It was one cause "
+                     "of the capability ladder reading L3 for 46 days, not the "
+                     "only one (CAPABILITY-LEVEL-SRC, 25 Nov 2026). Nothing is "
+                     "lost: it has delivered no item since 9 Oct, no news "
+                     "cluster reached a decision or an order in the 30 days to "
+                     "20 Nov, and `news_cluster_enabled` is false on paper. "
+                     "Re-enable only after a person has read the terms in a "
+                     "browser and a measurement shows the host answering this "
+                     "bot with a 200 and items; a browser-like agent is not the "
+                     "way (it evades a refusal). The spec stays in its place: "
+                     "`WIRE_SOURCES`, `SOURCE_RELIABILITY` and the index of "
+                     "`tests/test_fetch.py` name it.")),
     SourceSpec("inside_evs",
                "https://insideevs.com/rss/make/tesla/",
                parse_rss, expected_gap_s=603600, sparse=True,
-               note="Tesla-specific trade press; sparse, judged on request success"),
+               min_interval_s=6_036.0,
+               note=("Tesla-specific trade press; sparse, judged on request "
+                     "success. The floor is expected_gap_s / 100 (about 100 "
+                     "minutes): on 20 Nov 2026 the 30-second default asked this "
+                     "feed 663 to 965 times, each a full 200 with no 304, for a "
+                     "feed that delivered 36 items in 30 days (gap hunt DATA-6). "
+                     "A fresh article is seen at most that late (up to 100 "
+                     "minutes of corroboration delay, against the 90-minute "
+                     "half-life of the recency term); this outlet corroborates, "
+                     "it does not lead. Measured read-only on the live ledger, "
+                     "20 Nov 2026, last 30 days (review D9): 38 news clusters "
+                     "had an inside_evs member, 13 had two or more distinct "
+                     "origins, inside_evs made it two in 1 (peak confidence "
+                     "0.11), one cluster reached 0.44 (inside_evs was its last "
+                     "arrival, two hours after the first member), and NO news "
+                     "cluster reached a decision or an order (40 buys: "
+                     "long_term 29, opening_drive 10, macd_rsi 1). Re-measure "
+                     "before a news-driven strategy trades.")),
     SourceSpec("cleantechnica",
                "https://cleantechnica.com/tag/tesla/feed/",
                parse_rss, expected_gap_s=224_100, sparse=True,
@@ -1642,7 +1687,14 @@ NEWS_SOURCES: list[SourceSpec] = [
     SourceSpec("motley_fool",
                "https://www.fool.com/feeds/index.aspx",
                parse_rss, expected_gap_s=3600,
-               note="broad market commentary; low reliability prior"),
+               note=("broad market commentary; low reliability prior. This "
+                     "address answers 301 to /a/feeds/foolwatch?apikey="
+                     "foolwatch-feed (the host's own redirect, no key of ours) "
+                     "and the old URL stays here on purpose: the Fetcher "
+                     "adopts a permanent redirect once its target answers 200 "
+                     "(DATA-6, 20 Nov 2026: 661 to 962 redirects in a day, "
+                     "each followed by a second request), and falls back to "
+                     "this URL if the target ever fails.")),
     SourceSpec("bing_news",
                "https://www.bing.com/news/search?q=Tesla+TSLA&format=RSS",
                parse_rss, expected_gap_s=30600,
@@ -1668,7 +1720,20 @@ NEWS_SOURCES: list[SourceSpec] = [
     SourceSpec("stocktwits",
                "https://api.stocktwits.com/api/2/streams/symbol/TSLA.json",
                parse_stocktwits, expected_gap_s=600, min_interval_s=60.0,
-               note="200 req/hour per IP; sentiment only, capped at 0.30 confidence"),
+               enabled=False,
+               note=("DISABLED by the terms-of-service rule (CLAUDE.md section "
+                     "8; F-SW1, decision LF-2 of 19 Nov 2026): StockTwits' "
+                     "terms bar scraping and data-mining by automated means "
+                     "unless it authorises that in writing or through an "
+                     "approved API, and no written approval is on record. "
+                     "The bot asked this endpoint 472 times on 20 Nov at the 60 s "
+                     "floor. Sentiment only, capped at 0.30 confidence, so "
+                     "nothing that trades read it alone. Re-enable only with "
+                     "that approval in hand: set `enabled=True` here, and fix "
+                     "`parse_stocktwits` to keep the sentiment tag (plan row "
+                     "F-D2) in the same change. Appended-not-inserted: "
+                     "`tests/test_fetch.py` addresses `NEWS_SOURCES` by index, "
+                     "so this row stays where it is.")),
     SourceSpec("google_news",
                "https://news.google.com/rss/search?q=Tesla+OR+TSLA&hl=en-US&gl=US&ceid=US:en",
                parse_rss, expected_gap_s=13200, enabled=False, min_interval_s=300.0,
@@ -2302,7 +2367,9 @@ def _poll_one(fetcher: Fetcher, spec: SourceSpec,
     # worth keeping.
     streak_before = _EMPTY_STREAK.get(spec.name, 0)
     result = fetcher.get(spec.url, source=spec.name, headers=spec.headers,
-                         now=now, conditional=streak_before == 0)
+                         now=now, conditional=streak_before == 0,
+                         forbidden_hold_s=(TIER_ONE_FORBIDDEN_HOLD_S if spec.name in TIER1
+                                           else None))
     if result.not_due or not result.ok:
         return result, None
     if result.unchanged and streak_before == 0:

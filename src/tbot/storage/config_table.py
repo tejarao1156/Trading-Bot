@@ -50,7 +50,9 @@ import datetime as dt
 import json
 import logging
 import re
-from collections.abc import Callable
+import threading
+import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -65,9 +67,11 @@ from tbot.config import (
     EXIT_FILL_RANGES,
     FRIDAY_RANGES,
     GIVEBACK_RANGES,
+    HELD_READ_MODES,
     HELD_WATCH_ACT_REFUSAL,
     HELD_WATCH_MODES,
     HELD_WATCH_RANGES,
+    LONG_TERM_ENTRY_READ_MODES,
     LONG_TERM_RANGES,
     MACD_RSI_RANGES,
     MACD_RSI_WATCH_RANGES,
@@ -80,6 +84,123 @@ from tbot.config import DEFAULTS as BUILT_IN
 from tbot.storage.db import declare_cycle_seconds
 
 log = logging.getLogger(__name__)
+
+WARN_ON_CACHE_SPELL = True
+"""CACHE-BOOT-WARNING (25 Nov 2026): the one switch of the settings-source watch.
+
+With it on, ``ConfigTable.load`` also records which source served each load and writes a WARNING when that source was the local copy
+``config_cache.json`` while a Postgres mirror is configured (a boot on the copy at once; a spell on it after
+:data:`SPELL_WARN_AFTER_S`, then hourly), one line on recovery that names the rows that differ, and an ERROR when neither source could
+be read. With it off, ``load`` writes only the lines it always wrote and :meth:`ConfigTable.status` says ``reported: false``.
+It is a module constant and not a settings key on purpose: a key read through the very table the watch judges is circular, and a new
+``DEFAULTS`` key moves the settings freeze. Rollback: ``False``, then a restart. The watch is an observer: it never changes what
+``load`` returns, never raises into it, and takes no lock the Postgres read waits on."""
+
+SPELL_WARN_AFTER_S = 300.0
+"""A spell on the copy that did not start at boot writes its first WARNING only after this long, so a 60 to 120 s mirror blip writes none
+(5 of the 9 outages of 19 to 24 Nov 2026 were that short)."""
+
+SPELL_REWARN_EVERY_S = 3600.0
+"""While a spell lasts, at most one WARNING (or ERROR, when no source answers) an hour."""
+
+NAMED_ROWS_MAX = 10
+NAMED_TEXT_CHARS = 40
+"""A recovery line names at most this many rows, and cuts each name and each value to this many characters."""
+
+_ABSENT = object()
+"""A row one side of a comparison did not hold; drawn as ``(absent)``."""
+
+
+def _monotonic() -> float:
+    """The clock the spell is measured with: monotonic, so a step of the wall clock cannot lengthen or shorten a spell. It does NOT count the
+    host's sleep: on macOS ``time.monotonic()`` stops while the machine sleeps, so after a sleep the lines say fewer minutes than the wall clock
+    (and the page's ``since``) say, and the 300 s threshold and the hourly re-warn count awake seconds only. ``tbot.ops.hostclock.hidden_seconds``
+    measures that gap, but it imports ``tbot.market_calendar`` (pandas), and this module is imported by every reader of the settings; the line
+    is a diagnostic, so the limit is written down instead. Replaceable in a test."""
+    return time.monotonic()
+
+
+def _wall_now() -> dt.datetime:
+    """Aware UTC now, the clock the copy's age and the stamps on the page are read against. Replaceable in a test."""
+    return dt.datetime.now(dt.UTC)
+
+
+def duration_words(seconds: float) -> str:
+    """``45 s``, ``6 min``, ``3 h 26 min``, ``1 d 2 h``: whole units, rounded down, never negative."""
+    s = max(0, int(seconds))
+    if s < 60:
+        return f"{s} s"
+    minutes, _ = divmod(s, 60)
+    if minutes < 60:
+        return f"{minutes} min"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 24:
+        return f"{hours} h" + (f" {minutes} min" if minutes else "")
+    days, hours = divmod(hours, 24)
+    return f"{days} d" + (f" {hours} h" if hours else "")
+
+
+def _cut(text: str) -> str:
+    return text if len(text) <= NAMED_TEXT_CHARS else text[:NAMED_TEXT_CHARS] + "..."
+
+
+def _show_name(name: Any) -> str:
+    return _cut(str(name))
+
+
+def _show_value(value: Any) -> str:
+    """A row's value as the table holds it (JSON), cut to :data:`NAMED_TEXT_CHARS`; ``(absent)`` for a row one side did not have."""
+    if value is _ABSENT:
+        return "(absent)"
+    try:
+        text = json.dumps(value, default=str)
+    except (TypeError, ValueError):
+        text = repr(value)
+    return _cut(text)
+
+
+def _differing_rows(before: Mapping[str, Any], after: Mapping[str, Any]) -> list[tuple[str, Any, Any]]:
+    """``(key, before, after)`` for every key whose value is not the same on both sides, in key order. A key one side lacks differs."""
+    out: list[tuple[str, Any, Any]] = []
+    for key in sorted(set(before) | set(after)):
+        a, b = before.get(key, _ABSENT), after.get(key, _ABSENT)
+        if a is _ABSENT or b is _ABSENT or type(a) is not type(b) or a != b:
+            out.append((key, a, b))
+    return out
+
+
+def _iso(stamp: dt.datetime | None) -> str | None:
+    return None if stamp is None else stamp.astimezone(dt.UTC).isoformat()
+
+
+@dataclass
+class _SourceWatch:
+    """What ``ConfigTable`` remembers about where its loads came from, under one small lock (several threads may load).
+
+    **Writer / cycle.** ``ConfigTable.load``, at boot and about once a cycle (the page's tier read every 120 s; the engine's tier gate
+    for every allowed candidate). **Reader / seen.** The log lines of :meth:`ConfigTable._record_source`, and ``ConfigTable.status()``,
+    which the application copies to ``DashboardState.settings_status`` once a cycle and ``/api/resilience`` serves. **Across a restart.**
+    Nothing: a new process knows only its own first load; the copy's mtime is the one memory that outlives it. **Venue.** None."""
+
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    loads: int = 0
+    last_source: str | None = None
+    last_load_at: dt.datetime | None = None
+    expected: bool = False
+    boot_source: str | None = None
+    boot_expected: bool = False
+    in_boot_spell: bool = False
+    boot_stale: bool | None = None
+    spell_since: dt.datetime | None = None
+    spell_mono: float | None = None
+    spell_rows: dict[str, Any] | None = None
+    warned_mono: float | None = None
+    none_warned_mono: float | None = None
+    copy_written_at: dt.datetime | None = None
+    recovered_at: dt.datetime | None = None
+    differing_rows: int | None = None
+    failed_once: bool = False
+
 
 __all__ = ["BOUNDS", "FORMATS", "HOST_ONLY", "NEVER_SHARED", "NOT_YET_READ",
            "RELATIONS", "ConfigTable", "validate_overlay"]
@@ -127,27 +248,18 @@ NEVER_SHARED: frozenset[str] = frozenset({
     # Credentials. They belong in .env at mode 600, never in a table that
     # anyone with read access to the project's database can select from.
     "supabase_url", "supabase_db_url", "supabase_service_key",
-    "openrouter_api_key", "alpaca_api_key", "alpaca_api_secret", "fred_api_key",
+    "alpaca_api_key", "alpaca_api_secret", "fred_api_key",
+    # `openrouter_api_key` is the model layer's credential. The layer was removed on 25 Nov 2026 (D12) and no code reads this
+    # name, but it stays HERE: a name on this list is refused on the way in and purged from the table, whatever reads it. A
+    # credential must never sit in the shared table, and a stray row for it should be called what it is (a credential), not
+    # "no such setting".
+    "openrouter_api_key",
     # Identity and mode. Changing what the bot trades, or whether it is in
     # learning mode, from a row is a bigger decision than a settings table
     # should be able to make on its own.
     "symbol", "dry_run",
     # Exposure is a host decision, never a row in a shared table.
     "bind_host", "learning_mode",
-    # The gated model layer. A row that could arm paid model use, switch one of
-    # the two pinned models on, loosen a budget or move the window's end would be
-    # a second path to spend; every one of these is a host decision, set in the
-    # environment and read once at boot by `tbot.llm.budget.LlmSettings`.
-    "llm_shadow_enabled", "llm_window_start_et", "llm_preopen_enabled", "llm_mimo_enabled", "llm_jev_enabled", "llm_decision_path",
-    "llm_day_ceiling_usd", "llm_day_ceiling_tokens", "llm_day_ceiling_calls",
-    "llm_month_ceiling_usd", "llm_cap_news", "llm_cap_drive", "llm_cap_canary",
-    "llm_news_per_hour_cap", "llm_window_end_margin_min", "llm_call_timeout_s",
-    "llm_max_completion_tokens",
-    # The decision hook. A settings row that could arm a model's power to refuse an
-    # entry, or loosen how old its word may be, is a second path into the risk
-    # rules; both are host decisions, read from the configuration this process
-    # runs with and set in the environment.
-    "llm_jev_lower_enabled", "llm_jev_raise_enabled", "llm_jev_board_max_age_min",
 })
 """Keys that never travel through the settings table, in either direction.
 
@@ -248,6 +360,15 @@ FORMATS: dict[str, tuple[Callable[[str], bool], str]] = {
     # HELD-WATCH-A. Two modes exist. `act` is the name part B will give the engine acting on a
     # tick; it is not built, so a row for it is refused BY NAME and never read as `publish` (the
     # nearest mode that exists). The words are HELD_WATCH_ACT_REFUSAL's, and the tests read them.
+    # HELD-WATCH-ACT (17 Nov 2026): the in-cycle held-contract read. Three modes. A row of any
+    # other spelling ("Act", "on", "publish") is refused, never read as the nearest mode; `off` is
+    # the documented way back and a legal row. `enforce_profile` pins a prod profile to `off`.
+    "held_read_mode": (lambda v: v in HELD_READ_MODES, '"off", "shadow" or "act"'),
+    # LONG-TERM-ENTRY-READ (wave 3, plan row 16): four modes, exact lower case. A row of any other
+    # spelling ("Read", "on") is refused, never read as the nearest mode; `off` is the documented way
+    # back and a legal row. `enforce_profile` pins a prod profile to `off`.
+    "long_term_entry_read_mode": (lambda v: v in LONG_TERM_ENTRY_READ_MODES,
+                                  '"off", "shadow", "read" or "read_resend"'),
     "held_watch_mode": (
         lambda v: v in HELD_WATCH_MODES,
         f'"off" or "publish" -- {HELD_WATCH_ACT_REFUSAL}: "act" is reserved for the engine acting '
@@ -519,6 +640,7 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "signal_desk_mean_reversion_rsi_low": SIGNAL_DESK_RANGES["signal_desk_mean_reversion_rsi_low"],
     "signal_desk_mean_reversion_rsi_high": SIGNAL_DESK_RANGES["signal_desk_mean_reversion_rsi_high"],
     "signal_desk_macd_cross_floor": SIGNAL_DESK_RANGES["signal_desk_macd_cross_floor"],
+    "signal_desk_shadow_act_threshold": SIGNAL_DESK_RANGES["signal_desk_shadow_act_threshold"],
     # LONG-TERM (27 Oct 2026): the operator's long-term strategy on paper. Every numeric dial is
     # declared ONCE in `config.LONG_TERM_RANGES` and read by both doors (and by
     # `paper_trading.compute.long_term._RANGES`, which a test holds equal). The fire count is a whole number,
@@ -535,6 +657,19 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "long_term_max_hold_days": LONG_TERM_RANGES["long_term_max_hold_days"],
     "long_term_event_flatten_lead_days": LONG_TERM_RANGES["long_term_event_flatten_lead_days"],
     "long_term_max_fires_per_day": (1, 10),
+    # LONG-TERM-PROFIT-FLOOR (24 Nov 2026): the arm and the level, declared once in `config.LONG_TERM_RANGES`; the
+    # level must stay below the arm (`RELATIONS`). `long_term_profit_floor_enabled` is the switch (no bound).
+    "long_term_profit_floor_arm": LONG_TERM_RANGES["long_term_profit_floor_arm"],
+    "long_term_profit_floor_level": LONG_TERM_RANGES["long_term_profit_floor_level"],
+    "long_term_profit_floor_pause_min": LONG_TERM_RANGES["long_term_profit_floor_pause_min"],
+    # LONG-TERM-STOP-COUNT (24 Nov 2026): both ship at 0 (off). The count is a whole number (the type of its default), the pause a number.
+    "long_term_max_stops_per_day": LONG_TERM_RANGES["long_term_max_stops_per_day"],
+    "long_term_pause_after_stop_min": LONG_TERM_RANGES["long_term_pause_after_stop_min"],
+    # LONG-TERM-FIRST-ENTRY and LONG-TERM-STOP-2READINGS (27 Nov 2026): the first-buy minutes (1.0 is the rollback: R23 refuses nothing) and the hard
+    # line of the second-reading stop (above the stop; a hard line at or under the stop is read by the rule itself as OFF, never refused here:
+    # a relation would refuse his stop row). `long_term_stop_second_reading` is the switch (no bound).
+    "long_term_first_entry_min": LONG_TERM_RANGES["long_term_first_entry_min"],
+    "long_term_stop_hard_fraction": LONG_TERM_RANGES["long_term_stop_hard_fraction"],
     # MACD/RSI pages (19 Oct 2026): the record-only watcher's numbers, declared once in
     # `config.MACD_RSI_WATCH_RANGES` and read by both doors. A per-symbol dial of 0 means "use
     # TSLA's"; see that dict's docstring.
@@ -804,6 +939,10 @@ RELATIONS: tuple[tuple[str, str, bool, str], ...] = (
     ("option_book_min_abs_delta", "option_book_max_abs_delta", False,
      "`option_book._in_band` tests `lo <= |delta| <= hi`, so a maximum below "
      "the minimum records nothing while reporting that recording is on"),
+    ("long_term_profit_floor_level", "long_term_profit_floor_arm", True,
+     "the profit floor sells an armed lot at a bid at or below the level, and a lot is armed at a bid at or above the "
+     "arm: a level at or above the arm would sell a lot in the cycle that armed it, which is not the rule (the reader "
+     "switches the floor off rather than guess)"),
 )
 """Pairs of keys whose ORDER is part of the rule, which a range cannot say.
 
@@ -972,6 +1111,10 @@ def validate_overlay(overlay: dict[str, Any], defaults: dict[str, Any],
     return accepted, complaints
 
 
+_JSON_KIND = {"list": "list", "int": "number", "float": "number", "str": "string", "bool": "boolean", "NoneType": "null"}
+"""How the WARNING of :meth:`ConfigTable._from_cache` names a JSON value that is not an object (the JSON word, not Python's)."""
+
+
 @dataclass
 class ConfigTable:
     """Settings read from Postgres, cached locally, checked before use."""
@@ -979,6 +1122,8 @@ class ConfigTable:
     mirror: Any = None
     cache_path: Path | None = None
     complaints: list[str] = field(default_factory=list)
+    _watch: _SourceWatch = field(default_factory=_SourceWatch, init=False, repr=False, compare=False)
+    """Where this table's loads came from (CACHE-BOOT-WARNING): written by :meth:`load`, read by :meth:`status`."""
 
     TABLE = "bot_config"
     DDL = """
@@ -1113,6 +1258,7 @@ class ConfigTable:
             source = "local cache"
         if raw is None:
             self._declare_cadence(defaults, {})
+            self._watch_no_source(defaults)
             return {}
 
         accepted, complaints = validate_overlay(raw, defaults)
@@ -1125,7 +1271,232 @@ class ConfigTable:
         if accepted:
             log.info("%d settings loaded from %s%s", len(accepted), source,
                      f", {len(complaints)} refused" if complaints else "")
+        self._watch_loaded(source, accepted)
         return accepted
+
+    # ------------------------------------------------- the source watch (observer)
+    def _copy_is_a_fallback(self) -> bool:
+        """Whether the local copy is a FALLBACK for this table: a Postgres mirror is configured and switched on.
+
+        A reader built with ``mirror=None`` (capital, the end-of-day review, manual close, the rehearsal) and a host with no database
+        configured read the copy BY DESIGN ("a supported configuration"): that is no degraded mode and earns no warning. Read on
+        every load because the mirror switches itself off at its first dial when the driver is missing. Never dials."""
+        mirror = self.mirror
+        return mirror is not None and bool(getattr(mirror, "enabled", False))
+
+    def _copy_written_at(self) -> dt.datetime | None:
+        """The copy's mtime, aware UTC, or ``None``: the file holds no time of its own, so this is its age. ``None`` is "unknown", never now."""
+        try:
+            if self.cache_path is None:
+                return None
+            return dt.datetime.fromtimestamp(self.cache_path.stat().st_mtime, dt.UTC)
+        except (OSError, ValueError, OverflowError):
+            return None
+
+    def _watch_loaded(self, source: str, accepted: dict[str, Any]) -> None:
+        """Note which source served this load (observer). Never raises, never changes what :meth:`load` returns."""
+        if not WARN_ON_CACHE_SPELL:
+            return
+        try:
+            self._record_source(source, accepted, None)
+        except Exception as exc:                         # the boot path must not hear of it
+            self._watch_failed(exc)
+
+    def _watch_no_source(self, defaults: Mapping[str, Any]) -> None:
+        """Note that neither Postgres nor the copy answered (observer). Never raises."""
+        if not WARN_ON_CACHE_SPELL:
+            return
+        try:
+            self._record_source("none", {}, defaults)
+        except Exception as exc:
+            self._watch_failed(exc)
+
+    def _watch_failed(self, exc: BaseException) -> None:
+        """The watch's own failure: one WARNING per table, and nothing else."""
+        try:
+            with self._watch.lock:
+                first, self._watch.failed_once = not self._watch.failed_once, True
+            if first:
+                log.warning("settings: the settings-source watch failed (%s); loading is unaffected and this note is written "
+                            "once", type(exc).__name__)
+        except Exception:                                # a logging fault must not reach the loader either
+            return
+
+    def _record_source(self, source: str, accepted: dict[str, Any], defaults: Mapping[str, Any] | None) -> None:
+        """The state machine of the watch: one call per :meth:`load`, with ``source`` one of ``postgres``, ``local cache`` and ``none``.
+
+        A *spell* is a run of loads that did not come from Postgres, while a Postgres mirror is configured. It opens at the first such
+        load and ends at the first load that does come from Postgres. The lines are decided under the lock and written after it."""
+        w = self._watch
+        now, mono = _wall_now(), _monotonic()
+        expected = self._copy_is_a_fallback()
+        written = self._copy_written_at() if source == "local cache" else None
+        if written is not None and written > now:        # a stamp from the future says nothing of the copy's age
+            written = None
+        notes: list[tuple[int, str]] = []
+        with w.lock:
+            first = w.loads == 0
+            w.loads += 1
+            w.last_source, w.last_load_at, w.expected = source, now, expected
+            if first:
+                w.boot_source, w.boot_expected = source, expected
+            if source == "postgres":
+                if w.spell_since is not None:
+                    notes.append(self._close_spell(w, accepted, now, mono))
+            elif expected:
+                if w.spell_since is None:
+                    w.spell_since, w.spell_mono, w.warned_mono, w.in_boot_spell = now, mono, None, first
+                    w.spell_rows = None
+                if source == "local cache":
+                    w.spell_rows, w.copy_written_at = dict(accepted), written
+                    note = self._copy_note(w, first, len(accepted), written, now, mono)
+                else:
+                    note = self._none_note(w, first, defaults, mono)
+                if note is not None:
+                    notes.append(note)
+            elif source == "local cache":
+                w.copy_written_at = written
+        for level, text in notes:
+            log.log(level, "%s", text)
+
+    @staticmethod
+    def _copy_note(w: _SourceWatch, first: bool, rows: int, written: dt.datetime | None, now: dt.datetime,
+                   mono: float) -> tuple[int, str] | None:
+        """The boot WARNING, or the spell WARNING when it is due, or nothing. Sets ``warned_mono`` when it speaks."""
+        age = None if written is None else (now - written).total_seconds()
+        age_words = "age unknown" if age is None or age < 0 else f"last written {duration_words(age)} ago"
+        if first:
+            w.warned_mono = mono
+            return (logging.WARNING,
+                    f"settings: this process started on the LOCAL COPY of the settings (config_cache.json, {rows} rows, {age_words}; "
+                    f"it is rewritten at every good read of Postgres). Postgres could not be read. A row changed in Postgres since "
+                    f"the copy was written is NOT in force. While the process runs only the strategy tiers are read again; every "
+                    f"other row is read again only at the next restart that reaches Postgres.")
+        spell = mono - (w.spell_mono if w.spell_mono is not None else mono)
+        if spell < SPELL_WARN_AFTER_S:
+            return None
+        if w.warned_mono is not None and mono - w.warned_mono < SPELL_REWARN_EVERY_S:
+            return None
+        w.warned_mono = mono
+        tail = " This process started on the copy too: every row it runs on is the copy's." if (
+            w.boot_expected and w.boot_source == "local cache") else ""
+        return (logging.WARNING,
+                f"settings: the strategy tiers have been read from the LOCAL COPY for {duration_words(spell)} ({age_words}). "
+                f"Postgres cannot be read; a row changed in Postgres since the copy was written is NOT in force.{tail}")
+
+    @staticmethod
+    def _none_note(w: _SourceWatch, first: bool, defaults: Mapping[str, Any] | None, mono: float) -> tuple[int, str] | None:
+        """The ERROR for "neither source answered", at most once an hour. It names the consequence: the built-in defaults."""
+        if w.none_warned_mono is not None and mono - w.none_warned_mono < SPELL_REWARN_EVERY_S:
+            return None
+        w.none_warned_mono = mono
+        head = "settings: Postgres could not be read and there is no readable local copy: "
+        if first:
+            key = "long_term_stop_fraction"
+            example = (f" (for example {key} reads {_show_value(defaults[key])} here, and the table may hold another value)"
+                       if defaults is not None and key in defaults else "")
+            return (logging.ERROR,
+                    head + "this process runs on the BUILT-IN defaults, not on the rows the operator set in the table"
+                    f"{example}. Restart while flat, once Postgres answers, to read the table.")
+        return (logging.ERROR,
+                head + "the strategy tiers are read from the BUILT-IN defaults, not from the rows the operator set in the table "
+                "(a strategy that a row moved between shadow and paper reads at its built-in tier). Every other row stays as this "
+                "process booted.")
+
+    @staticmethod
+    def _close_spell(w: _SourceWatch, accepted: dict[str, Any], now: dt.datetime, mono: float) -> tuple[int, str]:
+        """The first Postgres load after a spell: one line with its length and the rows that differ, then the spell is over.
+
+        WARNING when any row differs, when this process started with no settings at all, or when the spell had already been announced
+        at WARNING or ERROR (its end is said at a level the page's quiet filter cannot drop: in an outage the page's own tier read is
+        the one that sees Postgres return); INFO when a short spell that said nothing ends with nothing to differ. A process that STARTED
+        on the copy (or on the built-in defaults) is told to restart, because the boot rows are never read again; a spell inside a
+        process that started on Postgres only meant the strategy tiers read the copy for a while."""
+        spell = duration_words(mono - (w.spell_mono if w.spell_mono is not None else mono))
+        booted_copy = w.boot_expected and w.boot_source == "local cache"
+        booted_none = w.boot_expected and w.boot_source == "none"
+        boot_here = w.in_boot_spell
+        announced = w.warned_mono is not None or w.none_warned_mono is not None
+        copy_served = w.spell_rows is not None
+        diff = _differing_rows(w.spell_rows, accepted) if w.spell_rows is not None else []
+        w.differing_rows = len(diff) if copy_served else None
+        if boot_here and booted_none:
+            w.boot_stale = True
+        elif boot_here and booted_copy:
+            w.boot_stale = bool(diff)
+        if not copy_served:                               # neither source answered at any load of this spell
+            level = logging.WARNING
+            text = f"settings: Postgres is back after {spell} with no settings source."
+        elif diff:
+            level = logging.WARNING
+            named = ", ".join(f"{_show_name(k)} {_show_value(a)} -> {_show_value(b)}" for k, a, b in diff[:NAMED_ROWS_MAX])
+            more = f" and {len(diff) - NAMED_ROWS_MAX} more" if len(diff) > NAMED_ROWS_MAX else ""
+            text = (f"settings: Postgres is back after {spell} on the local copy. {len(diff)} row(s) differ between what the "
+                    f"copy served and what Postgres holds now: {named}{more}.")
+        else:
+            level = logging.WARNING if announced else logging.INFO
+            text = f"settings: Postgres is back after {spell} on the local copy; no row differs from what the copy served."
+        if boot_here and booted_none:
+            level = logging.WARNING
+            text += (f" This process started on the BUILT-IN defaults and still runs on them, not on the {len(accepted)} row(s) "
+                     f"Postgres holds; restart while flat to read them.")
+        elif boot_here and booted_copy:
+            text += (" This process started on the copy: every row except the strategy tiers still has the value it booted with; "
+                     "restart while flat to apply the rows above." if diff else
+                     " This process started on the copy, and its rows equal Postgres's: no restart is needed for them.")
+        else:
+            if not copy_served:
+                text += " The strategy tiers were read from the built-in defaults meanwhile; they follow Postgres again from this read."
+            elif diff:
+                text += " The strategy tiers read from the copy meanwhile follow Postgres again from this read."
+            if w.boot_stale:
+                text += " This process still runs on the rows it booted with; restart while flat to apply them."
+        w.recovered_at = now
+        w.spell_since = w.spell_mono = w.spell_rows = w.warned_mono = w.none_warned_mono = None
+        w.in_boot_spell = False
+        return level, text
+
+    def status(self) -> dict[str, Any]:
+        """A plain dict for the page (CACHE-BOOT-WARNING): where the last load came from and whether the copy is in use. Never raises.
+
+        Published once a cycle by the application and served by ``/api/resilience`` as ``settings``; never asked on the request path.
+        ``source`` is the last load's (``postgres``, ``local cache``, ``none`` or ``None`` before any load). ``degraded`` is true when a
+        Postgres mirror is configured and the last load did not come from it; ``by_design`` when no database is configured, so the copy
+        is the source on purpose. ``booted_on_copy`` and ``booted_on_defaults`` say where THIS process's first load came from (and are
+        false for a host with no database). ``needs_restart`` is ``None`` until the spell that began at boot has ended, then true when
+        the process still runs on rows that differ from Postgres's. ``reported`` is false while the switch is off."""
+        try:
+            if not WARN_ON_CACHE_SPELL:
+                return {"reported": False, "source": None, "degraded": False, "by_design": False, "booted_on_copy": False,
+                        "booted_on_defaults": False, "needs_restart": None, "since": None, "copy_written_at": None,
+                        "as_of": None, "recovered_at": None, "differing_rows": None, "loads": 0}
+            w = self._watch
+            with w.lock:
+                snap = {k: getattr(w, k) for k in (
+                    "loads", "last_source", "last_load_at", "expected", "boot_source", "boot_expected", "boot_stale",
+                    "spell_since", "copy_written_at", "recovered_at", "differing_rows")}
+            source, expected = snap["last_source"], snap["expected"]
+            fell_back = source in ("local cache", "none")
+            return {
+                "reported": True,
+                "source": source,
+                "boot_source": snap["boot_source"],
+                "degraded": bool(expected and fell_back),
+                "by_design": bool(fell_back and not expected),
+                "booted_on_copy": bool(snap["boot_expected"] and snap["boot_source"] == "local cache"),
+                "booted_on_defaults": bool(snap["boot_expected"] and snap["boot_source"] == "none"),
+                "needs_restart": snap["boot_stale"],
+                "since": _iso(snap["spell_since"]),
+                "copy_written_at": _iso(snap["copy_written_at"]),
+                "as_of": _iso(snap["last_load_at"]),
+                "recovered_at": _iso(snap["recovered_at"]),
+                "differing_rows": snap["differing_rows"],
+                "loads": int(snap["loads"]),
+            }
+        except Exception:
+            return {"reported": True, "source": None, "degraded": False, "by_design": False, "booted_on_copy": False,
+                    "booted_on_defaults": False, "needs_restart": None, "since": None, "copy_written_at": None,
+                    "as_of": None, "recovered_at": None, "differing_rows": None, "loads": 0, "unreadable": True}
 
     # ------------------------------------------------------------- internals
     @staticmethod
@@ -1166,13 +1537,26 @@ class ConfigTable:
         return out
 
     def _from_cache(self) -> dict[str, Any] | None:
+        """The local copy as a table of rows, or ``None`` (the caller then takes the no-source path).
+
+        A copy that does not parse, nests too deep (``RecursionError``, which is not a ``ValueError``) or parses to something that is not a JSON
+        object (a list, a number, a string, a boolean, ``null``) is not a table of settings rows: one WARNING says which, and the copy is not used.
+        Before 26 Nov 2026 only a copy that did not parse was refused here, so a list reached ``validate_overlay``, which calls ``.items()`` on it,
+        and ``load`` raised ``AttributeError`` out of the boot (his answer of 20:33:21 ET: boot on the built-in values instead). Nothing of this
+        repository writes such a file; only a hand edit can."""
         if self.cache_path is None or not self.cache_path.exists():
             return None
         try:
-            return json.loads(self.cache_path.read_text())
-        except (OSError, ValueError) as exc:
+            raw = json.loads(self.cache_path.read_text())
+        except (OSError, ValueError, RecursionError) as exc:
             log.warning("last-known-good settings unreadable: %s", exc)
             return None
+        if not isinstance(raw, dict):
+            kind = type(raw).__name__
+            log.warning("last-known-good settings are not a table of settings rows (the file holds a JSON %s, not an object); "
+                        "the copy is not used", _JSON_KIND.get(kind, kind))
+            return None
+        return raw
 
     def _to_cache(self, raw: dict[str, Any]) -> None:
         if self.cache_path is None:

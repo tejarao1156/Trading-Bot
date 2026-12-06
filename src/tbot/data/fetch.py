@@ -25,16 +25,21 @@ from __future__ import annotations
 
 import datetime as dt
 import email.utils
+import logging
 import math
 import random
+import re
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
 from tbot.ops.health import CircuitBreaker, SourceRegistry
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "BOT_USER_AGENT",
@@ -67,8 +72,118 @@ _MAX_BLOCKING_WAIT_S = 2.0
 _NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 
 
+# A URL that answered 403 is not asked again at once. The first hold is the
+# breaker's own cooldown (900 s), and each further 403 doubles it, up to a day:
+# the log of 20 Nov 2026 counted 47 to 70 requests to a host that said 403 every
+# time (DATA-6). Per URL, never per host: nhtsa has three feeds on one host and
+# marketwatch shares one with reuters_business, so a path's 403 says nothing
+# about its neighbours. In memory only, so a restart (06:00 daily) asks afresh.
+FORBIDDEN_HOLD_BASE_S = 900.0
+FORBIDDEN_HOLD_CAP_S = 86_400.0
+# The tier-one wires (`news.TIER1`: halts, 8-K, NHTSA) are the feeds that matter inside a session, so
+# their FIRST hold is shorter and doubles to the same cap: after one transient 403 they are asked again
+# in two minutes, not fifteen, and a feed that keeps saying 403 reads DEAD at minute 6, not 45 (review
+# D8). The caller names the base (`get(..., forbidden_hold_s=...)`); this module does not know tiers.
+TIER_ONE_FORBIDDEN_HOLD_S = 120.0
+
+# Hops that say "this address has moved for good". 302 and 307 are temporary and
+# are never adopted.
+_PERMANENT_REDIRECTS = (301, 308)
+
+
 class _DeadlineExceeded(Exception):
     """The body did not finish arriving inside the attempt's wall clock."""
+
+
+def _loggable_url(url: str) -> str:
+    """The form of a URL a log line may carry: scheme, host and path.
+
+    The query string is where a feed puts its key (``.../foolwatch?apikey=...``, the adopted
+    target of DATA-6, was written to the log at every adoption), so it is left out, with any
+    user-info and any fragment. A URL that cannot be read is named as unreadable and not echoed.
+    Only the log line changes: the request, the adoption and the cache key keep the full URL.
+    """
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "<unreadable url>"
+    host = parts.netloc.rpartition("@")[2]
+    # `urlsplit` leaves ";key=value" path parameters in the path, and a token can ride there too.
+    return urlunsplit((parts.scheme, host, parts.path.split(";")[0], "", ""))
+
+
+_URL_IN_TEXT = re.compile(r"""https?://[^\s"'<>]+""")
+
+
+def _redact_urls(text: str) -> str:
+    """``text`` with every URL in it reduced to what :func:`_loggable_url` allows: scheme, host and path
+    (no query, user-info, fragment or ``;key=value`` path parameter). The one sanitiser, shared by this
+    module's own log lines and the ``httpx`` filter below, so the two cannot disagree."""
+    return _URL_IN_TEXT.sub(lambda found: _loggable_url(found.group(0)), text)
+
+
+class _RedactQueryFilter(logging.Filter):
+    """Reduces every URL in a log record to scheme, host and path (DATA-8 review S3 and the verifier's note 4,
+    21 Nov 2026), with the same sanitiser as :func:`_loggable_url`.
+
+    ``httpx`` logs every request it makes at INFO on its OWN logger, with the whole URL:
+    ``HTTP Request: GET https://www.fool.com/a/feeds/foolwatch?apikey=... "HTTP/1.1 200 OK"``, on every
+    poll of that feed. :func:`_loggable_url` only governs this module's lines. The record is rewritten,
+    not dropped: the session check script under ``scripts/`` counts ``HTTP Request:`` lines by host, path and
+    status, and ``tests/test_llm_gate_secrets.py`` pins that the bot keeps the line, so setting the
+    logger to WARNING would blind both. Never raises, never drops a record."""
+
+    tbot_redacts_queries = True
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            text = record.getMessage()
+            if "://" in text:
+                clean = _redact_urls(text)
+                if clean != text:
+                    record.msg, record.args = clean, ()
+        except Exception:                     # a logging filter must never break the caller
+            pass
+        return True
+
+
+_REDACTED_LOGGERS = ("httpx", "httpcore", "httpcore.http11", "httpcore.http2", "httpcore.connection",
+                     "httpcore.proxy", "httpcore.socks")
+"""Every logger the installed ``httpx`` and ``httpcore`` emit on. ``httpx`` has one, ``httpcore`` five children
+that trace at DEBUG (host and port, the request's method; no URL today). A filter on a parent logger does not
+see a child's records, so each is named; ``tests/test_an_adopted_redirect_logged_its_query_string.py`` reads the
+installed libraries' source and fails if one emits on a logger that is not in this list."""
+
+
+def _redact_httpx_queries() -> None:
+    """Install :class:`_RedactQueryFilter` on every logger in :data:`_REDACTED_LOGGERS`, once however often
+    this module is loaded. A logger-level filter survives ``logging.basicConfig(force=True)``, which replaces
+    handlers and not filters, so ``app.configure_logging`` needs no change."""
+    for name in _REDACTED_LOGGERS:
+        logger = logging.getLogger(name)
+        if not any(getattr(f, "tbot_redacts_queries", False) for f in logger.filters):
+            logger.addFilter(_RedactQueryFilter())
+
+
+_redact_httpx_queries()
+
+
+def _permanent_target(resp: httpx.Response, asked: str) -> str | None:
+    """Where ``asked`` has moved to for good, or ``None``.
+
+    Only when the response is a 200, every hop on the way was a permanent
+    redirect (301 or 308), and the target is on the same host: the per-host
+    crawl floors are keyed by host, so an address on another host would be asked
+    with no floor at all.
+    """
+    if resp.status_code != 200 or not resp.history:
+        return None
+    if any(hop.status_code not in _PERMANENT_REDIRECTS for hop in resp.history):
+        return None
+    target = str(resp.url)
+    if urlsplit(target).netloc != urlsplit(asked).netloc:
+        return None
+    return target
 
 
 def _retry_after_s(value: str | None) -> float | None:
@@ -105,7 +220,7 @@ BOT_USER_AGENT = "TSLA-PaperBot/0.1 (research)"
 **It names a product and nobody else.** CLAUDE.md: "Outbound requests carry no
 identity. No email address, name, account id or other personal identifier goes
 into a User-Agent, URL, header or payload sent to a third party." The agent used
-to carry the operator's email (stockanalysis, Pyth, Treasury, sec.gov, Tesla IR)
+to carry the operator's email (stockanalysis, Pyth (removed 26 Nov 2026), Treasury, sec.gov, Tesla IR)
 or a repository URL naming the operator's GitHub account (about sixteen news
 publishers), and OpenRouter was sent the same URL as its referer.
 
@@ -119,7 +234,7 @@ the table is here::
       benzinga, pr_newswire, inside_evs,
       cleantechnica, not_a_tesla_app, motley_fool,
       stocktwits, nasdaq_halts, nhtsa (3),
-      ir_tesla, stockanalysis_quote, pyth_hermes,
+      ir_tesla, stockanalysis_quote, pyth_hermes (removed 26 Nov 2026),
       treasury_rates
     globe_newswire                                200                 000 (reset)
     bing_news                                     200, 361 B HTML     200, 1,666 B RSS
@@ -254,6 +369,25 @@ class Fetcher:
     _last_call: dict[str, float] = field(default_factory=dict)
     _not_before: dict[str, float] = field(default_factory=dict)
     """Per host, the monotonic time a ``Retry-After`` said not to ask before."""
+    _adopted: dict[str, str] = field(default_factory=dict)
+    """Per URL asked, the address a permanent redirect (301 or 308) led to, and
+    that answered 200. Asked directly from then on, for the life of the process:
+    the log of 20 Nov 2026 counted 661 to 962 redirects from one feed, each
+    followed by the request the redirect pointed at (DATA-6). Same host only, and
+    only after the target answered 200: ``pr_newswire`` answers 301 to a target
+    that returns 404, and adopting that would turn a flaky feed into a dead one.
+    A 4xx from an adopted target drops the adoption, so the original is read
+    afresh."""
+    _forbidden_until: dict[str, float] = field(default_factory=dict)
+    """Per URL, the ``hold_clock`` time before which a 403 says not to ask."""
+    _forbidden_count: dict[str, int] = field(default_factory=dict)
+    """Per URL, how many 403s in a row. A 200 or a 304 clears it."""
+    hold_clock: Callable[[], float] = time.monotonic
+    _tls: threading.local = field(default_factory=threading.local,
+                                  compare=False, repr=False)
+    """Where ``_send`` leaves the permanent redirect it saw for the request this
+    thread is making. ``_send``'s signature and return shape are fixed (tests
+    replace it), so the target travels beside the result, never in it."""
     _lock: threading.RLock = field(default_factory=threading.RLock,
                                    compare=False, repr=False)
 
@@ -339,8 +473,12 @@ class Fetcher:
         headers: dict[str, str] | None = None,
         now: dt.datetime | None = None,
         conditional: bool = True,
+        forbidden_hold_s: float | None = None,
     ) -> FetchResult:
         """Fetch one URL, updating health and the breaker.
+
+        ``forbidden_hold_s`` is the first hold after a 403 for THIS call's URL
+        (default :data:`FORBIDDEN_HOLD_BASE_S`); each further 403 in a row doubles it.
 
         Never raises on a network failure. A dead source is a state the system
         handles, not an exception that unwinds a trading cycle.
@@ -379,6 +517,21 @@ class Fetcher:
                 replay = entry.body if entry else None
                 return FetchResult(url, _NOT_DUE, replay,
                                    from_cache=replay is not None, error=why)
+
+            # A URL that answered 403 is not asked again until its hold ends.
+            # Answered as a failed request that sent nothing (status 0, no new
+            # failure recorded), not as a not-due skip: a not-due result keeps a
+            # contended host's turn (`fetch_news`), and one forbidden feed would
+            # then hold the slot that its neighbours on the host are owed.
+            held_until = self._forbidden_until.get(url)
+            if held_until is not None:
+                left = held_until - self.hold_clock()
+                if left > 0:
+                    replay = entry.body if entry else None
+                    return FetchResult(
+                        url, 0, replay, from_cache=replay is not None,
+                        error=f"HTTP 403 from {host}; not asked again for "
+                              f"{left:.0f}s")
 
             # A host whose crawl delay has not elapsed is skipped, not waited on
             # -- and the body it last returned is handed back with the skip.
@@ -424,6 +577,9 @@ class Fetcher:
             # and reading `entry` outside the walrus it used to be bound by was
             # a NameError waiting for the first server to do that.
             cached_body = entry.body if entry else None
+            # The address actually asked: the one a permanent redirect led to,
+            # when one was adopted. Everything else here stays keyed on `url`.
+            request_url = self._adopted.get(url, url)
 
         if wait > 0:
             time.sleep(wait)
@@ -431,9 +587,10 @@ class Fetcher:
         last_error = "unknown"
         for attempt in range(self.max_retries + 1):
             started = time.monotonic()
+            self._tls.redirect = None
             try:
                 status, resp_headers, content = self._send(
-                    url, req_headers, deadline=started + self.timeout_s)
+                    request_url, req_headers, deadline=started + self.timeout_s)
             except Exception as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
                 if attempt < self.max_retries and self._may_retry(
@@ -482,6 +639,7 @@ class Fetcher:
 
             if status == 304:
                 with self._lock:
+                    self._forgive(url)
                     self.breaker.record_success(host)
                     # A 304 means alive with nothing new; the caller keeps its
                     # prior content timestamp rather than being marked stale.
@@ -501,15 +659,30 @@ class Fetcher:
 
             if status == 200:
                 with self._lock:
+                    self._forgive(url)
                     self.breaker.record_success(host)
                     self._cache[url] = _CacheEntry(
                         etag=resp_headers.get("ETag"),
                         last_modified=resp_headers.get("Last-Modified"),
                         body=content,
                     )
+                    moved_to = getattr(self._tls, "redirect", None)
+                    if moved_to and moved_to != request_url:
+                        self._adopted[url] = moved_to
+                        log.info("fetch: %s moved permanently to %s and that "
+                                 "answered 200; asking it directly for the rest "
+                                 "of this run", _loggable_url(url),
+                                 _loggable_url(moved_to))
                 return FetchResult(url, 200, content, elapsed_s=elapsed)
 
             last_error = f"HTTP {status}"
+            if request_url != url and 400 <= status < 500 and status != 429:
+                # An adopted target that says no is not where the feed lives any
+                # more: forget it, and the next poll reads the redirect afresh.
+                with self._lock:
+                    self._adopted.pop(url, None)
+            if status == 403:
+                self._forbid(url, forbidden_hold_s)
             break
 
         with self._lock:
@@ -519,6 +692,22 @@ class Fetcher:
         return FetchResult(url, 0, None, error=last_error)
 
     # ----------------------------------------------------------------- utils
+    def _forbid(self, url: str, base_s: float | None = None) -> None:
+        """A 403: do not ask this URL again for a while, longer each time."""
+        base = FORBIDDEN_HOLD_BASE_S if not base_s or base_s <= 0 else float(base_s)
+        with self._lock:
+            n = self._forbidden_count.get(url, 0) + 1
+            self._forbidden_count[url] = n
+            hold = min(base * 2.0 ** min(n - 1, 16), FORBIDDEN_HOLD_CAP_S)
+            self._forbidden_until[url] = self.hold_clock() + hold
+        log.warning("fetch: %s answered 403 (number %d in a row); not asked "
+                    "again for %.0fs", _loggable_url(url), n, hold)
+
+    def _forgive(self, url: str) -> None:
+        """Any answer that is not a 403 ends the hold. Caller holds the lock."""
+        self._forbidden_count.pop(url, None)
+        self._forbidden_until.pop(url, None)
+
     def _rate_limit_wait(self, host: str) -> float:
         """Seconds still owed to this host before it may be asked again.
 
@@ -593,6 +782,7 @@ class Fetcher:
         with self._client.stream("GET", url, headers=headers) as resp:
             if resp.status_code != 200:
                 return resp.status_code, resp.headers, None
+            self._tls.redirect = _permanent_target(resp, url)
             chunks: list[bytes] = []
             declared = resp.headers.get("Content-Length", "")
             owed = int(declared) if declared.isdigit() else None

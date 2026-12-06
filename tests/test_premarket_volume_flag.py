@@ -284,9 +284,15 @@ def test_the_cycle_calls_the_recorder_from_where_signal_readings_are_recorded():
     (BACKLOG.md 5c.2's own instruction: plug into the existing cycle, do not
     invent a new one), not a separate scheduler or thread.
     """
+    import re
+
     src = pathlib.Path(app_mod.__file__).read_text()
-    assert ("self._record_signal_readings(result, snap)\n"
-            "        self._record_premarket_volume_flag(result)" in src), (
+    # N2 (20 Nov 2026) wraps each call in `with self._step(...)` to time it; the two calls are still
+    # adjacent statements of `_record_history`, the volume flag right after the signal readings.
+    assert re.search(
+        r'self\._record_signal_readings\(result, snap\)\n\s+'
+        r'with self\._step\("history\.premarket_volume"\):\n\s+'
+        r'self\._record_premarket_volume_flag\(result\)', src), (
         "the volume flag is not recorded beside the shock detector's own cycle")
     assert "def _record_premarket_volume_flag" in src
 

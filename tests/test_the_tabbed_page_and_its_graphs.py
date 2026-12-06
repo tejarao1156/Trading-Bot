@@ -24,9 +24,14 @@ from tests.test_dashboard_render import INDEX, script_source
 from tests.ui7_support import position, status
 
 HTML = INDEX.read_text(encoding="utf-8")
-TABS = ("paper", "shadow", "llm-council", "data")
+TABS = ("paper", "shadow", "data")
 # UI-8 step 1 (2026-11-05): twelve tabs down to two; 8 Nov 2026 added two more, deliberately,
 # on top of that cut (LLM Council, Data) -- not a regrowth of the twelve it removed.
+# LAYOUT C, group 1 (26 Nov 2026): the tabs are gone. `TABS` is kept for the tests that ask what the page does when it is opened at an
+# OLD tab address (it must show every strip and every figure whatever the address says); `PLACES` is where a panel sits now: the nine
+# sections, the always-visible block and the header.
+PLACES = ("sec-trades", "sec-strategies", "sec-why", "sec-money", "sec-learning", "sec-health", "sec-market", "sec-switches", "sec-logs",
+          "attention")
 
 
 def go(tmp_path: Path, routes: dict, body: str, *, pre: str = ""):
@@ -377,37 +382,30 @@ def test_the_dead_feed_banner_fired_after_the_close(tmp_path):
 
 # ================================================================== routing
 def test_a_tab_link_did_not_survive_a_reload(tmp_path):
-    """The URL hash is the whole state: #shadow reopens Shadow/Learning, and storage that
-    throws (a private window) changes nothing.
-
-    UI-8 step 1 (2026-11-05) cut TABS to ("paper", "shadow"); the cases below are the same shape
-    as before (exact match, query string stripped, case-insensitive, nonsense falls back to the
-    default, a remembered tab fills in when the URL names none, the URL wins over a remembered
-    tab), rewritten onto the two tabs that exist now."""
+    """LAYOUT C (26 Nov 2026, his answer 1: "Layout: A", then 17:23:41 ET: "i like option c ..."): there are no tabs. The address
+    still opens: an OLD tab name (#paper, #shadow, #data), in any case and with a query string, is taken out of the address and opens
+    nothing; `applyTab()` returns nothing (it used to return the tab to show); a page opened at a nonsense hash keeps it (it may be a
+    filter of a later step); a throwing localStorage changes nothing. What the reader opened comes back from storage, not from the
+    address (tests/test_what_the_reader_opened_stayed_open.py)."""
     body = """
 const out={};
-const blocked={get(){ throw new Error('blocked'); }};
-const cases=[['#shadow',null],['#shadow?x=1',null],['#SHADOW',null],['#nonsense',null],['',null],
-             ['','shadow'],['#paper','shadow'],['#shadow','']];
-for(const [hash,stored] of cases){
-  const w=window;
-  w.location={hash};
-  if(stored===null) Object.defineProperty(w,'localStorage',{configurable:true,get(){ throw new Error('blocked'); }});
-  else Object.defineProperty(w,'localStorage',{configurable:true,value:{getItem:()=>stored,setItem(){}}});
-  const replaced=[]; w.history={replaceState:(a,b,u)=>replaced.push(u)};
-  out[hash+'|'+stored]=[applyTab(),replaced];
+const cases=[['#shadow'],['#shadow?x=1'],['#SHADOW'],['#paper'],['#data'],['#nonsense'],[''],['#shadow&open=sec-health']];
+for(const [hash] of cases){
+  window.location={hash,pathname:'/',search:''};
+  Object.defineProperty(window,'localStorage',{configurable:true,get(){ throw new Error('blocked'); }});
+  const replaced=[]; window.history={replaceState:(a,b,u)=>replaced.push(u)};
+  out[hash]=[applyTab(),replaced];
 }
 __out=out;"""
     out = go(tmp_path, S.routes(), body)
-    assert out["#shadow|null"][0] == "shadow"
-    assert out["#shadow?x=1|null"][0] == "shadow"
-    assert out["#SHADOW|null"][0] == "shadow"
-    assert out["#nonsense|null"][0] == "paper" and out["#nonsense|null"][1] == ["#paper"]
-    assert out["|null"][0] == "paper"
-    assert out["|shadow"][0] == "shadow" and out["|shadow"][1] == ["#shadow"], (
-        "a remembered tab did not come back when the URL names none")
-    assert out["#paper|shadow"][0] == "paper", "the URL lost to the remembered tab"
-    assert out["#shadow|"][0] == "shadow"
+    for hash, (returned, _replaced) in out.items():
+        assert returned is None, f"{hash}: applyTab() returned {returned!r}: it names a tab that does not exist any more"
+    assert out["#shadow"][1] == ["/"] and out["#paper"][1] == ["/"] and out["#data"][1] == ["/"], (
+        "an old tab name was left in the address, so a reload or a copied link carries a tab the page does not have")
+    assert out["#SHADOW"][1] == [] and out["#shadow?x=1"][1] == [], (
+        "only the exact old names are taken out: a longer or differently written address is somebody's filter and is left alone")
+    assert out["#nonsense"][1] == [] and out[""][1] == [], "an address that holds no old tab name was rewritten"
+    assert out["#shadow&open=sec-health"][1] == ["/"], "the old tab name and the `open` pair must both leave the address"
 
 
 # ===================================================== Home counts and cents
@@ -456,12 +454,14 @@ def test_the_home_pnl_disagreed_with_the_pnl_endpoint(tmp_path):
 
 
 def test_an_unrealised_total_was_summed_over_a_missing_price(tmp_path):
+    """LAYOUT C, group 1, step 3 (26 Nov 2026): the sum moved with the "Current trades" table (`homepos`, `t-home-pos`, gone) to the cell
+    "Held now" of the money line: "unrealised unknown (a price is missing)" when a lot has no mark, never a smaller number."""
     r = S.routes(**{"/api/positions": [position(mark=1.10), position("TSLA261002C00360000", mark=None)]})
-    out = go(tmp_path, r, "__out={tag:__els['t-home-pos'].textContent, rows:__els['homepos'].innerHTML};")
-    assert "unknown (a price is missing)" in out["tag"] and "+$" not in out["tag"]
+    out = go(tmp_path, r, "__out={held:__els['home-today'].innerHTML, rows:__els['positions'].innerHTML};")
+    assert "unknown (a price is missing)" in out["held"] and "+$" not in out["held"].split("Held now")[1]
     assert "no price" in out["rows"]
     ok = go(tmp_path, S.routes(**{"/api/positions": [position(mark=1.10), position("TSLA261002C00360000", mark=0.90)]}),
-            "__out=__els['t-home-pos'].textContent;")
+            "__out=__els['home-today'].innerHTML;")
     assert "unrealised +$10.00" in ok, ok           # +15.00 and -5.00, to the cent
 
 
@@ -617,24 +617,22 @@ def test_the_news_feed_buried_a_story_the_classifier_could_not_place(tmp_path):
 
 # =========================================================== lazy rendering
 def test_every_tab_was_redrawn_on_every_poll(tmp_path):
-    """The active tab and Paper Trading are drawn each poll (UI-8 step 1, 2026-11-05: Paper
-    Trading now holds the "always drawn" role Home used to -- `want(tab)` returns true for
-    `tab==="paper"` unconditionally); the one other tab, Shadow/Learning, waits to be opened and
-    is then drawn from the reads already in hand -- no new request."""
-    pre = "window.location={hash:'#paper'}; applyTab();"
+    """LAYOUT C (26 Nov 2026): there is no `want(tab)` and no tab to wait for. Every panel is drawn at each poll from the reads in hand,
+    a closed section too (each in its own `draw`, so one that throws does not stop the others), and an address that names an old tab
+    changes nothing about that. Opening a section is a click on a `<details>`: it makes no request and moves no data (the page lock)."""
     body = """
 const before={lab:__els['lab'].innerHTML, graphs:__els['gr-equity'].innerHTML,
               home:__els['home-today'].innerHTML, hdr:__els['c-live'].textContent};
 const n0=Object.values(__fetches).reduce((a,b)=>a+b,0);
 window.location={hash:'#shadow'}; onHashChange();
 const n1=Object.values(__fetches).reduce((a,b)=>a+b,0);
-__out={before, labAfter:__els['lab'].innerHTML, cur:currentTab, requests:n1-n0};"""
-    out = go(tmp_path, S.routes(), body, pre=pre)
+__out={before, labAfter:__els['lab'].innerHTML, hasWant:typeof want, hasCur:typeof currentTab, requests:n1-n0};"""
+    out = go(tmp_path, S.routes(), body, pre="window.location={hash:'#paper'}; applyTab();")
     b = out["before"]
-    assert b["lab"] == "", "the closed Shadow/Learning tab was drawn while Paper Trading was active"
-    assert b["graphs"] and b["home"] and b["hdr"], "the open tab, Paper Trading or the header was not drawn"
-    assert out["cur"] == "shadow" and out["labAfter"], "opening the tab did not draw it"
-    assert out["requests"] == 0, "opening a tab made a request"
+    assert b["lab"] and b["graphs"] and b["home"] and b["hdr"], "a panel was not drawn at the first poll"
+    assert out["labAfter"], "the Lab was blank after the address changed"
+    assert out["hasWant"] == "undefined" and out["hasCur"] == "undefined", "the page still holds a per-tab draw gate"
+    assert out["requests"] == 0, "a hash change made a request"
 
 
 # ==================================================== no panel vanished
@@ -647,7 +645,9 @@ def verify_ui_panels():
 
 
 class Where(HTMLParser):
-    """Which pane (or the header) every element id sits in, and how often an id occurs."""
+    """Which place (a section of layout C, the always-visible block or the header) every element id sits in, and how often an id occurs.
+
+    LAYOUT C (26 Nov 2026): the places are the `details.sec` sections (by their id), `#attention` and `<header>`."""
 
     def __init__(self):
         super().__init__()
@@ -659,8 +659,9 @@ class Where(HTMLParser):
         a = dict(attrs)
         if tag in {"br", "meta", "link", "hr", "img", "input", "col"}:
             return
-        pane = a.get("data-pane") if "pane" in (a.get("class") or "").split() else None
-        self.stack.append((tag, pane))
+        classes = (a.get("class") or "").split()
+        place = a.get("id") if tag == "details" and "sec" in classes else ("attention" if a.get("id") == "attention" else None)
+        self.stack.append((tag, place))
         if "id" in a:
             self.seen[a["id"]] = self.seen.get(a["id"], 0) + 1
             where = next((p for _t, p in reversed(self.stack) if p), None)
@@ -684,34 +685,37 @@ def placements():
 
 
 def test_a_panel_vanished_when_the_tabs_were_introduced(tmp_path):
+    """Every panel `scripts/verify_ui.py` lists is on the page once, in a section, in the always-visible block or in the header (layout C,
+    26 Nov 2026: it was "under a tab"), and each one draws something."""
     panels = verify_ui_panels()
     w = placements()
     assert len(panels) >= 40
     for label, eid, _empty in panels:
         assert eid in w.where, f"{label}: #{eid} is not on the page at all"
         assert w.seen[eid] == 1, f"#{eid} appears {w.seen[eid]} times"
-        assert w.where[eid] in TABS or w.where[eid] == "header", (
-            f"{label}: #{eid} is under no tab")
-    assert {e for _l, e, _ in panels if w.where[e] == "header"} >= {"c-live", "c-level", "c-session"}
+        assert w.where[eid] in PLACES or w.where[eid] == "header", (
+            f"{label}: #{eid} is in no section, not in the always-visible block and not in the header")
+    assert {e for _l, e, _ in panels if w.where[e] == "header"} >= {"c-live", "c-session", "c-open"}
     assert "mcbanner" in {e for _l, e, _ in panels}, "the money-confidence banner is not in PANELS"
-    # Every tab holds panels.
-    for t in TABS:
+    # Every place holds panels.
+    for t in PLACES:
         assert any(v == t for v in w.where.values()), t
-    # And each panel RENDERS when its tab is the open one.
+    # And each panel RENDERS from the reads in hand, closed section or not.
     from tests.ui7_routes import in_session_routes
     routes = {**in_session_routes(), **{k: v for k, v in S.routes().items()
                                         if k in ("/api/pnl", "/api/trades", "/api/intraday")}}
     routes["/api/positions"] = [position()]
-    by_tab: dict[str, list] = {}
+    by_place: dict[str, list] = {}
     for label, eid, empty in panels:
-        by_tab.setdefault(w.where[eid], []).append((label, eid, empty))
-    for tab in TABS:
-        body = (f"window.location={{hash:'#{tab}'}}; applyTab(); paint(lastD);"
-                " const o={}; for(const id of %s) o[id]=(__els[id].innerHTML||__els[id].textContent||'').length;"
-                " __out=o;" % js([e for _l, e, _ in by_tab.get(tab, [])]))
+        by_place.setdefault(w.where[eid], []).append((label, eid, empty))
+    for place in (*PLACES, "header"):
+        ids = js([e for _l, e, _ in by_place.get(place, [])])
+        body = ("paint(lastD);"
+                f" const o={{}}; for(const id of {ids}) o[id]=(__els[id].innerHTML||__els[id].textContent||'').length;"
+                " __out=o;")
         out = go(tmp_path, routes, body)
-        for label, eid, empty in by_tab.get(tab, []):
-            assert empty or out[eid] > 0, f"{label} (#{eid}) is blank on the {tab} tab"
+        for label, eid, empty in by_place.get(place, []):
+            assert empty or out[eid] > 0, f"{label} (#{eid}) is blank in {place}"
 
 
 # ============================================================ the theme

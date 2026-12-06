@@ -365,12 +365,16 @@ class NewsReading:
     up: int
     down: int
     unclear: int
-    social_up: int
-    social_down: int
-    social_unclear: int
-    social_up_conf: float
-    social_down_conf: float
-    social_unclear_conf: float
+    social_up: int | None
+    social_down: int | None
+    social_unclear: int | None
+    social_up_conf: float | None
+    social_down_conf: float | None
+    social_unclear_conf: float | None
+    """The six social tallies are ``None`` (unknown, NULL in the record) when no social source
+    answered within :data:`NEWS_OK_WITHIN_MIN` and no social cluster is in the window: a source that
+    is OFF (StockTwits shipped disabled, F-SW1) is not "up 0 / down 0 / unclear 0" (L-5 (c), the
+    G5 review's D13). A source that answered and found nothing is a measured zero."""
     entries: tuple[dict, ...]
     """In-window non-social clusters: id, direction, confidence, first_seen."""
 
@@ -391,6 +395,21 @@ def _news_healthy(feeds: Sequence[NewsFeedState] | None,
                    f"{NEWS_OK_WITHIN_MIN} minutes")
 
 
+def _social_answered(feeds: Sequence[NewsFeedState] | None, called_at: dt.datetime) -> bool:
+    """Whether a SOCIAL feed answered within the hour (the horizon :func:`_news_healthy` gives the
+    non-social ones). A feed never heard from, one whose answer is dated after the call, and one
+    that carries no zone are not answers."""
+    horizon = dt.timedelta(minutes=NEWS_OK_WITHIN_MIN)
+    for feed in feeds or ():
+        if not feed.social or feed.last_success is None:
+            continue
+        if feed.last_success.tzinfo is None or feed.last_success > called_at:
+            continue
+        if called_at - feed.last_success <= horizon:
+            return True
+    return False
+
+
 def read_news(votes: Sequence[NewsVote] | None,
               feeds: Sequence[NewsFeedState] | None,
               session: Session, called_at: dt.datetime) -> NewsReading:
@@ -402,6 +421,10 @@ def read_news(votes: Sequence[NewsVote] | None,
     ``unclear`` cluster never counts however confident (CC9). When no
     non-social feed has answered lately the reading is **unknown** and ``net``
     is ``None``: no news is not the same as no news *seen* (CC10).
+
+    The social tallies follow the same rule (L-5 (c)): known (an integer, possibly 0) when a social
+    feed answered within the hour or a social cluster is in the window, else ``None``. Nothing
+    votes on them either way.
     """
     _aware(called_at, "called_at")
     healthy, why = _news_healthy(feeds, called_at)
@@ -415,6 +438,7 @@ def read_news(votes: Sequence[NewsVote] | None,
     up = down = unclear = 0
     s_up = s_down = s_unc = 0
     s_up_c = s_down_c = s_unc_c = 0.0
+    social_seen = False
     net = 0.0
     entries: list[dict] = []
     for v in sorted(votes, key=lambda x: x.cluster_id):
@@ -426,6 +450,7 @@ def read_news(votes: Sequence[NewsVote] | None,
         if seen > called_at:
             continue
         if v.social:
+            social_seen = True
             if v.direction == "up":
                 s_up += 1
                 s_up_c += v.confidence
@@ -447,12 +472,17 @@ def read_news(votes: Sequence[NewsVote] | None,
             unclear += 1
         if v.direction in ("up", "down") and v.confidence >= NEWS_MIN_CONF:
             net += v.confidence if v.direction == "up" else -v.confidence
+    social_known = social_seen or _social_answered(feeds, called_at)
     return NewsReading(
         ok=healthy, why=why, net=net if healthy else None,
         up=up, down=down, unclear=unclear,
-        social_up=s_up, social_down=s_down, social_unclear=s_unc,
-        social_up_conf=s_up_c, social_down_conf=s_down_c,
-        social_unclear_conf=s_unc_c, entries=tuple(entries))
+        social_up=s_up if social_known else None,
+        social_down=s_down if social_known else None,
+        social_unclear=s_unc if social_known else None,
+        social_up_conf=s_up_c if social_known else None,
+        social_down_conf=s_down_c if social_known else None,
+        social_unclear_conf=s_unc_c if social_known else None,
+        entries=tuple(entries))
 
 
 # ----------------------------------------------------------------------- gex

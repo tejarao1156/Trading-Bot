@@ -131,7 +131,12 @@ def served_view(data_dir: str | Path | None, now: dt.datetime) -> dict[str, Any]
 
 
 def _served_view(data_dir: str | Path | None, now: dt.datetime) -> dict[str, Any]:
-    base = Path(str(data_dir or (Path.home() / ".trading-bot"))).expanduser() / REPORT_DIR
+    # DATA-DIR (21 Nov 2026): no fallback to the live data folder. A state with no `data_dir` read the REAL folder, which
+    # made a test depend on the host; with none, no report can be looked for and the page says so.
+    if not isinstance(data_dir, (str, os.PathLike)) or not str(data_dir):
+        return _unavailable("not_produced", "the configuration has no data_dir, so no report can be looked for "
+                                            "(there is no fallback to a default folder)")
+    base = Path(str(data_dir)).expanduser() / REPORT_DIR
     pointer = base / LATEST_NAME
     if not pointer.exists():
         return _unavailable(

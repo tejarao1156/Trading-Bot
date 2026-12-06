@@ -70,6 +70,8 @@ MONEY_PATH = (
     "compute/contract_selection.py",  # its contract pick, shared with two others (11 Nov 2026)
     "compute/decision.py",      # the ranker every proposer draws from
     "app.py",                   # the cycle that assembles and submits
+    "paper_trading/compute/long_term.py",       # the proposer that trades on paper since 27 Oct 2026, and its profile
+    "paper_trading/risk/long_term_exits.py",    # long_term's own exit rule (the stop, the target, the profit floor)
 )
 """The modules a number has to be read in before it can move money.
 
@@ -492,6 +494,23 @@ def test_a_band_whose_maximum_falls_under_its_minimum_refuses_everything():
         assert any(upper in c for c in complaints), complaints
 
 
+READ_THROUGH_A_NAMED_CONSTANT = {
+    "long_term_profit_floor_arm": ("paper_trading/compute/long_term.py", "_FLOOR_ARM_KEY"),
+    "long_term_profit_floor_level": ("paper_trading/compute/long_term.py", "_FLOOR_LEVEL_KEY"),
+}
+"""Keys a money-path module reads as ``config[NAME]``, where ``NAME = "<key>"`` is a module constant (the walk above sees only
+string literals). Each is checked in the source, so a module that stops reading the key fails the test (the profit floor, wave 5,
+24 Nov 2026: ``profit_floor_from_config`` reads both keys this way)."""
+
+
+def _read_through_a_named_constant(key: str) -> bool:
+    if key not in READ_THROUGH_A_NAMED_CONSTANT:
+        return False
+    rel, name = READ_THROUGH_A_NAMED_CONSTANT[key]
+    source = (SRC / rel).read_text()
+    return f'{name} = "{key}"' in source and f"config[{name}]" in source
+
+
 def test_every_relation_names_real_keys_that_the_money_path_reads():
     """A relation between keys nothing reads protects nothing.
 
@@ -502,13 +521,21 @@ def test_every_relation_names_real_keys_that_the_money_path_reads():
     for lower, upper, strict, why in RELATIONS:
         for key in (lower, upper):
             assert key in DEFAULTS, f"{key} in RELATIONS is not a setting"
-            assert key in read, (
+            assert key in read or _read_through_a_named_constant(key), (
                 f"{key} in RELATIONS is not read on the money path any more")
+
             assert key in BOUNDS, f"{key} is in RELATIONS but has no range"
         assert isinstance(strict, bool)
         assert why and len(why) > 20, (
             f"{lower}/{upper} has no stated consequence; a relation nobody can "
             f"justify is one the next reader will delete")
+
+
+def test_a_key_read_through_a_named_constant_was_not_checked_in_the_source():
+    """The allowance above is checked, not trusted: each key is defined as its module's constant and read through it."""
+    for key in READ_THROUGH_A_NAMED_CONSTANT:
+        assert _read_through_a_named_constant(key), key
+    assert not _read_through_a_named_constant("long_term_stop_fraction")
 
 
 # ------------------------------------------------------- the cost gate (R6)

@@ -164,6 +164,7 @@ from tbot.learning.tier_promotion import (
     STRATEGY_TAGS,
     TUNABLE_KEYS,
     strategy_outcomes_since_version,
+    strategy_unfilled_what_if_since_version,
 )
 from tbot.market_calendar import ET, session_for
 from tbot.research.metrics import TradeResult, compute_metrics
@@ -593,6 +594,25 @@ def _dead_zone_floor(key: str) -> float:
     return DEAD_ZONE_FRACTION * (hi - lo)
 
 
+def _unfilled_clause(conn: sqlite3.Connection, strategy: str) -> str:
+    """What the "only N independent trade(s)" reason adds about the what-if rows left out of N
+    (LEARN-3; L-5 (a), 21 Nov 2026): empty when none was, and for a strategy that places no order
+    from a row; a statement that the order ledger could not be read when it could not (unknown is
+    not zero). Never raises: this text must not stop a proposal pass."""
+    try:
+        unfilled = strategy_unfilled_what_if_since_version(conn, strategy)
+    except Exception:           # a cycle never raises; the reason stands without the clause
+        log.warning("parameter_tuner: could not count the what-if rows with no filled entry "
+                    "order for %s", strategy, exc_info=True)
+        return ""
+    if unfilled is None:
+        return (" (the order ledger could not be read, so no what-if row was shown to have a "
+                "filled entry order)")
+    if unfilled:
+        return (f" ({unfilled} what-if row(s) had no filled entry order and are not counted)")
+    return ""
+
+
 def propose_nudge(conn: sqlite3.Connection, strategy: str, key: str, *,
                   current_value: float) -> Proposal | Insufficient:
     """Propose a bounded nudge to ``key`` for ``strategy``, or say honestly why not.
@@ -629,7 +649,8 @@ def propose_nudge(conn: sqlite3.Connection, strategy: str, key: str, *,
 
     if n < MIN_TRADES_TO_PROPOSE:
         return Insufficient(strategy, key, n,
-                            f"only {n} independent trade(s); needs {MIN_TRADES_TO_PROPOSE}")
+                            f"only {n} independent trade(s); needs {MIN_TRADES_TO_PROPOSE}"
+                            + _unfilled_clause(conn, strategy))
 
     fn = _MEASURED_TARGET_FNS.get(key)
     if fn is None:
@@ -691,6 +712,14 @@ def record_proposal(conn: sqlite3.Connection, outcome: Proposal | Insufficient, 
     an older one, whatever either one's source), matching this function's documented
     "a later cycle's answer must land" contract -- only a *rejection* is held back, and only
     when something proposed is already standing.
+
+    Also appends to `strategy_parameter_proposal_history` (RUN-NOW-TRIGGER, 15 Nov 2026) --
+    but only when the computed `(status, proposed_value)` actually differs from the most
+    recent existing history row for this `(strategy, key)`, mirroring the council's own
+    `matches_reviewed_proposal` dedup idiom. The live table above still only ever holds the
+    one current row; this is a separate, append-only record so a recommendation superseded by
+    a different one before anyone acts on it is never silently lost -- harmless at once-a-day
+    cadence, a real gap once the pipeline can run on demand several times a day.
     """
     if now.tzinfo is None:
         raise ValueError("record_proposal: now must be tz-aware")
@@ -728,7 +757,34 @@ def record_proposal(conn: sqlite3.Connection, outcome: Proposal | Insufficient, 
             "source=excluded.source",
             (strategy, key, current_value, proposed_value, measured_target, n,
              status, reason, proposed_at, recorded_at, source))
+        last = conn.execute(
+            "SELECT status, proposed_value FROM strategy_parameter_proposal_history "
+            "WHERE strategy = ? AND key = ? ORDER BY id DESC LIMIT 1",
+            (strategy, key)).fetchone()
+        changed = last is None or (last["status"], last["proposed_value"]) != (
+            status, proposed_value)
+        if changed:
+            conn.execute(
+                "INSERT INTO strategy_parameter_proposal_history (strategy, key, "
+                "current_value, proposed_value, measured_target, independent_n, status, "
+                "reason, proposed_at, recorded_at, source) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (strategy, key, current_value, proposed_value, measured_target, n,
+                 status, reason, proposed_at, recorded_at, source))
         conn.commit()
+
+
+def proposal_history_for(conn: sqlite3.Connection, strategy: str, key: str, *,
+                         limit: int = 6) -> list[sqlite3.Row]:
+    """Every value `strategy_parameter_proposal` has held for `(strategy, key)`, newest
+    first, capped at `limit` -- read by `GET /api/parameter_proposals` so a human reviewing
+    a proposal on the dashboard sees the trend alongside it. (Until D12, 25 Nov 2026, the model
+    sidecar's council prompt read the same table through a door of its own,
+    `tbot.llm.proposal_history_inputs.ProposalHistoryDoor`; the sidecar and that door were
+    removed with the model layer.) Never read by anything that acts on a trade or a setting."""
+    return conn.execute(
+        "SELECT * FROM strategy_parameter_proposal_history WHERE strategy = ? AND key = ? "
+        "ORDER BY id DESC LIMIT ?", (strategy, key, limit)).fetchall()
 
 
 def proposal_rows(conn: sqlite3.Connection) -> list[sqlite3.Row]:
@@ -807,6 +863,30 @@ def _nightly_state_path(data_dir: str | Path) -> Path:
     return Path(data_dir) / NIGHTLY_STATE_FILENAME
 
 
+_NO_DATA_DIR_SAID: set[str] = set()
+"""Modules that have already said, in this process, that the configuration has no ``data_dir``. The gate is called every
+cycle and a standing fault must not write a line a minute. Tests replace it with a fresh set."""
+
+
+def _configured_data_dir(config: dict) -> str | os.PathLike[str] | None:
+    """The configured data folder, or ``None`` when the configuration has none (DATA-DIR, 21 Nov 2026).
+
+    There is NO fallback to a default folder. ``config.get("data_dir") or Path.home() / ".trading-bot"`` stood here, and a
+    configuration with no ``data_dir`` (a test, a probe) wrote the once-a-day marker into the LIVE data folder (join note
+    N5 of W2-RECORDS: a file appeared in ``~/.trading-bot/`` at 14:29 ET on 21 Nov). With none, the pass is not run, nothing
+    is read or written, and ONE error per process says so. A built bot always has the key: ``load_config`` derives its ledger
+    path from it.
+    """
+    data_dir = config.get("data_dir")
+    if isinstance(data_dir, (str, os.PathLike)) and str(data_dir):
+        return data_dir
+    if "parameter_tuner" not in _NO_DATA_DIR_SAID:
+        _NO_DATA_DIR_SAID.add("parameter_tuner")
+        log.error("parameter_tuner: the configuration has no data_dir; the nightly pass is not run and nothing is written "
+                  "(there is no fallback to a default folder: the marker follows the configured data directory only)")
+    return None
+
+
 def last_nightly_run_date(data_dir: str | Path) -> dt.date | None:
     """The trading date the nightly pass last completed on, or ``None``.
 
@@ -821,7 +901,10 @@ def last_nightly_run_date(data_dir: str | Path) -> dt.date | None:
         return None
     try:
         raw = json.loads(path.read_text())
-        return dt.date.fromisoformat(raw["last_run_date"])
+        stamped = raw["last_run_date"]
+        if stamped is None:
+            return None             # written on purpose: no pass has stamped a day (G11)
+        return dt.date.fromisoformat(stamped)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         log.warning("parameter-tuner nightly state at %s unreadable (%s); "
                    "treating as not yet run today", path, exc)
@@ -831,7 +914,13 @@ def last_nightly_run_date(data_dir: str | Path) -> dt.date | None:
 def _mark_nightly_run(data_dir: str | Path, day: dt.date) -> None:
     """Atomic write: a temp file in the same directory, then a rename (the same
     durability `opening_drive`'s own `FiredLog.save` and the other nightly runner's
-    own digest writer both use)."""
+    own digest writer both use).
+
+    D12 (25 Nov 2026): the on-demand trigger that once moved a consumed request id
+    through this file (RUN-NOW-TRIGGER, 15 Nov 2026) is gone, so the file holds the day
+    and nothing else. A state file written earlier may still carry a
+    ``last_run_now_request_id``; nothing reads it and the next write drops it.
+    """
     path = _nightly_state_path(data_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
@@ -860,16 +949,16 @@ def run_nightly_proposals(conn: sqlite3.Connection, config: dict, *,
     makes -- never skipped silently.
     """
     outcomes: list[Proposal | Insufficient] = []
-    for strategy, keys in TUNABLE_KEYS.items():
+    for strategy_name, keys in TUNABLE_KEYS.items():
         for key in keys:
             raw = config.get(key)
             try:
                 current_value = float(raw)
             except (TypeError, ValueError):
-                outcome = Insufficient(strategy, key, 0,
+                outcome = Insufficient(strategy_name, key, 0,
                                        f"current value {raw!r} for {key!r} is not a number")
             else:
-                outcome = propose_nudge(conn, strategy, key, current_value=current_value)
+                outcome = propose_nudge(conn, strategy_name, key, current_value=current_value)
             record_proposal(conn, outcome, now=now)
             outcomes.append(outcome)
     return outcomes
@@ -886,14 +975,22 @@ def maybe_run_nightly(conn: sqlite3.Connection, config: dict, *,
     cycle rather than on a separate timer: the cheapest correct design is "ask on every
     tick, do nothing most of them," not a second scheduler this bot would need to keep
     alive across a restart.
+
+    D12 (25 Nov 2026): the on-demand "Run Council Now" bypass this gate once had (RUN-NOW-TRIGGER,
+    15 Nov 2026) is gone with the model layer; the pass runs once a day after the close, as it
+    did before that trigger existed.
     """
     if now.tzinfo is None:
         raise ValueError("maybe_run_nightly: now must be timezone-aware")
     local = now.astimezone(ET)
     session = session_for(local.date())
-    if session is None or now < session.close:
+    if session is None:
         return None
-    data_dir = config.get("data_dir") or str(Path.home() / ".trading-bot")
+    data_dir = _configured_data_dir(config)
+    if data_dir is None:
+        return None
+    if now < session.close:
+        return None
     if last_nightly_run_date(data_dir) == local.date():
         return None
     outcomes = run_nightly_proposals(conn, config, now=now)

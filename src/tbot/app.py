@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import dataclasses
 import datetime as dt
+import faulthandler
 import json
 import logging
 import logging.handlers
@@ -32,7 +34,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from tbot.agents.panel import AgentPanel
 from tbot.broker.base import (
     VENUE_UNKNOWN,
     Broker,
@@ -87,9 +88,7 @@ from tbot.compute.freshmark import (
 from tbot.compute.marketview import (
     EntryLimit,
     build_view,
-    chart_only_reading,
     entry_limit,
-    structural_reading,
 )
 from tbot.compute.money_gate import real_money_refusal
 from tbot.compute.premarket import BarsRead, NewsFeedState, gap_quote_from_extended
@@ -103,7 +102,14 @@ from tbot.compute.shock import (
     read_shock,
 )
 from tbot.compute.timeto import market_date
-from tbot.config import DEFAULTS, DRIVE_TRIGGER_ROLLBACK, load_config
+from tbot.config import (
+    DEFAULTS,
+    DRIVE_TRIGGER_ROLLBACK,
+    PAPER,
+    PROD,
+    load_config,
+    paper_loss_halts_off,
+)
 from tbot.data.bars import (
     BarSeries,
     StockAnalysisBarClient,
@@ -116,11 +122,11 @@ from tbot.data.events import (
     MACRO_SCHEDULE,
     TSLA_SCHEDULE,
     earnings_blackout_mode,
-    is_in_event_window,
 )
 from tbot.data.fetch import Fetcher
+from tbot.data.held_read import MAX_STAMP_AHEAD_S
 from tbot.data.news import SOCIAL_SOURCES, NewsCluster, NewsItem
-from tbot.data.quote import StockAnalysisQuoteClient
+from tbot.data.quote import StockAnalysisQuoteClient, quote_ask, quote_hours_boot_line
 from tbot.data.quote_overlay import apply_overlay as apply_quote_overlay
 from tbot.data.rates import refresh_rates
 from tbot.data.sources import (
@@ -132,18 +138,19 @@ from tbot.data.sources import (
 from tbot.data.spot import (
     MIN_POLL_INTERVAL_S,
     RotatingSpot,
-    pyth_source,
 )
 from tbot.data.watch_bars import RequestGate as MacdRsiWatchGate
 from tbot.data.webull_bars import WebullBarBook
-from tbot.data.webull_chain import SOURCE_NAME as WEBULL_CHAIN_SOURCE_NAME
 from tbot.data.webull_chain import (
+    SNAPSHOT_REQUESTS_PER_60S,
     WATCH_NOISE_RESERVE,
     SelectionBand,
     WebullChainBuilder,
     judge_held_quote,
     usable_quote_stamp,
 )
+from tbot.data.webull_chain import SOURCE_NAME as WEBULL_CHAIN_SOURCE_NAME
+from tbot.data.webull_held_read import HeldReader, held_read_request_words
 from tbot.data.webull_quotes import (
     CONNECT_TIMEOUT_S,
     MAX_SYMBOLS_PER_REQUEST,
@@ -151,33 +158,48 @@ from tbot.data.webull_quotes import (
     TBOT_WEBULL_BARS,
     TBOT_WEBULL_CHAIN,
     WebullQuotes,
+    held_read_pause_words,
     open_basis_from_reader,
 )
 from tbot.data.webull_quotes import (
     armed_for as webull_armed_for,
 )
 from tbot.engine import (
-    ROUTINE_CYCLE_NOTES,
     CycleResult,
     DiscoveredBooking,
     Engine,
     ExitRequote,
+    _is_routine_cycle_note,
 )
 from tbot.learning import shadow as shadow_loop
+from tbot.learning.desk_shadow_bar_boot import report_desk_shadow_bar
+from tbot.learning.drive_lock_boot import report_drive_lock
 from tbot.learning.earned import earned_confidence
+from tbot.learning.long_term_entry_boot import (
+    report_long_term_entry_read,
+    report_long_term_first_entry,
+    report_long_term_gate_first,
+    report_long_term_one_side,
+    report_long_term_stop_hold,
+    report_long_term_stop_rule,
+)
+from tbot.learning.long_term_entry_readings import entry_record_for
+from tbot.learning.long_term_profit_floor_boot import report_long_term_profit_floor
+from tbot.learning.long_term_same_day_boot import report_long_term_same_day
+from tbot.learning.long_term_session_end_stale_boot import report_long_term_session_end_stale
 from tbot.learning.loop import LearningLoop
+from tbot.learning.paper_loss_halts_boot import report_paper_loss_switches
 from tbot.learning.parameter_candidates import LongTermCandidateContext
 from tbot.learning.parameter_candidates import run_tuner_candidates as _run_tuner_candidates
 from tbot.learning.parameter_tuner import maybe_run_nightly as _maybe_run_tuner_nightly
 from tbot.learning.precedent import PrecedentBook
 from tbot.learning.premarket import PremarketRecorder
 from tbot.learning.premarket import boot_line as premarket_boot_line
+from tbot.learning.rule_loop_boot import report_rule_loop_switches
+from tbot.learning.state_archive_boot import report_learning_archive
 from tbot.learning.tier_promotion import STRATEGY_MODE_KEYS, promoted_strategies
-from tbot.llm.catalog import ModelCatalog
-from tbot.llm.client import OpenRouterClient
-from tbot.llm.quota import QuotaLedger
-from tbot.llm.router import DEFAULT_MODELS, DEFAULT_QUOTAS, FreeFirstRouter
 from tbot.market_calendar import ET, session_for
+from tbot.ops.build_id import mark_dry_run, report_build
 from tbot.ops.cadence import (
     HOST_CADENCE_SOURCE_NAME,
     CadenceMonitor,
@@ -185,20 +207,32 @@ from tbot.ops.cadence import (
     WakeWatcher,
     span_text,
 )
-from tbot.ops.health import CadenceSource, CapabilityLadder, SourceRegistry
+from tbot.ops.clock_lead import HostClockWatch
+from tbot.ops.health import CadenceSource, CapabilityLadder, Level, SourceRegistry
+from tbot.ops.held_keep_trying import apply_held_keep_trying, report_held_keep_trying
 from tbot.ops.hostclock import HostClock, gap_threshold_s, hidden_seconds, real_host_clock
 from tbot.ops.instance_lock import LOCK_WAIT_S, acquire_for_process
 from tbot.ops.instance_lock import lock_dir_for as _lock_dir_for_impl
 from tbot.ops.notify import Notifier, build_notifier
+from tbot.ops.state_archive import CYCLE_SWEEP_BUDGET_S as ARCHIVE_CYCLE_SWEEP_BUDGET_S
+from tbot.ops.state_archive import FINAL_SWEEP_BUDGET_S as ARCHIVE_FINAL_SWEEP_BUDGET_S
+from tbot.ops.state_archive import StateArchive
 from tbot.ops.supervisor import Checkpoint, Restart, Supervisor, Watchdog
 from tbot.paper_trading.compute.long_term import LONG_TERM, LongTermDirection
 from tbot.paper_trading.compute.long_term import contract_cost as long_term_contract_cost
 from tbot.paper_trading.compute.long_term import pick_contract as long_term_pick_contract
 from tbot.paper_trading.compute.long_term import profile_from_config as long_term_profile
+from tbot.paper_trading.compute.long_term import rank_contracts as long_term_rank_contracts
 from tbot.paper_trading.compute.long_term import read_direction as long_term_read_direction
+from tbot.paper_trading.learning.long_term_gate_first import record_gate_first
 from tbot.paper_trading.learning.long_term_giveback_shadow import record_giveback_shadow_reading
 from tbot.paper_trading.learning.long_term_trend_shadow import record_trend_shadow_reading
+from tbot.paper_trading.risk.long_term_gate_first import (
+    GATE_FIRST_MAX_EXAMINED,
+    GateFirstAlternatives,
+)
 from tbot.paper_trading.storage.long_term_log import LongTermLog
+from tbot.research.big_moves import maybe_run_nightly as _maybe_run_big_moves
 from tbot.research.trials import TrialRegistry
 from tbot.risk.cost_gate import (
     CAP_KEYS,
@@ -220,7 +254,7 @@ from tbot.risk.drawdown import (
 from tbot.risk.drawdown import (
     float_state as drawdown_state,
 )
-from tbot.risk.exits import ExitRules, MacdRsiExitVerdict
+from tbot.risk.exits import ExitRules, MacdRsiExitVerdict, event_aware_rules
 from tbot.risk.losing_streak import (
     CLEAR_COMMAND as STREAK_CLEAR_COMMAND,
 )
@@ -239,7 +273,11 @@ from tbot.risk.portfolio import (
     venue_parts,
     venues_disagree,
 )
-from tbot.risk.r17_report import report_earnings_blackout
+from tbot.risk.r17_report import (
+    next_report_sentence,
+    report_earnings_blackout,
+    same_day_scope_words,
+)
 from tbot.risk.rules import passes_liquidity
 from tbot.shadow_learning.compute.macd_rsi import MACD_RSI_CONFIDENCE
 from tbot.shadow_learning.compute.macd_rsi import STRATEGY as MACD_RSI
@@ -261,7 +299,6 @@ from tbot.shadow_learning.compute.signal_desk import LIVE_SIGNALS, propose_signa
 from tbot.shadow_learning.learning.drive_earn_back import (
     maybe_run_nightly as _maybe_run_drive_earn_back,
 )
-from tbot.shadow_learning.learning.model_proposed_books import active_books
 from tbot.shadow_learning.learning.shadow_auto_promotion import (
     maybe_run_nightly as _maybe_run_shadow_auto_promotion,
 )
@@ -289,6 +326,7 @@ from tbot.storage.capital import (
     judge,
     load_capital_events,
 )
+from tbot.storage.chain_iv_history import EntryIvHistory
 from tbot.storage.config_sync import (
     apply_overlay,
     apply_tuned_row,
@@ -312,6 +350,7 @@ from tbot.storage.health_log import (
     record_source_health,
 )
 from tbot.storage.held_watch import HeldWatchRecorder
+from tbot.storage.history import atm_iv as recorder_atm_iv
 from tbot.storage.history import record_snapshot
 from tbot.storage.host_gap import (
     host_gaps,
@@ -322,6 +361,9 @@ from tbot.storage.host_gap import (
 from tbot.storage.manual_close import find_closing_fill as find_manual_close_fill
 from tbot.storage.manual_close import (
     mark_applied as mark_manual_close_applied,
+)
+from tbot.storage.manual_close import (
+    mark_expired as mark_manual_close_expired,
 )
 from tbot.storage.manual_close import (
     pending_by_symbol as manual_close_pending_by_symbol,
@@ -335,6 +377,7 @@ from tbot.storage.postmortem import RETRY_AFTER_S as POSTMORTEM_RETRY_S
 from tbot.storage.postmortem import settle_postmortems
 from tbot.storage.roundtrips import SIMULATED_VENUES
 from tbot.storage.sessions import record_exchange_session, recorded_session
+from tbot.storage.shadow import REFUSAL_DETAIL_CHARS
 from tbot.storage.trades import (
     account_curve,
     load_fills,
@@ -1167,6 +1210,386 @@ WATCH_WARN_EVERY_S = 60.0
 """A watch failure is logged at WARNING at most this often; the rest go to DEBUG (the 56,669
 warnings pattern CLAUDE.md records, at twelve ticks a minute)."""
 
+LIVE_TIERS_MIN_INTERVAL_S = 120.0
+"""Spacing, in cycle-clock seconds, between two reads of the live strategy tiers for the page
+(``Application._publish_live_tiers``). The engine reads the tiers only for a tagged candidate that
+passed every risk rule, so the page's publish is the MAIN reader. Each read is a round trip to the
+settings table, logs one INFO line and one WARNING per changed row, rewrites ``config_cache.json``
+and re-declares the cycle seconds. Two minutes leaves the page's 15-minute tier age bound
+(``TIER_MAX_AGE_S`` in the page) plenty of margin."""
+
+# --------------------------------------------------------------------------------------------
+# N2 and N3a (19 Nov 2026, docs/audit/research/loop-after-tick-budget-2026-11-19.md): the steps
+# after the tick, timed and budgeted. **Module constants, not locked to paper in code: no
+# settings row, no ``TBOT_*`` variable and no prod pin; a prod profile inherits them.** They only
+# skip record-only work on a late cycle, so there is nothing to pin. Rollback is a revert of the
+# G-loop commits and a restart (``TAIL_RESERVE_S`` very large turns the budget off).
+TAIL_RESERVE_S = 3.0
+"""Seconds of the cycle kept free at its end for the class A steps that follow and the idle wait."""
+
+TAIL_NETWORK_MIN_ROOM_S = 10.0
+"""A network step after the tick (the MACD/RSI watcher, the Postgres mirror) does not start with
+less room than this. The watcher's own request deadline is 8 s."""
+
+TAIL_LOCAL_MIN_ROOM_S = 4.0
+"""A resumable or optional LOCAL step after the tick does not start with less room than this."""
+
+TAIL_MAX_CONSECUTIVE_SKIPS = 5
+"""A RESUMABLE step (class B) skipped this many cycles in a row is run on the next one, under its
+own bounds, so a standing starvation cannot grow (the watcher's book re-asking up to 1,200 bars, the
+mirror falling behind). Optional steps (class O) have no cap: they are counted and said."""
+
+TAIL_MIN_CYCLE_S = TAIL_RESERVE_S + TAIL_NETWORK_MIN_ROOM_S + 2.0
+"""A cadence shorter than the reserve plus one network step's room has no tail to budget (every
+optional step would be skipped for ever), so the budget is off below it. The live cadence is 60 s."""
+
+LATE_LINE_TOLERANCE_S = 1.0
+"""The smallest lateness (seconds beyond ``cycle_seconds``) that writes the ``cycle_late:`` line."""
+
+TAIL_TRACE_AFTER_S = 0.0
+"""N2b (21 Nov 2026), OFF since 25 Nov 2026 (STALL-TRACER-OFF). ``0.0`` means off: nothing arms ``faulthandler`` and
+nothing calls its cancel. **Why it is off.** At 02:46 ET on 25 Nov 2026 ``faulthandler``'s dump thread hung inside
+CPython while it wrote the stack of the dashboard's thread (the log stops after ``fastapi/routing.py"`` with no line number;
+a native sample of the live process showed that thread at 100 percent in ``PyUnstable_InterpreterFrame_GetLine`` and every
+other thread waiting). ``faulthandler.cancel_dump_traceback_later()`` waits for the dump thread, so the loop blocked in the
+cancel at the end of its cycle ("loop stalled for 316s; forcing a restart": the watchdog only sets a flag, it starts no new
+loop thread), and the cancel waits while it holds the GIL, so EVERY Python thread stopped, the watchdog's and the dashboard's
+among them (an arm cancels the old timer first, so an arm would have waited too): the loop, the log and the dashboard stayed
+silent until the process was restarted. An earlier hang of the same kind (24 Nov, 04:41 ET) went unseen, the bot being flat
+before the open. A diagnostic must never be able to stop the loop. **What it was.** If the steps after the tick were still running this many
+seconds (25.0) after the tick returned, ``faulthandler`` wrote the stack of EVERY thread to stderr (the log). A healthy tail
+is 3 to 10 s (``docs/audit/research/loop-after-tick-budget-2026-11-19.md`` section 7.2), the cycle is 60 s. It showed a wait
+in ``getaddrinfo``, on the shared write lock or in sqlite, and what the dashboard thread did at the same moment. A module
+constant, not a setting; nothing to pin on a prod profile (it places no order and changes no decision). To switch it back on
+(NOT recommended): set this to ``25.0`` and restart. A safe replacement would format ``sys._current_frames()`` from a Python
+thread (it holds the GIL, so no frame changes under it, and cancelling it never waits): not built."""
+
+MIN_FORCED_STAGE_S = 3.0
+"""The floor under the Postgres mirror's stage budget when the cycle has little room left, so a
+forced run of the mirror can still copy rows: ``PostgresMirror.stage_budget_s`` is clamped to
+``max(this, min(its own budget, room - 2))`` for the one call and put back after it."""
+
+CYCLE_LATE_TOP_STEPS = 6
+"""Steps named in the ``cycle_late:`` line (slowest first); the rest are counted."""
+
+CYCLE_LATE_TOP_SUBSTEPS = 3
+"""Sub-steps named under each step in the ``cycle_late:`` line."""
+
+CYCLE_TIMER_MAX_RECORDS = 400
+"""A timer left standing outside a cycle (a test, a raised cycle) cannot grow without bound."""
+
+
+def _tail_clock() -> float:
+    """The clock the tail's budget and the step timer read: the monotonic one. One function so a
+    test patches one name and moves every step's clock (``_settle_postmortems`` keeps its own
+    ``time.monotonic()``, which its pinned test patches through the ``time`` module)."""
+    return time.monotonic()
+
+
+def _tail_wall() -> float:
+    """The wall clock (epoch seconds), for the ``cycle_late:`` line's second clock."""
+    return time.time()
+
+
+def _tail_cpu() -> float:
+    """This thread's CPU seconds. Wall time far above it means the step waited (network, a lock,
+    the interpreter's lock, a starved process); the two together say which."""
+    return getattr(time, "thread_time", time.process_time)()
+
+
+@dataclass(frozen=True, slots=True)
+class _StepRecord:
+    name: str
+    parent: str | None
+    wall_s: float
+    cpu_s: float
+    after_tick: bool
+
+
+class _TimedStep:
+    """One ``with self._step(name):`` block. Never raises: a step that cannot be timed is not an
+    error, and an exception inside the block passes through untouched."""
+
+    __slots__ = ("_after", "_c0", "_name", "_parent", "_t0", "_timer")
+
+    def __init__(self, timer: _CycleTimer, name: str) -> None:
+        self._timer, self._name = timer, name
+        self._t0: float | None = None
+        self._c0 = 0.0
+        self._parent: str | None = None
+        self._after = False
+
+    def __enter__(self) -> _TimedStep:
+        try:
+            timer = self._timer
+            self._parent = timer.stack[-1] if timer.stack else None
+            self._after = timer.after_tick
+            timer.stack.append(self._name)
+            self._c0 = _tail_cpu()
+            self._t0 = _tail_clock()
+        except Exception:
+            self._t0 = None
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        try:
+            timer = self._timer
+            if timer.stack and timer.stack[-1] == self._name:
+                timer.stack.pop()
+            if self._t0 is not None:
+                wall = _tail_clock() - self._t0
+                cpu = _tail_cpu() - self._c0
+                if len(timer.records) < CYCLE_TIMER_MAX_RECORDS:
+                    timer.records.append(_StepRecord(self._name, self._parent, wall, cpu,
+                                                     self._after))
+                if self._name == "tick" and self._parent is None:
+                    timer.after_tick = True
+        except Exception:
+            pass
+        return False
+
+
+class _CycleTimer:
+    """The wall and CPU seconds of each step of ONE cycle, and the steps skipped for lack of time.
+
+    **Writer:** ``Application.run_once`` on the loop thread, through ``Application._step`` (a
+    ``with`` block around each stage; sub-steps nest by the blocks' own nesting). **Reader:** the
+    ``cycle_late:`` line at the end of a late cycle and ``Application.last_cycle_steps`` (tests and
+    a later page field). In memory only: nothing about it survives the cycle."""
+
+    def __init__(self) -> None:
+        self.started = _tail_clock()
+        self.started_wall = _tail_wall()
+        self.records: list[_StepRecord] = []
+        self.skipped: list[tuple[str, int]] = []
+        self.stack: list[str] = []
+        self.after_tick = False
+
+    def step(self, name: str) -> _TimedStep:
+        return _TimedStep(self, name)
+
+    def note_skip(self, name: str, streak: int) -> None:
+        self.skipped.append((name, streak))
+
+    def steps(self) -> list[tuple[str, float, float, str | None]]:
+        """``(name, wall_s, cpu_s, parent)`` for every step of the cycle, in the order they ended."""
+        return [(r.name, r.wall_s, r.cpu_s, r.parent) for r in self.records]
+
+    def describe(self, *, total_s: float, wall_s: float, cycle_s: float,
+                 watchdog_stalls: int | None, watchdog_idle_s: float | None,
+                 load: tuple[float, int] | None) -> str:
+        """The ``cycle_late:`` line: one sentence a reader can act on, slowest step first."""
+        began = dt.datetime.fromtimestamp(self.started_wall, ET)
+        late = max(0.0, total_s - cycle_s)
+        parts = [f"cycle_late: the cycle that began {began:%H:%M:%S} ET ran {total_s:.1f} s "
+                 f"against {cycle_s:.0f} s; the next cycle starts {late:.0f} s late."]
+        top = [r for r in self.records if r.parent is None]
+        tick = next((r for r in top if r.name == "tick"), None)
+        if tick is not None:
+            parts.append(f"Tick {tick.wall_s:.1f} s (cpu {tick.cpu_s:.1f} s).")
+        subs: dict[str, list[_StepRecord]] = {}
+        for r in self.records:
+            if r.parent is not None:
+                subs.setdefault(r.parent, []).append(r)
+
+        def describe_step(r: _StepRecord) -> str:
+            text = f"{r.name} {r.wall_s:.1f} s (cpu {r.cpu_s:.1f} s"
+            inner = sorted(subs.get(r.name, ()), key=lambda s: -s.wall_s)[:CYCLE_LATE_TOP_SUBSTEPS]
+            if inner:
+                text += "; " + ", ".join(f"{s.name} {s.wall_s:.1f} s" for s in inner)
+            return text + ")"
+
+        after = sorted((r for r in top if r.after_tick), key=lambda r: -r.wall_s)
+        if after:
+            shown = after[:CYCLE_LATE_TOP_STEPS]
+            text = ", ".join(describe_step(r) for r in shown)
+            rest = after[CYCLE_LATE_TOP_STEPS:]
+            if rest:
+                text += f"; others {len(rest)} steps {sum(r.wall_s for r in rest):.1f} s"
+            parts.append(f"After the tick, slowest first: {text}.")
+        before = sorted((r for r in top if not r.after_tick and r.name != "tick"),
+                        key=lambda r: -r.wall_s)[:CYCLE_LATE_TOP_STEPS]
+        if before:
+            parts.append("Before the tick: " + ", ".join(
+                f"{r.name} {r.wall_s:.1f} s" for r in before) + ".")
+        if self.skipped:
+            parts.append("Skipped for lack of time: " + ", ".join(
+                f"{n} ({k} in a row)" for n, k in self.skipped) + ".")
+        parts.append(f"Wall clock {wall_s:.1f} s, monotonic {total_s:.1f} s.")
+        if watchdog_stalls is not None:
+            idle = "" if watchdog_idle_s is None else f" (idle {watchdog_idle_s:.1f} s now)"
+            parts.append(f"Watchdog stalls {watchdog_stalls}{idle}.")
+        if load is not None:
+            parts.append(f"Load 1 min {load[0]:.1f} on {load[1]} cores.")
+        return " ".join(parts)
+
+
+# --------------------------------------------------------------------------------------------
+# N16 slice 1 (19 Nov 2026, docs/audit/research/instant-sell-2026-11-19.md): the Sell lane's loop
+# part. **Module constants, not locked to paper in code**: the switch that decides whether any of
+# this runs is ``manual_close_fast_lane`` (paper default on, pinned off on a prod profile,
+# ``MANUAL_CLOSE_FAST_LANE_PINNED``; G-exit's config hunk), and ``_fast_lane_wired`` re-checks it.
+LANE_POLL_S = 1.0
+"""The idle wait is cut into slices this long, and the manual-close request table is read after each
+(only while a lot is held, the exchange is in session and the fast lane is wired). The Sell never
+sets ``Application._wake``: that would run cycles back to back (a bare wake of the idle wait)."""
+
+LANE_MIN_GAP_S = 5.0
+"""At least this long between two passes of the Sell lane (a flood of clicks cannot spin the venue
+path), and the cycle's own exit stage counts as one."""
+
+LANE_MAX_READ_ATTEMPTS = 2
+"""Passes one request gets in a cycle before the lane leaves it to the cycle (which sells it as it
+always did, now also through the in-cycle read). The count is cleared at each cycle start."""
+
+LANE_WARN_EVERY_S = 60.0
+"""A poll that fails is logged at most this often (it runs once a second)."""
+
+LANE_WORDS_MAX = 200
+"""The longest ``words`` the lane's log line carries."""
+
+LANE_MIN_ROOM_S = 8.0
+"""A gap-time (or checkpoint, or post-cycle) pass starts only with at least this many seconds left before
+the next cycle's deadline (L10, review of 20 Nov 2026). The pass is not a cycle: one that runs past the
+deadline delays the next cycle and with it every OTHER lot's stop and target check, while the next cycle's
+own exit stage (the T0 re-read and the in-cycle forced read) sells the requested lot at its start anyway.
+8 s because a typical pass is 5 to 7 s (the instant-sell brief's estimate): it fits whole; the slow case
+(about 16 s) can still run past the deadline by about 8 s, which is the bound this puts on the lateness.
+Not measured: Friday's lane lines are the measurement."""
+
+MANUAL_CLOSE_STALE_AFTER_S = 300.0
+"""N16 slice 2a (20 Nov 2026): a ``pending`` Sell request for a contract the book no longer holds is
+``expired`` at the first pickup after it is this old. A module constant, not locked to paper in code:
+it acts only on a request row, and the dashboard and the CLI write one only on the paper profile
+(``MANUAL_CLOSE_PINNED``). 300 s because a click and the pickup that sees its lot can race by a cycle
+or two, and a request whose lot left the book in this very cycle is resolved ``applied`` by the cycle's
+own diff first."""
+
+MANUAL_CLOSE_REBUY_MARGIN_S = 10.0
+"""N16 slice 2a: a request is not for the lot held now when that lot was opened more than this many
+seconds AFTER the request was written. The margin covers a venue fill stamp a little ahead of this
+host's clock (a lot is stamped by its own fill, a request by the host's wall clock) and a click in the
+same second as the fill; a re-buy comes a cycle or more after the lot it replaces."""
+
+LANE_LOCK_WAIT_S = 0.2
+"""The most the lane's poll waits for the process-wide ``write_lock()`` (L1, review of 20 Nov 2026).
+The page's panels take the same lock on the shared connection, and one held for 2.5 s across the cycle
+deadline stretched the idle gap from 3.01 s to 5.11 s. A poll that cannot have the lock in this time is
+skipped and made again one slice later (the engine's own exit-arms flush has the same rule:
+``EXIT_ARMS_FLUSH_BUDGET_S``)."""
+
+
+@contextlib.contextmanager
+def _bounded_write_lock(wait_s: float):
+    """``with _bounded_write_lock(0.2) as got:`` holds the shared write lock for the block when ``got``
+    is true, and holds nothing when the lock could not be had within ``wait_s`` (the block must then do
+    nothing that needs it). The lock is reentrant, so reads inside the block that take it again do not
+    wait."""
+    lock = write_lock()
+    got = lock.acquire(timeout=max(0.0, wait_s))
+    try:
+        yield got
+    finally:
+        if got:
+            lock.release()
+
+
+def _lane_line(result: Any, *, requested_at: dt.datetime | None, seen_at: dt.datetime | None,
+               trigger: str) -> str:
+    """The one timing line of a Sell-lane pass for ONE lot, built from the engine's ``ExitResult``
+    (N16, instant-sell brief section 3.8), so Friday's click-to-order time can be measured from the
+    log. Every offset is from the request's ``requested_at`` (the click).
+
+    ``manual close lane: <occ> click HH:MM:SS.mmm, seen +0.4s, reconcile +3.1s (ran) | reconcile
+    skipped, read +3.7s (1 request, ok) | read none (0 requests, skipped: <why>), order +5.6s |
+    order none, outcome closed|sent|failed: <words>, trigger poll|checkpoint|after-cycle``
+
+    A step that did not happen says so (unknown is not zero): it never prints ``+0.0s``. Pinned by
+    ``tests/test_sell_lane_loop.py`` against the pattern the data monitor reads. Never raises.
+    """
+    try:
+        def offset(at: dt.datetime | None) -> str | None:
+            if at is None or requested_at is None:
+                return None
+            return f"{(at - requested_at).total_seconds():+.1f}s"
+
+        occ = str(getattr(result, "occ_symbol", "?"))
+        click = ("unknown" if requested_at is None else
+                 f"{requested_at.astimezone(ET):%H:%M:%S}.{requested_at.microsecond // 1000:03d}")
+        seen = offset(seen_at)
+        reconcile_at = offset(getattr(result, "reconcile_at", None))
+        if getattr(result, "reconcile_ran", False) and reconcile_at is not None:
+            reconcile = f"reconcile {reconcile_at} (ran)"
+        else:
+            reconcile = "reconcile skipped"
+        requests = int(getattr(result, "read_requests", 0) or 0)
+        note = " ".join(str(getattr(result, "read_note", "") or "none").split())
+        read_at = offset(getattr(result, "read_at", None))
+        read = (f"read {read_at if read_at is not None else 'none'} "
+                f"({requests} request{'' if requests == 1 else 's'}, {note})")
+        order_at = offset(getattr(result, "order_at", None))
+        words = " ".join(str(getattr(result, "words", "") or "").split())[:LANE_WORDS_MAX]
+        return (f"manual close lane: {occ} click {click}, seen {seen if seen is not None else 'unknown'}, "
+                f"{reconcile}, {read}, order {order_at if order_at is not None else 'none'}, "
+                f"outcome {getattr(result, 'outcome', '?')}: {words}, trigger {trigger}")
+    except Exception:
+        return f"manual close lane: the timing line could not be built, trigger {trigger}"
+
+
+_PAGE_READ = threading.local()
+"""``quiet`` is set on a thread only while that thread is inside :func:`_quiet_page_read`."""
+
+
+_ROUTINE_PAGE_READ_WARNINGS = (
+    # One line per settings row that differs from its default, whichever way it is worded
+    # (`tbot.storage.config_sync.describe`: every variant carries this phrase).
+    "the settings table says",
+    # One line per row the environment overrules (`config_sync.apply_overlay`).
+    "ignored: the environment sets it explicitly",
+)
+"""The fixed text of the two WARNINGs the settings read writes once per row on EVERY read, and
+nothing else. Pinned against the real writers by ``tests/test_live_tier_publish.py``."""
+
+
+class _QuietPageRead(logging.Filter):
+    """While THIS thread holds the page's settings read, drop INFO and the routine per-row lines.
+
+    The read logs one INFO line and one WARNING per settings row that differs from its default
+    (``tbot.storage.config_table`` and ``tbot.storage.config_sync``). The boot read and the
+    engine's own gate read must keep logging every row, so the filter is thread-local and is on
+    only inside :func:`_quiet_page_read`: another thread, and this thread outside the read, log
+    as before. **Only the routine lines are dropped** (:data:`_ROUTINE_PAGE_READ_WARNINGS`, by
+    their own fixed text): every other WARNING and every ERROR passes, because "last-known-good
+    settings unreadable", "could not cache the settings" and "could not reconcile the settings
+    table" are each something the operator has to be told, and the filter used to drop them all
+    whenever the page happened to be the reader (G9 re-verification, NN1).
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not getattr(_PAGE_READ, "quiet", False) or record.levelno >= logging.ERROR:
+            return True
+        if record.levelno < logging.WARNING:
+            return False
+        try:
+            text = record.getMessage()
+        except Exception:                       # a record that cannot be read is not routine
+            return True
+        return not any(routine in text for routine in _ROUTINE_PAGE_READ_WARNINGS)
+
+
+for _logger_name in ("tbot.storage.config_table", "tbot.storage.config_sync"):
+    logging.getLogger(_logger_name).addFilter(_QuietPageRead())
+
+
+@contextlib.contextmanager
+def _quiet_page_read():
+    """Hold the quiet filter on for the page's settings read; cleared in a ``finally``."""
+    _PAGE_READ.quiet = True
+    try:
+        yield
+    finally:
+        _PAGE_READ.quiet = False
+
 
 def _watch_exchange_note(wall: dt.datetime) -> str | None:
     """Why the exchange is not in session at ``wall`` (aware), or ``None`` when it is.
@@ -1318,14 +1741,22 @@ class Application:
     same "no callback, no action" discipline ``Engine.refresh_promoted_strategies`` already
     has."""
 
+    settings_status_reader: Callable[[], dict[str, Any]] | None = None
+    """CACHE-BOOT-WARNING (25 Nov 2026): ``ConfigTable.status()`` of the SAME ``settings`` instance :func:`build` loaded, or ``None`` for a
+    hand-built ``Application`` (then :meth:`_publish_settings_status` does nothing). **Writer / cycle.** The table writes its own state at
+    every ``load`` (boot, the page's tier read every 120 s, the engine's tier gate); this field only reads it, once a cycle, in the loop's
+    own ``try``, with no I/O. **Reader / seen.** ``DashboardState.settings_status``, ``/api/resilience`` ``settings`` and the resilience
+    panel. **Restart.** Nothing relied on. Places no order and reads no setting."""
+
     option_book: object | None = None
     macd_rsi: MacdRsiRuntime | None = None
     """The MACD/RSI strategy's wiring (:class:`MacdRsiRuntime`), or ``None`` for a hand-built
     ``Application``: ``_record_macd_rsi`` then does nothing."""
     macd_rsi_watcher: MacdRsiWatcher | None = None
-    """The RECORD-ONLY MACD/RSI watcher (SPY and QQQ shadow trades, every symbol's pre-market look,
-    TSLA's second shadow profile), or ``None``: switched off, a prod profile, real-money
-    credentials, a reporting process or no Webull data reader.
+    """The RECORD-ONLY MACD/RSI watcher (TSLA only: its pre-market look from 08:00 ET and its
+    second shadow profile, ``learned_15m``; SPY and QQQ were removed on 20 Nov 2026, N13), or
+    ``None``: switched off, a prod profile, real-money credentials, a reporting process or no Webull
+    data reader.
     **Writer:** :func:`build`, once (:func:`_build_macd_rsi_watcher`). **Reader:**
     :meth:`_run_macd_rsi_watcher`, once a cycle after the tick, inside its own ``try``. **Visible:**
     ``GET /api/watch_macd_rsi`` and the MACD/RSI tab. **Across a restart:** nothing in it is relied
@@ -1352,8 +1783,9 @@ class Application:
     :meth:`_record_premarket` from ``run_once`` every cycle, after the history
     write; it writes only in the call window ``[09:25, 09:30)`` ET, on the first
     cycle at or after the open (``missed``), and while grading. Its inputs come
-    from writers that already run every cycle (the quote the cycle fetched, the
-    engine's clusters, the feed registry, ``gex_levels``, the Webull bar book).
+    from writers that already run every cycle (the quote the cycle fetched inside
+    the extended session, the engine's clusters, the feed registry, ``gex_levels``,
+    the Webull bar book).
     **Reader, and where visible:** the boot line at every start (including the
     07:00 kickstart), the per-cycle ``premarket:`` log line,
     ``scripts/premarket_report.py`` by hand; the panel and ``/api/premarket`` are
@@ -1385,7 +1817,12 @@ class Application:
     ``fetched_at`` BEFORE the request, so the vendor's last print can be stamped after
     ``fetched_at`` and before the response; the pre-market call clock is the request
     start plus this (:func:`_premarket_clock`). Measured, never assumed, and monotonic:
-    a duration is the same in a replay's synthetic clock and the wall clock."""
+    a duration is the same in a replay's synthetic clock and the wall clock. ``None``
+    too in a cycle that did not ask the quote (N1)."""
+    _quote_asked_last: bool | None = None
+    """Whether the last cycle ASKED the stockanalysis quote (N1, 26 Nov 2026), or ``None`` before the first cycle of this process. Memory only: it
+    exists so that ``stockanalysis quote: ...`` is written when the state FLIPS (about twice a trading day) and once at the first cycle, never a line
+    a cycle. It is compared on the boolean and not on the sentence, which changes at midnight."""
     _stop: bool = False
     """Shut the process down. Set once and never cleared."""
     _restart_loop: bool = False
@@ -1421,6 +1858,12 @@ class Application:
     service owns: ``lessons.json`` and its one ``.bak`` generation, the lab's
     heartbeat and the option book. See ``close``.
     """
+    state_archive: object | None = None
+    """The learning archive (LEARNING-ARCHIVE, 22 Nov 2026), or ``None`` (a reporting process, or `learning_archive_enabled`
+    off). Written only by the service: the sweep after the tick (`_run_state_archive`) and the bounded final sweep in `close`."""
+    host_clock_watch: object | None = None
+    """The host-clock alarm's watch (HOST-CLOCK-ALARM, 25 Nov 2026), or ``None`` (a reporting process). Reads the ledger once a cycle after the
+    tick (`_run_host_clock_watch`, a class-O tail step) and publishes its reading to the page; it writes a log line and nothing else."""
     webull_chain_armed: bool = False
     """Whether this host's environment armed the `webull_chain` switch --
     ``"chain" in webull_armed_for(env)`` at `build` time (N8, design §2.1).
@@ -1546,6 +1989,57 @@ class Application:
     raises. The watch reads it and asks nothing while it is set: a tick is the idle gap's, and a
     tick inside a cycle would race the engine for the venue's request window and its own state
     (``test_the_watch_ran_while_a_cycle_was_running``)."""
+    _live_tiers_read_at: dt.datetime | None = field(default=None, repr=False)
+    """The cycle clock of the last SUCCESSFUL live-tier read (:meth:`_publish_live_tiers`); it
+    spaces the settings re-reads at least ``LIVE_TIERS_MIN_INTERVAL_S`` apart. A failed read
+    does not set it, so the next cycle tries again."""
+    _cycle_timer: _CycleTimer | None = field(default=None, repr=False)
+    """The step timer of the cycle that is running (N2), or ``None`` between cycles. Set at the top
+    of :meth:`run_once`, cleared at its end and by :meth:`run`'s ``finally``; ``_step`` outside a
+    cycle is a no-op. In memory only."""
+    _tail_streaks: dict = field(default_factory=dict, repr=False)
+    """Step name -> cycles in a row it was skipped for lack of time (N3a). Reset by a cycle that
+    ran the step. In memory only: a restart starts every count again, and nothing needs to persist
+    (each skipped step resumes by its own cursor, gate or count)."""
+    last_cycle_steps: list = field(default_factory=list, repr=False)
+    """``(name, wall_s, cpu_s, parent)`` for every timed step of the last finished cycle (N2). Read
+    by tests and kept for a later page field; the log line is the reader tonight."""
+    _lane_loop_ok: bool = False
+    """True only inside :meth:`run` of an INDEFINITE run (``max_cycles`` is ``None``): the Sell lane
+    (N16) is for the service. A finite run (``--once``, ``--cycles N``, a test calling ``run_once``)
+    asked for a count and reads what came back, so it never polls or runs a pass."""
+    _lane_clock: HostClock | None = field(default=None, repr=False)
+    """The host clock the lane reads (wall and monotonic together), or ``None`` for the held
+    watch's own clock and then the real one. A test steers time through this."""
+    _lane_memory: dict = field(default_factory=dict, repr=False)
+    """Request id -> ``[passes, not_before]`` (monotonic seconds): the lane's per-request limits.
+    Cleared at each cycle start. In memory only: a restart forgets it, and the first pass after a
+    restart is the cycle's (the engine refuses a pass until it has reconciled)."""
+    _lane_last_pass_mono: float | None = field(default=None, repr=False)
+    """Monotonic instant of the last pass (or of a cycle that handled a request): ``LANE_MIN_GAP_S``
+    is counted from it."""
+    _lane_gap_passes: list = field(default_factory=list, repr=False)
+    """``(trigger, symbols, started, ended)`` (gap-clock monotonic seconds) of every gap-time pass since
+    the last cycle started, so a cycle that STARTS late because a pass ran past its deadline can say so
+    (L9: the ``cycle_late:`` line measures only ``run_once``'s own duration). The checkpoint's pass is
+    inside the cycle and is a timed step (``sell_lane``), so it is not listed here."""
+    _lane_declined: set = field(default_factory=set, repr=False)
+    """Request ids the lane left to the cycle for lack of room (:data:`LANE_MIN_ROOM_S`) this cycle, so
+    the line that says so is written once per request and cycle. Cleared at each cycle start."""
+    _lane_unresolved: set = field(default_factory=set, repr=False)
+    """Symbols a Sell-lane pass saw leave the book whose resolution the lane could not make (F-L1b): the
+    post-pass steps (resolve the request, seed the post-exit trace, pick the table up again) wait at most
+    :data:`LANE_LOCK_WAIT_S` for the shared write lock, and on a miss the symbols are kept here. The next
+    cycle resolves them at its top, BEFORE its own pickup, then clears the set. A lane close is not in
+    the next cycle's ``closed_now`` diff (the lane closed it), so without this a sold lot's request would
+    stay ``pending`` and sell a later re-buy of the same contract. In memory only: a restart forgets it
+    (the row stays ``pending`` on disk; slice 2a's cleanup resolves it)."""
+    _stale_warned_mono: float | None = field(default=None, repr=False)
+    """Monotonic instant of the last traceback from a failed stale-request expiry (slice 2a, M6), so the
+    lane's once-a-second poll writes one a minute and not 60."""
+    _lane_warned_mono: float | None = field(default=None, repr=False)
+    """Monotonic instant of the last warning from the poll, so a failing poll (once a second) is
+    said once a minute, not 60 times (the 56,669-warnings pattern)."""
 
     # ------------------------------------------------------------ persistence
     def save_checkpoint(self) -> None:
@@ -1572,6 +2066,10 @@ class Application:
         return self.checkpoint.load() if self.checkpoint else {}
 
     supervisor: Supervisor | None = None
+    build_token: str = ""
+    """The build this process loaded (E2, W3, 27 Nov 2026: ``; build <commit> code <fingerprint>``, from :func:`tbot.ops.build_id.report_build`),
+    appended to the FIRST ``process start`` row of the ladder so a later reader can date a change by the bot's own start rows. Empty (a bare
+    application, a build with the line switched off, a fault in the read) writes the old text."""
 
     def request_stop_loop(self) -> None:
         """Break the current loop so the supervisor restarts it.
@@ -1607,11 +2105,167 @@ class Application:
         if self.supervisor is not None:
             self.supervisor.request_stop()
 
+    # ------------------------------------------------- the tail's step timer and budget (N2, N3a)
+    def _begin_cycle_timer(self) -> float | None:
+        """Start this cycle's step timer and return the tail's start (for the budget), or ``None``
+        when the clock cannot be read: a budget that cannot be read is a budget that is off.
+        Never raises."""
+        self._disarm_tail_tracer()               # a cycle that never reached its end left none armed
+        try:
+            timer = _CycleTimer()
+            self._cycle_timer = timer
+            return timer.started
+        except Exception:
+            self._cycle_timer = None
+            return None
+
+    def _step(self, name: str):
+        """``with self._step("watcher"):`` times a stage of the cycle (N2). Outside a cycle, or
+        with no timer (many tests build an ``Application`` with ``__new__``), it is a no-op.
+        Never raises."""
+        timer = getattr(self, "_cycle_timer", None)
+        return timer.step(name) if timer is not None else contextlib.nullcontext()
+
+    def _arm_tail_tracer(self) -> bool:
+        """Arm the stall tracer (N2b): after :data:`TAIL_TRACE_AFTER_S` seconds ``faulthandler``
+        dumps every thread's stack to stderr, unless :meth:`_disarm_tail_tracer` ran first. A new
+        call replaces an armed one. ``True`` when armed. **Never raises**, because it runs inside the
+        loop and a guard that raises there is a stopped loop: a ``sys.stderr`` with no real file
+        descriptor (a captured or replaced stream) is refused here, before ``faulthandler`` sees it,
+        and anything else it raises is swallowed. Diagnostic only; it changes no decision."""
+        try:
+            after = float(TAIL_TRACE_AFTER_S)
+            if not (after > 0.0 and math.isfinite(after)):
+                return False
+            stream = sys.stderr
+            stream.fileno()                      # no descriptor: io.UnsupportedOperation, below
+            faulthandler.dump_traceback_later(after, repeat=False, file=stream, exit=False)
+            return True
+        except Exception:
+            return False
+
+    def _disarm_tail_tracer(self) -> None:
+        """Cancel the stall tracer (N2b). Never raises; a no-op when nothing is armed. **A no-op when the tracer is off**
+        (:data:`TAIL_TRACE_AFTER_S` not a positive finite number): ``faulthandler``'s cancel waits for its dump thread, and a
+        dump thread that never finishes held the loop for good on 25 Nov 2026, so the loop calls it only when it armed one."""
+        try:
+            after = float(TAIL_TRACE_AFTER_S)
+            if not (after > 0.0 and math.isfinite(after)):
+                return None
+            faulthandler.cancel_dump_traceback_later()
+        except Exception:
+            return None
+        return None
+
+    def _tail_room_s(self, started: float | None) -> float:
+        """Seconds of the cycle left for the steps after the tick: ``cycle_seconds`` less the time
+        used since ``started`` less :data:`TAIL_RESERVE_S`. ``math.inf`` (the budget is off) when
+        ``started`` is unknown, the cadence is not a positive number of at least
+        :data:`TAIL_MIN_CYCLE_S`, or anything cannot be read. Never raises."""
+        try:
+            if started is None:
+                return math.inf
+            cycle_s = float((getattr(self, "config", None) or {}).get("cycle_seconds") or 0.0)
+            if not cycle_s >= TAIL_MIN_CYCLE_S:
+                return math.inf
+            return cycle_s - (_tail_clock() - started) - TAIL_RESERVE_S
+        except Exception:
+            return math.inf
+
+    def _tail_may_run(self, name: str, started: float | None, *, need: float,
+                      resumable: bool = False, present: bool = True) -> bool:
+        """May the step ``name`` after the tick start now? ``True`` when the room is at least
+        ``need`` seconds, or when it is ``resumable`` and has been skipped
+        :data:`TAIL_MAX_CONSECUTIVE_SKIPS` cycles in a row (then it is forced, under its own bounds,
+        and the count starts again). A skip is counted and said in the ``cycle_late:`` line.
+
+        ``present=False`` (no watcher, no mirror): nothing to skip, so ``True`` and nothing is
+        counted. Class A steps never come here. Never raises: a guard that fails lets the step run.
+        """
+        try:
+            if not present:
+                return True
+            room = self._tail_room_s(started)
+            streaks = getattr(self, "_tail_streaks", None)
+            if streaks is None:
+                streaks = self._tail_streaks = {}
+            if room >= need:
+                streaks[name] = 0
+                return True
+            count = streaks.get(name, 0)
+            if resumable and count >= TAIL_MAX_CONSECUTIVE_SKIPS:
+                streaks[name] = 0
+                return True
+            streaks[name] = count + 1
+            timer = getattr(self, "_cycle_timer", None)
+            if timer is not None:
+                timer.note_skip(name, count + 1)
+            return False
+        except Exception:
+            return True
+
+    def _finish_cycle_timer(self) -> None:
+        """End of a cycle: keep the steps, and write the ONE ``cycle_late:`` line when the cycle ran
+        longer than its seconds by more than :data:`LATE_LINE_TOLERANCE_S`, or a step was skipped
+        for lack of time. A normal cycle writes nothing. Also cancels the stall tracer (N2b), first and
+        whatever else happens. Never raises."""
+        self._disarm_tail_tracer()
+        timer = getattr(self, "_cycle_timer", None)
+        self._cycle_timer = None
+        if timer is None:
+            return
+        try:
+            self.last_cycle_steps = timer.steps()
+            cycle_s = float((getattr(self, "config", None) or {}).get("cycle_seconds") or 0.0)
+            if not cycle_s > 0:
+                return
+            total = _tail_clock() - timer.started
+            if total - cycle_s <= LATE_LINE_TOLERANCE_S and not timer.skipped:
+                return
+            watchdog = getattr(self, "watchdog", None)
+            load: tuple[float, int] | None = None
+            with contextlib.suppress(OSError, AttributeError):
+                load = (os.getloadavg()[0], os.cpu_count() or 0)
+            log.warning("%s", timer.describe(
+                total_s=total, wall_s=_tail_wall() - timer.started_wall, cycle_s=cycle_s,
+                watchdog_stalls=getattr(watchdog, "stalls", None),
+                watchdog_idle_s=getattr(watchdog, "idle_s", None), load=load))
+        except Exception:
+            log.debug("the cycle's step line could not be written", exc_info=True)
+
+    def _quote_gate(self, at: dt.datetime) -> bool:
+        """Whether this cycle asks the stockanalysis quote (N1). Writes the reason to ``dashboard.quote_not_asked`` (``None`` when asked) and one INFO
+        line when the answer differs from the last cycle's, and returns the answer. A fault in the gate asks (today's behaviour); it never raises."""
+        try:
+            asked, why = quote_ask(at)
+        except Exception:
+            log.debug("the quote gate failed; the quote is asked", exc_info=True)
+            asked, why = True, "asked: the quote gate failed"
+        try:
+            self.dashboard.quote_not_asked = None if asked else why
+        except Exception:
+            log.debug("the quote gate could not record its reason on the dashboard", exc_info=True)
+        if asked != self._quote_asked_last:
+            self._quote_asked_last = asked
+            log.info("stockanalysis quote: %s", why)
+        return asked
+
     def run_once(self, now: dt.datetime | None = None) -> CycleResult:
         at = now or dt.datetime.now(dt.UTC)
         # The cycle's own stopwatch, for the one stage that must not add to a
         # cycle that is already late (`_settle_postmortems`).
         cycle_started = time.monotonic()
+        # N2/N3a: the step timer, and the tail's own start for the budget. Never raises; `None`
+        # means the budget is off for this cycle.
+        tail_started = self._begin_cycle_timer()
+        # N16: the Sell lane's per-request pass counts are per cycle (a request gets its passes
+        # again each minute); in memory only.
+        lane_memory = getattr(self, "_lane_memory", None)
+        if lane_memory:
+            lane_memory.clear()
+        lane_declined = getattr(self, "_lane_declined", None)
+        if lane_declined:
+            lane_declined.clear()
         # Both clocks, started the instant the cycle's clock is made (OPS-D1).
         # `time.monotonic()` above does not advance while the host sleeps, so
         # it cannot tell a cycle that ran for four seconds from one that slept
@@ -1624,7 +2278,8 @@ class Application:
             begin_cycle(at)
         # The loop's own rhythm: this cycle's start, measured against the last one.
         # Before the tick, so the ladder this cycle evaluates already reads it.
-        self._observe_cadence()
+        with self._step("cadence"):
+            self._observe_cadence()
         # The bar clock, FIRST, before anything that can raise (WB-D, design
         # 4.4): every read of the Webull book this cycle is made at this one
         # instant, so a failing rate refresh or bar refresh cannot leave a stale
@@ -1638,7 +2293,8 @@ class Application:
         # and fetches at most twice an Eastern date, so calling it here is the
         # cheap half of the fix; the expensive half was that nothing did.
         try:
-            refresh_rates(now=at)
+            with self._step("rates"):
+                refresh_rates(now=at)
         except Exception:
             # A cycle never raises. The curve falls back to its last good
             # value, which is what the lazy path was already relying on.
@@ -1648,7 +2304,8 @@ class Application:
         # before the chart is read so the chart and the drive see the same
         # book. Guarded inside the stage; never sleeps; never a second request.
         if self.bar_stage is not None:
-            self.bar_stage.refresh(at)
+            with self._step("bars"):
+                self.bar_stage.refresh(at)
         # The chart is read BEFORE the cycle, because the proposer reads
         # ``state.regime`` and this is the only thing that sets it. Refreshing
         # it afterwards left the first cycle with no chart read at all and every
@@ -1657,7 +2314,8 @@ class Application:
         # its own three-minute cadence, so this is not an extra request.
         if self.dashboard is not None and self.dashboard.regime_reader is not None:
             try:
-                self.dashboard.regime = self.dashboard.regime_reader()
+                with self._step("chart"):
+                    self.dashboard.regime = self.dashboard.regime_reader()
             except Exception:
                 # Cleared, not left standing. The guard used to keep the
                 # previous cycle's answer, so a vendor outage did not read as
@@ -1684,12 +2342,22 @@ class Application:
         # forbids. It answers the question the chain cannot: options stop
         # trading at the close, so the parity spot is frozen from 16:00 until
         # the next open while the stock keeps moving.
+        #
+        # N1 (26 Nov 2026): asked only inside the exchange calendar's extended session of the cycle's Eastern date (`quote_ask`, on the CYCLE clock:
+        # `fetch` is not handed `now`, its `fetched_at` stays the request's own start). Outside it nothing reads the answer, and the last print of
+        # the evening would read "one minute old" all night, so the dashboard's quote is CLEARED and the reason is kept for the page. The reason is
+        # written BEFORE the reader is called: a reader that raises at 04:00 must leave "asked, no reading", not the night's "not asked".
         if self.dashboard is not None and self.quote_reader is not None:
             self._quote_read_s = None
             try:
-                read_started = time.monotonic()
-                self.dashboard.quote = self.quote_reader()
-                self._quote_read_s = time.monotonic() - read_started
+                asked = self._quote_gate(at)
+                if asked:
+                    read_started = time.monotonic()
+                    with self._step("quote"):
+                        self.dashboard.quote = self.quote_reader()
+                    self._quote_read_s = time.monotonic() - read_started
+                else:
+                    self.dashboard.quote = None
             except Exception:
                 log.exception("quote read failed; the cycle continues without it")
 
@@ -1706,7 +2374,8 @@ class Application:
         # that got this project 429'd off Yahoo on 2026-09-04.
         if self.spot_rotation is not None:
             try:
-                self.spot_rotation.poll(at)          # exactly one request
+                with self._step("spot"):
+                    self.spot_rotation.poll(at)      # asks the next due polled source; none since P1 (26 Nov 2026), so this asks nobody
                 if self.standby_stockanalysis_spot:
                     q = (getattr(self.dashboard, "quote", None)
                         if self.dashboard else None)
@@ -1733,7 +2402,8 @@ class Application:
         # `_venue_status` already turns a raising `health()` into a measured
         # disconnection rather than into silence.
         try:
-            status = self._venue_status(at)
+            with self._step("venue"):
+                status = self._venue_status(at)
         except Exception:
             log.exception("the venue check itself failed; this cycle has no "
                           "reading and the desk halts rather than assuming")
@@ -1745,23 +2415,45 @@ class Application:
         # tick, on this same thread (the one that books fills): the tick that
         # follows sizes every entry, the kill switch and the drawdown halt on the
         # new base. Never raises; with no new row it is one indexed SELECT.
-        self._apply_capital_events(at)
+        with self._step("capital"):
+            self._apply_capital_events(at)
 
         # A manual-close request the operator wrote since the last cycle, BEFORE the tick, so
         # the exit stage this cycle already has it (OPERATOR-MANUAL-CLOSE). Never raises; with
         # no pending row it is one indexed SELECT. `held_before` is captured on the SAME clock,
         # for the post-tick diff below -- what left the book this cycle, whatever closed it.
-        self._apply_manual_close_requests(at)
+        # F-L1b: first, resolve what the Sell lane's last pass(es) closed and could not resolve under a
+        # busy ledger lock (`_lane_unresolved`): its price comes from the ledger, and the pickup below
+        # must not hand the engine a request for a lot that is gone. Never raises.
+        held_now = {p.occ_symbol for p in self.engine.portfolio.open_positions}
+        unresolved = getattr(self, "_lane_unresolved", None)
+        carried = (set(unresolved) - held_now) if unresolved else set()
+        if unresolved:
+            unresolved.clear()
+        if carried:
+            try:
+                with self._step("manual_carry"):
+                    self._resolve_manual_close_requests(at, carried)
+            except Exception:
+                log.exception("sell lane: the carried manual-close resolution failed; the cycle's "
+                              "own resolve tries again")
+        with self._step("manual_apply"):
+            self._apply_manual_close_requests(
+                at, lock_wait_s=LANE_LOCK_WAIT_S if self._fast_lane_wired() else None)
         held_before = {p.occ_symbol for p in self.engine.portfolio.open_positions}
 
-        result = self.engine.tick(at)
+        with self._step("tick"):
+            result = self.engine.tick(at)
+        # N2b: the tail begins here. If it is still running TAIL_TRACE_AFTER_S from now the log gets
+        # every thread's stack; `_finish_cycle_timer` cancels it. Never raises.
+        self._arm_tail_tracer()
         log.info(result.summary())
         for err in result.errors:
             # `errors` also carries the engine's routine every-cycle notes (its own
             # `ROUTINE_CYCLE_NOTES`: the signal desk's "no view", the flatten window),
             # which are not failures: 2,630 of 19,342 live "cycle error" lines were one
             # of them. Those go to DEBUG; anything else stays a WARNING.
-            routine = any(note in str(err) for note in ROUTINE_CYCLE_NOTES)
+            routine = _is_routine_cycle_note(str(err))
             log.log(logging.DEBUG if routine else logging.WARNING,
                     "cycle error: %s", err)
 
@@ -1770,20 +2462,39 @@ class Application:
         # stages below: resolving a pending manual-close request, and starting (or
         # continuing) the bounded post-exit price trace for EVERY close, manual or not.
         held_after = {p.occ_symbol for p in self.engine.portfolio.open_positions}
-        closed_now = held_before - held_after
+        closed_now = (held_before - held_after) | (carried - held_after)
         try:
-            self._resolve_manual_close_requests(at, closed_now)
+            with self._step("manual_resolve"):
+                self._resolve_manual_close_requests(at, closed_now)
         except Exception:
             log.exception("manual-close resolution failed; cycle unaffected")
         try:
-            self._record_post_exit_trace(at, closed_now)
+            with self._step("post_exit_trace"):
+                self._record_post_exit_trace(at, closed_now)
         except Exception:
             log.exception("post-exit trace failed; cycle unaffected")
 
+        # N16 (T2): the Sell lane's checkpoint, right after the tick and the two calls above (so the
+        # request table and the book already say what this cycle did). A click that landed after the
+        # pre-tick pickup and after the engine's re-read is sold now, not a minute later. A no-op with
+        # the lane off. Never inside the tick: the tick has returned. The set the exit stage saw is
+        # excluded, so one cycle does not offer the same lot twice in a second.
+        try:
+            with self._step("sell_lane"):
+                self._sell_lane_checkpoint(
+                    frozenset(getattr(self.engine, "manual_close_requested", None) or ()),
+                    room_s=self._tail_room_s(tail_started) + TAIL_RESERVE_S)
+        except Exception:
+            log.exception("sell lane checkpoint failed; cycle unaffected")
+
         # Market-structure history. Without this there is nothing to ever ask
         # whether gamma or flow predicted anything, because there is no record.
+        # N3a: the Postgres mirror and the shadow resolution are the two slow, RESUMABLE parts of
+        # this stage, and they are moved to the end of the tail (below), behind a room check; the
+        # record itself (class A) stays here.
         try:
-            self._record_history(result)
+            with self._step("history"):
+                self._record_history(result, mirror=False, resolve=False)
         except Exception:
             log.exception("history write failed; cycle unaffected")
 
@@ -1794,7 +2505,8 @@ class Application:
         # the quote this cycle already fetched. In its own try so a failing stage is
         # logged and the cycle continues; with the switch off it is one comparison.
         try:
-            self._record_premarket(at)
+            with self._step("premarket"):
+                self._record_premarket(at)
         except Exception:
             log.exception("premarket recorder failed; cycle unaffected")
 
@@ -1804,16 +2516,24 @@ class Application:
         # engine returned before the proposer. Record-only: nothing that trades reads what it
         # writes, and a failing stage is logged while the cycle continues.
         try:
-            self._record_macd_rsi(result)
+            with self._step("macd_rsi"):
+                self._record_macd_rsi(result)
         except Exception:
             log.exception("MACD/RSI recorder failed; cycle unaffected")
 
-        # The record-only MACD/RSI watcher (SPY/QQQ shadow trades, the pre-market look): AFTER the
-        # tick and after the strategy's own record, so the TSLA exits and entries have already run
-        # and it can never delay them. At most one bars request per symbol, yielding to the chain.
+        # The record-only MACD/RSI watcher (TSLA only: the pre-market look and the learned profile;
+        # SPY and QQQ were removed, N13): AFTER the tick and after the strategy's own record, so the
+        # TSLA exits and entries have already run and it can never delay them. It sends no request
+        # in session; before 09:30 at most one pre-market bars request, yielding to the chain.
         # In its own try so a failing watcher is logged and the cycle continues.
+        # N3a: class B (resumable, network): skipped with less than TAIL_NETWORK_MIN_ROOM_S left;
+        # the next request asks for the bars since its last success, so nothing is lost.
         try:
-            self._run_macd_rsi_watcher(at)
+            with self._step("watcher"):
+                if self._tail_may_run("watcher", tail_started, need=TAIL_NETWORK_MIN_ROOM_S,
+                                      resumable=True,
+                                      present=getattr(self, "macd_rsi_watcher", None) is not None):
+                    self._run_macd_rsi_watcher(at, room_s=self._tail_room_s(tail_started))
         except Exception:
             log.exception("MACD/RSI watcher failed; cycle unaffected")
 
@@ -1822,7 +2542,8 @@ class Application:
         # observability writes. Display only: nothing that trades reads what it
         # writes, it never raises, and it never makes a late cycle later.
         try:
-            self._settle_postmortems(at, cycle_started=cycle_started)
+            with self._step("postmortem"):
+                self._settle_postmortems(at, cycle_started=cycle_started)
         except Exception:
             log.exception("post-mortem failed; cycle unaffected")
 
@@ -1832,21 +2553,28 @@ class Application:
         # display-only and neither is on the decision path, so they run after
         # the tick and are guarded like everything else that is not trading.
         try:
-            self._record_observability(at)
+            with self._step("observability"):
+                self._record_observability(at)
         except Exception:
             log.exception("observability write failed; cycle unaffected")
 
         # What was considered and what stopped it. On a session with no fills
         # this is the only evidence the run produces.
-        self._record_refusals(at, result)
+        with self._step("refusals"):
+            self._record_refusals(at, result)
 
         # The Strategy Lab, fanned out from the view the proposer already built.
         # It runs here rather than inside the engine for the same reason
         # learning does: the experiment must not be able to delay or fail a
         # trading decision, and it reads the cycle's own view rather than
         # fetching anything of its own.
+        # N3a: class O (optional, local): skipped with less than TAIL_LOCAL_MIN_ROOM_S left. It
+        # reads the view staged on THIS cycle, so it cannot be deferred: a skip loses one lab
+        # sample, and the page says so (`lab missed`).
         try:
-            self._run_lab(at)
+            with self._step("lab"):
+                if self._tail_may_run("lab", tail_started, need=TAIL_LOCAL_MIN_ROOM_S):
+                    self._run_lab(at)
         except Exception:
             log.exception("strategy lab failed; trading unaffected")
 
@@ -1858,27 +2586,31 @@ class Application:
         # of its own. Writes only `strategy_parameter_candidate`; a candidate fire is never a
         # trade.
         try:
-            self._run_parameter_candidates(at, result)
+            with self._step("param_candidates"):
+                if self._tail_may_run("param_candidates", tail_started, need=TAIL_LOCAL_MIN_ROOM_S):
+                    self._run_parameter_candidates(at, result)
         except Exception:
             log.exception("parameter-candidate test failed; trading unaffected")
 
         # LONG-TERM-GIVEBACK-SHADOW (10 Nov 2026): the real give-back reading `_run_exits`
-        # already computed this cycle for the one `long_term` lot it processed, if any,
-        # persisted as evidence only -- never fed back into `long_term`'s own exit decision,
+        # already computed this cycle for EACH `long_term` lot it processed (one row per lot
+        # since 24 Nov 2026), persisted as evidence only -- never fed back into `long_term`'s own exit decision,
         # which was already made before this runs. Right after the candidate test for the
         # same reason: it must never be able to delay or fail a trading decision.
         try:
-            self._record_long_term_giveback_shadow(at)
+            with self._step("giveback_shadow"):
+                self._record_long_term_giveback_shadow(at)
         except Exception:
             log.exception("long_term giveback shadow recording failed; trading unaffected")
 
         # LONG-TERM-TREND-SHADOW (11 Nov 2026): the real chart-reading verdict `_run_exits`
-        # already computed this cycle for the one `long_term` lot it processed, if any,
-        # persisted as evidence only -- never fed back into `long_term`'s own exit decision,
+        # already computed this cycle for EACH `long_term` lot it processed (one row per lot
+        # since 24 Nov 2026; priced only on a fresh printed bid), persisted as evidence only -- never fed back into `long_term`'s own exit decision,
         # which was already made before this runs. Right after the give-back shadow for the
         # same reason: it must never be able to delay or fail a trading decision.
         try:
-            self._record_long_term_trend_shadow(at)
+            with self._step("trend_shadow"):
+                self._record_long_term_trend_shadow(at)
         except Exception:
             log.exception("long_term trend shadow recording failed; trading unaffected")
 
@@ -1886,7 +2618,8 @@ class Application:
         # learn must not stop the bot trading, and a failure to trade must not
         # stop it learning, so this is guarded and separate.
         try:
-            self._learn(at, result)
+            with self._step("learn"):
+                self._learn(at, result)
         except Exception:
             log.exception("learning failed; trading unaffected")
 
@@ -1898,7 +2631,10 @@ class Application:
         # Writes only `strategy_parameter_proposal` (a parameter_tuner.Proposal is never
         # applied) and its own tiny nightly-state file -- nothing a trading decision reads.
         try:
-            self._run_parameter_tuner_nightly(at)
+            with self._step("tuner_nightly"):
+                if self._tail_may_run("tuner_nightly", tail_started, need=TAIL_LOCAL_MIN_ROOM_S,
+                                      resumable=True):
+                    self._run_parameter_tuner_nightly(at)
         except Exception:
             log.exception("parameter-tuner nightly pass failed; trading unaffected")
 
@@ -1907,7 +2643,9 @@ class Application:
         # trading decision, and it builds no OrderIntent anywhere in its own module (enforced
         # by tests/test_vrp_shadow_cannot_reach_the_live_desk.py).
         try:
-            self._run_vrp_shadow(at)
+            with self._step("vrp_shadow"):
+                if self._tail_may_run("vrp_shadow", tail_started, need=TAIL_LOCAL_MIN_ROOM_S):
+                    self._run_vrp_shadow(at)
         except Exception:
             log.exception("VRP shadow arm failed; trading unaffected")
 
@@ -1918,18 +2656,75 @@ class Application:
         # docstring), paper only (`SHADOW_AUTO_PROMOTION_PINNED`), and never silent: every
         # switch-over is a `log.warning` plus a permanent, dashboard-visible row.
         try:
-            self._run_shadow_auto_promotion(at)
+            with self._step("auto_promotion"):
+                if self._tail_may_run("auto_promotion", tail_started, need=TAIL_LOCAL_MIN_ROOM_S,
+                                      resumable=True):
+                    self._run_shadow_auto_promotion(at)
         except Exception:
             log.exception("shadow-auto-promotion nightly pass failed; trading unaffected")
 
         # DRIVE-EARN-BACK (11 Nov 2026): once a trading day, log opening_drive's real
         # readiness to earn its way back -- never writes a settings row, never an order.
         try:
-            self._run_drive_earn_back_nightly(at)
+            with self._step("earn_back_nightly"):
+                if self._tail_may_run("earn_back_nightly", tail_started,
+                                      need=TAIL_LOCAL_MIN_ROOM_S, resumable=True):
+                    self._run_drive_earn_back_nightly(at)
         except Exception:
             log.exception("drive-earn-back nightly pass failed; trading unaffected")
 
+        # PD-2 (21 Nov 2026): once a trading day, after the close, record the day's big fast moves of
+        # the underlying from the stored 1-minute tape. Record only: it reads the tape and the ledger
+        # and writes `big_move_record` and its own once-a-day marker, never an order or a setting.
+        try:
+            with self._step("big_moves_nightly"):
+                if self._tail_may_run("big_moves_nightly", tail_started,
+                                      need=TAIL_LOCAL_MIN_ROOM_S, resumable=True):
+                    self._run_big_moves_nightly(at)
+        except Exception:
+            log.exception("big-moves nightly pass failed; trading unaffected")
+
+        # LEARNING-ARCHIVE (22 Nov 2026): the sweep of the state files (one stat each; a checksum and a new locked version only when
+        # a file changed) and, from 16:30 ET, the once-a-day set. A class-O step: skipped with less than 4 s of tail room, and
+        # forced after 5 skips in a row. It writes only under `<data_dir>/learning-archive/`; no order, no setting.
+        try:
+            with self._step("state_archive"):
+                if self._tail_may_run("state_archive", tail_started, need=TAIL_LOCAL_MIN_ROOM_S, resumable=True,
+                                      present=getattr(self, "state_archive", None) is not None):
+                    self._run_state_archive(at)
+        except Exception:
+            log.exception("the learning archive sweep failed; trading unaffected")
+
+        # HOST-CLOCK-ALARM (25 Nov 2026): the host clock's offset from the venue's stamps, bounded from the fills the ledger already holds
+        # (the host's send time and rest time against the venue's fill stamp). One read of the ledger a cycle (a `SELECT max(fill_id)` when
+        # no fill is new), a log line only when the state changes or hourly while it stays bad, and one dict for the page. A class-O step:
+        # skipped with less than 4 s of tail room, forced after 5 skips in a row (its cursor loses nothing, and an alarm that a starved loop
+        # never runs is not an alarm). No order, no setting, no request; nothing that trades reads what it writes.
+        try:
+            with self._step("clock_lead"):
+                if self._tail_may_run("clock_lead", tail_started, need=TAIL_LOCAL_MIN_ROOM_S, resumable=True,
+                                      present=getattr(self, "host_clock_watch", None) is not None):
+                    self._run_host_clock_watch(at)
+        except Exception:
+            log.exception("the host clock check failed; trading unaffected")
+
         if self.dashboard is not None:
+            # LEARNING-LOOP T3.5, R3a-F4: the LIVE strategy tier for the page's global strip.
+            # Its own try, ahead of the block below, so neither can skip the other. It reads
+            # the engine's own live-settings re-read and assigns two dashboard fields; it
+            # decides nothing (`tests/test_live_tier_publish.py`).
+            try:
+                with self._step("publish_tiers"):
+                    self._publish_live_tiers(at)
+            except Exception:
+                log.exception("live tier publish failed; trading unaffected")
+            # CACHE-BOOT-WARNING (25 Nov 2026): where the settings rows came from, for the page. After the tier read above, so a
+            # settings load made by it (or by the engine's gate) is in what is published. Its own try; a cheap read of in-memory state.
+            try:
+                with self._step("publish_settings"):
+                    self._publish_settings_status()
+            except Exception:
+                log.exception("settings source publish failed; trading unaffected")
             # The dashboard observes; it is never in the decision path, and a
             # failure to update it must not affect the cycle that just ran.
             try:
@@ -1949,11 +2744,12 @@ class Application:
                 # Measured against this writer with 1ms of work in the gap,
                 # 35.17% of reads were torn and 35.16% were served that way.
                 # With one publish it is 0.01% and 0.00%.
-                self.dashboard.publish_cycle(
-                    result,
-                    marks=self.engine.marks(),
-                    snapshot=self.engine.last_snapshot,
-                    clusters=self.engine.last_clusters)
+                with self._step("publish"):
+                    self.dashboard.publish_cycle(
+                        result,
+                        marks=self.engine.marks(),
+                        snapshot=self.engine.last_snapshot,
+                        clusters=self.engine.last_clusters)
                 # The standing sells, as this cycle found them. `/api/protection`
                 # reads this and never calls the venue: the page polls every
                 # five seconds and a live call per refresh would put a network
@@ -1973,6 +2769,9 @@ class Application:
                 # renders one consistent cycle's answers instead of a dict the
                 # trading thread may be rewriting mid-request.
                 self.dashboard.exit_looks = dict(self.engine.last_exit_look)
+                # N16: what the page reads about a Sell (the engine's attempts, as plain dicts, and
+                # whether the fast lane is on), beside the exit looks. Never raises.
+                self._publish_manual_close_state()
                 # How far the stock is expected to move, from the intraday
                 # series already in hand -- rescaled from its own interval,
                 # which was verified at 0.1% error against sqrt(time) over 501
@@ -1988,15 +2787,129 @@ class Application:
                 # before the tick, from the one round trip this cycle makes.
             except Exception:
                 log.exception("dashboard update failed; cycle unaffected")
+        # N3a: the two slow, RESUMABLE steps moved out of the history write run LAST, after every
+        # class A step and after the page has its numbers, each behind a room check. A skipped
+        # resolution leaves its predictions unresolved one more cycle (`resolve_due` takes everything
+        # due); a skipped mirror leaves its cursor where it was and copies from disk next cycle.
+        try:
+            with self._step("shadow_resolve"):
+                if self._tail_may_run("shadow_resolve", tail_started, need=TAIL_LOCAL_MIN_ROOM_S,
+                                      resumable=True,
+                                      present=getattr(self, "conn", None) is not None):
+                    self._resolve_shadow_due()
+        except Exception:
+            log.exception("shadow resolution failed; cycle unaffected")
+        try:
+            with self._step("mirror"):
+                # The body needs a mirror AND a ledger connection (the old `_record_history` returned
+                # before mirroring with no connection): `present=False` only means "nothing to skip".
+                mirror_present = (getattr(self, "mirror", None) is not None
+                                  and getattr(self, "conn", None) is not None)
+                if mirror_present and self._tail_may_run(
+                        "mirror", tail_started, need=TAIL_NETWORK_MIN_ROOM_S, resumable=True,
+                        present=mirror_present):
+                    self._mirror_ledger(room_s=self._tail_room_s(tail_started))
+        except Exception:
+            log.exception("Postgres mirror failed; cycle unaffected")
+        self._finish_cycle_timer()
         return result
 
+    # ------------------------------------------------------- live strategy tiers (T3.5)
+    def _publish_live_tiers(self, at: dt.datetime) -> None:
+        """Copy the engine's live strategy tiers to the dashboard (LEARNING-LOOP T3.5, R3a-F4).
+
+        **Why.** ``DashboardState.config`` is the boot copy, so a ``long_term`` paused by hand
+        (``long_term_mode`` not ``act``) would show on the page only after the 06:00 restart.
+        ``Engine.promoted_strategies`` re-reads the live settings, so it is the one source the
+        page must follow; this is the ONE mechanism, not a second table.
+
+        **Writer / cycle.** Called once a cycle from ``run_once``. At most one settings read
+        every ``LIVE_TIERS_MIN_INTERVAL_S`` (120) seconds of the cycle clock. **Reader.**
+        ``GET /api/status`` ``strategy_tiers``; the page's global strip.
+
+        **Cost, said plainly.** The engine reads the tiers only for a tagged candidate that
+        passed every risk rule, so THIS is the main reader. Each read is a round trip to the
+        settings table, and it also re-declares the cycle seconds to the store and rewrites
+        ``config_cache.json``. Its INFO line and per-row WARNINGs are held back (ERROR still
+        passes) while it runs, on this thread only, so the log keeps one line per boot or gate
+        read and not 1,440 x 5 a day.
+
+        **What is read.** ``Engine.promoted_strategies``: the live settings, or the engine's OWN
+        fallback when they cannot be read (the table's last local copy, or the boot copy if the
+        hook itself raises). The page therefore shows the tier the engine would apply now. Only
+        when that property raises past its own fallback does the publish keep the previously
+        published tiers and their older ``live_tiers_at``; that is logged, and retried on the
+        next cycle. It never raises, and nothing here changes a trading decision: it assigns
+        dashboard fields and nothing else.
+        """
+        dashboard = self.dashboard
+        if dashboard is None:
+            return
+        last = getattr(self, "_live_tiers_read_at", None)
+        if last is not None and 0 <= (at - last).total_seconds() < LIVE_TIERS_MIN_INTERVAL_S:
+            return
+        try:
+            with _quiet_page_read():
+                tiers = dict(self.engine.promoted_strategies)
+        except Exception:
+            log.exception("could not read the live strategy tiers; the page keeps the last "
+                          "published reading and trading is unaffected")
+            return
+        if not tiers:
+            return
+        # When each strategy first read at its current tier: the setting has no time of its own.
+        before = dashboard.live_tiers or {}
+        since = dict(dashboard.live_tiers_since or {})
+        for strategy, tier in tiers.items():
+            if before.get(strategy) != tier or strategy not in since:
+                since[strategy] = at
+        dashboard.live_tiers_since = since
+        # The last instant each strategy read ACT: after an automatic pause fired, a later act
+        # reading means the operator resumed, so a later pause is his and not the check's.
+        last_paper = dict(dashboard.live_tiers_last_paper or {})
+        for strategy, tier in tiers.items():
+            if tier == "paper":
+                last_paper[strategy] = at
+        dashboard.live_tiers_last_paper = last_paper
+        dashboard.live_tiers = tiers
+        dashboard.live_tiers_at = at
+        self._live_tiers_read_at = at
+
+    def _publish_settings_status(self) -> None:
+        """Copy ``ConfigTable.status()`` to the dashboard (CACHE-BOOT-WARNING, 25 Nov 2026). Never raises.
+
+        **Writer / cycle.** Called once a cycle from ``run_once``, after the live-tier publish. **Reader.** ``/api/resilience``
+        ``settings`` and the resilience panel; the "Postgres storage" row of ``/api/features``. The status is a dict read from memory
+        under the table's own small lock: no query, no file, no network, so it is safe on every cycle and the page route never asks.
+        A reader that raises or answers something that is not a dict leaves the last published reading in place (an older reading
+        says so by its age); with no reader or no dashboard it does nothing. It reads no setting and decides nothing."""
+        dashboard = self.dashboard
+        reader = self.settings_status_reader
+        if dashboard is None or not callable(reader):
+            return
+        try:
+            status = reader()
+        except Exception as exc:
+            log.debug("settings source status unavailable: %s", type(exc).__name__)
+            return
+        if isinstance(status, dict):
+            dashboard.settings_status = status
+
     # ------------------------------------------------------------- MACD/RSI (paper)
-    def _run_macd_rsi_watcher(self, at: dt.datetime) -> None:
+    def _run_macd_rsi_watcher(self, at: dt.datetime, *, room_s: float | None = None) -> None:
         """One watcher cycle at the cycle clock, or nothing when there is no watcher. The watcher
-        never raises (it catches its own stages); the caller's ``try`` is the second line."""
+        never raises (it catches its own stages); the caller's ``try`` is the second line.
+
+        ``room_s`` (N3a, the join hunk) is the room the tail budget left in this cycle: the watcher's
+        pre-market request waits at most that less a second and is not sent under
+        ``MIN_REQUEST_ROOM_S``. ``None`` or an infinite room (the budget is off) is the call as it
+        was."""
         watcher = self.macd_rsi_watcher
         if watcher is not None:
-            watcher.run_cycle(at)
+            if room_s is None or not math.isfinite(room_s):
+                watcher.run_cycle(at)
+            else:
+                watcher.run_cycle(at, room_s=room_s)
 
     def _record_macd_rsi(self, result) -> None:
         """The MACD/RSI strategy's record for this cycle: the bar's row, the signal's outcome, the
@@ -2278,6 +3191,10 @@ class Application:
 
         interval = float(self.config["cycle_seconds"])
         self._start_wake_watcher(max_cycles)
+        # N16: the Sell lane is for the service (an indefinite run). A finite run asked for a count
+        # and reads what came back, so it never polls the request table or runs a pass.
+        self._lane_loop_ok = max_cycles is None
+        self._wire_manual_close_lane()
         # Kept only for a FINITE run, whose caller asked for a count and reads
         # what came back. An indefinite run is the service: `_supervised`
         # discards the list, and appending every CycleResult -- decisions,
@@ -2285,6 +3202,7 @@ class Application:
         # process for as long as it lived, ~1,440 results a day at 60s.
         results: list[CycleResult] = []
         done = 0
+        cycle_due: float | None = None
         while not self._stop and not self._restart_loop:
             if max_cycles is not None and done >= max_cycles:
                 break
@@ -2294,6 +3212,8 @@ class Application:
                 self._woke_early = False
                 if not (self._stop or self._restart_loop):
                     self._wake.clear()
+            # L9: a cycle that starts late because a Sell pass ran past its deadline says so.
+            self._note_cycle_start_lateness(cycle_due)
             started = time.monotonic()
             self._cycle_running = True
             try:
@@ -2312,8 +3232,21 @@ class Application:
             finally:
                 self._cycle_running = False
                 self._iterations += 1
+                # A cycle that raised after the arm point must not leave the stall tracer running
+                # through the idle gap (review M11): the normal end cancels it in `_finish_cycle_timer`.
+                self._disarm_tail_tracer()
+                self._cycle_timer = None
             if self._stop or self._restart_loop:
                 break
+            # N16 (T2b): a Sell click that landed during the cycle's tail is sold right now, before
+            # the idle gap's own 1 s poll. One look at the request table; a no-op with the lane off.
+            # When the next cycle is due, on the gap clock (the one the lane's passes are timed on).
+            try:
+                cycle_due = self._gap_clock()[1] + max(0.0, interval - (time.monotonic() - started))
+            except Exception:
+                cycle_due = None
+            self._poll_sell_lane("after-cycle",
+                                 room_s=interval - (time.monotonic() - started))
             if self._watch_wanted(max_cycles):
                 # HELD-WATCH-A: the idle gap, spent reading the held contracts. It returns only
                 # at the deadline, on a stop or a restart request, and after waiting out whatever
@@ -2321,8 +3254,10 @@ class Application:
                 self._watch_until(started + interval)
                 continue
             # Interruptible: a stop asked for between cycles ends the wait now,
-            # rather than a full cadence later. See `_wake`.
-            self._wake.wait(max(0.0, interval - (time.monotonic() - started)))
+            # rather than a full cadence later. See `_wake`. `_gap_wait` is exactly this one
+            # `_wake.wait(remainder)` unless the Sell lane is on (N16), when it is the same wait in
+            # 1 s slices that also look for a Sell request (it never wakes the loop).
+            self._gap_wait(max(0.0, interval - (time.monotonic() - started)))
         if self._restart_loop:
             # Spent here, by the loop it was aimed at, so the supervisor's next
             # call to `run` proceeds. A shutdown is never cleared this way: a
@@ -2332,6 +3267,376 @@ class Application:
                 self._wake.clear()
             log.warning("loop restart requested; handing back to the supervisor")
         return results
+
+    # ------------------------------------------------------ the Sell lane (N16, slice 1)
+    # The loop's part of "the Sell button acts at once" (docs/audit/research/instant-sell-2026-11-19.md
+    # sections 2.5, 3.2, 3.7, 3.8). The route only writes its request row, as before. While a lot is
+    # held and the exchange is in session, the idle wait is cut into 1 s slices and the request table
+    # is read after each; a pending request for a held lot runs an exit-only pass
+    # (``Engine.run_requested_exits``: reconcile, ONE forced held-contract read, then the same exit
+    # stage for those lots), on this thread, between cycles, never inside a tick. The Sell NEVER sets
+    # ``_wake`` (that would run cycles back to back), and a pass is not a cycle: it calls no
+    # ``begin_cycle``, no cadence look and no proposer, so the next cycle keeps its deadline (and may
+    # start late by the length of the pass). Nothing in this section places an order: the order code
+    # is ``Engine._run_exits``'s one ``broker.submit``.
+    def _gap_clock(self) -> tuple[dt.datetime, float]:
+        """The host clock pair (aware wall, monotonic seconds) the lane and the gap wait read: the
+        test-steered clock, else the held watch's own, else the real one. Never raises past a bad
+        clock: a caller wraps it."""
+        clock = getattr(self, "_lane_clock", None)
+        if clock is None:
+            hw = getattr(self, "held_watch", None)
+            clock = hw.host_clock if hw is not None else real_host_clock
+        return clock()
+
+    def _fast_lane_wired(self) -> bool:
+        """Is the Sell fast lane on AND wired in this process? The static half of the question
+        (:meth:`_lane_poll_on` adds the moment: a lot held, the exchange open, an indefinite run).
+
+        True only when: this is not a reporting process and has a ledger connection;
+        ``manual_close_fast_lane`` and ``manual_close_enabled`` are both exactly ``True``; the profile
+        is not prod; the engine has the exit-only pass, a held-contract reader and the read mode
+        ``act`` (in ``shadow`` the pass is off: a price from a read that decides nothing is a
+        contradiction). Cheap, never raises, and reads ``config`` BEFORE it touches the engine, so a
+        host with the switch off asks the engine nothing."""
+        try:
+            if getattr(self, "read_only", False) or getattr(self, "conn", None) is None:
+                return False
+            config = getattr(self, "config", None) or {}
+            if config.get("manual_close_fast_lane") is not True:
+                return False
+            # Exactly the paper profile, as the engine's own gate asks (L5): "not prod" would let a
+            # missing or misspelt profile tell the page the lane is on while the engine refuses.
+            if config.get("manual_close_enabled") is not True or config.get("profile") != PAPER:
+                return False
+            engine = self.engine
+            if not callable(getattr(engine, "run_requested_exits", None)):
+                return False
+            if getattr(engine, "held_reads", None) is None:
+                return False
+            return engine._held_read_mode() == "act"
+        except Exception:
+            return False
+
+    def _lane_poll_on(self) -> bool:
+        """Should the idle wait poll the request table right now? :meth:`_fast_lane_wired`, an
+        indefinite run (:attr:`_lane_loop_ok`), the exchange in session and at least one long lot
+        held at this venue. Never raises."""
+        try:
+            if not getattr(self, "_lane_loop_ok", False) or not self._fast_lane_wired():
+                return False
+            if _watch_exchange_note(self._gap_clock()[0]) is not None:
+                return False
+            return bool(self._watch_symbols())
+        except Exception:
+            return False
+
+    def _gap_wait(self, timeout: float, *, cycle_deadline: float | None = None) -> bool:
+        """The loop's idle wait: ``True`` for a real wake (a stop, a restart, a host wake), ``False``
+        at the timeout. With the lane off it is exactly ``self._wake.wait(timeout)``: one call, the
+        same argument (``tests/test_held_watch_loop.py`` counts them). With the lane on the wait is
+        cut into :data:`LANE_POLL_S` slices and the request table is read after each; the deadline is
+        the ORIGINAL one (a pass that took 5 s leaves 5 s less to wait), so the next cycle does not
+        move. A Sell request is never a wake: it runs the lane and the wait goes on.
+
+        ``cycle_deadline`` (a reading of the same monotonic clock) is when the NEXT CYCLE is due, for
+        the lane's room rule (:data:`LANE_MIN_ROOM_S`): the held watch waits in 5 s ticks, so the
+        room is the cycle's and not this wait's own. ``None`` means this wait ends at the cycle
+        deadline (the plain idle wait)."""
+        if not self._lane_poll_on():
+            return self._wake.wait(timeout)
+        began = time.monotonic()
+        try:
+            return self._gap_wait_lane(timeout, cycle_deadline)
+        except Exception:
+            # L11: the `Event.wait` this replaces could not raise, and `run` has no `try` around the
+            # idle wait: a fault in the lane's clock must not end the loop. Fall back to one plain wait
+            # of what was left (measured on the real clock: the lane's own clock is the thing that failed).
+            self._lane_warn("sell lane: the idle wait's clock failed; the rest of the gap is the plain "
+                            "wait")
+            return self._wake.wait(max(0.0, float(timeout) - (time.monotonic() - began)))
+
+    def _gap_wait_lane(self, timeout: float, cycle_deadline: float | None) -> bool:
+        """The lane's sliced wait (:meth:`_gap_wait` with the lane on). May raise on a clock fault:
+        the caller falls back to the plain wait."""
+        deadline = self._gap_clock()[1] + float(timeout)
+        if cycle_deadline is None:
+            cycle_deadline = deadline
+        while True:
+            remaining = deadline - self._gap_clock()[1]
+            if remaining <= 0.0:
+                return False
+            if not self._lane_poll_on():
+                return self._wake.wait(remaining)
+            if self._wake.wait(min(LANE_POLL_S, remaining)):
+                return True
+            if deadline - self._gap_clock()[1] <= 0.0:
+                return False                    # the deadline is reached: no poll at the boundary
+            self._poll_sell_lane("poll", room_s=cycle_deadline - self._gap_clock()[1])
+
+    def _lane_warn(self, message: str) -> None:
+        """A lane fault, logged at most once a :data:`LANE_WARN_EVERY_S` (the poll runs 1/s)."""
+        try:
+            mono = self._gap_clock()[1]
+        except Exception:
+            mono = None
+        last = getattr(self, "_lane_warned_mono", None)
+        if mono is not None and last is not None and 0.0 <= mono - last < LANE_WARN_EVERY_S:
+            log.debug("%s (repeated)", message, exc_info=True)
+            return
+        self._lane_warned_mono = mono
+        log.exception("%s", message)
+
+    def _lane_candidates(self, pending: Mapping[str, Any], mono: float,
+                         exclude: frozenset = frozenset()) -> list[str]:
+        """The pending requests the lane may sell now: a held long lot at this venue, not excluded,
+        not given up (:data:`LANE_MAX_READ_ATTEMPTS` passes this cycle) and not inside its own
+        :data:`LANE_MIN_GAP_S`. Sorted, so a pass is deterministic."""
+        held = set(self._watch_symbols())
+        memory = getattr(self, "_lane_memory", None) or {}
+        out: list[str] = []
+        for occ in sorted(pending):
+            if occ not in held or occ in exclude:
+                continue
+            passes, not_before = memory.get(pending[occ].id, (0, 0.0))
+            if passes >= LANE_MAX_READ_ATTEMPTS or mono < not_before:
+                continue
+            out.append(occ)
+        return out
+
+    def _poll_sell_lane(self, trigger: str, *, exclude: frozenset = frozenset(),
+                        room_s: float | None = None) -> bool:
+        """One look at the request table; a pass (:meth:`_run_sell_lane`) when a request for a held
+        lot is pending and the lane's limits allow one. ``True`` if a pass ran. Cheap when nothing
+        is pending: a ``sqlite_master`` check and a scan of the small ``manual_close_request`` table
+        (one row per click, nothing prunes it yet; the partial unique index serves ``occ_symbol``, not
+        ``status``), under the ledger lock taken with a bound (:data:`LANE_LOCK_WAIT_S`). Never raises.
+
+        ``trigger`` is ``poll`` (the idle wait's slice), ``checkpoint`` (right after the tick) or
+        ``after-cycle`` (right after the cycle's tail); it is in the timing line.
+
+        ``room_s`` is the seconds left before the next cycle is due (``None``: not known, no rule).
+        Under :data:`LANE_MIN_ROOM_S` no pass starts: the request is left to the cycle, whose exit stage
+        sells it at its start; said once per request and cycle (L10)."""
+        try:
+            if self._stop or self._restart_loop or not self._lane_poll_on():
+                return False
+            mono = self._gap_clock()[1]
+            last = getattr(self, "_lane_last_pass_mono", None)
+            if last is not None and 0.0 <= mono - last < LANE_MIN_GAP_S:
+                return False
+            with _bounded_write_lock(LANE_LOCK_WAIT_S) as got:
+                if not got:
+                    return False                # another thread holds the lock: poll again next slice
+                pending = manual_close_pending_by_symbol(self.conn, strict=True)
+                candidates = self._lane_candidates(pending, mono, exclude) if pending else []
+                if not candidates:
+                    return False
+            if room_s is not None and room_s < LANE_MIN_ROOM_S:
+                declined = getattr(self, "_lane_declined", None)
+                if declined is None:
+                    declined = self._lane_declined = set()
+                fresh = [occ for occ in candidates if pending[occ].id not in declined]
+                declined.update(pending[occ].id for occ in candidates)
+                if fresh:
+                    log.info("sell lane: %s left to the cycle: %.0f s remain before it is due, a "
+                             "pass needs %.0f s (the cycle's own exit stage sells it at its start)",
+                             ", ".join(fresh), max(0.0, room_s), LANE_MIN_ROOM_S)
+                return False
+            return bool(self._run_sell_lane(trigger, exclude=exclude))
+        except Exception:
+            self._lane_warn("sell lane: the poll raised; the next cycle sells the request as before")
+            return False
+
+    def _run_sell_lane(self, trigger: str, *, exclude: frozenset = frozenset()) -> list:
+        """Sell the pending requests for held lots, now, without a cycle: the wrapper of
+        ``Engine.run_requested_exits`` (instant-sell brief section 3.7). Never raises. Returns the
+        engine's ``ExitResult`` list (``[]`` when there was nothing to do or the pass was refused).
+
+        In this order: pick up the pending rows (the engine sells a symbol only if it is in
+        ``manual_close_requested``); the book before; the pass; the book after; resolve the
+        requests whose lot left the book (``applied`` with the real fill price); seed the post-exit
+        trace (WITHOUT a sample: the book is the cycle's old snapshot; without this call a lane close
+        starts no trace, because the next cycle's diff is empty); pick up again (the engine's set now
+        holds only what is still pending); publish the engine's exit looks and Sell attempts; one
+        timing line per lot. The pass counts against each request's :data:`LANE_MAX_READ_ATTEMPTS`
+        BEFORE it is made, so a pass that raises still counts. This function has no order code (a
+        test fails the build if it names a submit, an order intent or a broker)."""
+        results: list = []
+        try:
+            if getattr(self, "read_only", False) or getattr(self, "conn", None) is None:
+                return results
+            wall, mono = self._gap_clock()
+            # The read and the first pickup share one BOUNDED hold of the write lock (the pickup takes
+            # it again, reentrantly): another thread holding it means no pass now, not a wait (L1).
+            with _bounded_write_lock(LANE_LOCK_WAIT_S) as got:
+                if not got:
+                    return results
+                # The pickup first (slice 2a): it expires a request that is not for a lot held now, so
+                # the candidates below are read from the table AFTER that cleanup.
+                self._apply_manual_close_requests(wall, quiet=True)
+                pending = manual_close_pending_by_symbol(self.conn, strict=True)
+                symbols = self._lane_candidates(pending, mono, exclude)
+                if not symbols:
+                    return results
+            held_before = {p.occ_symbol for p in self.engine.portfolio.open_positions}
+            memory = self._lane_memory
+            for occ in symbols:
+                entry = memory.setdefault(pending[occ].id, [0, 0.0])
+                entry[0] += 1
+                entry[1] = mono + LANE_MIN_GAP_S
+            self._lane_last_pass_mono = mono
+            try:
+                results = list(self.engine.run_requested_exits(wall, symbols))
+            except Exception:
+                log.exception("sell lane: the engine's exit-only pass raised; the next cycle sells "
+                              "the request as before")
+            gap_passes = getattr(self, "_lane_gap_passes", None)
+            if trigger != "checkpoint" and gap_passes is not None:
+                gap_passes.append((trigger, list(symbols), mono, self._gap_clock()[1]))
+            # F-L1b (20 Nov 2026): the three steps that follow (resolve the request, seed the trace, pick
+            # the table up again) wait for the shared write lock at most LANE_LOCK_WAIT_S, like the poll
+            # (L1). They were unbounded: a page panel holding the lock for 10 s made the next cycle (and
+            # every other lot's stop and target check) start 1.6 to 4.5 s late. A resolution the bound
+            # cuts is NOT dropped (the next cycle's `closed_now` diff would not hold it: the lane closed
+            # the lot): the symbols are kept in `_lane_unresolved` and the next cycle resolves them at its
+            # top, before its own pickup. Without that a sold lot's request would stay `pending` and sell
+            # a later re-buy of the same contract.
+            after = self._gap_clock()[0]
+            closed_now = held_before - {p.occ_symbol for p in self.engine.portfolio.open_positions}
+            with _bounded_write_lock(LANE_LOCK_WAIT_S) as got:
+                if got:
+                    try:
+                        self._resolve_manual_close_requests(after, closed_now)
+                    except Exception:
+                        log.exception("sell lane: manual-close resolution failed; the cycle resolves it")
+                    try:
+                        self._record_post_exit_trace(wall, closed_now, sample=False)
+                    except Exception:
+                        log.exception("sell lane: the post-exit trace could not be seeded")
+                    self._apply_manual_close_requests(after, quiet=True)
+                elif closed_now:
+                    self._lane_unresolved |= set(closed_now)
+                    log.info("sell lane: the ledger lock was busy for %.1f s after the pass; the "
+                             "resolution of %s is left to the next cycle's start",
+                             LANE_LOCK_WAIT_S, ", ".join(sorted(closed_now)))
+            self._publish_manual_close_state(exit_looks=True)
+            by_symbol = {getattr(r, "occ_symbol", None): r for r in results}
+            for occ in symbols:
+                request = pending[occ]
+                result = by_symbol.get(occ)
+                if result is None:
+                    log.info("manual close lane: %s ran no pass (the engine returned no result), "
+                             "trigger %s", occ, trigger)
+                    continue
+                log.info("%s", _lane_line(result, requested_at=request.instant, seen_at=wall,
+                                          trigger=trigger))
+            return results
+        except Exception:
+            self._lane_warn("sell lane: the pass wrapper raised; the next cycle sells the request "
+                            "as before")
+            return results
+
+    def _note_cycle_start_lateness(self, due: float | None) -> None:
+        """At a cycle's start: if it starts more than :data:`LATE_LINE_TOLERANCE_S` after it was ``due``
+        (a gap-clock monotonic reading) and a Sell-lane pass ran in the idle gap, say so in ONE WARNING
+        that names the pass (L9, review of 20 Nov 2026): N2's ``cycle_late:`` line measures only the
+        cycle's own duration, so without this a cycle delayed by a gap pass explained nothing. A late
+        start with no pass is not this line's business. Clears the pass list. Never raises."""
+        try:
+            passes = list(self._lane_gap_passes)
+            self._lane_gap_passes.clear()
+            if due is None or not passes:
+                return
+            now = self._gap_clock()[1]
+            late = now - due
+            if late <= LATE_LINE_TOLERANCE_S:
+                return
+            parts = []
+            explained = 0.0
+            for trigger, symbols, began, ended in passes:
+                explained += max(0.0, ended - max(began, due))
+                parts.append(f"{trigger} {', '.join(symbols)} for {ended - began:.1f} s (it began "
+                             f"{due - began:+.1f} s before the cycle was due)")
+            due_wall = dt.datetime.now(ET) - dt.timedelta(seconds=late)
+            log.warning("cycle_late: the cycle due at %s ET started %.1f s late. A Sell-lane pass in the "
+                        "idle gap explains %.1f s of it: %s. The pass is not a cycle and is not cut "
+                        "short; the lane's own timing line has its steps.",
+                        f"{due_wall:%H:%M:%S}", late, explained, "; ".join(parts))
+        except Exception:
+            log.debug("the late-start line could not be written", exc_info=True)
+
+    def _sell_lane_checkpoint(self, handed: frozenset, room_s: float | None = None) -> None:
+        """The checkpoint right after the tick (trigger ``checkpoint``): a click that landed after
+        the cycle's own pickup (and after the engine's re-read at the top of its exit stage) is sold
+        now and not a minute later. ``handed`` is the set the cycle's exit stage saw: a request it
+        already attempted is left to the poll (after :data:`LANE_MIN_GAP_S`), so one cycle does not
+        offer the same lot twice in the same second. ``room_s`` is the seconds of the cycle left (the
+        room rule of :data:`LANE_MIN_ROOM_S`: a tick that ended at 55 of 60 s leaves the sale to the
+        next cycle's own exit stage). Never raises."""
+        try:
+            if not self._lane_poll_on():
+                return
+            if handed:
+                self._lane_last_pass_mono = self._gap_clock()[1]
+            self._poll_sell_lane("checkpoint", exclude=frozenset(handed), room_s=room_s)
+        except Exception:
+            self._lane_warn("sell lane: the checkpoint raised; the next cycle sells the request "
+                            "as before")
+
+    def _manual_close_refresh(self) -> None:
+        """The engine's ``manual_close_refresh`` hook (T0): called at the top of ``_run_exits`` so
+        this cycle's exit stage sees a click that landed after the pre-tick pickup. The same pickup,
+        quiet unless the set changed. Never raises."""
+        try:
+            self._apply_manual_close_requests(dt.datetime.now(dt.UTC), quiet=True,
+                                              lock_wait_s=LANE_LOCK_WAIT_S)
+        except Exception:
+            log.debug("manual-close refresh failed", exc_info=True)
+
+    def _publish_manual_close_state(self, *, exit_looks: bool = False) -> None:
+        """Copy what the page reads about a Sell to the dashboard state: the engine's per-lot Sell
+        attempts as plain dicts (``{occ: {**asdict(attempt), "at": iso}}``; the page's route never
+        imports the engine) and whether the fast lane is on and wired. ``exit_looks=True`` (a lane
+        pass) also republishes the engine's exit looks, copied. Never raises."""
+        dash = getattr(self, "dashboard", None)
+        if dash is None:
+            return
+        try:
+            engine = self.engine
+            if exit_looks:
+                dash.exit_looks = dict(engine.last_exit_look)
+            attempts = getattr(engine, "manual_close_attempts", None)
+            if attempts is not None:
+                out: dict[str, dict] = {}
+                for occ, attempt in dict(attempts).items():
+                    row = dataclasses.asdict(attempt) if dataclasses.is_dataclass(attempt) \
+                        else dict(attempt)
+                    at = row.get("at")
+                    row["at"] = at.isoformat() if hasattr(at, "isoformat") else at
+                    out[occ] = row
+                dash.manual_close_attempts = out
+            dash.manual_close_fast_lane = self._fast_lane_wired()
+        except Exception:
+            log.exception("the Sell state could not be published to the page")
+
+    def _wire_manual_close_lane(self) -> None:
+        """Hand the engine its T0 hook and tell the page whether the fast lane is on, once at boot
+        (``build``) and again when :meth:`run` starts. ``DashboardState.manual_close_fast_lane`` is
+        true only when the switch is on AND the lane is wired (the Sell route's ``fast_lane``).
+        With the lane not wired the engine's hook is cleared. Never raises."""
+        try:
+            wired = self._fast_lane_wired()
+            engine = self.engine
+            if wired:
+                engine.manual_close_refresh = self._manual_close_refresh
+            elif getattr(engine, "manual_close_refresh", None) is not None:
+                engine.manual_close_refresh = None
+            dash = getattr(self, "dashboard", None)
+            if dash is not None:
+                dash.manual_close_fast_lane = wired
+        except Exception:
+            log.debug("the Sell lane could not be wired", exc_info=True)
 
     # ------------------------------------------------------ the held-position watch
     # HELD-WATCH-A (docs/held-watch.md). The ONE gap in the loop is the wait after a cycle; while
@@ -2416,7 +3721,12 @@ class Application:
         if not self._watch_symbols():
             self._watch_status("idle", "no open long position at this venue")
             return "book flat"
-        why = hw.builder.hold_reason()
+        # HELD-READ-EVERY-5S (22 Nov 2026): with held_read_keep_trying ON the builder's gate is None (the loop keeps its
+        # step through a pause or a wait, and a tick that may not send says why on its reading); OFF it is
+        # `hold_reason()`, exactly. A builder without `watch_gate_reason` (a test double) gives `hold_reason()`.
+        builder = hw.builder
+        why = (builder.watch_gate_reason() if hasattr(builder, "watch_gate_reason")
+               else builder.hold_reason())
         if why is not None:
             self._watch_status("stopped", why)
             return why
@@ -2451,7 +3761,7 @@ class Application:
             self._watch_log_period()
         remaining = deadline - hw.host_clock()[1]
         if remaining > 0.0 and not (self._stop or self._restart_loop):
-            self._wake.wait(remaining)
+            self._gap_wait(remaining, cycle_deadline=deadline)
 
     def _watch_period(self, deadline: float) -> None:
         hw = self.held_watch
@@ -2464,7 +3774,8 @@ class Application:
                 return                      # the last seconds are the plain wait's
             if self._watch_gate() is not None:
                 return
-            if self._wake.wait(min(hw.seconds, remaining - hw.stop_before_cycle_s)):
+            if self._gap_wait(min(hw.seconds, remaining - hw.stop_before_cycle_s),
+                              cycle_deadline=deadline):
                 return                      # a stop or a restart: `run` reads the flag
             wall, mono = hw.host_clock()
             hidden = hidden_seconds(last_wall, last_mono, wall, mono)
@@ -2784,7 +4095,7 @@ class Application:
         read-only call to :func:`tbot.paper_trading.compute.long_term.pick_contract` with the real
         (unmodified) config, solely to learn what the real cycle would have picked, never a
         second fetch and never anything that could itself place an order. Exit-side fields
-        come from :meth:`tbot.engine.Engine.long_term_exit_snapshot`, the real inputs
+        come from :meth:`tbot.engine.Engine.long_term_exit_snapshots`, the real inputs
         ``Engine._run_exits`` already computed this cycle for the one ``long_term`` lot it
         processed, if any -- ``None`` fields when the book holds no ``long_term`` lot this
         cycle, never guessed.
@@ -2816,19 +4127,42 @@ class Application:
                 real_quote = None
             real_entry_occ_symbol = getattr(real_quote, "occ_symbol", None)
 
-        exit_snapshot = self.engine.long_term_exit_snapshot() or {}
-        return LongTermCandidateContext(
-            now=now, asof=asof, config=self.config, snapshot=snapshot, direction=direction,
-            held=held, cooled_off=cooled, real_entry_occ_symbol=real_entry_occ_symbol,
-            occ_symbol=exit_snapshot.get("occ_symbol"),
-            entry_price=exit_snapshot.get("entry_price"),
-            quantity=exit_snapshot.get("quantity", 1) or 1,
-            mark=exit_snapshot.get("mark"), sellable=exit_snapshot.get("sellable"),
-            opened_at=exit_snapshot.get("opened_at"), expiry=exit_snapshot.get("expiry"),
-            printed_bid=exit_snapshot.get("printed_bid"),
-            quote_age_s=exit_snapshot.get("quote_age_s"),
-            next_event_date=exit_snapshot.get("next_event_date"),
-            real_exit_reason=exit_snapshot.get("real_exit_reason"))
+        # One context per open lot (PAPER-5, 21 Nov 2026): the engine keeps every lot's exit
+        # inputs, and two lots were open together on 5 of 15 entries on 19-20 Nov. The entry side is
+        # shared; the flat exit fields of the returned context are the LAST lot's (what a
+        # single-lot caller always read) and `lots` carries each lot on its own inputs.
+        lot_snapshots = list(self.engine.long_term_exit_snapshots().values())
+
+        def _context_for(exit_snapshot: Mapping[str, Any]) -> LongTermCandidateContext:
+            return LongTermCandidateContext(
+                now=now, asof=asof, config=self.config, snapshot=snapshot, direction=direction,
+                held=held, cooled_off=cooled, real_entry_occ_symbol=real_entry_occ_symbol,
+                occ_symbol=exit_snapshot.get("occ_symbol"),
+                entry_price=exit_snapshot.get("entry_price"),
+                quantity=exit_snapshot.get("quantity", 1) or 1,
+                mark=exit_snapshot.get("mark"), sellable=exit_snapshot.get("sellable"),
+                opened_at=exit_snapshot.get("opened_at"), expiry=exit_snapshot.get("expiry"),
+                printed_bid=exit_snapshot.get("printed_bid"),
+                quote_age_s=exit_snapshot.get("quote_age_s"),
+                next_event_date=exit_snapshot.get("next_event_date"),
+                # LONG-TERM-SAME-DAY: the live engine's own flatten window at this cycle's clock,
+                # read whether or not a live lot is held (the entry-side hypothetical lots resolve
+                # against it too), so a hypothetical lot is sold the day it is bought, as the live
+                # one is.
+                close_before_end_min=self.engine.flatten_window_min(now),
+                real_exit_reason=exit_snapshot.get("real_exit_reason"),
+                # LONG-TERM-PROFIT-FLOOR: the lot's own memory of its highest fresh printed bid, so the hypothetical
+                # decision runs the floor the live lot ran and the pair differs in the proposed key only.
+                floor_peak=exit_snapshot.get("floor_peak"),
+                # LONG-TERM-STOP-2READINGS: the previous fresh bid and whether the engine had a reading path for the lot, so a
+                # hypothetical stop fraction is judged on the SAME two readings the live lot had.
+                stop_previous_bid=exit_snapshot.get("stop_previous_bid"),
+                stop_memory=exit_snapshot.get("stop_memory") is True)
+
+        if not lot_snapshots:
+            return _context_for({})
+        return replace(_context_for(lot_snapshots[-1]),
+                       lots=tuple(_context_for(s) for s in lot_snapshots))
 
     def _run_parameter_candidates(self, now: dt.datetime, result: CycleResult) -> None:
         """TRADE-LEARNING-LOOP Phase 4: test every ``status='proposed'`` parameter-tuner
@@ -2873,48 +4207,54 @@ class Application:
 
     def _record_long_term_giveback_shadow(self, now: dt.datetime) -> None:
         """LONG-TERM-GIVEBACK-SHADOW (10 Nov 2026): persist the real give-back reading
-        ``Engine._run_exits`` already computed this cycle for the one ``long_term`` lot it
-        processed, if any. Reads :meth:`tbot.engine.Engine.long_term_giveback_shadow`, never
-        recomputes anything, and writes only ``long_term_giveback_shadow`` -- a reading is
-        never a trade and never reaches ``long_term``'s own real exit decision, which this
-        cycle already made before this method runs.
+        ``Engine._run_exits`` already computed this cycle for EACH ``long_term`` lot it
+        processed (one record per lot since 24 Nov 2026, feature F7). Reads
+        :meth:`tbot.engine.Engine.long_term_giveback_shadows`, never recomputes anything, and
+        writes only ``long_term_giveback_shadow`` -- a reading is never a trade and never
+        reaches ``long_term``'s own real exit decision, which this cycle already made before
+        this method runs.
 
-        A no-op when there is no connection yet, no ``long_term`` lot this cycle, or the
-        held reading's own ``fired`` is unreadable for a reason that still has a bid to
-        record (handled by the recorder itself, not here) -- the only case skipped here is
-        "nothing to record at all".
+        A no-op when there is no connection yet or no ``long_term`` lot this cycle. Each lot has
+        its own ``try``: a fault in one lot's row (logged once per cause) never skips the others.
+        A reading whose own ``fired`` is unreadable is still recorded (handled by the recorder).
         """
         if self.conn is None:
             return
-        snapshot = self.engine.long_term_giveback_shadow()
-        if snapshot is None:
-            return
-        record_giveback_shadow_reading(
-            self.conn, occ_symbol=snapshot["occ_symbol"], opened_at=snapshot["opened_at"],
-            venue=snapshot["venue"], price_paid=snapshot["price_paid"],
-            quantity=snapshot["quantity"], reading=snapshot["reading"], now=now)
+        for snapshot in self.engine.long_term_giveback_shadows():
+            try:
+                record_giveback_shadow_reading(
+                    self.conn, occ_symbol=snapshot["occ_symbol"], opened_at=snapshot["opened_at"],
+                    venue=snapshot["venue"], price_paid=snapshot["price_paid"],
+                    quantity=snapshot["quantity"], reading=snapshot["reading"], now=now)
+            except Exception as exc:
+                _log_long_term_shadow_fault("giveback", snapshot, exc, now)
 
     def _record_long_term_trend_shadow(self, now: dt.datetime) -> None:
         """LONG-TERM-TREND-SHADOW (11 Nov 2026): persist the real chart-reading verdict
-        ``Engine._run_exits`` already computed this cycle for the one ``long_term`` lot it
-        processed, if any. Reads :meth:`tbot.engine.Engine.long_term_trend_shadow`, never
-        recomputes anything, and writes only ``long_term_trend_shadow`` -- a reading is
-        never a trade and never reaches ``long_term``'s own real exit decision, which this
-        cycle already made before this method runs.
+        ``Engine._run_exits`` already computed this cycle for EACH ``long_term`` lot it
+        processed (one record per lot since 24 Nov 2026, feature F7). Reads
+        :meth:`tbot.engine.Engine.long_term_trend_shadows`, never recomputes anything, and
+        writes only ``long_term_trend_shadow`` -- a reading is never a trade and never
+        reaches ``long_term``'s own real exit decision, which this cycle already made before
+        this method runs.
 
         A no-op when there is no connection yet or no ``long_term`` lot this cycle. The same
-        shape as :meth:`_record_long_term_giveback_shadow`, called right alongside it.
+        shape as :meth:`_record_long_term_giveback_shadow`, called right alongside it. The
+        counterfactual sale is priced on the entry's ``fresh_bid`` (a bid the real ladder could
+        sell at, ``None`` when the quote is older than 30 s or unstamped), never on the cycle's
+        raw mark.
         """
         if self.conn is None:
             return
-        snapshot = self.engine.long_term_trend_shadow()
-        if snapshot is None:
-            return
-        record_trend_shadow_reading(
-            self.conn, occ_symbol=snapshot["occ_symbol"], opened_at=snapshot["opened_at"],
-            venue=snapshot["venue"], price_paid=snapshot["price_paid"],
-            quantity=snapshot["quantity"], verdict=snapshot["verdict"],
-            sellable=snapshot["sellable"], now=now)
+        for snapshot in self.engine.long_term_trend_shadows():
+            try:
+                record_trend_shadow_reading(
+                    self.conn, occ_symbol=snapshot["occ_symbol"], opened_at=snapshot["opened_at"],
+                    venue=snapshot["venue"], price_paid=snapshot["price_paid"],
+                    quantity=snapshot["quantity"], verdict=snapshot["verdict"],
+                    sellable=snapshot["fresh_bid"], quote_age_s=snapshot["quote_age_s"], now=now)
+            except Exception as exc:
+                _log_long_term_shadow_fault("trend", snapshot, exc, now)
 
     def _run_parameter_tuner_nightly(self, now: dt.datetime) -> None:
         """TRADE-LEARNING-LOOP Phase 3: once a trading day, after the close, propose a
@@ -3037,13 +4377,61 @@ class Application:
             log.info("drive-earn-back: opening_drive not yet eligible -- %s",
                      "; ".join(snapshot.reasons) or "no reason given")
 
-    def _record_history(self, result: CycleResult | None = None) -> None:
+    def _run_state_archive(self, now: dt.datetime) -> None:
+        """LEARNING-ARCHIVE (22 Nov 2026): sweep the state files and, from 16:30 ET, take the daily set. Skipped in a reporting
+        process and without an archive. Says one INFO line when a version was written. Never raises."""
+        archive = getattr(self, "state_archive", None)
+        if archive is None or self.read_only:
+            return
+        # The archive reads its own wall clock: a version is stamped when it is CAPTURED, not with the cycle's start (a sweep late in a cycle
+        # would otherwise carry an earlier stamp than a save the hook took before it; fix round 1, N5). `now` is the cycle's clock.
+        swept = archive.sweep(None, budget_s=ARCHIVE_CYCLE_SWEEP_BUDGET_S)
+        daily = archive.daily_set(None)
+        wrote = [*swept.written, *daily.written]
+        if wrote:
+            log.info("learning archive: %d new version(s): %s", len(wrote), ", ".join(wrote))
+
+    def _run_host_clock_watch(self, now: dt.datetime) -> None:
+        """HOST-CLOCK-ALARM (25 Nov 2026): step the host-clock watch once and publish its reading to the page. Skipped in a reporting
+        process and without a watch. The watch writes its own log line (on a state change, hourly while bad) and never raises; the
+        reading is a dict of plain values for ``/api/resilience``. Reads the cycle's clock and the watch; touches nothing else."""
+        watch = getattr(self, "host_clock_watch", None)
+        if watch is None or self.read_only:
+            return
+        reading = watch.step(now)
+        if self.dashboard is not None:
+            self.dashboard.host_clock_status = reading.as_status()
+
+    def _run_big_moves_nightly(self, now: dt.datetime) -> None:
+        """PD-2 (21 Nov 2026): once a trading day, after the close, record the day's big fast moves of the
+        underlying (a 3-sigma 5-minute move, a 5% move in 30 minutes) with the next 30 minutes and what
+        `long_term` did.
+
+        A thin wrapper, the same shape as `_run_drive_earn_back_nightly`: `big_moves.maybe_run_nightly`
+        owns the once-a-day gate and the whole pass; this method supplies this process's own connection
+        and config and says the one-line note it returns. Writes nothing but `big_move_record` and the
+        pass's own marker; no order, no setting, nothing a learner reads.
+        """
+        if self.conn is None:
+            return
+        note = _maybe_run_big_moves(self.conn, self.config, now=now)
+        if note:
+            log.info("big moves: %s", note)
+
+    def _record_history(self, result: CycleResult | None = None, *, mirror: bool = True,
+                        resolve: bool = True) -> None:
         """Write the cycle to local disk, then copy what is new to Postgres.
 
         The mirror runs even on a cycle that fetched no chain. It used to be
         reached only through the snapshot write, so a session of cycles that
         produced refusals and no chain -- which is most of a quiet morning --
         mirrored nothing at all.
+
+        ``mirror`` and ``resolve`` (both default ``True``: every caller but ``run_once`` is as it
+        was) say whether this call also copies to Postgres and resolves the due shadow predictions.
+        ``run_once`` passes ``False`` for both (N3a, 19 Nov 2026) and runs each as its own step at
+        the END of the tail, behind a room check: they are the two slow, resumable parts of the
+        history stage. Each timed part is a sub-step of ``history`` for the N2 line.
 
         ``result`` is the tick this history belongs to, optional and defaulted
         to ``None`` so the existing call sites (tests included) that write
@@ -3059,12 +4447,14 @@ class Application:
             # snapshot no study of today will ever find.
             asof = market_date(snap.snapshot_ts)
             if self.conn is not None:
-                record_snapshot(self.conn, snap, asof)
+                with self._step("history.snapshot"):
+                    record_snapshot(self.conn, snap, asof)
             # The contracts themselves, to Parquet. Deliberately outside the
             # `conn is None` guard above: the per-contract record has nothing
             # to do with sqlite and must not be switched off by the absence of
             # a database it does not use.
-            self._record_option_book(snap, asof)
+            with self._step("history.option_book"):
+                self._record_option_book(snap, asof)
             # MARKET-DETAIL-LOG: the GEX-by-strike/flow-top/near-the-money-chain
             # detail `/api/market` computes from this SAME `snap` and serves over
             # HTTP, now also recorded durably (see that module's own docstring).
@@ -3075,20 +4465,29 @@ class Application:
             # snapshots are already in hand, never a new network call.
             if self.market_detail_log is not None:
                 prior = self.dashboard.snapshot if self.dashboard is not None else None
-                self.market_detail_log.record(snap, prior, asof)
+                with self._step("history.market_detail"):
+                    self.market_detail_log.record(snap, prior, asof)
         # The forward shadow loop. Its own `conn is None` guard, because unlike
         # the option book it is a SQLite table, not a Parquet file -- the
         # local primary store, not the Postgres mirror -- so it needs the
         # connection whether or not `snap` is present this cycle: a prediction
         # already recorded on a prior cycle can still be due for resolution
         # today even when this cycle fetched no chain at all.
-        self._record_shadow_loop(result, snap)
-        self._record_signal_readings(result, snap)
-        self._record_premarket_volume_flag(result)
-        self._record_news(result)
-        if self.conn is None:
+        with self._step("history.shadow_record"):
+            self._record_shadow_loop(result, snap, resolve=False)
+        if resolve:
+            with self._step("history.shadow_resolve"):
+                self._resolve_shadow_due()
+        with self._step("history.signal_readings"):
+            self._record_signal_readings(result, snap)
+        with self._step("history.premarket_volume"):
+            self._record_premarket_volume_flag(result)
+        with self._step("history.news"):
+            self._record_news(result)
+        if self.conn is None or not mirror:
             return
-        self._mirror_ledger()
+        with self._step("history.mirror"):
+            self._mirror_ledger()
 
     def _record_premarket(self, at: dt.datetime) -> None:
         """One cycle of the watch-only pre-market call. Record-only; ``run_once`` guards it.
@@ -3277,8 +4676,20 @@ class Application:
                         "entries are sized on it from this cycle")
 
     # ---------------------------------------------------------- manual close
-    def _apply_manual_close_requests(self, at: dt.datetime) -> None:
+    def _apply_manual_close_requests(self, at: dt.datetime, *, quiet: bool = False,
+                                     lock_wait_s: float | None = None) -> None:
         """Pick up pending manual-close requests, BEFORE the tick. Never raises.
+
+        ``quiet=True`` (N16: the engine's T0 re-read and the Sell lane's two pickups) logs the
+        "handed to the exit stage" line only when the set CHANGED, so a lot waiting for its sale is
+        not announced every second.
+
+        ``lock_wait_s`` (F-L1b, 20 Nov 2026): when a number, the read waits at most that long for the
+        shared write lock and on a miss changes nothing (the engine keeps the set it holds; a later
+        read tries again). ``None`` -- the default, and the only value with the fast lane off -- is
+        the unbounded wait this function always had. The cycle's own pre-tick pickup and the engine's
+        T0 re-read pass the bound while the lane is wired: a page panel holding the lock must not
+        hold the cycle.
 
         OPERATOR-MANUAL-CLOSE. ``python -m tbot.ops.manual_close`` writes a row from another
         process; the running bot picks it up here, once, on its next cycle -- the same shape
@@ -3307,17 +4718,131 @@ class Application:
             # carries, and the request itself stays `pending` on disk either way -- turning the
             # switch back on picks it up again rather than losing it silently.
             return
+        bound = (_bounded_write_lock(lock_wait_s) if lock_wait_s is not None
+                 else contextlib.nullcontext(True))
+        with bound as got:
+            if not got:
+                log.info("manual close: the ledger lock was busy for %.1f s; the request table "
+                         "was not read this time and the engine keeps the requests it holds",
+                         float(lock_wait_s))
+                return
+            try:
+                pending = manual_close_pending_by_symbol(self.conn, strict=True)
+            except Exception as exc:
+                log.warning("manual-close requests could not be read this cycle (%s); none "
+                            "applied, and the next cycle tries again",
+                            f"{type(exc).__name__}: {exc}")
+                return
+            pending = self._expire_stale_manual_close_requests(at, pending)
+            previous = getattr(self.engine, "manual_close_requested", None)
+            self.engine.manual_close_requested = frozenset(pending)
+            if pending and not (quiet and previous == frozenset(pending)):
+                log.warning("manual close: %d pending request(s) handed to the exit stage this "
+                            "cycle: %s", len(pending), ", ".join(sorted(pending)))
+
+    def _expire_stale_manual_close_requests(self, at: dt.datetime, pending: dict) -> dict:
+        """Expire the pending requests that cannot be for a lot held now; return the rest. Never raises.
+
+        N16 slice 2a (20 Nov 2026). A request is resolved ``applied`` when its lot leaves the book in a
+        cycle's own diff or in a lane pass. When that resolution is lost (a restart between the close
+        and the resolve, a write that failed) the row stays ``pending`` for a lot that is gone, and the
+        day the same contract is bought again the pickup hands the engine the symbol and the NEW lot is
+        sold, within about a second on the fast lane, for a request about an older lot (the instant-sell
+        brief, section 3.6). Two rules, each ending in ``expired`` (no price, no fill: unknown is not
+        zero):
+
+        1. the contract is not held, and the request is older than :data:`MANUAL_CLOSE_STALE_AFTER_S`;
+        2. the contract is held, but the lot was opened more than :data:`MANUAL_CLOSE_REBUY_MARGIN_S`
+           after the request was written (a lot's ``opened_at`` is reset when a flat contract is bought
+           again), so the request is about an earlier lot.
+
+        A request that cannot be dated, a lot with no aware ``opened_at`` and a symbol the Sell lane has
+        closed and not yet resolved (:attr:`_lane_unresolved`: the cycle's top resolves it, with its
+        price) are left as they are. A fault in one row leaves that row pending, as before this
+        function existed, and says so.
+        """
+        out = dict(pending)
         try:
-            pending = manual_close_pending_by_symbol(self.conn, strict=True)
-        except Exception as exc:
-            log.warning("manual-close requests could not be read this cycle (%s); none "
-                        "applied, and the next cycle tries again",
-                        f"{type(exc).__name__}: {exc}")
-            return
-        self.engine.manual_close_requested = frozenset(pending)
-        if pending:
-            log.warning("manual close: %d pending request(s) handed to the exit stage this "
-                        "cycle: %s", len(pending), ", ".join(sorted(pending)))
+            held = {p.occ_symbol: p for p in self.engine.portfolio.open_positions}
+            carried = set(getattr(self, "_lane_unresolved", None) or ())
+            for occ in sorted(pending):
+                request = pending[occ]
+                if occ in carried or request.id is None:
+                    continue
+                instant = request.instant
+                if instant is None:
+                    continue
+                lot = held.get(occ)
+                if lot is None:
+                    age = (at - instant).total_seconds()
+                    if age < MANUAL_CLOSE_STALE_AFTER_S:
+                        continue
+                    why = (f"its lot is no longer held ({age:.0f} s after the request) and no "
+                           f"resolution was recorded")
+                else:
+                    opened = getattr(lot, "opened_at", None)
+                    if not isinstance(opened, dt.datetime) or opened.tzinfo is None:
+                        continue
+                    later = (opened - instant).total_seconds()
+                    if later <= MANUAL_CLOSE_REBUY_MARGIN_S:
+                        continue
+                    why = (f"the lot now held was opened {later:.0f} s AFTER the request was "
+                           f"written, so it is not the lot the request was about")
+                try:
+                    with write_lock():
+                        done = mark_manual_close_expired(self.conn, request_id=request.id,
+                                                         expired_at=at)
+                except Exception:
+                    self._stale_expiry_failed(occ)
+                    continue
+                if done:
+                    del out[occ]
+                    log.warning("manual close: the request for %s (requested %s) expired: %s. No "
+                                "resolution was recorded for it, so no price or fill is attached to the "
+                                "request; if its lot was sold, that sale is in the ledger's fills.",
+                                occ, request.requested_at, why)
+        except Exception:
+            log.exception("manual close: the stale-request check failed; the pickup goes on as "
+                          "before")
+            return dict(pending)
+        return out
+
+    def _stale_expiry_failed(self, occ: str) -> None:
+        """One failed expiry, logged with its traceback at most once per :data:`LANE_WARN_EVERY_S` (the
+        lane polls once a second while a request for a held lot is a candidate and every poll runs the
+        cleanup: a write that kept failing wrote an ERROR and a traceback each time, the 56,669-warnings
+        pattern). The other failures in that minute go to DEBUG. Called from an ``except``. Never raises."""
+        try:
+            try:
+                mono = self._gap_clock()[1]
+            except Exception:
+                mono = None
+            last = getattr(self, "_stale_warned_mono", None)
+            if mono is not None and last is not None and 0.0 <= mono - last < LANE_WARN_EVERY_S:
+                log.debug("manual close: the stale request for %s could not be expired (repeated)", occ,
+                          exc_info=True)
+                return
+            self._stale_warned_mono = mono
+            log.exception("manual close: the stale request for %s could not be expired; it stays "
+                          "pending", occ)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _applied_instant(at: dt.datetime, request) -> dt.datetime:
+        """The ``applied_at`` of a Sell request (PAPER-3, 21 Nov 2026): the instant the resolution RAN
+        (the wall clock), never earlier than the cycle's start ``at`` and never earlier than the
+        request. It was ``at``, so a click that landed after the cycle began read as applied before it
+        was requested (id 5 on 19 Nov: requested 19:41:11.367, applied 19:41:10.900). Not the sale's
+        instant: the fill's own time is in the ``fill`` row. Never raises: a clock that cannot be read
+        leaves the cycle's start."""
+        instants = [at]
+        with contextlib.suppress(Exception):
+            instants.append(dt.datetime.fromtimestamp(_tail_wall(), dt.UTC))
+        requested = getattr(request, "instant", None)
+        if isinstance(requested, dt.datetime) and requested.tzinfo is not None:
+            instants.append(requested)
+        return max(instants)
 
     def _resolve_manual_close_requests(self, at: dt.datetime, closed_now: set[str]) -> None:
         """Mark a pending request ``applied`` once its contract has actually left the book.
@@ -3348,7 +4873,8 @@ class Application:
             price, fill_id = found if found is not None else (None, None)
             try:
                 applied = mark_manual_close_applied(
-                    self.conn, request_id=request.id, applied_at=at,
+                    self.conn, request_id=request.id,
+                    applied_at=self._applied_instant(at, request),
                     applied_price=price, fill_id=fill_id)
             except Exception:
                 log.exception("could not resolve manual-close request for %s; it stays "
@@ -3362,8 +4888,14 @@ class Application:
                     "with no matching fill found -- the price is unknown, not zero")
 
     # -------------------------------------------------------- post-exit trace
-    def _record_post_exit_trace(self, at: dt.datetime, closed_now: set[str]) -> None:
+    def _record_post_exit_trace(self, at: dt.datetime, closed_now: set[str], *,
+                                sample: bool = True) -> None:
         """Keep sampling a closed position's book for a BOUNDED window after it left it.
+
+        ``sample=False`` (N16: the Sell lane's close) only SEEDS the window for ``closed_now`` and
+        takes no sample: the lane runs between cycles, when ``Engine.last_snapshot`` is the last
+        cycle's old book, and the next cycle's own call samples it. Without the seed a lane close
+        starts no trace at all (the next cycle's ``closed_now`` is empty).
 
         OPERATOR-MANUAL-CLOSE part B. Applies to every closed position, not only a manual
         close: the question "was selling there a good call, in hindsight" is the same one
@@ -3396,7 +4928,7 @@ class Application:
                 "closed_at": at, "exit_price": exit_price, "exit_reason": reason,
                 "cutoff": cutoff,
             }
-        if not self._post_exit_tracked:
+        if not sample or not self._post_exit_tracked:
             return
         snapshot = self.engine.last_snapshot
         by_symbol = ({q.occ_symbol: q for q in snapshot.quotes}
@@ -3636,7 +5168,10 @@ class Application:
                 return
             reason = ladder.describe()
             if previous is None:
-                reason = f"process start; {reason}"
+                # ``main`` forces a dry run for ``--once`` and ``--dry-run`` AFTER ``build`` reported the build, so the dry-run mark is read from the
+                # configuration as it stands now (W3 fix round 1, S8).
+                token = mark_dry_run(getattr(self, 'build_token', '') or '', config.get("dry_run") is True)
+                reason = f"process start; {reason}{token}"
             if record_capability_event(self.conn, now, key[0], reason):
                 self._capability_key = key
                 log.info("capability: %s %s", key[0], reason)
@@ -3771,12 +5306,17 @@ class Application:
         try:
             if result is not None and result.signal_readings and spot:
                 md = market_date(result.at)
+                # The level the cycle ran at (CAPABILITY-LEVEL-SRC, F3, 25 Nov 2026): the column
+                # existed since schema v9 and no caller filled it, so every row read NULL. Record
+                # only; nothing reads it, and an unreadable level is NULL, never a guess.
+                level = _level_label(getattr(result, "level", None))
                 for tag, direction, confidence, cleared in result.signal_readings:
                     signal_reading.record_reading(
                         self.conn, cycle_at=result.at, market_date=md, tag=tag,
                         direction=direction, confidence=confidence,
                         spot_at=float(spot), spot_source=source,
-                        horizon_min=horizon, acted_on=bool(cleared))
+                        horizon_min=horizon, acted_on=bool(cleared),
+                        capability_level=level)
         except Exception:
             log.exception("signal grading: recording failed; cycle unaffected")
 
@@ -3976,8 +5516,12 @@ class Application:
                           "unaffected")
 
     def _record_shadow_loop(self, result: CycleResult | None,
-                            snap: ChainSnapshot | None) -> None:
+                            snap: ChainSnapshot | None, *, resolve: bool = True) -> None:
         """Record this cycle's ranked candidates and score whatever is due.
+
+        ``resolve=False`` records only (N3a, 19 Nov 2026): ``run_once`` runs the resolution as its
+        own step at the end of the tail (:meth:`_resolve_shadow_due`), behind a room check. The
+        default is as it was.
 
         Never raises and never blocks a cycle: this runs from
         ``_record_history``, itself called only after ``engine.tick`` has
@@ -4077,6 +5621,57 @@ class Application:
                               result.at)
         except Exception:
             log.exception("shadow loop: confidence-refusal recording failed; cycle unaffected")
+        # DESK-SHADOW-BAR (18 Nov 2026): the signal desk's what-if rows staged on THIS cycle (views
+        # under the shared bar and over the shadow bar). After the real candidates, so a contract
+        # another strategy proposed keeps its row; its own guard so a failure cannot silence the
+        # resolution below.
+        try:
+            dash = getattr(self, "dashboard", None)
+            desk_batch = getattr(dash, "desk_shadow", None)
+            if (result is not None and desk_batch is not None
+                    and desk_batch.cycle_at == result.at):
+                # The recorder's counters live on the Application (logged, not served): nothing
+                # reads them from the dashboard, so the dashboard carries no field for them.
+                desk_stats = getattr(self, "_desk_shadow_stats", None)
+                if desk_stats is None:
+                    desk_stats = shadow_loop.DeskShadowStats()
+                    with contextlib.suppress(Exception):
+                        self._desk_shadow_stats = desk_stats
+                written = shadow_loop.record_desk_shadow(
+                    self.conn, desk_batch, config=config, stats=desk_stats)
+                if written:
+                    log.debug("shadow loop: %d desk what-if row(s) recorded for %s", written,
+                              result.at)
+        except Exception:
+            log.exception("shadow loop: desk what-if recording failed; cycle unaffected")
+        # LONG-TERM-GATE-FIRST-SHADOW (wave 3, row 17): the cycle's record of what a gate-first picker would have
+        # picked, set by `Engine._gate_first_look` after the entry loop. A recorder, never skipped (N3a class A);
+        # its own guard so a missing table (schema v24 not yet applied) or a fault cannot silence the resolution
+        # below. One log line per cause per process.
+        try:
+            look = getattr(result, "long_term_gate_first", None) if result is not None else None
+            if look is not None:
+                with write_lock():
+                    record_gate_first(self.conn, look, now=result.at)
+        except Exception as exc:
+            cause = f"{type(exc).__name__}: {exc}"
+            if cause not in _GATE_FIRST_RECORD_FAULTS:
+                _GATE_FIRST_RECORD_FAULTS.add(cause)
+                log.exception("shadow loop: gate-first recording failed (%s); cycle unaffected", cause)
+        if resolve:
+            self._resolve_shadow_due()
+
+    def _resolve_shadow_due(self) -> None:
+        """Score the shadow predictions whose hold has come due (the second half of the shadow
+        loop's stage, moved out of :meth:`_record_shadow_loop` so ``run_once`` can run it last).
+
+        Never raises. Resumable: it takes everything due, so a skipped cycle's predictions are
+        resolved by the next one. Skipped with no ledger connection or ``shadow_loop_enabled``
+        false, exactly as the recording half is.
+        """
+        config = getattr(self, "config", None) or {}
+        if self.conn is None or not bool(config.get("shadow_loop_enabled", True)):
+            return
         try:
             root = config.get("parquet_dir") or ""
             if root:
@@ -4125,8 +5720,14 @@ class Application:
         except Exception:
             log.exception("option book write failed; cycle unaffected")
 
-    def _mirror_ledger(self) -> None:
+    def _mirror_ledger(self, room_s: float | None = None) -> None:
         """Copy the local store to Postgres, after local disk already has it.
+
+        ``room_s`` (N3a, 19 Nov 2026) is the room the cycle has left: the mirror's stage budget
+        (``PostgresMirror.stage_budget_s``, 21 s) is clamped for this one call to ``max(``
+        :data:`MIN_FORCED_STAGE_S`, ``min(its own budget, room_s - 2))`` and put back in a
+        ``finally``. The worst case is still the budget plus one statement (25 s): say so, do not
+        claim a hard bound. ``None`` is the call as it always was.
 
         Ordering matters and is the whole design: SQLite is written first and
         synchronously, Postgres second and best-effort. Supabase is a network
@@ -4157,7 +5758,13 @@ class Application:
         """
         if self.mirror is None:
             return
+        own_budget = None
         try:
+            current = getattr(self.mirror, "stage_budget_s", None)
+            if room_s is not None and math.isfinite(room_s) and current is not None:
+                self.mirror.stage_budget_s = max(MIN_FORCED_STAGE_S,
+                                                 min(float(current), room_s - 2.0))
+                own_budget = current
             self.mirror.mirror_local(self.conn)
             # An outage leaves rows in the queue that `config_table` wrote, and
             # the cheapest place to notice recovery is the next cycle that
@@ -4166,6 +5773,10 @@ class Application:
                 self.mirror.drain(limit=200)
         except Exception as exc:                     # never reaches the loop
             log.debug("mirror skipped this cycle: %s", type(exc).__name__)
+        finally:
+            if own_budget is not None:
+                with contextlib.suppress(Exception):
+                    self.mirror.stage_budget_s = own_budget
         # Published from the loop, never taken from a request: `status()` opens
         # the queue database, and a dashboard that polls every five seconds
         # would put that on the request path. The same rule the venue check
@@ -4191,6 +5802,10 @@ class Application:
         loop = self.learning
         if loop is None:
             return
+        # DRIVE-LOCK: a judged record the boot seeded in memory is saved once, here (the service's own step), so a
+        # restart before any lesson resolves does not lose it. A reporting process never reaches this method.
+        if getattr(loop, "floor_marks_unsaved", False):         # a stub loop has no such mark
+            loop.save()
 
         # 1. Record every fill, with the belief that produced it -- the ones
         # submitted this cycle, and the late ones venue discovery booked.
@@ -4406,6 +6021,14 @@ class Application:
                 log.exception("the host wake poll could not be stopped")
         if writers and self.learning is not None:
             self.learning.save()
+        # LEARNING-ARCHIVE: a bounded final sweep of the other state files (never the daily set), after the lessons were saved
+        # (that save already made its version). It can never hold a shutdown for more than its budget.
+        archive = getattr(self, "state_archive", None)
+        if writers and archive is not None:
+            try:
+                archive.sweep(reason="close", budget_s=ARCHIVE_FINAL_SWEEP_BUDGET_S)
+            except Exception:
+                log.exception("the learning archive's final sweep failed; the shutdown goes on")
         # The lab's heartbeat is written when a five-minute bucket closes, so
         # the last bucket of a run is still open here. Without this flush a
         # `--once` evaluation records no heartbeat at all and the final five
@@ -4524,6 +6147,23 @@ def bars_mode(env: Mapping[str, str] | None = None) -> str:
 
 def _aware(ts: object) -> bool:
     return isinstance(ts, dt.datetime) and ts.tzinfo is not None
+
+
+_LEVEL_LABELS = frozenset(level.value for level in Level)
+"""The five short labels the ledger stores for a capability level: "L0" to "L4"."""
+
+
+def _level_label(level: object) -> str | None:
+    """The cycle's capability level as the short label the ledger stores ("L3"), or ``None``.
+
+    Unknown is not a level and not the text "None": a value that is not one of the five
+    labels is ``None``, which the column stores as NULL ("unknown = never counted"). That
+    includes a level NAME such as "L3_REDUCED": a ``Level`` carries its label as its value,
+    and any other text is not cut into one. ``str(None).split("_")[0]``, the idiom of the
+    other call sites, would write "None".
+    """
+    label = str(getattr(level, "value", level))
+    return label if label in _LEVEL_LABELS else None
 
 
 def _in_session(at: dt.datetime) -> bool:
@@ -5000,9 +6640,9 @@ def _record_quote_spot(rotation, quote, at: dt.datetime) -> None:
     * a price with no extended print is the vendor's regular-session price.
       It is noted, stamped with the moment it was fetched, only while the
       exchange's regular session is open -- the case measured live
-      2026-09-23, `realtime_sources` ['pyth', 'stockanalysis'], where it is
-      the second opinion the correction needs and dropping it would switch the
-      correction off. Outside the session it is a closing price of unknown
+      2026-09-23, `realtime_sources` ['pyth', 'stockanalysis'] (Pyth was removed
+      on 26 Nov 2026: P1), where it is the second opinion the correction needs
+      and dropping it would switch the correction off. Outside the session it is a closing price of unknown
       age, and it is not noted.
 
     Never raises: this runs inside the cycle's spot stage.
@@ -5480,200 +7120,6 @@ def describe_empty_universe(*, near: int, affordable: int, quoted: int,
             f"(min premium ${config['min_premium']:.2f}, max spread "
             f"{config['max_spread_fraction']:.0%}, min open interest "
             f"{config.get('min_open_interest', 0)})")
-PROMPT_SCRUBBED_ENV: tuple[str, ...] = (
-    "ALPACA_API_KEY", "ALPACA_API_SECRET",
-    "SUPABASE_SERVICE_KEY", "SUPABASE_DB_URL",
-    # The venue this desk trades at, and its market-data pair. These were
-    # missing while the comment at the call site said "every configured
-    # credential is scrubbed".
-    "WEBULL_APP_KEY", "WEBULL_APP_SECRET", "WEBULL_ACCOUNT_ID",
-    "WEBULL_APP_KEY_PAPER", "WEBULL_APP_SECRET_PAPER", "WEBULL_ACCOUNT_ID_PAPER",
-    "WEBULL_DATA_APP_KEY", "WEBULL_DATA_APP_SECRET",
-)
-"""Environment variables whose VALUES are scrubbed from every model prompt."""
-
-_CREDENTIAL_PREFIXES = ("WEBULL_", "ALPACA_", "HOOD_", "ROBINHOOD_")
-_CREDENTIAL_WORDS = ("KEY", "SECRET", "TOKEN", "PASSWORD", "ACCOUNT")
-_MIN_SCRUBBED_LEN = 6
-"""A shorter value is not a credential, and scrubbing it -- a region code like
-``us`` -- out of every prompt would mangle the text the model is asked about."""
-
-
-def _prompt_secrets(environ: Mapping[str, str], api_key: str) -> tuple[str, ...]:
-    """Every credential value in ``environ``, for the exact-value prompt scrub.
-
-    The named list, plus any variable under a venue's prefix whose name says it
-    is a credential, so a venue credential added later is scrubbed without
-    anyone remembering this list. Every prompt is public: free tiers train on
-    their inputs.
-    """
-    names = set(PROMPT_SCRUBBED_ENV)
-    names.update(n for n in environ
-                 if n.startswith(_CREDENTIAL_PREFIXES)
-                 and any(w in n for w in _CREDENTIAL_WORDS))
-    out: list[str] = []
-    for value in [*(environ.get(n) for n in sorted(names)), api_key]:
-        for v in (value, (value or "").strip()):
-            if v and len(v) >= _MIN_SCRUBBED_LEN and v not in out:
-                out.append(v)
-    return tuple(out)
-
-
-def _build_agents(config: dict, env: Mapping[str, str] | None = None
-                  ) -> tuple[AgentPanel | None, list]:
-    """Assemble the model layer, or return nothing and say why.
-
-    This function is the whole point of the change it arrived with. Every piece
-    below -- the ledger, the router, the client, the panel -- was written,
-    tested and had **no caller**: forty-one passing tests and not one line in
-    ``build``. A component that is built, tested and never called is not a
-    feature, so the call path now starts here and is traced in
-    ``tests/test_app.py``.
-
-    Returns ``(panel, closers)``. ``None`` when the layer is switched off or has
-    no key, which is a supported configuration rather than an error: the
-    deterministic path is the floor and it does not need a model.
-
-    ``env`` is the environment ``build`` was given (``None``: the process's own,
-    which is what the service passes). The key and the prompt scrub list are
-    read from it and from nowhere else: a scratch build handed a blank env used
-    to find the operator's OpenRouter key in ``os.environ`` (filled from
-    ``.env`` by ``load_dotenv``) and fetched the live model list (AC-1, C2-F3).
-    """
-    if not config.get("llm_enabled", True):
-        log.info("agent layer disabled by config; the deterministic path decides")
-        return None, []
-    env = os.environ if env is None else env
-    api_key = str(env.get("OPENROUTER_API_KEY", "") or "").strip()
-    if not api_key:
-        log.info("no OPENROUTER_API_KEY; the agent layer stays off and the "
-                 "deterministic path decides")
-        return None, []
-
-    ledger = QuotaLedger(Path(config["data_dir"]) / "llm_quota.sqlite3",
-                         quotas=DEFAULT_QUOTAS)
-    # The roster is fetched from OpenRouter at startup, off the trading loop.
-    # The seed is a measurement dated 2026-09-08 and nothing more: on that day
-    # zero of the five models the router previously shipped with produced a
-    # usable answer, and two of them no longer existed.
-    catalog = ModelCatalog(api_key=api_key, seed=list(DEFAULT_MODELS),
-                           timeout_s=float(config["llm_timeout_s"]))
-    catalog.refresh(dt.datetime.now(dt.UTC))
-    status = catalog.status(dt.datetime.now(dt.UTC))
-    log.info("free model roster: %d models, %s", status["count"],
-             "live from OpenRouter" if status["live"]
-             else f"seed only ({status['error']})")
-
-    router = FreeFirstRouter(
-        ledger=ledger,
-        models=list(catalog.models),
-        spend_ceiling_usd=float(config["llm_spend_ceiling_usd"]),
-        # Off, not last. The operator asked for free models only, and the
-        # ceiling exists so that a switch flipped later still cannot run away.
-        allow_paid=False,
-    )
-    # The old layer is built with a gate that refuses everything. Every request
-    # now passes a gate, the gate is a required argument, and this construction
-    # site may only ever hold `DenyAll`: the live gate belongs to the sidecar.
-    from tbot.llm.gate import DenyAll
-
-    client = OpenRouterClient(
-        api_key=api_key,
-        gate=DenyAll(),
-        timeout_s=float(config["llm_timeout_s"]),
-        # Every configured credential is scrubbed from every prompt by exact
-        # value as well as by pattern. An Alpaca secret, a Supabase service key
-        # and a Webull app key have no recognisable shape, so the patterns
-        # alone would miss them. See `_prompt_secrets`.
-        secrets=_prompt_secrets(env, api_key),
-    )
-    panel = AgentPanel(
-        router=router,
-        call=client.as_callable(need_json=True),
-        catalog=catalog,
-        max_calls_per_day=int(config["llm_daily_call_cap"]),
-        budget_s=float(config["llm_cycle_budget_s"]),
-    )
-    return panel, [client.close, ledger.close]
-
-
-def _refresh_agent_catalog(panel, now: dt.datetime) -> None:
-    """Keep ``panel.router``'s roster in step with the catalogue it reads.
-
-    ``catalog.refresh`` used to run exactly once, inside ``_build_agents`` at
-    boot, and ``FreeFirstRouter`` was handed ``list(catalog.models)`` -- a
-    COPY, taken once, that nothing ever reassigned. A model OpenRouter drops
-    after boot, or a process that simply outlives ``refresh_interval_s``
-    (6h), kept routing to the boot-time roster for the rest of the process's
-    life, however long that runs.
-
-    Called every cycle. ``ModelCatalog.refresh`` is itself a no-op, with no
-    network call, unless ``due(now)`` -- so this costs nothing on the 6h
-    cadence's off-cycles and is cheap even when due: one request already
-    budgeted at boot, now repeated on the roster's own schedule instead of
-    never again.
-    """
-    catalog = getattr(panel, "catalog", None)
-    router = getattr(panel, "router", None)
-    if catalog is None or router is None:
-        return
-    catalog.refresh(now)
-    router.models = list(catalog.models)
-
-
-def _agent_read(panel, cluster, direction: str, now: dt.datetime,
-                ceiling: float, context: dict) -> tuple[bool, dict]:
-    """Ask the model about the strongest cluster. Returns ``(veto, record)``.
-
-    **The model may remove a thesis and may never originate one.** That is the
-    only wiring this layer is entitled to at the moment, and the reason is the
-    sample floor: nothing in this repository has yet graded a single model call
-    against an outcome, and thirty observations is the minimum before a
-    statistic is a finding rather than a story. Letting an ungraded classifier
-    supply a direction would be adapting on a sample of zero.
-
-    So agreement changes nothing, disagreement drops the news thesis, and every
-    verdict is recorded on the intent. That record is how the thirty
-    observations get collected; until they exist, this can only ever make the
-    bot trade less, which is the safe direction for an unmeasured input.
-
-    A degraded panel, an unclear answer and a REVIEW sentinel all leave the
-    deterministic read exactly as it was. Absence of a model is not evidence
-    against a cluster, and the trading loop never waits on one.
-    """
-    result = panel.evaluate(cluster, now, ceiling=ceiling, context=context)
-    record = {
-        "direction": str(result.direction),
-        "confidence": round(result.confidence, 3),
-        "calls": result.model_calls,
-        "degraded": result.degraded,
-        "notes": list(result.notes),
-    }
-    if result.model_calls == 0:
-        # No model was reached at all. ``PanelResult.degraded`` is not the test:
-        # it is also set when the *panel* stage was unavailable after a
-        # successful triage, and the first live run threw away a parsed,
-        # high-conviction triage verdict for exactly that reason.
-        record["verdict"] = "unavailable"
-        return False, record
-    verdict_direction = str(result.direction)
-    if result.view.needs_review or verdict_direction == "review":
-        # A parse failure is never a trade, and it is never a veto either: it
-        # says nothing about the cluster, only about the response. Read off
-        # ``result.direction`` as well as the triage view, because the panel
-        # stage has its own REVIEW path and it is the one that speaks last.
-        record["verdict"] = "review"
-        return False, record
-    if verdict_direction not in ("up", "down"):
-        record["verdict"] = "unclear"
-        return False, record
-    agrees = verdict_direction == direction
-    record["verdict"] = "agrees" if agrees else "contradicts"
-    log.info("agent read %s: keywords say %s, the model says %s (%d call(s))",
-             record["verdict"], direction, verdict_direction, result.model_calls)
-    return not agrees, record
-
-
 def measured_quote_candidates(
     snapshot: ChainSnapshot, *, config: dict, cap: float, asof: dt.date,
     held: Iterable[str] = (), limit: int = MAX_SYMBOLS_PER_REQUEST,
@@ -5829,11 +7275,14 @@ def _median_move(hold_hours: float) -> float:
     return _MEDIAN_5M_MOVE * math.sqrt(max(bars, 1e-9))
 
 
-_REFUSAL_DETAIL_CHARS = 400
+_REFUSAL_DETAIL_CHARS = REFUSAL_DETAIL_CHARS
 """How much of a refusal sentence survives into the ledger: ``Application._record_refusals``
 clips ``detail`` at this, and the refusals panel shows what the ledger kept. A sentence the
 operator must read whole is built to fit it with the rule that bound FIRST, so that a clip can
-only ever take counts and never the answer."""
+only ever take counts and never the answer. **One value, named once** (S-C3, 20 Nov 2026): it is
+``tbot.storage.shadow.REFUSAL_DETAIL_CHARS`` (1,000; it was 400, which cut 72% of the drive's
+notes), which the end-of-day review reads as its own ``CLIP_LIMIT``. ``record_rejection``'s natural
+key holds ``as_of`` beside the detail, so a longer cut cannot duplicate a row."""
 
 
 def _no_contract_reason(reading, snapshot: ChainSnapshot, *,
@@ -6124,6 +7573,39 @@ def _float_in_force(state: object) -> float | None:
     return float(value) if math.isfinite(value) else None
 
 
+ARMS_FAULT_LOG_EVERY_S = 3600.0
+"""A fault that repeats in the record-only staging of the arms is logged once with its traceback, then once an hour with a count."""
+
+_arms_fault_log: dict[str, list] = {}
+"""``{where: [monotonic time of the last line, faults since it]}``. Process memory only: a restart logs the first fault again."""
+
+
+def _arms_fault_clock() -> float:
+    return time.monotonic()
+
+
+def _log_arms_fault(where: str, message: str) -> None:
+    """Log a fault of the arms' staging from inside its ``except``: the FIRST one per ``where`` with its traceback, later ones at most once
+    an hour as one line with the number of faults since the last line and the last error (no traceback). A look that failed is not a
+    taken look (``arm_sessions_done`` is set only on success), so a persistent fault repeats on every refused cycle: about 230 warnings
+    a day with a traceback each (review of ARMS-WHILE-REFUSED, 24 Nov 2026). It costs the arms only and never raises."""
+    try:
+        now = _arms_fault_clock()
+        entry = _arms_fault_log.get(where)
+        if entry is None:
+            _arms_fault_log[where] = [now, 0]
+            log.warning(message, exc_info=True)
+            return
+        entry[1] += 1
+        if now - entry[0] >= ARMS_FAULT_LOG_EVERY_S:
+            count, entry[0], entry[1] = entry[1], now, 0
+            err = sys.exc_info()[1]
+            log.warning("%s (%d such faults since the last line, this one included; last: %s: %s; the traceback is in the first "
+                        "line)", message, count, type(err).__name__, err)
+    except Exception:
+        return
+
+
 def _stage_arms(
     state: DashboardState, *, reading, snapshot: ChainSnapshot, result: CycleResult,
     config: dict, vols, surface, view, asof: dt.date, now: dt.datetime, budget: float,
@@ -6144,7 +7626,8 @@ def _stage_arms(
     restart write once too): the independent unit is the SESSION, and a 75-cycle day must not
     look like 75 observations. Called right after ``select_contract`` whether or not it found
     anything, and builds no ``OrderIntent``: the only thing it touches is the one record-only
-    attribute it sets. Never raises.
+    attribute it sets. Never raises. On a cycle the confidence gate refused, the main path below
+    the gate is not reached: :func:`_stage_arms_for_refusal` calls this from the refusal branch.
     """
     try:
         if not bool(config.get("shadow_arms_enabled", True)):
@@ -6185,8 +7668,7 @@ def _stage_arms(
         done.add((day, right))
         state.arms = batch
     except Exception:
-        log.warning("shadow loop: could not stage the arms; the cycle is unaffected",
-                    exc_info=True)
+        _log_arms_fault("stage_arms", "shadow loop: could not stage the arms; the cycle is unaffected")
 
 
 def _drive_meta(reading) -> dict:
@@ -6253,7 +7735,13 @@ def _stage_confidence_refusal(
     refusing, not a replica of the real pricing step.
     """
     try:
+        # S-C2 (20 Nov 2026): this cycle is a FIRE the confidence gate refused. Every exit below says why no
+        # candidate was staged, so a cycle with a fire and no row names its reason (counted and logged by
+        # `shadow_loop`, which never raises).
+        shadow_loop.note_confidence_fire(state, at=result.at)
         if not bool(config.get(shadow_loop.CONFIDENCE_REFUSAL_ENABLED_KEY, True)):
+            shadow_loop.note_confidence_no_row(
+                state, at=result.at, reason=shadow_loop.WHATIF_SWITCH_OFF)
             return
         vols = view.vols if view is not None else None
         budget = drive_budget(config, affordable_cap(
@@ -6285,15 +7773,74 @@ def _stage_confidence_refusal(
                                 held=held, cooled_off=cooled,
                                 float_in_force=_float_in_force(state))
         if quote is None:
+            shadow_loop.note_confidence_no_row(
+                state, at=result.at, reason=shadow_loop.WHATIF_NO_CONTRACT)
             return
         state.confidence_refused = shadow_loop.stage_confidence_refusal(
             quote, price_of=_price_of, cycle_at=result.at, confidence=confidence,
             act_threshold=act_threshold, earned_reason=earned_reason,
             drive_meta=_drive_meta(reading), spot=snapshot.spot,
             spot_source=snapshot.source)
-    except Exception:
+        if state.confidence_refused is None:
+            shadow_loop.note_confidence_no_row(
+                state, at=result.at, reason=shadow_loop.WHATIF_NOT_PRICED)
+    except Exception as exc:
+        shadow_loop.note_confidence_no_row(
+            state, at=result.at, reason=f"{shadow_loop.WHATIF_STAGE_ERROR}: {type(exc).__name__}")
         log.warning("shadow loop: could not stage the confidence-refusal candidate; the "
                     "cycle is unaffected", exc_info=True)
+
+
+def _stage_arms_for_refusal(
+    state: DashboardState, *, reading, snapshot: ChainSnapshot, result: CycleResult,
+    config: dict, confidence: float, asof: dt.date, view, surface,
+) -> None:
+    """RECORD-ONLY: stage the arms on a cycle the confidence gate refused the drive
+    (ARMS-WHILE-REFUSED, 24 Nov 2026).
+
+    Called in the gate's refusal branch right after :func:`_stage_confidence_refusal` and before
+    its ``return []``. Until now :func:`_stage_arms` was reached only below the gate, so the three
+    arms (N0, L1, L2) recorded only while the drive was allowed to act: the last
+    ``shadow_arm_session`` row is dated 29 Oct 2026, the drive has been refused on every fire since,
+    and on 23 Nov the gate refused 235 cycles in session (the review's count on the ledger copy) and no arm row was written. It rebuilds the four inputs
+    :func:`_stage_arms` needs the way the main path below the gate does (``vols``, ``budget``,
+    ``held``, ``cooled``) and prices on the main path's clock, ``snapshot.ingest_ts`` (the
+    refusal what-if uses ``result.at``). ``drive_occ`` is the contract the what-if row names, or
+    ``None`` when the what-if staged nothing (its switch is off, no contract, not priced).
+
+    The cycle still returns ``[]``: this builds no ``OrderIntent`` and sends nothing, and the
+    drive lock, ``earned_confidence``, the tier gate and the earn-back override are not read or
+    moved. Once per session and direction (``state.arm_sessions_done`` and the table's key, as in
+    :func:`_stage_arms`); when the earn-back override lets the drive act, the main path stages the
+    arms and this is not called. The whole body sits in one ``try``: a fault logs one warning
+    and costs only the arms. Never raises.
+    """
+    try:
+        if not bool(config.get("shadow_arms_enabled", True)):
+            return
+        vols = view.vols if view is not None else None
+        budget = drive_budget(config, affordable_cap(
+            config, getattr(state, "portfolio", None), getattr(state, "marks", None)),
+            _float_in_force(state))
+        held = held_contracts(getattr(state, "portfolio", None))
+        cooled = dict(getattr(result, "cooled_off", None) or {})
+        refused = getattr(state, "confidence_refused", None)
+        drive_quote = getattr(refused, "quote", None) if refused is not None else None
+        drive_occ = getattr(drive_quote, "occ_symbol", None)
+        _stage_arms(state, reading=reading, snapshot=snapshot, result=result, config=config,
+                    vols=vols, surface=surface, view=view, asof=asof, now=snapshot.ingest_ts,
+                    budget=budget, held=held, cooled=cooled, confidence=confidence,
+                    drive_occ=drive_occ if isinstance(drive_occ, str) else None)
+    except Exception:
+        _log_arms_fault("stage_arms_for_refusal", "shadow loop: could not stage the arms on a refused cycle; the cycle is unaffected")
+
+
+def _drive_lock_unreadable(state: object) -> str | None:
+    """Why the lock could not read its stored state, from the learning loop on the dashboard state, or ``None``
+    (DRIVE-LOCK fix round, 22 Nov 2026). Handed to ``earned_confidence(judged_unreadable=)`` by the drive's gate; a state
+    with no loop, or a stub loop without the attribute, gives ``None`` and the gate acts as it did."""
+    cause = getattr(getattr(state, "learning_loop", None), "lock_unreadable", None)
+    return cause if isinstance(cause, str) and cause else None
 
 
 def _opening_drive_intents(
@@ -6471,11 +8018,16 @@ def _opening_drive_intents(
     # which is what `calibrate` grades `path_performance` by. It was a typed
     # literal that no test could see drift: a refuter renamed it and the whole
     # suite stayed green while the drive sat on its prior.
+    # DRIVE-LOCK (21 Nov 2026): `judged` is the last record this path reached the floor with. A path judged at 30
+    # windows or more and refused stays refused when a later change leaves it under 30 (it used to get the prior back).
     earned = earned_confidence(
         OPENING_DRIVE, OPENING_DRIVE_CONFIDENCE,
         (state.calibration.path_performance or {}).get(OPENING_DRIVE)
         if getattr(state, "calibration", None) else None,
         break_even=float(config.get("drive_break_even", 0.70)),
+        judged=(getattr(state.calibration, "judged_at_floor", None) or {}).get(OPENING_DRIVE)
+        if getattr(state, "calibration", None) else None,
+        judged_unreadable=_drive_lock_unreadable(state),
     )
     confidence = min(earned.confidence,
                      float(result.level.confidence_ceiling))
@@ -6514,6 +8066,13 @@ def _opening_drive_intents(
             state, reading=reading, snapshot=snapshot, result=result, config=config,
             confidence=confidence, act_threshold=act_threshold, earned_reason=earned.reason,
             asof=asof, view=view, surface=surface)
+        # ARMS-WHILE-REFUSED (24 Nov 2026): the arms' own record-only look, once per session
+        # and direction, which the main path below this gate never reaches while the drive is
+        # refused (no `shadow_arm_session` row since 29 Oct). Under its own name, so the one call
+        # to `_stage_arms` below this gate keeps its place; builds no intent; never raises.
+        _stage_arms_for_refusal(
+            state, reading=reading, snapshot=snapshot, result=result, config=config,
+            confidence=confidence, asof=asof, view=view, surface=surface)
         return []
 
     # The volatility the view already computed, which nothing on this path had
@@ -6771,6 +8330,47 @@ def _opening_drive_intents(
     )]
 
 
+def _order_timing_of(broker, order) -> dict | None:
+    """What ``broker`` knows about ``order``'s real life (``order_timing``), or ``None``: the simulator,
+    a discovered order and a broker with no such reader know nothing, and a reader that raises must not
+    cost the ledger its row (PAPER-3, 21 Nov 2026). Never raises."""
+    try:
+        if not callable(getattr(broker, "order_timing", None)):
+            return None                      # the simulator, a stand-in: nothing known
+        return broker.order_timing(order.order_id)
+    except Exception:
+        log.debug("the broker's timing for order %s could not be read", getattr(order, "order_id", "?"),
+                  exc_info=True)
+        return None
+
+
+UNRECORDED_ORDER_WITH_FILLS = (
+    "order %s (%s) not recorded in the trade ledger: the book holds fills a restart will not "
+    "replay until the venue reports them again")
+"""The ERROR for an order WITH fills that the ledger could not file (the book applied them): true, and
+the reason it stays an ERROR."""
+
+UNRECORDED_ORDER_NO_FILLS = (
+    "order %s (%s) filled nothing and its order event was not recorded in the trade ledger; the "
+    "book and every fill are unaffected")
+"""The WARNING for an order with NO fill that the ledger could not file (PAPER-1, 21 Nov 2026). The
+ERROR above was written for every unrecorded order and said fills a restart will not replay for a
+cancelled buy that filled nothing (live, 20 Nov 11:44 ET). `record_order` already treats a second
+write of an order already on file, with the same word and no fill, as the same fact (True): what
+reaches here is a different word for the same order, or a ledger that could not be read or written."""
+
+
+def _report_unrecorded_order(order) -> None:
+    """Say, at the right level, that ``record_order`` returned False for ``order``. Never raises."""
+    try:
+        text = UNRECORDED_ORDER_WITH_FILLS if getattr(order, "fills", None) else \
+            UNRECORDED_ORDER_NO_FILLS
+        log.log(logging.ERROR if getattr(order, "fills", None) else logging.WARNING, text,
+                getattr(order, "idempotency_key", "?"), getattr(order, "order_id", "?"))
+    except Exception:
+        log.debug("could not report an unrecorded order", exc_info=True)
+
+
 def _discovered_lessons(orders) -> list[tuple]:
     """``(order, first_new_fill, quantity)`` for each discovered ENTRY to learn.
 
@@ -6787,8 +8387,13 @@ def _discovered_lessons(orders) -> list[tuple]:
     for order in orders:
         meta = getattr(order.intent, "meta", None) or {}
         if meta.get("reconciled") or "confidence" not in meta:
-            log.info("a fill discovered at the venue on %s carries no recorded "
-                     "belief, so no lesson is written for it", order.order_id)
+            if order.fills:
+                log.info("a fill discovered at the venue on %s carries no recorded "
+                         "belief, so no lesson is written for it", order.order_id)
+            else:
+                # A discovered order that filled nothing (a cancelled buy) discovered no fill.
+                log.info("an order discovered at the venue on %s filled nothing and carries no "
+                         "recorded belief, so no lesson is written for it", order.order_id)
             continue
         keys = tuple(getattr(order, "fill_keys", ()) or ())
         new = [f for i, f in enumerate(order.fills or ())
@@ -7278,13 +8883,164 @@ def _long_term_direction(*, config: dict, bar_stage, venue_status,
                  f"has no one-minute tape it may read, and reads no other provider"))
     series = bar_stage.trading_series("1m", at)
     venue_is_remote = None if venue_status is None else bool(venue_status.remote)
-    return long_term_read_direction(series, now=at, config=config,
-                                    venue_is_remote=venue_is_remote)
+    # LONG-TERM-ENTRY-RECORD (24 Nov 2026): the tape this reading was made from is handed on (record only), so the
+    # entry record is built from it and the bar book is never asked a second time.
+    return replace(long_term_read_direction(series, now=at, config=config, venue_is_remote=venue_is_remote),
+                   tape=series)
+
+
+CHAIN_HOT_MAX_DTE_PAPER = 21
+"""The hot band's last day to expiry on a non-prod profile: the value ``build`` hands the chain builder
+(``SelectionBand(hot_max_dte=21)``, 17 Nov 2026 mitigation). A prod profile keeps the dataclass's own
+default (45). Read ONLY by :func:`_chain_book_tier`, which labels an order's quote; the band itself is
+built where it always was, and ``tests/test_an_entry_order_left_no_trace_of_the_quote_it_was_priced_from.py``
+builds the application and fails if the two ever differ."""
+
+
+def _chain_book_tier(source: str | None, dte: int | None, config: Mapping[str, Any]) -> str | None:
+    """``"hot"`` or ``"warm"``: the tier of the chain book a contract with ``dte`` days to expiry sits
+    in, for the record on an entry order (RD20-4, 20 Nov 2026). ``None`` when the book is not the Webull
+    chain (no other source has tiers: unknown is not hot) or the days are not a count.
+
+    The comparison is the builder's own (``0 <= dte <= band.hot_max_dte``, ``webull_chain``). Record
+    only: nothing reads it back into a decision. Never raises."""
+    try:
+        if source != WEBULL_CHAIN_SOURCE_NAME:
+            return None
+        if isinstance(dte, bool) or not isinstance(dte, int) or dte < 0:
+            return None
+        hot_max = (SelectionBand().hot_max_dte if config.get("profile") == "prod"
+                   else CHAIN_HOT_MAX_DTE_PAPER)
+        return "hot" if dte <= hot_max else "warm"
+    except Exception:
+        return None
+
+
+_LONG_TERM_SHADOW_FAULTS: dict[str, dict] = {}
+"""Faults while recording ONE lot's give-back or trend shadow row that this process has logged, by kind, exception class
+and the first ``_SHADOW_FAULT_MESSAGE_CHARS`` characters of the message (so "database is locked", a passing fault, does
+not hide "no such table", a dead one): the instant of the last WARNING (monotonic), and the lot records and cycles that
+failed since it (F7, 24 Nov 2026)."""
+
+_SHADOW_FAULT_MESSAGE_CHARS = 60
+_SHADOW_FAULT_RELOG_S = 3600.0
+"""A fault that stays is said again at WARNING once an hour, with how many lot records and cycles it has cost since the
+last line: never silent for ever."""
+_SHADOW_FAULT_KEYS_MAX = 50
+"""A message that changes every cycle must not grow the table or the log: past this many keys a new fault is keyed by
+kind and class alone."""
+
+
+def _shadow_fault_now() -> float:
+    return time.monotonic()
+
+
+def _log_long_term_shadow_fault(kind: str, snapshot: object, exc: Exception,
+                                cycle: dt.datetime | None = None) -> None:
+    """Say that one ``long_term`` lot's shadow row could not be written: a WARNING with the traceback the first time a
+    cause is seen, DEBUG for the repeats, and one more WARNING an hour after the last one, with the count of lot records
+    and cycles that failed since (a cause is the exception class plus the start of its message). Never raises."""
+    try:
+        lot = snapshot.get("occ_symbol", "?") if isinstance(snapshot, dict) else "?"
+        try:
+            text = str(exc)
+        except Exception:
+            text = "?"
+        key = f"{kind}:{type(exc).__name__}:{text[:_SHADOW_FAULT_MESSAGE_CHARS]}"
+        if key not in _LONG_TERM_SHADOW_FAULTS and len(_LONG_TERM_SHADOW_FAULTS) >= _SHADOW_FAULT_KEYS_MAX:
+            key = f"{kind}:{type(exc).__name__}"
+        now = _shadow_fault_now()
+        fault = _LONG_TERM_SHADOW_FAULTS.get(key)
+        if fault is None:
+            _LONG_TERM_SHADOW_FAULTS[key] = {"at": now, "lots": 0, "cycles": 0, "cycle": cycle}
+            log.warning("long_term %s shadow: recording the row of %s failed (%s: %s); the other lots' rows and "
+                        "trading are unaffected; this cause is logged again at most once an hour, with a count",
+                        kind, lot, type(exc).__name__, text, exc_info=True)
+            return
+        fault["lots"] += 1
+        if cycle is None or cycle != fault["cycle"]:
+            fault["cycles"] += 1
+            fault["cycle"] = cycle
+        if now - fault["at"] >= _SHADOW_FAULT_RELOG_S:
+            log.warning("long_term %s shadow: still failing (%s: %s): %d lot record(s) over %d cycle(s) since the last "
+                        "line, the latest for %s; the other lots' rows and trading are unaffected",
+                        kind, type(exc).__name__, text, fault["lots"], fault["cycles"], lot, exc_info=True)
+            fault.update(at=now, lots=0, cycles=0)
+        else:
+            log.debug("long_term %s shadow: recording the row of %s failed again: %s", kind, lot, text)
+    except Exception:
+        log.debug("long_term shadow: the fault logger itself failed", exc_info=True)
+
+
+_GATE_FIRST_RECORD_FAULTS: set[str] = set()
+"""Causes of a gate-first RECORDING fault (the table missing, a lock, a bad value) this process has logged:
+one traceback per cause, not one per cycle."""
+
+_GATE_FIRST_CARRIER_FAULTS: set[str] = set()
+"""Causes of a fault while BUILDING the alternatives, logged once per cause per process."""
+
+
+def _long_term_gate_first_carrier(intent: OrderIntent, snapshot: ChainSnapshot, *, config: dict,
+                                  direction: str, asof: dt.date, profile, held, cooled
+                                  ) -> GateFirstAlternatives | None:
+    """The alternatives to this cycle's live ``long_term`` pick, for the gate-first record (LONG-TERM-GATE-FIRST-SHADOW,
+    wave 3, row 17); ``None`` while the record is off. **Never raises and never changes the live intent.**
+
+    On only while ``long_term_gate_first_shadow_enabled`` is ``True`` on the ``paper`` profile (the pin's second
+    lock). The contracts are ranked by :func:`tbot.paper_trading.compute.long_term.rank_contracts` (built on
+    ``pick_contract``, which is not edited) with the SAME ``held`` and ``cooled`` the live pick used, and each one
+    after the live pick becomes an intent by ``dataclasses.replace`` of the live ``intent``: the same quantity,
+    underlying age and tag, repriced at its own ask, its own take-profit target, its own quote age, and a meta whose
+    quote-specific values are its own. **No new order-object construction site** (the order-site counts of this module do not move), and the
+    meta carries ``gate_first_shadow: True`` so an alternative that ever reached a submit would say what it was. The
+    engine stamps the cycle's clock on each before the rules see it, as it does for the live candidate.
+    """
+    try:
+        if config.get("long_term_gate_first_shadow_enabled") is not True or config.get("profile") != PAPER:
+            return None
+        ranked = long_term_rank_contracts(
+            snapshot.quotes, direction, asof=asof, config=config, profile=profile, held=held,
+            cooled_off=cooled, limit=GATE_FIRST_MAX_EXAMINED + 2)
+        live_occ = intent.legs[0].quote.occ_symbol
+        built = []
+        for quote in ranked:                      # named `quote`: tests/test_iv_known_was_written_by_five_and_read_by_nobody.py
+            # evaluates the `iv` expression below with the name `quote` bound, exactly as written
+            if quote.occ_symbol == live_occ:
+                continue
+            age = snapshot.quote_age_for(quote)
+            meta = dict(intent.meta or {})
+            meta["headline"] = f"long-term {'call' if direction == 'up' else 'put'}: {quote.occ_symbol}"
+            meta["greeks"] = {"delta": quote.delta, "theta": quote.theta,
+                              "vega": quote.vega if quote.vega_known else None,
+                              "iv": quote.iv if quote.iv_known else None}
+            detail = dict(meta.get("long_term") or {})
+            detail.pop("entry_record", None)          # the live pick's record is not this contract's
+            detail.update(dte=quote.dte(asof), delta=quote.delta, cost=long_term_contract_cost(quote),
+                          spread_fraction=quote.spread_fraction, quote_age_s=age,
+                          quote_stamp=quote.fetched_at.isoformat() if quote.fetched_at is not None else None,
+                          carried=quote.carried,
+                          book_tier=_chain_book_tier(snapshot.source, quote.dte(asof), config))
+            meta["long_term"] = detail
+            meta["gate_first_shadow"] = True
+            built.append(replace(
+                intent, legs=[Leg(quote=quote, side=Side.BUY)], limit_price=quote.ask,
+                profit_target=profile.take_profit_fraction * quote.ask * 100.0, quote_age_s=age,
+                meta=meta))
+        return GateFirstAlternatives(intents=tuple(built[:GATE_FIRST_MAX_EXAMINED + 1]),
+                                     ranked_total=len(ranked))
+    except Exception as exc:
+        cause = f"{type(exc).__name__}: {exc}"
+        if cause not in _GATE_FIRST_CARRIER_FAULTS:
+            _GATE_FIRST_CARRIER_FAULTS.add(cause)
+            log.exception("gate-first record: the alternatives could not be built (%s); the live pick is "
+                          "unchanged and no record is written this cycle", cause)
+        return None
 
 
 def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: dict,
                        state: DashboardState, log: LongTermLog, asof: dt.date,
-                       bar_stage=None) -> list[OrderIntent]:
+                       bar_stage=None, view=None, macd_cycle=None,
+                       iv_history=None, exit_rules=None) -> list[OrderIntent]:
     """The long-term strategy's proposal for this cycle (LONG-TERM, 27 Oct 2026): one intent
     at most, or none.
 
@@ -7345,6 +9101,23 @@ def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: 
         return []
     cost = long_term_contract_cost(quote)
     target = profile.take_profit_fraction * quote.ask * 100.0
+    quote_age = snapshot.quote_age_for(quote)
+    # LONG-TERM-ENTRY-RECORD (24 Nov 2026), record only: what the market looked like at this buy, built from values
+    # the cycle already holds, plus ONE read of earlier sessions' ATM IV from the ledger per Eastern date (the shared
+    # connection, the write lock with a 0.2 s wait: `EntryIvHistory`); `None` (no key) with the switch off, and then
+    # nothing is read; never raises (`entry_record_for`).
+    #
+    # REACHABLE-RANGE (option B, 26 Nov 2026), record only: the record's `reach` group needs the minutes to the same-day sale, so the
+    # ENGINE's own flatten window is handed in as a callable built from the SAME `exit_rules` object `build` gives the engine (20 minutes,
+    # 30 on the eve of a release, from the exchange's close, so 12:40 on a 13:00 half day). The record keeps no window of its own; with
+    # no rules handed in (a direct call) the group says so and gives no time-based number.
+    flatten_min_of = (None if exit_rules is None
+                      else (lambda now: event_aware_rules(now, exit_rules).close_before_end_min))
+    entry_record = entry_record_for(
+        enabled=config.get("long_term_entry_record_enabled") is True, at=result.at,
+        series=getattr(direction_reading, "tape", None), snapshot=snapshot, quote=quote, profile=profile, asof=asof,
+        state=state, view=view, macd_cycle=macd_cycle, iv_history=iv_history, atm_iv_of=recorder_atm_iv,
+        flatten_min_of=flatten_min_of)
     intent = OrderIntent(
         legs=[Leg(quote=quote, side=Side.BUY)],
         quantity=1,
@@ -7353,7 +9126,7 @@ def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: 
         limit_price=quote.ask,
         submitted_at=snapshot.ingest_ts,
         profit_target=target,
-        quote_age_s=snapshot.quote_age_for(quote),
+        quote_age_s=quote_age,
         underlying_age_s=underlying_age_s(snapshot, state, result.at),
         meta={"strategy": LONG_TERM, "carried_by": LONG_TERM, "event_class": LONG_TERM,
               "direction": direction,
@@ -7382,11 +9155,34 @@ def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: 
                             "target_dte": profile.target_dte, "delta": quote.delta,
                             "cost": cost, "spread_fraction": quote.spread_fraction,
                             "fires_today": fires, "fires_cap": cap,
-                            "why": direction_reading.why},
+                            "why": direction_reading.why,
+                            # RD20-4 (20 Nov 2026), record only: what the order was priced from, so
+                            # cancels per fill by quote age and by chain tier can be read from
+                            # `order_events` (the intent's own `quote_age_s` is an attribute and never
+                            # reached the payload). `quote_stamp` is `OptionQuote.fetched_at` (the start of
+                            # the read that fetched the row) as ISO text; `carried` is the quote's flag as
+                            # it is (None: the source never says, not "not carried"); `book_tier` is None
+                            # for any book but the Webull chain.
+                            "quote_age_s": quote_age,
+                            "quote_stamp": (quote.fetched_at.isoformat()
+                                            if quote.fetched_at is not None else None),
+                            "carried": quote.carried,
+                            "book_tier": _chain_book_tier(snapshot.source, quote.dte(asof), config),
+                            **({} if entry_record is None else {"entry_record": entry_record})},
               "factors": {LONG_TERM: 1.0}},
     )
     say(f"proposed {quote.occ_symbol} at ${quote.ask:.2f} (direction {direction}, cost "
        f"${cost or 0:.0f})")
+    # LONG-TERM-GATE-FIRST-SHADOW (wave 3, row 17): hand the engine the alternatives to the live pick, for the
+    # record of what a gate-first picker would have picked. After the live intent is complete, in its own guard
+    # that never raises, and on the result, never in the returned list: the live intent is returned exactly as it
+    # was built above.
+    carrier = _long_term_gate_first_carrier(
+        intent, snapshot, config=config, direction=direction, asof=asof, profile=profile, held=held,
+        cooled=cooled)
+    if carrier is not None:
+        with contextlib.suppress(Exception):          # a result with no such field must not cost the live intent
+            result.long_term_alternatives = carrier
     return [intent]
 
 
@@ -7528,10 +9324,19 @@ def _report_macd_rsi(config: dict, built_in: dict, rows: dict, env, *,
                                 f"by the {config.get('profile', '?')} profile")
         on = config.get("macd_rsi_enabled") is True
         values = "; ".join(f"{k}={config.get(k)!r} [{sources[k]}]" for k in MACD_RSI_BOOT_KEYS)
+        # LEARN-8 (20 Nov 2026): the words follow `macd_rsi_mode`. The line said "on PAPER money" and
+        # "Every order goes through the risk rules" at every boot, including the shipped default, where
+        # the mode is shadow and no order is sent. Only the exact string "act" sends orders (the same
+        # reading `tier_from_mode` gives everywhere else); anything else is read as shadow.
+        mode = config.get("macd_rsi_mode")
+        acts = mode == "act"
         if on:
             exit_state = "ON" if config.get("macd_rsi_indicator_exit_enabled") is True else "OFF"
-            text = (
-                "ON. The bot runs the operator's MACD/RSI rule on PAPER money. "
+            who = ("The bot runs the operator's MACD/RSI rule on PAPER money. " if acts else
+                   "The bot runs the operator's MACD/RSI rule as a SHADOW strategy. "
+                   f"macd_rsi_mode is {mode!r} and only 'act' sends orders, so the bot sends no order. "
+                   "It records each signal and each refusal as a graded what-if. ")
+            rule = (
                 "The rule reads the newest closed five-minute bar. "
                 f"It makes a CALL when RSI(14) is at or under {config.get('macd_rsi_rsi_low')}. "
                 "The MACD histogram must be under zero and must have just turned up. "
@@ -7542,26 +9347,43 @@ def _report_macd_rsi(config: dict, built_in: dict, rows: dict, env, *,
                 f"{config.get('macd_rsi_last_signal_min')} minutes after the open "
                 "(09:35 to 15:00 ET by default). "
                 "The bot uses the contract selection of the opening drive. "
-                f"It skips expiries under {config.get('macd_rsi_min_dte')} days. "
-                "Every order goes through the risk rules. "
-                f"The limit is {config.get('macd_rsi_max_fires_per_day')} entries a day "
-                "and one open position. "
-                "The bot sells a lot at a fresh printed bid "
-                f"${config.get('macd_rsi_take_profit_dollars')} a contract above the price paid. "
-                f"The indicator exit is {exit_state}. "
-                "It sells a lot in profit when RSI crosses "
-                f"{config.get('macd_rsi_rsi_exit')} or the histogram turns. "
-                "This is a decision to run the operator's rule on paper. "
-                "It is NOT a measured edge. "
+                f"It skips expiries under {config.get('macd_rsi_min_dte')} days. ")
+            if acts:
+                orders = (
+                    "Every order goes through the risk rules. "
+                    f"The limit is {config.get('macd_rsi_max_fires_per_day')} entries a day "
+                    "and one open position. "
+                    "The bot sells a lot at a fresh printed bid "
+                    f"${config.get('macd_rsi_take_profit_dollars')} a contract above the price paid. "
+                    f"The indicator exit is {exit_state}. "
+                    "It sells a lot in profit when RSI crosses "
+                    f"{config.get('macd_rsi_rsi_exit')} or the histogram turns. "
+                    "This is a decision to run the operator's rule on paper. ")
+                # R17-EVERY-REPORT (21 Nov 2026): built from the rule (`tbot.risk.r17_report`), never
+                # from a typed report date: this sentence named the 21 Oct 2026 report for a month.
+                r17 = (
+                    "Rule R17 is the event blackout. "
+                    "In full mode it refuses every new position inside an earnings window. "
+                    f"{same_day_scope_words()} "
+                    f"{next_report_sentence()}. "
+                    "The R17 boot line says which mode runs. "
+                    "The bot records the signals and the refusals in both modes. ")
+            else:
+                orders = (
+                    f"The cap is {config.get('macd_rsi_max_fires_per_day')} entries a day. "
+                    f"The take-profit dial is ${config.get('macd_rsi_take_profit_dollars')} "
+                    f"and the indicator exit is {exit_state}. "
+                    "Both are settings for a real lot, which exists only if macd_rsi_mode is act. "
+                    "This is a decision to run the operator's rule as a shadow strategy. ")
+                r17 = ""
+            text = (
+                "ON. " + who + rule + orders
+                + "It is NOT a measured edge. "
                 "The repository study of a near rule found no edge. "
                 "That study gave +0.58 bp at 30 minutes (t +0.25). "
                 "Its exit on reversal gave -4.77 bp (t -1.68). "
-                "Rule R17 guards the TSLA report of 21 Oct 2026, after the close. "
-                "In full mode it refuses all orders from 19 to 22 Oct. "
-                "In same-day mode (the paper default) it refuses only from 14:00 ET on 21 Oct "
-                "until the report. The R17 boot line says which mode runs. "
-                "The bot records the signals and the refusals in both modes. "
-                "To stop the rule, set macd_rsi_enabled to false and restart")
+                + r17
+                + "To stop the rule, set macd_rsi_enabled to false and restart")
         else:
             text = ("OFF. The bot makes no proposal and no record. "
                     "The exit hooks do not exist. "
@@ -7626,6 +9448,83 @@ def _report_manual_close(config: dict, built_in: dict, rows: dict, env) -> str:
         return line
     except Exception:
         log.exception("could not report manual close; trading is unaffected")
+
+
+MANUAL_CLOSE_FAST_LANE_KEYS: tuple[str, ...] = ("manual_close_fast_lane",)
+"""The Sell fast lane's one key (N16, 19 Nov 2026), in the shape the boot line shows it."""
+
+
+def _report_manual_close_fast_lane(config: dict, built_in: dict, rows: dict, env, *,
+                                   reader_present: bool, read_only: bool,
+                                   lane_in_engine: bool = True) -> str:
+    """Say, at every boot, whether a Sell click acts at once (the fast lane) and where that answer
+    came from; and, when it does NOT, why and that a Sell then waits for the next cycle. A second
+    line, beside :func:`_report_manual_close` (which is unchanged: it names the switch that allows a
+    manual close at all). Returns the line (for a test); never raises.
+
+    ON means: the loop polls the request table every second while a lot is held and the exchange is
+    in session, and a pending request runs an exit-only pass priced off ONE fresh held-contract read
+    (no chain, no news, not a cycle). It needs the held read to be wired and in ``act`` mode: with the
+    read off, or in ``shadow``, the lane is off and the line says so.
+    """
+    try:
+        sources = value_sources(MANUAL_CLOSE_FAST_LANE_KEYS, built_in, rows, env=env)
+        for key in MANUAL_CLOSE_FAST_LANE_KEYS:
+            asked = built_in.get(key)
+            if str(sources[key]).startswith("settings row"):
+                asked = rows[key]
+            elif sources[key] == "environment":
+                raw = (env or {}).get(f"TBOT_{key.upper()}")
+                asked = str(raw).strip().lower() in ("1", "true", "yes", "on")
+            if key in config and asked is not None and config[key] != asked:
+                sources[key] = (f"{sources[key]}, asked {asked!r}, held to {config[key]!r} by the "
+                                f"{config.get('profile', '?')} profile")
+        values = "; ".join(f"{k}={config.get(k)!r} [{sources[k]}]"
+                           for k in MANUAL_CLOSE_FAST_LANE_KEYS)
+        why: str | None
+        if read_only:
+            why = "this is a reporting process, which must not read a venue the service is limited on"
+        elif config.get("profile") == PROD:
+            why = "this is a prod profile, which keeps it off"
+        elif config.get("profile") != PAPER:
+            why = (f"this is not the paper profile (profile {config.get('profile')!r}); the lane "
+                   f"runs on exactly the paper profile")
+        elif config.get("manual_close_fast_lane") is not True:
+            why = "manual_close_fast_lane is not true"
+        elif config.get("manual_close_enabled") is not True:
+            why = "manual_close_enabled is false, so no manual close is allowed at all"
+        elif not lane_in_engine:
+            why = "the engine has no exit-only pass in this build"
+        elif not reader_present:
+            why = (f"the held-contract read is not running (held_read_mode is "
+                   f"{config.get('held_read_mode')!r}); the lane prices its sale off that read")
+        elif config.get("held_read_mode") != "act":
+            why = (f"held_read_mode is {config.get('held_read_mode')!r}, not act: a price from a read "
+                   f"that decides nothing cannot sell")
+        else:
+            why = None
+        if why is None:
+            line = ("manual_close fast lane ON. A Sell click is seen within about one second while a "
+                    "lot is held and the exchange is in session (the loop reads the request table "
+                    f"every {LANE_POLL_S:.0f}s inside its idle wait; the Sell never wakes the loop), "
+                    "and sold by an exit-only pass priced off ONE fresh held-contract read: no chain "
+                    "read, no news, not a cycle, the same exit decision and the same order path as "
+                    f"every other exit. At most {LANE_MAX_READ_ATTEMPTS} passes a minute for one "
+                    f"click, at least {LANE_MIN_GAP_S:.0f}s apart; with no fresh read nothing is "
+                    "sent from the pass and the next cycle sells it as before. Paper only: a prod "
+                    f"profile keeps it off. Values and sources: {values}. NOT a promise of a time: "
+                    "the estimate is 5 to 7 s, measured on Friday. Rollback: set "
+                    "manual_close_fast_lane to false, then restart")
+        else:
+            line = (f"manual_close fast lane OFF ({why}). A Sell click waits for the next cycle (up "
+                    f"to a minute) and is sold by that cycle's exit stage, as before. Values and "
+                    f"sources: {values}. To start it, set manual_close_fast_lane to true and "
+                    f"restart")
+        log.info("%s", line)
+        return line
+    except Exception:
+        log.exception("could not report the Sell fast lane; trading is unaffected")
+        return ""
 
 
 SHADOW_AUTO_PROMOTION_BOOT_KEYS: tuple[str, ...] = ("shadow_auto_promotion_enabled",)
@@ -7817,6 +9716,17 @@ def _refusal_code(err: str) -> str:
         return "LOSING_STREAK_HALT"
     if "forbids opening" in err:
         return "LEVEL_SHUT"
+    if err.startswith(("long_term: halted for the day, ", "long_term: paused, a lot was stopped out ")):
+        # LONG-TERM-STOP-COUNT (24 Nov 2026): a deliberate hold on new long_term entries after stops. Its own code, so a halted
+        # day does not read as "nothing worth buying" on the page (the mistake DRAWDOWN_HALT and LOSING_STREAK_HALT were given
+        # their own codes to avoid). Plain name: `web.api._SYNTHETIC_REFUSALS["LONG_TERM_STOP_HOLD"]`. The floor's pause keeps the
+        # code it has (out of scope here).
+        return "LONG_TERM_STOP_HOLD"
+    if err.startswith("ENTRY READ FAILED"):
+        # LONG-TERM-ENTRY-READ (wave 3): a fault in OUR code on the entry read's path (the read stage, or the
+        # rules on the fresh quote). Not an exit finding: it must never start with a stuck-exit stem of the page
+        # (`HELD READ`, `EXIT NOT ...`). A step that failed.
+        return "STAGE_ERROR"
     if err.startswith("ingest over budget"):
         return "INGEST_SLOW"
     if err.startswith("VENUE FILL"):
@@ -7848,6 +9758,25 @@ def _refusal_code(err: str) -> str:
         # engine's own openings, so a sentence that merely mentions them stays
         # where it was.
         return "EXIT_BLOCKED"
+    if err.startswith(("HELD READ:", "HELD READ FAILED")):
+        # UIS-6 (20 Nov 2026). The exit stage's own finding that a held lot had no fresh quote and the
+        # in-cycle read gave nothing to sell on (act mode), or that the read raised. It sat under
+        # NO_CANDIDATE, "nothing worth buying", on 18 session cycles of 20 Nov while a lot could not be
+        # sold: the same family as the lines above, anchored on the engine's own opening.
+        return "EXIT_BLOCKED"
+    if err.startswith("HELD READ ("):
+        # The shadow-mode variant, "HELD READ (shadow, decides nothing): ...". It blocks no exit
+        # (nothing is sold off it in that mode): a step that produced nothing, so STAGE_ERROR.
+        return "STAGE_ERROR"
+    if err.startswith("no chain snapshot"):
+        # `Engine._why_not_opening` when the cycle had no book at all: a step that failed, not a
+        # market with nothing worth buying.
+        return "STAGE_ERROR"
+    if "the entry filled nothing" in err:
+        # An entry order the venue finished with no fill (`Engine` writes "<occ>: the entry filled
+        # nothing -- ..."). Its own code: it is not "nothing worth buying", it is an order that did not
+        # fill. The plain name is `web.api._SYNTHETIC_REFUSALS["ENTRY_NOT_FILLED"]`.
+        return "ENTRY_NOT_FILLED"
     if err.startswith("HELD ON A STALE BOOK"):
         # Its own code, and deliberately not EXIT_BLOCKED: WO-G's finding is
         # visibility only -- the exit is still evaluated and sent, priced off a
@@ -7896,6 +9825,7 @@ def _seed_profit_cooloff(engine, conn, *, now: dt.datetime) -> None:
         from tbot.paper_trading.risk.long_term_exits import (
             COOLOFF_NEEDS_A_GAIN as LT_COOLOFF_NEEDS_A_GAIN,
         )
+        from tbot.paper_trading.risk.long_term_exits import REBUY_HOLD_ANY_RESULT
         from tbot.risk.exits import COOLOFF_AFTER_PROFIT, COOLOFF_NEEDS_A_GAIN
         from tbot.storage.roundtrips import read_round_trips
 
@@ -7909,6 +9839,11 @@ def _seed_profit_cooloff(engine, conn, *, now: dt.datetime) -> None:
         # SAME memory the live process would have kept, for either proposer's sale.
         reasons = {str(r) for r in COOLOFF_AFTER_PROFIT} | {str(r) for r in LT_COOLOFF_AFTER_PROFIT}
         needs_gain = {str(r) for r in COOLOFF_NEEDS_A_GAIN} | {str(r) for r in LT_COOLOFF_NEEDS_A_GAIN}
+        # LONG-TERM-PROFIT-FLOOR (fix round): a floor sale holds its contract whatever the result (it is NOT in needs_gain: it is struck
+        # at or under the price paid), and the latest one of the day starts the pause on any new long_term entry.
+        floor_reasons = {str(r) for r in REBUY_HOLD_ANY_RESULT}
+        reasons |= floor_reasons
+        floor_sold = {}
         sold = {}
         for trip in read[0]:
             reason = (trip.why_sold or {}).get("reason")
@@ -7922,6 +9857,12 @@ def _seed_profit_cooloff(engine, conn, *, now: dt.datetime) -> None:
                 prior = sold.get(trip.occ_symbol)
                 if prior is None or prior < closed:
                     sold[trip.occ_symbol] = closed
+                if reason in floor_reasons and (trip.occ_symbol not in floor_sold or floor_sold[trip.occ_symbol] < closed):
+                    floor_sold[trip.occ_symbol] = closed
+        if floor_sold:
+            engine.seed_profit_floor_sales(floor_sold)
+            log.info("recovered %d profit-floor sale(s) of this session from the ledger; the re-buy hold and the pause continue "
+                     "from there", len(floor_sold))
         if sold:
             engine.seed_profit_taken(sold)
             log.info("recovered %d contract(s) sold for a profit this session from the "
@@ -7929,6 +9870,57 @@ def _seed_profit_cooloff(engine, conn, *, now: dt.datetime) -> None:
     except Exception as exc:
         log.warning("could not recover the profit cooling-off from the ledger (%s); it "
                     "starts empty", type(exc).__name__)
+
+
+def _seed_stop_sales(engine, conn, *, now: dt.datetime) -> None:
+    """Give the engine back its memory of the ``long_term_stop`` sales of this Eastern day (LONG-TERM-STOP-COUNT, 24 Nov 2026).
+
+    The engine keeps them in memory, so a restart after the third stop would reopen the day, and a restart inside a pause would end it.
+    The ledger's round trips carry each sale's reason, the lot's open time and the close time; this reads them, read-only, and seeds the
+    ones whose reason is exactly ``long_term_stop`` and whose close has TODAY'S Eastern date (not the UTC date: at 19:30 ET the UTC
+    date is already tomorrow). An unreadable ledger leaves the memory empty, which is where it was before this function existed: the
+    halt is OFF for the rest of the day (the fail-open direction of the floor pause's seed), and the WARNING says so in plain words.
+    Never raises.
+    """
+    try:
+        from tbot.storage.roundtrips import read_round_trips
+
+        read = read_round_trips(conn)
+        if read is None:
+            log.warning("cannot read the round trips; the stop count starts at 0 (a restart after the day's stops does not remember them)")
+            return
+        today = market_date(now)
+        stops: dict[tuple[str, dt.datetime], dt.datetime] = {}
+        for trip in read[0]:
+            # One row the seed cannot read skips only itself: a fault outside this `try` would drop every stop of the day and a
+            # restart would reopen it (the fail-open direction, but for one bad row instead of a bad ledger).
+            try:
+                reason = (trip.why_sold or {}).get("reason")
+                closed = trip.closed_at
+                if reason != "long_term_stop" or closed is None:
+                    continue
+                if closed.tzinfo is None:
+                    log.error("long_term stop of %s has a naive close time; not seeded", trip.occ_symbol)
+                    continue
+                if market_date(closed) != today:
+                    continue
+                # The live path keys a stop by `Position.opened_at`, the clock of the position's FIRST purchase. The ledger splits a
+                # position bought in two pieces into one round trip per purchase, each with its own `opened_at` and all with the
+                # position's `position_opened_at`: keyed by the purchase, a restart would count one stop per piece. An old row with no
+                # position clock falls back to the purchase's own, then to the close.
+                opened = (getattr(trip, "position_opened_at", None) or getattr(trip, "opened_at", None) or closed)
+                key = (trip.occ_symbol, opened)
+                if key not in stops or stops[key] < closed:
+                    stops[key] = closed
+            except Exception as row_exc:
+                log.warning("a round trip of %s could not be read (%s); it is skipped, the other stops are still recovered",
+                            getattr(trip, "occ_symbol", "?"), type(row_exc).__name__)
+        if stops:
+            engine.seed_long_term_stops(stops)
+            log.info("recovered %d long_term stop(s) of this session from the ledger; the stop count and the pause continue from there",
+                     len(stops))
+    except Exception as exc:
+        log.warning("could not recover the long_term stops from the ledger (%s); the stop count starts at 0", type(exc).__name__)
 
 
 def _seed_todays_spend(engine, conn, *, now: dt.datetime) -> None:
@@ -7952,6 +9944,24 @@ def _seed_todays_spend(engine, conn, *, now: dt.datetime) -> None:
     counted, summed the same way -- buy legs at `price * 100 * quantity`. Read
     failures are not fatal: an unreadable ledger leaves the day unmeasured,
     which is where it was before this function existed.
+
+    **A ``long_term`` entry is left out, exactly as the live path leaves it out (RULES-2, 20 Nov
+    2026).** ``Engine._record_entry`` returns before it charges anything when the order's
+    ``meta["strategy"]`` is ``long_term``: that strategy has its own daily cap (R20) and its own
+    envelope (R21), and its fills must not use up the trade count or the dollar budget the OTHER
+    proposers' R16 reads (F1, 28 Oct 2026). This seed read every buy fill of the day, so after any
+    restart on a day with a ``long_term`` buy the opening drive and MACD/RSI saw a budget and a count
+    the live process would never have shown them. The ledger's own ``long_term_fills`` view names
+    those orders (the way ``_seed_r7_exempt_friction`` finds them for R7). A read of the view that
+    fails leaves nothing out: every fill is counted, the old and stricter reading (R16 restrains, it
+    never loosens), and the log says so.
+
+    **The same entries are also told to the engine by (contract, fill instant)** (M-2, 21 Nov 2026,
+    ``Engine.seed_long_term_entries``): the book half of ``trades_today`` and the "unmeasured day" rule
+    skip a position a ``long_term`` entry opened, OPEN OR CLOSED, which the ``long_term_lot`` hook
+    (an open lot only) cannot say. Without it a restart after a ``long_term`` round trip read one more
+    trade for the other proposers (7 and 8 entries on 19 and 20 Nov). A view that cannot be read seeds
+    none, so closed lots count again: the stricter reading.
     """
     day = market_date(now)
     try:
@@ -7962,6 +9972,20 @@ def _seed_todays_spend(engine, conn, *, now: dt.datetime) -> None:
         log.warning("cannot read today's spend from the ledger (%s); R16 will "
                     "fall back to open exposure", type(exc).__name__)
         return
+    long_term_orders: set[str] | None
+    try:
+        long_term_orders = {str(r[0]) for r in conn.execute(
+            "SELECT DISTINCT order_id FROM long_term_fills WHERE qty > 0").fetchall()}
+    except Exception as exc:
+        long_term_orders = None
+        log.warning("cannot tell which of today's fills are long_term (%s); every fill is "
+                    "counted against R16 (the stricter reading) until the next restart that can",
+                    type(exc).__name__)
+    left_out: set[str] = set()
+    left_out_spend = 0.0
+    # (contract, fill instant) of today's long_term entries, so `Engine._opened_on` skips the
+    # position they opened even after it is sold (M-2, 21 Nov 2026).
+    long_term_entries: list[tuple[str, dt.datetime]] = []
     spent = 0.0
     # Entry ORDERS, not fills and not contracts: `Engine._charge_entry` counts
     # one trade per order however many pieces it filled in, and the book counts
@@ -7979,14 +10003,103 @@ def _seed_todays_spend(engine, conn, *, now: dt.datetime) -> None:
                       "measured from the ledger", fill.occ_symbol)
             return
         if market_date(at) == day:
+            if long_term_orders is not None and str(order_id) in long_term_orders:
+                left_out.add(str(order_id))
+                left_out_spend += fill.price * 100.0 * fill.quantity
+                long_term_entries.append((fill.occ_symbol, at))
+                continue
             spent += fill.price * 100.0 * fill.quantity
             entry_orders.add(str(order_id))
+    engine.seed_long_term_entries(long_term_entries)
     engine.seed_spend(day, spent, entries=len(entry_orders))
-    if spent > 0:
+    if spent > 0 or left_out:
         log.info("recovered $%.2f of premium already committed on %s from the "
                  "ledger, across %d entry order(s); R16 and the trade limit "
-                 "continue from there rather than from zero",
-                 spent, day, len(entry_orders))
+                 "continue from there rather than from zero%s",
+                 spent, day, len(entry_orders),
+                 (f"; {len(left_out)} long_term entry order(s) (${left_out_spend:,.2f}) left out, "
+                  f"as the live path leaves them out (R20 and R21 count them)")
+                 if left_out else "")
+
+
+def _make_state_archive(config: dict, *, read_only: bool) -> StateArchive | None:
+    """The learning archive (LEARNING-ARCHIVE, 22 Nov 2026), or ``None``. A reporting process (``read_only``) builds none: it
+    creates no folder, no version, no flag and restores nothing. Off with ``learning_archive_enabled`` not exactly true. The path
+    comes ONLY from ``config["data_dir"]`` (a blue-green candidate and a test get their own folder). The immutable flag is set
+    only while ``dry_run`` is exactly false, read when a file is locked (``--once`` forces ``dry_run`` after the build). Never
+    raises: an archive that cannot be made is logged and the boot goes on as before."""
+    try:
+        if read_only:
+            return None
+        if config.get("learning_archive_enabled") is not True:
+            return None
+        return StateArchive(
+            config["data_dir"], flags_enabled=lambda: config.get("dry_run") is False,
+            lessons_path=Path(config["sqlite_path"]).with_name("lessons.json"), writer="tbot")
+    except Exception:
+        log.exception("the learning archive could not be made; the bot boots without it")
+        return None
+
+
+def _ledger_real_fills(conn) -> tuple[int, list[str]]:
+    """How many entry fills the ledger holds that an order tagged with a strategy produced, and which strategies. The witness
+    of R4: ``lessons.json``, its backup and the archive are all missing; real fills mean this is a lost record, not a first
+    start. Read only."""
+    rows = conn.execute(
+        "SELECT strategy, COUNT(DISTINCT fill_id) FROM ("
+        " SELECT f.fill_id AS fill_id,"
+        "        CASE WHEN json_valid(oe.payload_json) THEN json_extract(oe.payload_json, '$.meta.strategy') END AS strategy"
+        "   FROM fill AS f JOIN order_events AS oe ON oe.order_id = f.order_id"
+        "  WHERE f.qty > 0) WHERE strategy IS NOT NULL AND strategy != '' GROUP BY strategy").fetchall()
+    return sum(int(n) for _s, n in rows), sorted(str(s) for s, _n in rows)
+
+
+def _restore_state_archive(archive: StateArchive | None, conn):
+    """Before any loader reads a file: put back what is missing (R1 to R7 of the research brief). ``None`` without an
+    archive. Never raises."""
+    if archive is None:
+        return None
+    try:
+        return archive.restore_missing(lambda: _ledger_real_fills(conn))
+    except Exception:
+        log.exception("the learning archive's boot restore failed; the bot boots as before")
+        return None
+
+
+def _seed_r7_exempt_friction(engine, conn, *, now: dt.datetime) -> None:
+    """Recover, from the ledger, the friction of today's ``long_term`` fills.
+
+    PAPER-LOSS-HALTS-OFF (review fix 1, 18 Nov 2026): while R7 is off for ``long_term`` on paper the
+    engine leaves that friction out of the budget the other strategies' R7 reads
+    (``Engine._friction_other_strategies_see``). The engine counts it in memory as it books each
+    fill, so a restart would forget it and the other strategies' R7 would again carry the
+    ``long_term`` round trips of the morning. The fills are on disk: the ledger's own
+    ``long_term_fills`` view names them, and the figure is what ``Portfolio.apply_fill`` added for
+    each (``abs(spread_at_fill) * 100 * abs(qty) / 2``, only when the spread is non-zero). A read
+    that fails seeds nothing, which is the old, stricter behaviour; never raises.
+    """
+    day = market_date(now)
+    try:
+        rows = conn.execute(
+            "SELECT qty, spread_at_fill, filled_at FROM long_term_fills "
+            "WHERE spread_at_fill IS NOT NULL AND spread_at_fill != 0").fetchall()
+    except Exception as exc:
+        log.warning("cannot read today's long_term friction from the ledger (%s); the other "
+                    "strategies' R7 carries it until it is next measured", type(exc).__name__)
+        return
+    total = 0.0
+    for qty, spread, filled_at in rows:
+        try:
+            at = dt.datetime.fromisoformat(str(filled_at))
+        except ValueError:
+            continue
+        if at.tzinfo is None or market_date(at) != day:
+            continue
+        total += abs(float(spread)) * 100.0 * abs(int(qty)) / 2.0
+    if total > 0:
+        engine.seed_r7_exempt_friction(day, total)
+        log.info("recovered $%.2f of long_term friction already booked on %s from the ledger", total,
+                 day)
 
 
 def _candidate_universe(view, *, config: dict, cap: float, exit_rules,
@@ -8178,7 +10291,9 @@ def _make_proposer(config: dict, state: DashboardState,
                    desk_fires: dict | None = None,
                    bar_stage: _BarStage | None = None,
                    macd_rsi: MacdRsiRuntime | None = None,
-                   long_term_log: LongTermLog | None = None):
+                   long_term_log: LongTermLog | None = None,
+                   entry_iv: EntryIvHistory | None = None,
+                   exit_rules: ExitRules | None = None):
     """Turn the whole signal set into order intents.
 
     The score is::
@@ -8208,6 +10323,16 @@ def _make_proposer(config: dict, state: DashboardState,
     price, the size and the decision are all computed here.
     """
     chart_cap, act_threshold = decision_levels(config)
+    # DESK-SHADOW-BAR (18 Nov 2026): the signal desk's what-if bar, read once per boot HERE and not
+    # inside `signal_desk.py` (a key named there would join the strategy fingerprints). `None` when
+    # off, on a prod profile, or not under the shared bar. It is passed only to
+    # `propose_signal_desk`'s record-only branch; `decision_levels` above and every other
+    # proposer keep the shared bar and the chart cap unchanged.
+    desk_bar = shadow_loop.desk_shadow_bar(config, act_threshold)
+    # REACHABLE-RANGE (option B, 26 Nov 2026): the ENGINE's own exit rules, handed in by `build`, for the entry record's flatten window.
+    # Bound to a name of its own because `propose` below assigns a local `exit_rules` (its decay arithmetic): reading the parameter by
+    # its own name inside `propose` is an UnboundLocalError, which would cost every long_term order of the cycle.
+    engine_exit_rules = exit_rules
 
     def propose(snapshot: ChainSnapshot, clusters: list[NewsCluster],
                 result: CycleResult) -> list[OrderIntent]:
@@ -8242,85 +10367,6 @@ def _make_proposer(config: dict, state: DashboardState,
         now, asof = view.now, view.asof
         accuracy, regime, vols = view.accuracy, view.chart, view.vols
         best_reading, best_cluster = view.reading, view.cluster
-
-        # 5b. One model call on the strongest cluster, and only that one.
-        #
-        # The free tier allows fifty requests a day and the loop runs every
-        # sixty seconds, so a call per cluster per cycle would exhaust the
-        # budget before the opening bell. One cluster, the strongest, and the
-        # panel's own thresholds decide whether even that is worth spending.
-        #
-        # It runs here rather than after the drive because it can only ever
-        # *remove* the news thesis, and the drive does not depend on one: a
-        # veto leaves the drive's intent to be returned below, exactly as an
-        # absent thesis does.
-        #
-        # Guarded, because a failing stage is recorded and the loop continues.
-        # There is no version of "the model errored" that should stop the bot
-        # trading on evidence it already has.
-        if state.agents is not None:
-            _refresh_agent_catalog(state.agents, now)
-        agent_record: dict | None = None
-        # Only when news is what carried the reading. The model is shown a
-        # headline; it is not shown the volatility surface or the chart, and it
-        # has no standing to withdraw a thesis it was never given.
-        if (state.agents is not None and best_reading is not None
-                and best_cluster and view.carried_by == "news"):
-            try:
-                veto, agent_record = _agent_read(
-                    state.agents, best_cluster, best_reading.direction, now,
-                    result.level.confidence_ceiling,
-                    # Market structure only. The spot and the gamma regime are
-                    # public within seconds and are what a reader needs to judge
-                    # a headline; nothing about the account, the book or the
-                    # size goes anywhere near a prompt. "unknown" rather than a
-                    # number when the reading is absent -- unknown is not zero,
-                    # and it is certainly not a made-up level.
-                    {"gex": str(getattr(view.gamma, "regime", "unknown")),
-                     "spot": snapshot.spot,
-                     "iv": getattr(next(iter(vols.values()), None),
-                                   "implied", None) or "unknown"},
-                )
-                if veto:
-                    result.errors.append(
-                        f"agent contradicts the keyword read on "
-                        f"{best_cluster.event_class}; news thesis dropped")
-                    # Dropped back to the paths the model did not see, not to
-                    # nothing. `build_view` resolves news, then structure, then
-                    # the chart, and it stops at the first that answers -- so
-                    # removing the news read has to re-ask the others rather
-                    # than discard them along with it. Letting one veto on a
-                    # headline also cancel an independent chart thesis would
-                    # give an ungraded classifier a say over evidence it was
-                    # never shown, which is the opposite of "a model may remove
-                    # a thesis and may never originate one".
-                    #
-                    # And with the same two arguments `build_view` gives them:
-                    # the ladder's ceiling and the blackout. Asked bare, both
-                    # default to a ceiling of 1.0 and no blackout, which on an
-                    # L3 cycle re-opened here the gap `build_view` closed.
-                    best_cluster = None
-                    window = is_in_event_window(
-                        now, deliveries_intraday=bool(
-                            config.get("deliveries_blackout_intraday", True)),
-                        earnings_mode=earnings_blackout_mode(config))
-                    blackout = window.name if window else None
-                    ceiling = float(result.level.confidence_ceiling)
-                    best_reading = (
-                        structural_reading(vols, view.chart, accuracy,
-                                           ceiling=ceiling,
-                                           in_event_window=blackout)
-                        or chart_only_reading(view.chart, accuracy,
-                                              ceiling=ceiling,
-                                              in_event_window=blackout))
-                    if best_reading is None:
-                        result.errors.append(
-                            "no structural thesis and no chart direction behind "
-                            "the vetoed news read")
-            except Exception as exc:
-                log.exception("agent read failed; the cycle continues without it")
-                agent_record = {"verdict": "error",
-                                "error": f"{type(exc).__name__}: {exc}"}
 
         # The Opening Drive (F23), read before anything below it can return.
         #
@@ -8362,7 +10408,8 @@ def _make_proposer(config: dict, state: DashboardState,
             try:
                 drive_intents = drive_intents + _long_term_intents(
                     snapshot, result, config=config, state=state, log=long_term_log, asof=asof,
-                    bar_stage=bar_stage)
+                    bar_stage=bar_stage, view=view, iv_history=entry_iv,
+                    macd_cycle=getattr(macd_rsi, "cycle", None), exit_rules=engine_exit_rules)
             except Exception as exc:
                 log.exception("long_term: the proposer raised; no long-term order this cycle")
                 result.errors.append(f"long_term: {type(exc).__name__}: {exc}")
@@ -8456,11 +10503,16 @@ def _make_proposer(config: dict, state: DashboardState,
         # belt and suspenders, so a defect in this desk's own setup code (not
         # a signal, the function around them) cannot cost the opening drive's
         # or the news path's candidates too. "A cycle never raises."
+        # RECORD-ONLY what-if views (DESK-SHADOW-BAR): cleared here, so a cycle that stages nothing
+        # leaves nothing, and stamped with this cycle when staged below.
+        state.desk_shadow = None
+        desk_shadow_out: list | None = [] if desk_bar is not None else None
         try:
             signal_desk_intents, signal_desk_note = propose_signal_desk(
                 view=view, rows=rows, snapshot=snapshot, config=config,
                 cap=cap, act_threshold=act_threshold, chart_cap=chart_cap,
                 level=result.level,
+                shadow_bar=desk_bar, shadow_out=desk_shadow_out,
                 venue_is_remote=(None if state.venue_status is None
                                  else bool(state.venue_status.remote)),
                 # Collected for grading, never for trading. See
@@ -8495,6 +10547,17 @@ def _make_proposer(config: dict, state: DashboardState,
                 [], f"signal desk crashed: {type(exc).__name__}")
         if signal_desk_note:
             result.errors.append(signal_desk_note)
+        # DESK-SHADOW-BAR: stage what the desk recorded under the shared bar. Its own guard, so a
+        # fault here costs this cycle's what-if rows and nothing the desk or any other strategy
+        # proposes ("a cycle never raises"). Written after the tick by `_record_shadow_loop`.
+        if desk_shadow_out:
+            try:
+                state.desk_shadow = shadow_loop.stage_desk_shadow(
+                    desk_shadow_out, cycle_at=result.at, act_threshold=act_threshold,
+                    shadow_bar=float(desk_bar), spot=snapshot.spot, spot_source=snapshot.source)
+            except Exception:
+                log.warning("shadow loop: could not stage the desk what-if rows; the cycle is "
+                            "unaffected", exc_info=True)
 
         # Cheapest ROUND TRIP first, and a round trip is spread plus decay.
         #
@@ -8800,14 +10863,6 @@ def _make_proposer(config: dict, state: DashboardState,
                       # measurement.
                       "carried_by": sig.carried_by,
                       "agreement": sig.agreement,
-                      # The model's verdict on the cluster that carried this
-                      # trade, recorded at the moment the belief was formed.
-                      # It changed nothing here -- agreement is not a bonus --
-                      # and it exists so that the reflection can eventually grade
-                      # the classifier against outcomes. Thirty resolved trades
-                      # is the floor before that is a finding; there are none
-                      # yet, so this is collection, not evidence.
-                      "agent": agent_record,
                       # The greeks the decision was made on, carried so the
                       # reflection can say *why* the trade won or lost rather
                       # than only whether it did. Measured on this chain, decay
@@ -8923,26 +10978,34 @@ fires.
 """
 
 TBOT_STANDBY_PYTH = "TBOT_STANDBY_PYTH"
+"""Read NOWHERE any more. Kept only so a host that still sets it is told so.
+
+The Pyth spot source this switch used to gate is removed entirely (P1, 26 Nov 2026): its feed answered HTTP 403 to every price request from
+28 Sep 2026, so no Pyth price had voted for 59 days. ``build`` logs one boot WARNING naming this variable, and nothing else, when it finds it
+set -- the same treatment ``TBOT_STANDBY_CBOE`` above gets, and for the same reason: a switch that used to matter and now does nothing is
+said out loud, not discovered later.
+"""
 TBOT_STANDBY_STOCKANALYSIS = "TBOT_STANDBY_STOCKANALYSIS"
 """Design §11.3 (2026-09-24 evening, operator decision -- overrides §2/§4/§8).
 
-Webull is the primary spot source. Every OTHER source of the same spot data
-still gets its own explicit switch, read at construction in ``build``, never
-buried in a config-table row: ``TBOT_STANDBY_PYTH`` (Pyth's independent spot
-vote) and ``TBOT_STANDBY_STOCKANALYSIS`` (the stockanalysis quote noted into
-the spot consensus -- NOT the stockanalysis five-minute/daily bar chart,
-which is a separate concern, `bars.py`, out of scope here per design §8-D4).
-``TBOT_STANDBY_CBOE``, the option-chain counterpart of these two, is above:
+Webull is the primary spot source. The one OTHER source of the same spot data
+still has its own explicit switch, read at construction in ``build``, never
+buried in a config-table row: ``TBOT_STANDBY_STOCKANALYSIS`` (the stockanalysis
+quote noted into the spot consensus -- NOT the stockanalysis five-minute/daily
+bar chart, which is a separate concern, `bars.py`, out of scope here per design
+§8-D4). There was a second, ``TBOT_STANDBY_PYTH`` (Pyth's independent spot
+vote); it is above, read nowhere (P1, 26 Nov 2026).
+``TBOT_STANDBY_CBOE``, the option-chain counterpart of these, is also above:
 unlike spot, the option chain has no remaining alternative for a standby
 switch to choose between (design §0), so it is read nowhere rather than kept
 functional.
 
-**Default: ON.** A standby stays in the rotation and is used only when Webull
+**Default: ON.** The standby stays in the vote and is used only when Webull
 is not the better measured source this cycle -- "no single point of failure"
 (CLAUDE.md §6). Writing the switch as ``0`` (or ``false``/``no``/``off``)
-removes that source **entirely**: it is never constructed and never asked,
-which is a stronger statement than "usually loses" and is what an operator
-who wants to *prove* Webull-only spot behaviour, or shed a paid feed, needs.
+removes that source **entirely**: it is never asked, which is a stronger
+statement than "usually loses" and is what an operator who wants to *prove*
+Webull-only spot behaviour needs.
 
 There is a fourth existing switch this design names, ``TBOT_ALLOW_MARKETDATA``
 (marketdata.app) -- see ``docs/RUNBOOK-enable-webull-data.md`` for why it is
@@ -9307,7 +11370,8 @@ def _watch_tsla_bars(bar_stage, at: dt.datetime) -> list:
 
 def _build_macd_rsi_watcher(config: dict, quotes, chain_builder, bar_stage, *, read_only: bool,
                             env) -> MacdRsiWatcher | None:
-    """The record-only MACD/RSI watcher, or ``None`` -- which is the loop exactly as it was.
+    """The record-only MACD/RSI watcher (TSLA only since N13, 20 Nov 2026: SPY and QQQ were removed),
+    or ``None`` -- which is the loop exactly as it was.
 
     ``None`` when the switch is off, on a prod profile or with real-money credentials (the pin,
     :func:`tbot.shadow_learning.research.macd_rsi_watcher.watcher_allowed`), in a reporting process beside a live
@@ -9328,7 +11392,7 @@ def _build_macd_rsi_watcher(config: dict, quotes, chain_builder, bar_stage, *, r
         if quotes is None:
             log.warning("macd_rsi watcher: ON in the configuration but no Webull data reader was "
                         "built (no data credentials, or the venue is not armed), so it has nothing "
-                        "to ask: the SPY and QQQ pages will say NO DATA")
+                        "to ask: the TSLA pre-market look will have no data")
             return None
         if getattr(bar_stage, "mode", "off") == "off":
             # The host's bar switch is the one place that says "ask the venue for bars". Off means
@@ -9350,14 +11414,13 @@ def _build_macd_rsi_watcher(config: dict, quotes, chain_builder, bar_stage, *, r
         watcher = MacdRsiWatcher(
             quotes=quotes, data_dir=config["data_dir"], config=config, env=env, gate=gate,
             tsla_bars=lambda at: _watch_tsla_bars(bar_stage, at))
-        log.info("macd_rsi watcher: ON, record only (it places no order). SPY and QQQ shadow "
-                 "trades graded on the underlying in basis points (target %s bp, stop %s bp, "
-                 "cool-off %s min), a pre-market look for TSLA, SPY and QQQ from 08:00 ET, and "
-                 "TSLA's second shadow profile (learned_15m). At most one bars request per "
-                 "symbol per cycle, yielding to the TSLA chain. NOT a measured edge: "
-                 "docs/macd-rsi-pages.md",
-                 config.get("macd_rsi_watch_target_bp"), config.get("macd_rsi_watch_stop_bp"),
-                 config.get("macd_rsi_watch_cooloff_min"))
+        log.info("macd_rsi watcher: ON, record only (it places no order). It watches TSLA only: "
+                 "a pre-market look for TSLA from 08:00 ET and TSLA's second shadow profile "
+                 "(learned_15m, read off the bot's own TSLA bars, no request). SPY and QQQ were "
+                 "removed on 20 Nov 2026 (N13): no SPY or QQQ request, no SPY or QQQ shadow "
+                 "trade; their recorded files stay on disk. No bars request in session; before "
+                 "09:30 at most one pre-market request per cycle, yielding to the TSLA chain. "
+                 "NOT a measured edge: docs/macd-rsi-pages.md")
         return watcher
     except Exception:
         log.exception("could not build the MACD/RSI watcher; the loop runs without it")
@@ -9433,6 +11496,149 @@ def _report_held_watch(config: dict, built_in: dict, rows: dict, env,
         log.exception("could not report the held-position watch; trading is unaffected")
 
 
+def _build_held_reader(config: dict, builder: WebullChainBuilder | None, quotes: Any,
+                       exit_rules: ExitRules, *, read_only: bool) -> HeldReader | None:
+    """The in-cycle held-contract reader the engine is handed as ``held_reads``, or ``None`` --
+    which is the exit stage exactly as it was (HELD-WATCH-ACT, 17 Nov 2026).
+
+    ``None`` for mode ``off`` (the paper default is ``act``; a prod profile or any real-money
+    credential forces ``off`` upstream, in ``enforce_profile``, and this checks the profile again),
+    for a reporting process beside a live service (it must not read a venue the service is
+    rate-limited on), for a build with no Webull chain builder or no Webull reader (nothing to ask
+    with), and for a reader or a builder without the pieces the read needs. The request is counted
+    on the builder's own option-snapshot window (the one the scan and the watch count on, so the
+    same ledger other processes read): taken here, at the one wiring site, so the chain fetch
+    itself stays untouched. Never raises.
+    """
+    try:
+        mode = config.get("held_read_mode")
+        if (type(mode) is not str or mode not in ("act", "shadow")
+                or config.get("profile") == "prod" or read_only
+                or builder is None or quotes is None):
+            return None
+        limiter = getattr(builder, "_snapshot_limiter", None)
+        if (limiter is None or not callable(getattr(limiter, "remaining", None))
+                or not callable(getattr(limiter, "record", None))
+                or not callable(getattr(quotes, "held_snapshot", None))
+                or not callable(getattr(quotes, "held_hold_reason", None))):
+            log.error("held read: the Webull reader or the chain builder lacks what the in-cycle "
+                      "read needs; it is OFF this boot")
+            return None
+        return HeldReader(quotes, limiter,
+                          max_age_s=float(exit_rules.trail_max_quote_age_s))
+    except Exception:
+        log.exception("could not build the held-contract reader; the exit stage prices off the "
+                      "chain book alone")
+        return None
+
+
+def _build_entry_reader(config: dict, builder: WebullChainBuilder | None, quotes: Any,
+                        exit_rules: ExitRules, *, read_only: bool) -> HeldReader | None:
+    """The in-cycle reader a ``long_term`` ENTRY is priced off, handed to the engine as ``entry_reads``, or
+    ``None`` (LONG-TERM-ENTRY-READ, wave 3, plan row 16).
+
+    A SECOND :class:`HeldReader` over the same Webull reader and the SAME option-snapshot window the scan, the
+    watch and the held read count on, so a request spent here is counted where every other request is. It is
+    built apart from :func:`_build_held_reader` on purpose: it must not depend on ``held_read_mode`` (a host
+    that rolled the exit read back to ``off`` still prices its entries), and the exit-side reader, its boot
+    line and the Sell fast lane stay exactly as they were.
+
+    ``None`` for mode ``off`` (a prod profile or any real-money credential forces ``off`` upstream, in
+    ``enforce_profile``, and this checks the profile again, exactly), for a reporting process beside a live
+    service, for a build with no Webull chain builder or no Webull reader, and for a reader or a builder
+    without the pieces the read needs. Never raises.
+    """
+    try:
+        mode = config.get("long_term_entry_read_mode")
+        if (type(mode) is not str or mode not in ("shadow", "read", "read_resend")
+                or config.get("profile") != "paper" or read_only
+                or builder is None or quotes is None):
+            return None
+        limiter = getattr(builder, "_snapshot_limiter", None)
+        if (limiter is None or not callable(getattr(limiter, "remaining", None))
+                or not callable(getattr(limiter, "record", None))
+                or not callable(getattr(quotes, "entry_snapshot", None))
+                or not callable(getattr(quotes, "entry_hold_reason", None))):
+            log.error("entry read: the Webull reader or the chain builder lacks what the in-cycle read "
+                      "needs; it is OFF this boot")
+            return None
+        # The entry read's OWN path on the shared reader (review S2 of 22 Nov 2026): it yields to every open
+        # breaker and its failures never touch the held path, so a failed entry read cannot hold the next
+        # cycle's stop and target read. Attribute references, so the dead-symbol guard sees the two callers.
+        return HeldReader(quotes, limiter, max_age_s=float(exit_rules.trail_max_quote_age_s),
+                          hold_reason=quotes.entry_hold_reason, snapshot=quotes.entry_snapshot)
+    except Exception:
+        log.exception("could not build the entry reader; a long_term entry is priced off the chain row")
+        return None
+
+
+HELD_READ_KEYS: tuple[str, ...] = ("held_read_mode",)
+"""The in-cycle read's key, in the shape the boot line shows it."""
+
+
+def _report_held_read(config: dict, built_in: dict, rows: dict, env,
+                      reader: HeldReader | None, *, builder_present: bool,
+                      read_only: bool) -> str:
+    """Say, at every boot, whether the in-cycle held read runs, what it may do, and where its
+    mode came from (HELD-WATCH-ACT, 17 Nov 2026); and why it is NOT running when it is not,
+    because a feature that is silently absent is the defect. The value and the SOURCE (default,
+    settings row, environment, or the prod profile that pinned it) are shown the way
+    ``_report_held_watch`` shows the watch's, and a source that asked for a mode the profile
+    replaced is said so, never shown as obeyed. Returns the line (for a test); never raises.
+    """
+    try:
+        sources = value_sources(HELD_READ_KEYS, built_in, rows, env=env)
+        for key in HELD_READ_KEYS:
+            asked = rows[key] if str(sources[key]).startswith("settings row") else built_in.get(key)
+            if key in config and asked is not None and config[key] != asked:
+                sources[key] = (f"{sources[key]}, asked {asked!r}, held to {config[key]!r} by the "
+                                f"{config.get('profile', '?')} profile")
+        values = "; ".join(f"{k}={config[k]!r} [{sources[k]}]" for k in HELD_READ_KEYS)
+        bound = float(ExitRules().trail_max_quote_age_s)
+        if reader is not None:
+            mode = config.get("held_read_mode")
+            what = ("it may SELL a held long_term lot's stop or target off that read"
+                    if mode == "act" else "it is sent and logged and decides nothing")
+            # HELD-READ-EVERY-5S, fix round 1 (S1): say the rule IN FORCE. `keep` is the reader's state (True with
+            # held_read_keep_trying on, False off, None when the reader does not say: a test double), so the request
+            # count and the pause words are true in both states and a reader that says nothing gets both rules.
+            keep = reader.keeps_trying if hasattr(reader, "keeps_trying") else None
+            line = (f"held read: ON, {mode}. When a held long_term lot has no chain quote fresher "
+                    f"than {bound:.0f}s, ONE batched read of its contract is sent just before the "
+                    f"exit stage (at most {held_read_request_words(keep)} a cycle, none on a healthy cycle, "
+                    f"counted on the shared option-snapshot window the scan and the watch count on "
+                    f"({SNAPSHOT_REQUESTS_PER_60S} a minute since R4) and never waited for, skipped "
+                    f"when the window has no room, or when {held_read_pause_words(keep)}); {what}, off the printed bid "
+                    f"of a two-sided quote the venue stamped (the stamp no more than {MAX_STAMP_AHEAD_S:.0f}s ahead of "
+                    f"this machine's clock and no more than {bound:.0f}s old at the decision), "
+                    f"through the same exit decision and the same order path as every other "
+                    f"exit. No other strategy's lot is read, except a lot with a pending Sell request "
+                    f"while manual_close_fast_lane is on (N16). Values and where they came from: "
+                    f"{values}. Paper only. NOT a measured edge. Rollback: set held_read_mode to "
+                    f"off, then restart.")
+        else:
+            mode = config.get("held_read_mode")
+            if mode == "off":
+                why = "held_read_mode is off"
+            elif config.get("profile") == "prod":
+                why = "this is a prod profile, which never reads a held lot off the in-cycle read"
+            elif read_only:
+                why = ("this is a reporting process, which must not read a venue the service is "
+                       "limited on")
+            elif not builder_present:
+                why = (f"held_read_mode is {mode!r} but there is no Webull chain builder in this "
+                       f"process, so there is nothing to ask with")
+            else:
+                why = f"held_read_mode {mode!r} could not be built in this process"
+            line = (f"held read: OFF ({why}); the exit stage prices off the chain book alone. "
+                    f"Values and where they came from: {values}")
+        log.info("%s", line)
+        return line
+    except Exception:
+        log.exception("could not report the held-contract read; trading is unaffected")
+        return ""
+
+
 def _report_cost_gate(config: dict, built_in: dict, rows: dict, env) -> dict:
     """Say, at every boot, what the cost gate will actually refuse and where each number came from.
 
@@ -9477,6 +11683,10 @@ def _report_cost_gate(config: dict, built_in: dict, rows: dict, env) -> dict:
                  config.get("quick_profit_fraction"), sources["quick_profit_fraction"])
         if reading["problem"]:
             log.error("%s", reading["problem"])
+        # L-C7 (20 Nov 2026): the line that binds a long_term entry is a share of the premium, not
+        # the fixed dollar ceiling above. Display only; the arithmetic is R6's own. Its own prefix, not
+        # "cost gate:": `tests/test_quick_profit_fix_ceiling.py` pins ONE line with that prefix at boot.
+        log.info("%s", reading["long_term_spread_line"]["text"])
         # FRIDAY-MODE (19 Oct 2026): the six keys the operator moved, each with its source, and
         # -- at ERROR when a row still holds the old default, at WARNING for any other
         # disagreement -- the ONE command that clears them by name. A row seeded from the old
@@ -10049,6 +12259,13 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # read) is made to say what is actually running, so a stale `false` row for
     # it cannot make the page report "switched off" of a shadow that is on.
     config["exit_arms_enabled"] = bool(config["exit_arms_shadow_enabled"])
+    # LEARNING-ARCHIVE (22 Nov 2026): put back a state file that is missing, BEFORE any loader below reads one (the first loaders
+    # are the drive log, the trial registry, the lab journal and the halt latches, far below). Made HERE, after the settings
+    # overlay, so `learning_archive_enabled` (a settings row is its rollback) and `dry_run` are read from the final configuration
+    # the application holds. The instance lock is already held (`main()` takes it before `build()`), so no predecessor can still
+    # be writing. A reporting process builds none. The report is given to the loop after `learning.load()`.
+    state_archive = _make_state_archive(config, read_only=read_only)
+    archive_restore = _restore_state_archive(state_archive, conn)
     # F4: the effective cost-gate ceiling and the source of each of its four values, at every
     # boot, and an ERROR when a stale row or variable has made the ceiling refuse most entries.
     _report_cost_gate(config, _built_in, _settings_rows, _merged_env)
@@ -10091,6 +12308,13 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                 "(docs/audit/DESIGN-webull-only-2026-09-27.md §0). Webull "
                 "is the only option-chain source now, armed or not.",
                 _removed_switch, _removed_what)
+    # P1 (26 Nov 2026): the Pyth spot source is removed, so its switch is read nowhere. Said once at boot when a host still sets it, for any
+    # value (the same test as the loop above: unset and empty say nothing).
+    if _merged_env.get(TBOT_STANDBY_PYTH) not in (None, ""):
+        log.warning(
+            "%s is set but IGNORED: the Pyth spot source was removed (P1, 26 Nov 2026). It answered HTTP 403 to every price "
+            "request from 28 Sep 2026, so it had voted in no mark since. Nothing reads this variable; the line can be deleted.",
+            TBOT_STANDBY_PYTH)
 
     # The news stage: every enabled feed at once, under one wall clock.
     #
@@ -10122,42 +12346,32 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                           read_only=read_only)
     intraday_client = StockAnalysisIntradayClient()
     quote_client = StockAnalysisQuoteClient()
+    log.info("%s", quote_hours_boot_line(dt.datetime.now(dt.UTC)))
 
-    # The corroborating real-time spot. One source is asked per cycle, in turn,
-    # and every source's last reading keeps voting between its own turns -- so
-    # the consensus is computed from all of them while the *asking* stays at one
-    # request a cycle. Pyth is the only permitted keyed source and is simply
-    # absent when the operator has configured no key, which costs the mark
-    # correction and is a stated degraded mode rather than a failure.
+    # The corroborating real-time spot. The rotation holds no polled source: the Pyth source it used to ask (one request a cycle, gated to one
+    # in 120 s by `spot_poll_min_interval_s`) answered HTTP 403 from 28 Sep 2026 and was removed (P1, 26 Nov 2026). The one independent reading is
+    # the stockanalysis quote, which the cycle NOTES into the rotation while the exchange is in session (`_record_quote_spot`; the quote is asked only
+    # inside the extended session, N1) and so costs no request. With no fresh reading `refusal_reason` reads the mark as uncorroborated and nothing is corrected: a stated degraded mode, as it
+    # has been since 28 Sep.
     #
-    # `spot_poll_min_interval_s` is the operator's bandwidth decision: at the
-    # 60-second loop Pyth would be asked ~390 times a session, and 120 seconds
-    # halves that to ~195. The rotation honours it by *skipping* a source that
-    # is not yet due and trying the next one, never by sleeping -- a
-    # `time.sleep` honouring a crawl delay once stopped this whole loop for ten
+    # `spot_poll_min_interval_s` is kept, and still handed to the rotation, because eight registered rules froze it (the rule loop's
+    # `FrozenConfig` raises for a stored key that `DEFAULTS` lacks). Nothing is asked at that interval now. The rotation honours an interval by
+    # *skipping* a source that is not yet due, never by sleeping -- a `time.sleep` honouring a crawl delay once stopped this whole loop for ten
     # minutes.
     spot_rotation = RotatingSpot(
         min_interval_s=float(config.get("spot_poll_min_interval_s",
                                         MIN_POLL_INTERVAL_S)))
-    standby_pyth = _standby_on(_merged_env, TBOT_STANDBY_PYTH)
-    # Design §11.3: `0` removes Pyth entirely -- it is never constructed, so a
-    # host with no key configured and a host that switched it off deliberately
-    # both read the same way downstream ("no independent vote"), and neither
-    # holds a connection open for nothing.
-    pyth = pyth_source() if standby_pyth else None
-    spot_closers = []
-    if pyth is not None:
-        spot_rotation.sources.append(pyth)
-        spot_closers.append(pyth[1].close)
-    elif not standby_pyth:
-        log.warning("%s=0: Pyth's independent spot vote is removed entirely. "
-                    "Design §3: with the rotation empty, `refusal_reason` "
-                    "reads every mark as uncorroborated and no mark is ever "
-                    "corrected.", TBOT_STANDBY_PYTH)
     standby_stockanalysis = _standby_on(_merged_env, TBOT_STANDBY_STOCKANALYSIS)
     if not standby_stockanalysis:
+        # The consequence is said here because nothing else says it now (P1, review SF1): `b1c52a8e` said it for the Pyth-off case ("the rotation
+        # holds no source at all ... no mark is corrected") and P1 deleted that with the Pyth code. The stockanalysis quote is the one independent
+        # reading the rotation can hold, so switching it off empties the rotation.
         log.warning("%s=0: the stockanalysis quote no longer votes in the spot "
-                    "consensus (its five-minute/daily bar chart is unaffected).",
+                    "consensus (its five-minute/daily bar chart is unaffected). It was the "
+                    "only independent reading left when the Pyth source was removed "
+                    "(P1, 26 Nov 2026), so the spot rotation now holds no source at all: "
+                    "`refusal_reason` reads every mark as uncorroborated and no mark is "
+                    "ever corrected (design §3).",
                     TBOT_STANDBY_STOCKANALYSIS)
     bars_client = YahooBarClient()
     daily_client = StockAnalysisBarClient()
@@ -10547,6 +12761,11 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
             latest["marks_detail"] = detail
             if dashboard is not None:
                 dashboard.marks_detail = detail
+                # G13 (17 Nov 2026): every `effective_age_s` in `detail` was measured from
+                # `now_`, so the dashboard needs `now_` to date a mark by its book. Written
+                # AFTER the detail: a reader between the two lines sees the new ages with the
+                # older instant, which dates a mark older, never younger. Display only.
+                dashboard.marks_detail_at = now_
 
         # **The engine acts on the corrected basis.**
         #
@@ -10747,10 +12966,35 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                 # keeps the original 45, unchanged by this mitigation. Revert: drop the
                 # conditional and `hot_max_dte` kwarg entirely (back to the dataclass default of
                 # 45 on every profile) and restart while flat.
+                #
+                # **Item 9b, 18 Nov 2026: the warm tier reads `long_term`'s pick window first.**
+                # From 22 days out every contract is warm, and the warm tier was one rotation, stalest
+                # first, so a warm row could be about 10 minutes old (R3's model) against R9's 300 s
+                # and `long_term` (14 to 90 days) found stale or no contracts. The band now carries
+                # the window `pick_contract` selects in: `long_term_min_dte` to `long_term_max_dte`
+                # and `single_leg_delta_min` to `_max`. Those warm contracts get
+                # `WARM_PRIORITY_BATCHES` of the 6 warm batches (3 of 6 on 18 Nov; **4 of 6 since N5,
+                # 20 Nov 2026**, so 4 and 2: not expected to reach R9's 300 s alone, measured the
+                # next session), the rest get the remainder, both stalest first; no request is
+                # added and the hot band is untouched. Only while `long_term_enabled` (a prod profile
+                # pins it off, so prod passes no window); with it off the warm tier is as it was.
+                # N23 P3, 20 Nov 2026: a window contract whose last cached ask (received within 900 s)
+                # is above `long_term_max_cost_per_contract` / 100 x 1.25 goes to the rest class:
+                # it orders requests only and never prices a trade or an exit. Rollback of P3 alone:
+                # remove the `priority_max_ask` key below and restart.
+                # Not locked to paper in code: nothing here reads the profile. Rollback: remove the
+                # second `**` expression below (the band then names no window) and restart.
                 band=SelectionBand(
                     warm_max_dte=int(config["chain_warm_max_dte"]),
                     **({"hot_max_dte": 21}
-                       if config.get("profile") != "prod" else {})),
+                       if config.get("profile") != "prod" else {}),
+                    **({"priority_min_dte": int(config["long_term_min_dte"]),
+                        "priority_max_dte": int(config["long_term_max_dte"]),
+                        "priority_delta_min": float(config["single_leg_delta_min"]),
+                        "priority_delta_max": float(config["single_leg_delta_max"]),
+                        "priority_max_ask": float(config["long_term_max_cost_per_contract"])
+                        / 100.0 * 1.25}
+                       if config.get("long_term_enabled") is True else {})),
             )
         else:
             log.error("%s is set, but the shared Webull reader could not be "
@@ -10798,6 +13042,14 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # it costs nothing and changing it is not this group's decision to
         # make unprompted.
         rank_every_cycle=webull_chain_armed,
+        # UIS-9 (21 Nov 2026): the ceiling is the CLAMPED staleness (D3, above), the number R9 reads.
+        # The router kept its own default, 1,200 s, so `/api/blockers` named a 20-minute ceiling
+        # where R9 and the chip say five minutes. With one fetcher the same book and the same
+        # `_publish` reach the marks either way (`get_chain` publishes the selection's snapshot
+        # itself); only the number the router reports and counts moves. If a second source returns,
+        # a book older than this ranks last, as it does for R9: the decision of whoever adds it.
+        # `ChainRouter.max_age_s`'s own default is deliberately unchanged.
+        max_age_s=float(config["max_chain_staleness_s"]),
     )
 
     def _measure_quotes(snap: ChainSnapshot | None) -> ChainSnapshot | None:
@@ -11041,11 +13293,6 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # `spot_disagreement` and the whole-book mark correction was off on every
     # live cycle, while the panel printed a reason the loop never had.
     dashboard.spot_rotation = spot_rotation
-    # The agent layer. Reached from the proposer through ``state.agents``; there
-    # is no dashboard route that touches it, because an interface that could act
-    # on the bot is a second path into the risk engine.
-    agents, agent_closers = _build_agents(config, _merged_env)
-    dashboard.agents = agents
     # The ledger, for the profit-and-loss and per-trade panels. Read
     # only: the dashboard has no route that writes, and that is enforced
     # by test, because an interface that can act on the bot is a second
@@ -11080,15 +13327,11 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # and its money is invented. Capping the chart here would stop the one
         # component that is supposed to collect chart-carried observations from
         # collecting them, which is the same defect in the other direction.
-        # SHADOW-LLM-OVERRIDE (6 Nov 2026): a model may propose a book's own
-        # declarative rules (tbot.shadow_learning.learning.model_proposed_books), never a
-        # price or a size -- `active_books` re-validates every row against
-        # today's bounds/signal/gates registries before it is trusted, so a
-        # row written under looser rules before a tightening restart cannot
-        # silently survive. Added to the hand-authored 24, never in place of
-        # them.
+        # D12 (25 Nov 2026): a model could once add books to the hand-authored ones
+        # (SHADOW-LLM-OVERRIDE, 6 Nov 2026); that path and its table reader were removed with
+        # the model layer, so the lab is the declared `BOOKS` and nothing else.
         lab = StrategyLab.build(
-            config, specs=BOOKS + active_books(conn),
+            config, specs=BOOKS,
             journal_path=Path(config["data_dir"]) / "lab_events.jsonl",
             registry=trials,
             chart_cap=1.0 if config.get("learning_mode", True) else CHART_CAP_WHEN_LIVE)
@@ -11128,15 +13371,14 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
             # entry reads the identical `result.level`.
             _note_discovered_decision(conn, order, ladder=engine.ladder,
                                       underlying=config["symbol"])
-        if not record_order(conn, order, underlying=config["symbol"]):
-            # The book has applied this order's fills and the ledger has not,
-            # so a restart replays a book without them. `record_order` only
-            # logs a WARNING and returns False; that result used to be thrown
-            # away here, which left one WARNING as the whole record.
-            log.error("order %s (%s) not recorded in the trade ledger: the book "
-                      "holds fills a restart will not replay until the venue "
-                      "reports them again", order.idempotency_key,
-                      order.order_id)
+        # PAPER-3: when the adapter really sent it, how long it rested and why a cancel happened, in
+        # the payload beside `meta` (never in `occurred_at`, which stays the cycle clock).
+        if not record_order(conn, order, underlying=config["symbol"],
+                            timing=_order_timing_of(getattr(engine, "broker", None), order)):
+            # `record_order` only logs a WARNING and returns False; that result used to be thrown
+            # away here, which left one WARNING as the whole record. What it means depends on the
+            # order: with fills, the book has applied them and the ledger has not (PAPER-1).
+            _report_unrecorded_order(order)
 
     def _known_order_key(order_id: str) -> str | None:
         """What key this ledger already filed a venue order under, if any.
@@ -11165,7 +13407,16 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # tape, and this is the one state where that reading is wrong and expensive.
     drawdown = DrawdownHalt(Path(config["data_dir"]) / DRAWDOWN_FILE)
     standing = drawdown.record()
-    if standing.halted:
+    if standing.halted and paper_loss_halts_off(config):
+        # PAPER-LOSS-HALTS-OFF: the latch file stands but the halt is off on paper, so the engine
+        # ignores it. Said plainly, at WARNING (not ERROR, not "starting HALTED": the desk is not
+        # halted), because a file that stops nothing is still a fact an operator must be able to
+        # read, and it is obeyed again the moment the switch is on.
+        log.warning("a drawdown halt file is armed (%s) but the loss halts are OFF on paper "
+                    "(paper_loss_halts_enabled is false): it is ignored and nothing is halted; it "
+                    "is obeyed again when the switch is true",
+                    standing.reason or standing.describe())
+    elif standing.halted:
         log.error("starting HALTED: %s", standing.reason or standing.describe())
 
     # The consecutive-losing-days latch, in its own file beside it. Two
@@ -11175,7 +13426,12 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # restart and quietly opens nothing looks exactly like a quiet tape.
     streak_halt = ConsecutiveLossHalt(Path(config["data_dir"]) / STREAK_FILE)
     streak_standing = streak_halt.record()
-    if streak_standing.halted:
+    if streak_standing.halted and paper_loss_halts_off(config):
+        log.warning("a losing-streak halt file is armed (%s) but the loss halts are OFF on paper "
+                    "(paper_loss_halts_enabled is false): it is ignored and nothing is halted; it "
+                    "is obeyed again when the switch is true",
+                    streak_standing.reason or streak_standing.describe())
+    elif streak_standing.halted:
         log.error("starting HALTED: %s",
                   streak_standing.reason or streak_standing.describe())
 
@@ -11306,9 +13562,40 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     _report_macd_rsi(config, _built_in, _settings_rows, _merged_env,
                      bar_stage_mode=bar_stage.mode)
     _report_manual_close(config, _built_in, _settings_rows, _merged_env)
+    # LONG-TERM-SAME-DAY (18 Nov 2026): the same-day sale's switch, with its value and its source.
+    # Never raises (it logs its own failure), like the reports around it.
+    report_long_term_same_day(config, _built_in, _settings_rows, _merged_env)
+    # PAPER-LOSS-HALTS-OFF (18 Nov 2026): the two paper-loss switches (the three halts; R7 for
+    # long_term), the rules each covers, "off on paper" or "on", with value and source. Never raises.
+    report_paper_loss_switches(config, _built_in, _settings_rows, _merged_env)
+    # LONG-TERM-ONE-SIDE and LONG-TERM-GATE-FIRST-SHADOW (wave 3): one line each, the value and where it came from.
+    # AFTER the paper-loss report on purpose: `test_build_never_called_the_paper_loss_boot_report` holds that report
+    # as the statement right after `report_long_term_same_day`, so a new line goes below it, not between them.
+    report_long_term_one_side(config, _built_in, _settings_rows, _merged_env)
+    report_long_term_gate_first(config, _built_in, _settings_rows, _merged_env)
+    # LONG-TERM-PROFIT-FLOOR (24 Nov 2026): the floor's switch, its numbers and sources, and that a restart forgets which lots
+    # were armed. Never raises (it logs its own failure), like the reports around it.
+    report_long_term_profit_floor(config, _built_in, _settings_rows, _merged_env)
+    # LONG-TERM-SESSION-END-STALE (24 Nov 2026): the close sale off the last known bid, its switch and source, and that it prices a
+    # limit off an old print. Never raises (it logs its own failure), like the reports around it.
+    report_long_term_session_end_stale(config, _built_in, _settings_rows, _merged_env)
+    # LONG-TERM-STOP-COUNT (24 Nov 2026): the stop gate's two numbers (0 = off), where each came from, and that exits are never held
+    # back by it. Never raises, like the reports around it.
+    report_long_term_stop_hold(config, _built_in, _settings_rows, _merged_env)
+    # LONG-TERM-FIRST-ENTRY and LONG-TERM-STOP-2READINGS (27 Nov 2026): the two Monday rules, one line each, the value and where it came
+    # from. Never raise (each logs its own failure), like the reports around them.
+    report_long_term_first_entry(config, _built_in, _settings_rows, _merged_env)
+    report_long_term_stop_rule(config, _built_in, _settings_rows, _merged_env)
     _report_shadow_auto_promotion(config, _built_in, _settings_rows, _merged_env)
+    # LEARNING-LOOP (17 Nov 2026): the nightly loop's and the Apply gate's switches, each with its
+    # value and its source. Never raises (it logs its own failure), like the reports around it.
+    report_rule_loop_switches(config, _built_in, _settings_rows, _merged_env)
     _report_tier_promotion(config, _built_in, _settings_rows, _merged_env)
     report_earnings_blackout(config, _built_in, _settings_rows, _merged_env)
+    # DESK-SHADOW-BAR (18 Nov 2026): the signal desk's what-if switch and bar, with value and source,
+    # after the earnings-blackout report so the lines group A adds above it do not move this one.
+    # Never raises (it logs its own failure), like the reports around it.
+    report_desk_shadow_bar(config, _built_in, _settings_rows, _merged_env)
     macd_exit_hook, macd_take_profit_hook = _macd_rsi_hooks(config, bar_stage, macd_runtime)
 
     def _refresh_promoted_strategies() -> dict[str, str]:
@@ -11331,6 +13618,27 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         ``apply_shadow_auto_promotion_row``; see that field's own docstring.
         """
         return apply_tuned_row(settings, key, value, note=note)
+
+    # HELD-READ-EVERY-5S (22 Nov 2026, paper only): switch the Webull reader's keep-trying mode BEFORE the held reader
+    # and the watch are used, and say at boot what it is (value, source, what it does). The reader's flag is OFF unless
+    # this turns it on, so a prod profile, a reporting process and the rollback row all run row 19's gate. Never raises.
+    held_keep_trying = apply_held_keep_trying(config, measured_quotes, read_only=read_only)
+    report_held_keep_trying(config, _built_in, _settings_rows, _merged_env, applied=held_keep_trying,
+                            read_only=read_only, quotes_present=measured_quotes is not None)
+    held_reader = _build_held_reader(config, webull_chain_builder, measured_quotes, exit_rules,
+                                     read_only=read_only)
+    _report_held_read(config, _built_in, _settings_rows, _merged_env, held_reader,
+                      builder_present=webull_chain_builder is not None, read_only=read_only)
+    # LONG-TERM-ENTRY-READ (wave 3, plan row 16): the reader a long_term entry is priced off (a second
+    # HeldReader on the same window), and its boot line. Never raises.
+    entry_reader = _build_entry_reader(config, webull_chain_builder, measured_quotes, exit_rules,
+                                       read_only=read_only)
+    report_long_term_entry_read(config, _built_in, _settings_rows, _merged_env,
+                                reader_built=entry_reader is not None, read_only=read_only)
+    # N16: the Sell fast lane's own boot line (ON, or OFF and why), right after the read it depends on.
+    _report_manual_close_fast_lane(config, _built_in, _settings_rows, _merged_env,
+                                   reader_present=held_reader is not None, read_only=read_only,
+                                   lane_in_engine=hasattr(Engine, "run_requested_exits"))
 
     engine = Engine(
         ladder=CapabilityLadder(registry),
@@ -11364,11 +13672,22 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         fetch_chain=get_chain,
         propose=_make_proposer(config, dashboard, drive_log,
                                desk_fires=desk_fires, bar_stage=bar_stage,
-                               macd_rsi=macd_runtime, long_term_log=long_term_log_obj),
+                               macd_rsi=macd_runtime, long_term_log=long_term_log_obj,
+                               entry_iv=EntryIvHistory(conn, write_lock()),
+                               exit_rules=exit_rules),
         on_order=_on_order,
         known_order_key=_known_order_key,
         marks=get_marks,
         held_quotes=get_held_quotes,
+        # HELD-WATCH-ACT (17 Nov 2026): the in-cycle read of the held contracts that have no fresh
+        # chain quote. `None` (mode `off`, a prod profile, a reporting process, no Webull reader)
+        # leaves the exit stage exactly as it was.
+        held_reads=held_reader,
+        # LONG-TERM-ENTRY-READ (wave 3, plan row 16): the second reader, for a long_term ENTRY. `None` (mode
+        # `off`, a prod profile, a reporting process, no Webull reader) leaves the entry exactly as it was.
+        # The book source the read is allowed for is the Webull chain's own name: the engine may not import it.
+        entry_reads=entry_reader,
+        entry_read_book_source=WEBULL_CHAIN_SOURCE_NAME,
         # PROFIT-TURN: the closed 1-minute bars the chart-reading exit reads -- the Webull bar
         # book the opening drive already reads (`drive_input`), asked at the exit stage's own
         # clock, and only while that book is the one that DECIDES (mode `on`): in `shadow` it
@@ -11415,7 +13734,11 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # What `get_marks` keys "the first write of a cycle" on. See there.
     latest["cycle_of"] = lambda: getattr(engine, "cycles", None)
     _seed_todays_spend(engine, conn, now=dt.datetime.now(dt.UTC))
+    _seed_r7_exempt_friction(engine, conn, now=dt.datetime.now(dt.UTC))
     _seed_profit_cooloff(engine, conn, now=dt.datetime.now(dt.UTC))
+    # LONG-TERM-STOP-COUNT: a restart remembers today's stops (its own call, its own try: a failure of the floor's seed above cannot
+    # hide it, and the reverse). Never raises.
+    _seed_stop_sales(engine, conn, now=dt.datetime.now(dt.UTC))
     dashboard.portfolio = engine.portfolio
     # `DashboardState.exit_rules`'s own docstring has named this exact line,
     # next to this exact assignment, since the field was added -- and it was
@@ -11444,6 +13767,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # the ledger is never written. Safe across threads because
         # `storage.db.connect` opens `check_same_thread=False`.
         conn=conn)
+    learning.archive = state_archive             # before `load`: a restatement it saves is captured too
     restored = learning.load()
     if restored:
         log.info("restored %d prior lessons across %d event classes",
@@ -11464,6 +13788,25 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     dashboard.calibration = learning.calibration
     dashboard.learning = learning.summary()
     dashboard.learning_loop = learning
+    # DRIVE-LOCK (21 Nov 2026): say, at every start, what the drive's gate will do with the judged record on disk.
+    # LEARNING-ARCHIVE: a restore that could not tell a first start from a lost record holds the drive (`lock_unreadable`). That is told
+    # to the loop BEFORE the drive's boot line is written, so the one `drive lock:` line of a boot already says what the gate will do
+    # (fix round 1, N6: it said the lock was fine and the archive then said the drive was HELD).
+    if archive_restore is not None:
+        learning.note_state_restore(archive_restore)
+    report_drive_lock(config, learning.calibration, path=OPENING_DRIVE, prior=OPENING_DRIVE_CONFIDENCE,
+                      unreadable=getattr(learning, "lock_unreadable", None))
+    # The boot sweep makes the state this boot started with a version; the boot line says what the archive holds. Never raises.
+    if state_archive is not None:
+        state_archive.sweep(reason="boot", budget_s=5.0)
+    report_learning_archive(
+        state_archive.status() if state_archive is not None else None, archive_restore,
+        enabled=state_archive is not None,
+        off_reason=("a reporting process" if read_only else "learning_archive_enabled is not true"))
+    dashboard.learning_archive = state_archive
+    # HOST-CLOCK-ALARM (25 Nov 2026): the watch over this process's own ledger connection and the shared write lock (a reporting process
+    # runs no cycle and builds none). It reads; the loop calls it once a cycle after the tick.
+    host_clock_watch = None if read_only else HostClockWatch(conn, write_lock())
 
     # The per-contract record. Built here and called from `_record_history`,
     # which is the only thing that makes it a feature: `parquet_dir` has been
@@ -11483,7 +13826,8 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     market_detail_log = MarketDetailLog(config["data_dir"])
 
     # The watch-only pre-market call (PM-C). Built from objects held above; the quote
-    # reader is the very one the loop calls every cycle, so the recorder adds no request.
+    # reader is the very one the loop calls once a cycle inside the exchange's extended
+    # session (N1), so the recorder adds no request.
     # Off by default and in a read-only build; the boot lines are logged either way.
     def quote_reader() -> object:
         return quote_client.fetch(config["symbol"])
@@ -11505,7 +13849,12 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         config, measured_quotes, webull_chain_builder, bar_stage, read_only=read_only,
         env=_merged_env)
 
-    return Application(
+    # E2 (W3, 27 Nov 2026): the commit and the code fingerprint of this boot, in the log and on the first ladder row. Record only; a fault is
+    # one WARNING and an empty token (the line is never allowed to stop a boot).
+    build_token = report_build(config, log=log)
+
+    app = Application(
+        build_token=build_token,
         held_watch=held_watch,
         macd_rsi_watcher=macd_rsi_watcher,
         watchdog=Watchdog(timeout_s=watchdog_timeout_s(config)),
@@ -11515,7 +13864,9 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         webull_chain_armed=webull_chain_armed,
         bar_stage=bar_stage, cadence=cadence,
         checkpoint=ckpt, learning=learning, lab=lab, conn=conn, mirror=mirror,
+        state_archive=state_archive, host_clock_watch=host_clock_watch,
         apply_shadow_auto_promotion_row=_apply_shadow_auto_promotion_row,
+        settings_status_reader=settings.status,
         option_book=option_book,
         market_detail_log=market_detail_log,
         macd_rsi=macd_runtime,
@@ -11528,9 +13879,11 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                        _closers=[bars_client.close,
                                  intraday_client.close, daily_client.close,
                                  quote_client.close,
-                                 mirror.close, option_book.flush,
-                                 *agent_closers,
-                                 *spot_closers])
+                                 mirror.close, option_book.flush])
+    # N16: hand the engine its re-read hook and tell the page whether the Sell fast lane is on and
+    # wired, at boot (and again when `run` starts). Never raises.
+    app._wire_manual_close_lane()
+    return app
 
 
 def _lock_dir_for(cfg: dict) -> str:
@@ -11612,6 +13965,10 @@ def main(argv: list[str] | None = None) -> int:
         print("Lifting every approval halt that is standing, in turn. Each is "
               "printed in full before it is written, and the last line says "
               "whether anything is still shut.")
+        print("Note: on a paper host whose paper_loss_halts_enabled is false (the shipped "
+              "default) the bot already IGNORES these two files and nothing is shut; clearing "
+              "them removes what would be obeyed again if that switch were turned on. A prod "
+              "profile always obeys them.")
         for name, module in (("cumulative drawdown", drawdown),
                              ("consecutive losing days", losing_streak)):
             print(f"\n=== {name} halt ===")
@@ -11654,7 +14011,7 @@ def main(argv: list[str] | None = None) -> int:
         path = service.install(port=args.port, env={
             k: v for k, v in os.environ.items()
             if k.startswith("TBOT_") or k.startswith("ALPACA_")
-            or k.startswith("OPENROUTER_") or k.startswith("SUPABASE_")
+            or k.startswith("SUPABASE_")
         })
         print(f"installed {path}")
         print("  starts at login, restarts after any crash, throttled to 30s")
@@ -11943,7 +14300,10 @@ SERVE_STOP_JOIN_S = 15.0
 
 Inside launchd's default twenty-second ``ExitTimeOut`` (the plist sets none),
 after which SIGTERM becomes SIGKILL. The wait between cycles is interruptible,
-so this is only ever spent on a cycle that is actually running.
+so this is spent on a cycle that is actually running, **or on a Sell-lane pass in
+the idle gap** (N16, 20 Nov 2026: a pass is not interruptible, typical 5 to 7 s and
+worst about 16 s, so a stop that arrives during one can reach this timeout; the next
+boot reconciles with the venue before any decision).
 """
 
 
@@ -12155,10 +14515,19 @@ def _print_status(app: Application) -> None:
               f"float (ratchets up; never funds a loss)")
         print(f"  float equity      ${split.realised_float_equity:,.2f} "
               f"realised -- what every risk rule sizes off")
-        if record is not None and record.halted:
+        if record is not None and record.halted and paper_loss_halts_off(cfg):
+            print(f"  drawdown halt     OFF on paper: a halt file is armed ({record.armed_at}) "
+                  f"and ignored; nothing is halted. It is obeyed again when "
+                  f"paper_loss_halts_enabled is true")
+        elif record is not None and record.halted:
             print(f"  DRAWDOWN HALT     armed {record.armed_at}. No position "
                   f"will be opened. Exits still run.")
             print(f"                    clear it with: {CLEAR_COMMAND}")
+        elif paper_loss_halts_off(cfg):
+            print(f"  drawdown halt     OFF on paper (a reading only): "
+                  f"${split.distance_to_halt:,.2f} of further realised loss reaches the "
+                  f"${split.halt_level:,.2f} level ({split.halt_fraction:.0%} of the float), "
+                  f"and halts nothing")
         else:
             print(f"  drawdown halt     not armed: ${split.distance_to_halt:,.2f} "
                   f"of further realised loss reaches the "
@@ -12173,10 +14542,18 @@ def _print_status(app: Application) -> None:
         streak = losing_streak(app.engine.portfolio, cfg)
         srec = (app.engine.consecutive_loss_halt.record()
                 if app.engine.consecutive_loss_halt is not None else None)
-        if srec is not None and srec.halted:
+        if srec is not None and srec.halted and paper_loss_halts_off(cfg):
+            print(f"  losing streak     OFF on paper: a halt file is armed ({srec.armed_at}) and "
+                  f"ignored; nothing is halted. It is obeyed again when "
+                  f"paper_loss_halts_enabled is true")
+        elif srec is not None and srec.halted:
             print(f"  STREAK HALT       armed {srec.armed_at}. No position "
                   f"will be opened. Exits still run.")
             print(f"                    clear it with: {STREAK_CLEAR_COMMAND}")
+        elif paper_loss_halts_off(cfg):
+            print(f"  losing streak     OFF on paper (a reading only): {len(streak.days)} of "
+                  f"{streak.required} consecutive traded day(s) at or past "
+                  f"{streak.fraction:.0%} of the float, and it halts nothing")
         else:
             print(f"  losing streak     not armed: {len(streak.days)} of "
                   f"{streak.required} consecutive traded day(s) at or past "

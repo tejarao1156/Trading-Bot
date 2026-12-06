@@ -11,6 +11,8 @@ shape they serve it -- and the file says so, here and in the tests that use it.
 """
 from __future__ import annotations
 
+from tbot.research.pnl_summary import METHOD_SENTENCE
+from tests import rule_loop_support as RL
 from tests.ev2_support import event_study_missing
 from tests.ui2b_support import cost_alt_missing, exit_arms_off, switches_payload
 from tests.ui7_support import (
@@ -170,36 +172,15 @@ def in_session_routes(*, potential_rows: int = 30) -> dict:
                      for name in ("opening_drive", "macd_rsi", "signal_desk",
                                   "long_term")},
     }
-    # Audit 2026-11-07 section 3.7: model-proposed Strategy Lab books, active and
-    # rejected alike -- synthetic but shaped exactly as the real endpoint serves it.
-    r["/api/model_proposed_books"] = {"available": True, "proposals": []}
     # SHADOW-AUTO-PROMOTE (9 Nov 2026): every automatic settings switch-over, synthetic but
     # shaped exactly as the real endpoint serves it. Empty is correct and current today.
     r["/api/shadow_auto_promotions"] = {"available": True, "promotions": []}
-    # The LLM Council tab (8 Nov 2026): the nightly parameter-council review -- synthetic
-    # but shaped exactly as the real endpoint serves it. Empty is correct and current today.
-    r["/api/llm_council"] = {"available": True, "status": "not_produced", "entries": None}
-    # The daily review panel (9 Nov 2026): the once-a-day, end-of-session per-strategy
-    # read-back -- synthetic but shaped exactly as the real endpoint serves it
-    # (``_daily_review_unavailable``'s own "not_produced" shape). Nothing has been
-    # written yet in-session, which is the honest, current state.
-    r["/api/daily_review"] = {"available": False, "status": "not_produced",
-                              "note": "no board has been written yet", "written_at": None,
-                              "days": None, "tokens": None}
     # DRIVE-EARN-BACK (11 Nov 2026): opening_drive's real-trading readiness -- synthetic but
     # shaped exactly as the real endpoint serves it. Not yet eligible is the honest, current
     # state.
     r["/api/drive_earn_back"] = {
         "available": True, "eligible": False, "trades": 0, "trading_days": 0,
         "win_rate": None, "avg_pnl_dollars": None, "override_active": False, "reasons": []}
-    # LLM-CONSOLE (13 Nov 2026): the per-strategy, per-day merge of the review/discussion
-    # boards and the tuning/promotion data above -- synthetic but shaped exactly as the real
-    # endpoint serves it. Nothing recorded yet in-session is the honest, current state.
-    r["/api/llm_console"] = {"available": True, "gate": None,
-                             "strategies": {name: {"days": [], "proposals": [],
-                                                   "demotion": None, "auto_promotions": []}
-                                           for name in ("opening_drive", "macd_rsi",
-                                                        "long_term", "signal_desk")}}
     # MC-1: the money-confidence banner's read (synthetic numbers, as_of a
     # moment ago so the banner is not drawn stale).
     r["/api/money_confidence"] = {
@@ -259,13 +240,24 @@ def in_session_routes(*, potential_rows: int = 30) -> dict:
         "rules": [{**x, "plain": "nothing worth buying was found"
                    if x["rule_code"] == "NO_CANDIDATE" else None}
                   for x in r["/api/refusals"]["rules"]]}
+    # MONEY-FIGURES (25 Nov 2026): the live /api/pnl serves the mean, the SE and a one-sided 95% t bound on every window (a one-session
+    # window serves `se: null` and the reason), so the page's width tests measure the real texts and not an older server's.
+    _one = {"mean": -5.29, "se": None, "lower": None, "sessions": 1, "se_sessions": None, "lower_sessions": None,
+            "se_why": "one session: the lots of one day are not independent"}
+    _all = {"mean": -1.0, "se": 4.12, "lower": -7.95, "sessions": 7, "se_sessions": 5.31, "lower_sessions": -10.77, "se_why": None}
+    r["/api/pnl"] = {**r["/api/pnl"], "today": {**r["/api/pnl"]["today"], **_one}, "week": {**r["/api/pnl"]["week"], **_one},
+                     "all_time": {**r["/api/pnl"]["all_time"], **_all},
+                     "by_day": [{**x, "se": None, "se_why": _one["se_why"]} for x in r["/api/pnl"]["by_day"]]}
     r["/api/pnl"] = {**r["/api/pnl"], "orphan_orders": [
         {"order_id": "sim-20dd", "occ_symbol": "TSLA260925C00400000", "contracts": 3,
          "price": 0.8, "venue": "simulator", "closed_at": "2026-09-22T09:32:41-04:00",
          "class": "explained", "today": False, "reason": "cross_venue",
          "held_at": ["webull"], "note": "n"}]}
+    # `market_open` is True here: this is the IN-SESSION fixture. The saved pre-UI-7 payload says
+    # False (it was captured after a close), and since UI-N5 (20 Nov 2026) the page reads that as
+    # "market closed" and drops the "Binding now" line.
     r["/api/blockers"] = {**r["/api/blockers"], "binding_factor": "news",
-                          "verdict": "News is the binding factor."}
+                          "verdict": "News is the binding factor.", "market_open": True}
     # UI-3: the Graphs tab's TSLA series. Not served in this fixture, which is
     # exactly what a bot process older than the endpoint answers (the page draws
     # "not served", never a line).
@@ -310,7 +302,99 @@ def in_session_routes(*, potential_rows: int = 30) -> dict:
     # block and the Features tab's catalogue. Synthetic, in the shape each handler serves.
     r["/api/long_term"] = long_term_payload()
     r["/api/strategy_status"] = strategy_status_payload()
+    # LEARNING-LOOP T3.5: a quiet session's loop report (complete, covering the latest session,
+    # no pause on record). Without it the page's read of /api/rule_loop is a 404 and the strip
+    # (rightly) says the automatic failure check cannot be confirmed.
+    r["/api/rule_loop"] = RL.served(RL.report(now_et()[:10]))
+    # ALL-TRADES (item 17, 18 Nov 2026): the page reads /api/data/all_trades?days=5 on every
+    # refresh. Without a route here every real-browser test that asserts "no console error" fails
+    # on a 404. Synthetic, in the shape `tbot.web.trades_view.assemble` serves it.
+    r["/api/all_trades"] = all_trades_payload()
     return r
+
+
+def _at_summary(n: int, net, unit: str) -> dict:
+    """The served ``summary`` of a block (MONEY-FIGURES, 25 Nov 2026): built by the real functions on synthetic equal values. A
+    block is one day, so it is one session and carries no SE of its own, with the reason."""
+    from tbot.research.pnl_summary import summarize, summary_json
+
+    values = [net / n] * n if n and net is not None else []
+    out = summary_json(summarize(values, session_keys=["2026-11-18"] * len(values), unit=unit))
+    out.pop("method", None)                     # served once at the top of the payload (`summary_method`), not in each block
+    return out
+
+
+def _at_counts(rows: int = 0, *, wins: int = 0, losses: int = 0, net=None, contracts: int = 0,
+               independent: int = 0, open_: int = 0) -> dict:
+    return {"rows": rows, "graded": wins + losses, "unknown": 0, "open": open_,
+            "contracts": contracts, "independent_n": independent, "independent_wins": wins,
+            "independent_losses": losses, "independent_net": net, "verdict": "insufficient",
+            "win_rate": None, "floor": 30, "excluded_degraded": 0, "rows_collapsed": 0,
+            "summary": _at_summary(independent, net, "window")}
+
+
+def _at_paper_counts(rows: int = 0, *, wins: int = 0, losses: int = 0, net=None, contracts: int = 0,
+                     independent: int = 0, open_: int = 0) -> dict:
+    """The paper block's counts: the real totals of every lot (``lots*``) beside the independent windows
+    (RD20-1, 20 Nov 2026: ``independent_n`` counts non-overlapping hold windows)."""
+    return {**_at_counts(rows, wins=wins, losses=losses, net=net, contracts=contracts,
+                         independent=independent, open_=open_),
+            "lots": rows, "lots_wins": wins, "lots_losses": losses, "lots_net": net,
+            "lots_summary": _at_summary(rows, net, "lot")}
+
+
+def _at_row(kind: str, strategy: str, *, result: str, pnl, gate=None, at=None) -> dict:
+    return {"kind": kind, "strategy": strategy, "signal": strategy,
+            "source_table": "shadow_prediction", "source_id": 1,
+            "at": at or now_et(minutes=30), "contract": "TSLA261120C00400000", "right": "call",
+            "strike": 400.0, "expiry": "2026-11-20", "dte": 2, "quantity": 1, "entry": 1.2,
+            "exit": 1.0 if result in ("win", "loss") else None, "exit_at": None, "due_at": None,
+            "pnl_dollars": pnl, "pnl_basis": "before fees, modelled from the recorded book",
+            "result": result, "gate": gate, "risk_allowed": gate is None, "independent": True,
+            "repeats": 3}
+
+
+def all_trades_payload() -> dict:
+    """A `/api/all_trades` body as `trades_view.assemble` serves it (synthetic numbers)."""
+    def blocks(**kinds) -> dict:
+        return {k: {"ok": True, "note": None, "counts": c, "rows": rows, "rows_omitted": 0}
+                for k, (c, rows) in kinds.items()}
+
+    strategies = [
+        {"name": "opening_drive", "kinds": blocks(
+            paper=(_at_paper_counts(), []), shadow=(_at_counts(), []),
+            what_if=(_at_counts(100, wins=0, losses=4, net=-90.0, contracts=17, independent=4),
+                     [_at_row("what_if", "opening_drive", result="loss", pnl=-23.0,
+                              gate="CONFIDENCE_BELOW_THRESHOLD")]))},
+        {"name": "long_term", "kinds": blocks(
+            paper=(_at_paper_counts(1, wins=1, net=12.0, contracts=1, independent=1),
+                   [dict(_at_row("paper", "long_term", result="win", pnl=12.0), repeats=1)]),
+            what_if=(_at_counts(), []))},
+    ]
+    return {
+        "available": True, "as_of": now_et(), "today": now_et()[:10], "floor": 30, "row_cap": 60,
+        "kinds": ["paper", "shadow", "what_if", "blocked"],
+        "pnl_basis": {"paper": "after fees, from the ledger"},
+        "summary_method": METHOD_SENTENCE,
+        "days": [{"date": now_et()[:10], "is_today": True, "strategies": strategies,
+                  "excluded_degraded": 0,
+                  "ceilings": [{"label": "opening_drive confidence refusals",
+                                "key": "shadow_confidence_refusal_max_rows_per_day", "used": 100,
+                                "max": 100, "reached": True, "reached_at": now_et(minutes=20)}],
+                  "desk": {"ok": True, "note": None, "readings": 12, "with_intent": 0,
+                           "highest_confidence": 0.41, "highest_signal": "momentum", "cycles": 6},
+                  "refusals": {"ok": True, "note": None, "total": 40,
+                               "by_rule": [{"rule": "NO_CANDIDATE", "n": 30}]}}],
+        "degraded": {"ok": True, "note": None, "excluded_rows": 0, "windows": []},
+        "sources": [{"table": "shadow_prediction", "kind": "shadow", "label": "own picks",
+                     "ok": True, "note": None, "newest_row_at": now_et(minutes=30), "age_s": 1800.0,
+                     "rows_read": 0, "cadence_s": None, "cadence_note": "cadence not measured",
+                     "stale": None}],
+        "lab_note": "Strategy Lab trades are not listed here.",
+        "shadow_totals_note": "These totals differ from the Shadow stats table above.",
+        "paper_note": "Paper rows are closed Webull round trips, after fees.",
+        "cycle": {"at": now_et(seconds=5), "age_s": 5.0, "cycle_seconds": 60.0, "stale": False},
+    }
 
 
 def watch_macd_rsi_payload() -> dict:
@@ -352,9 +436,8 @@ def watch_macd_rsi_payload() -> dict:
                 "rule": "CALL only.", "signals": [], "trades": [], "latest_bar": None,
                 "n_signals": 0, "n_closed": 0, "tally_note": ""}}
 
-    return {"available": True, "paper_experiment": line,
-            "symbols": {"TSLA": one("TSLA", "traded"), "SPY": one("SPY", "shadow"),
-                        "QQQ": one("QQQ", "shadow")}}
+    # N13 (20 Nov 2026): SPY and QQQ were removed, so the endpoint serves TSLA's page alone.
+    return {"available": True, "paper_experiment": line, "symbols": {"TSLA": one("TSLA", "traded")}}
 
 
 def macd_rsi_payload() -> dict:

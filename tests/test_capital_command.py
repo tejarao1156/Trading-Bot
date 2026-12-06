@@ -595,9 +595,7 @@ def test_the_capital_command_became_a_dashboard_route():
     from tbot.web.api import DashboardState, create_app
 
     app = create_app(DashboardState())
-    pinned_write_paths = {"/api/long_term/council_proposals/{key}/apply",
-                           "/api/long_term/council_proposals/{key}/dismiss",
-                           "/api/manual_close/{occ_symbol}/request"}
+    pinned_write_paths = {"/api/manual_close/{occ_symbol}/request"}   # D12 (25 Nov 2026): Sell is the one write route left
     for route in app.routes:
         methods = getattr(route, "methods", None) or set()
         if route.path in pinned_write_paths:

@@ -130,9 +130,7 @@ def test_the_dashboard_cannot_touch_a_protective_order():
     # 1. Every route is a GET. FastAPI attaches the verbs to the route itself,
     #    so this enumerates rather than greps: a POST added tomorrow fails here
     #    whatever it is named.
-    pinned_write_paths = {"/api/long_term/council_proposals/{key}/apply",
-                           "/api/long_term/council_proposals/{key}/dismiss",
-                           "/api/manual_close/{occ_symbol}/request"}
+    pinned_write_paths = {"/api/manual_close/{occ_symbol}/request"}   # D12 (25 Nov 2026): Sell is the one write route left
     mutating = []
     for route in app.routes:
         verbs = set(getattr(route, "methods", None) or ())
@@ -169,18 +167,19 @@ def test_the_dashboard_cannot_touch_a_protective_order():
     #    19) -- an object with nothing in it but `signal` has no verb and no
     #    body to change. Anything else in the init fails here.
     script = script_source()
-    # LLM-CONSOLE pinned exactly two write-capable fetches (long_term apply/dismiss,
-    # manual_close request) elsewhere on the page -- nowhere near this protection
-    # panel. They are excepted here by their own exact, pinned argument strings so a
-    # third mutating request anywhere, including in this panel, still fails below.
-    from tests.test_no_control_exists_anywhere_on_the_page import LC_FETCH_ARGS, MC_FETCH_ARGS
-    pinned_fetch_args = {MC_FETCH_ARGS, LC_FETCH_ARGS}
+    # LLM-CONSOLE Feature 7b pinned exactly one write-capable fetch (the Sell button's manual_close
+    # request) elsewhere on the page -- nowhere near this protection panel (D12, 25 Nov 2026: the two
+    # others, Run Council Now and long_term Apply and Reject, went with the model layer). It is excepted
+    # here by its own exact, pinned argument string so a second mutating request anywhere, including in
+    # this panel, still fails below.
+    from tests.test_no_control_exists_anywhere_on_the_page import MC_FETCH_ARGS
+    pinned_fetch_args = {MC_FETCH_ARGS}
     residual = script
     for args in pinned_fetch_args:
         assert args in residual, f"the pinned write fetch {args!r} is missing"
         residual = residual.replace(args, "", 1)
     assert not re.search(r"method\s*:\s*['\"](POST|PUT|PATCH|DELETE)", residual, re.I), (
-        "the page issues a mutating request beyond the two pinned write routes")
+        "the page issues a mutating request beyond the one pinned write route")
     fetches = list(re.finditer(r"fetch\(([^)]*)\)", script))
     assert fetches, "the page has no fetch at all"
     for fetch in fetches:
@@ -192,7 +191,7 @@ def test_the_dashboard_cannot_touch_a_protective_order():
             f"sends GETs with no body and no verb")
     assert not re.search(r"\b(method|body|headers)\s*:", residual), (
         "a request init with a method, body or headers exists in the page beyond "
-        "the two pinned write routes")
+        "the one pinned write route")
 
     # 4. The panel's markup has no control in it. A disabled button is still a
     #    button one attribute away from working.
@@ -333,7 +332,7 @@ def test_an_option_price_is_never_printed_with_its_cents_trimmed_off():
                        protection={OCC: _reading(
                            ProtectionState.WORKING, stop_price=1.00,
                            limit_price=0.90, quantity=2)}))["rows"][0]
-    cells = _node_eval(["protectionCells", "esc", "protectionState", "ago"],
+    cells = _node_eval(["protectionCells", "esc", "protectionState", "ago", "occLabel", "occParts", "occExpiry"],
                        f"protectionCells({json.dumps(row)})")
     assert "$1.00" in cells and "$0.90" in cells
     assert ">$1<" not in cells
@@ -501,7 +500,7 @@ def test_a_reading_from_another_venue_does_not_certify_this_position():
     assert row["alarm"] is True and row["alarm_level"] == "bad"
     # And it reaches the page. A field served and read by nobody is this
     # repository's most repeated defect.
-    label = _node_eval(["protectionCells", "esc", "protectionState", "ago"],
+    label = _node_eval(["protectionCells", "esc", "protectionState", "ago", "occLabel", "occParts", "occExpiry"],
                        f"protectionCells({json.dumps(row)})").lower()
     assert "read at simulator" in label and "held at webull" in label
 
