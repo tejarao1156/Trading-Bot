@@ -30,24 +30,16 @@ def test_the_long_term_box_said_no_candidate_while_it_proposed_one(tmp_path):
     conn = connect(tmp_path / "ledger.sqlite3")
     migrate(conn)
     state = DashboardState(config={}, conn=conn)
-    body = api_mod._strategy_boxes_payload(state, dt.datetime(2026, 11, 20, 15, 0, tzinfo=dt.UTC),
-                                           signals_payload={"signals": []}, macd_rsi_payload={})
+    body = api_mod._strategy_boxes_payload(state, dt.datetime(2026, 11, 20, 15, 0, tzinfo=dt.UTC))
     box = body["paper"]["long_term"]
     assert box["potential"] is None
     assert "not wired" in box["potential_note"], box.get("potential_note")
-    # a row that really is carried by long_term is still served as the potential, with no note
-    row = {"symbol": "TSLA261218P00300000", "carried_by": "long_term", "direction": "bearish",
-           "confidence": 0.4}
-    wired = api_mod._strategy_boxes_payload(state, dt.datetime(2026, 11, 20, 15, 0, tzinfo=dt.UTC),
-                                            signals_payload={"signals": [row]}, macd_rsi_payload={})
-    assert wired["paper"]["long_term"]["potential"] == row
-    assert wired["paper"]["long_term"].get("potential_note") is None
+    # 5 Dec 2026 (removal, group G1): long_term is the only box; no other strategy's idle line is served.
+    assert "shadow" not in body
     out = _run(tmp_path, f"""
-__out={{long_term: potentialBlockHtml("long_term", {js(box)}),
-       drive: potentialBlockHtml("opening_drive", {{potential: null}})}};
+__out={{long_term: potentialBlockHtml("long_term", {js(box)})}};
 """)
     assert "not wired" in out["long_term"] and "no candidate" not in out["long_term"]
-    assert "no candidate this cycle" in out["drive"], "another strategy's honest idle line was lost"
 
 
 # ------------------------------------------------------------------ UIS-9 (text)
@@ -178,29 +170,6 @@ __out={{a, unread: __els['account'].innerHTML}};
     assert "long_term per-contract cap" in drawn["unread"] and "not available" in drawn["unread"]
 
 
-# ------------------------------------------------------------------ UI-N18
-def test_the_chart_factor_was_drawn_as_a_percent(tmp_path):
-    """The chart factor is a multiplier (1.05 = x1.05 on the product), not a share; "105%" read as a
-    probability above certainty."""
-    blockers = {"factors": [{"name": "chart", "value": 1.05, "why": "w"},
-                            {"name": "news", "value": 0.10, "why": "n"}],
-                "binding_factor": "news", "current_best": 0.1, "threshold": 0.33, "market_open": True}
-    out = _run(tmp_path, f"renderBlockers({js(blockers)}); __out=__els['blockers'].innerHTML;")
-    assert "x1.05" in out and "105%" not in out
-    assert "10%" in out, "an ordinary factor lost its percent"
-
-
-def test_the_changes_column_was_clipped_and_the_link_was_default_blue(tmp_path):
-    box = {"tier": "shadow", "last_trade_at": None, "summary": {}, "open": [], "all": {"wins": [], "losses": []},
-           "trend": None, "potential": None}
-    out = _run(tmp_path, f"__out=strategyBoxHtml('opening_drive', {js(box)}, null, null);")
-    assert "grid-template-columns:1fr 150px" not in out, "the Changes column is still fixed at 150 px"
-    assert "minmax(150px" in out
-    assert "overflow-wrap:anywhere" in out, "a long change text can still overflow its column"
-    # D12 (25 Nov 2026): the link to the LLM Console went with the tab, so the box has no tab link left to colour.
-    assert "<a data-tab" not in out, "a link to a removed tab is back in the strategy box"
-
-
 # ------------------------------------------------------------------ UI-N25
 def test_a_slow_refresh_read_as_page_not_current(tmp_path):
     """A refresh in flight for over 20 s (the API is slow) drew the strip item "PAGE NOT CURRENT", the
@@ -232,30 +201,28 @@ __out={slow, failed, stopped: {head: stripWatch.head, cls: stripWatch.cls}};
 def test_the_learner_dropped_impaired_lessons_without_saying_so(tmp_path):
     """Page half. The writer (G4, `calibration.annotate_dropped`) puts `lessons`, `impaired` and
     `impaired_net` on every `path_performance` row; 13 of 29 long_term lessons were dropped as degraded and
-    nothing on the page said so. A row from a bot that does not serve the keys says "not served"."""
+    nothing on the page said so. A row from a bot that does not serve the keys says "not served".
+    5 Dec 2026 (removal, group G1): only the long_term row is drawn."""
     row = {"n": 10, "wins": 5, "needs": 20, "verdict": "insufficient", "net_after_costs": 12.5,
            "venue_recovered": 0, "set_aside": 0}
-    lr = {"path_performance": {
-        "long_term": {**row, "lessons": 29, "impaired": 13, "impaired_net": -184.0},
-        "macd_rsi": {**row, "lessons": 3, "impaired": 0, "impaired_net": 0.0},
-        "signal_desk": {**row, "lessons": 8, "impaired": 2, "impaired_net": None},
-        "opening_drive": row}}
-    out = _run(tmp_path, f"""
+
+    def cell(lr):
+        out = _run(tmp_path, f"""
 __responses={{'/api/status':{js(STATUS)}, '/api/learning':{js(lr)}}};
 await refresh();
 __out=__els['learnpaths'].innerHTML;
 """)
-
-    def cell(path):
-        html = out[out.index(f"<td>{path}</td>"):]
+        html = out[out.index("<td>long_term</td>"):]
         return html[:html.index("</tr>")]
 
-    assert "13 of 29 lessons dropped as degraded" in cell("long_term")
-    assert "-$184.00" in cell("long_term"), cell("long_term")
-    assert "3 lessons, none dropped as degraded" in cell("macd_rsi")
-    assert "2 of 8 lessons dropped as degraded" in cell("signal_desk")
-    assert "what they made is unknown" in cell("signal_desk")
-    assert "not served" in cell("opening_drive") and "none dropped" not in cell("opening_drive")
+    got = cell({"path_performance": {"long_term": {**row, "lessons": 29, "impaired": 13, "impaired_net": -184.0}}})
+    assert "13 of 29 lessons dropped as degraded" in got
+    assert "-$184.00" in got, got
+    assert "none dropped as degraded" in cell({"path_performance": {"long_term": {**row, "lessons": 3, "impaired": 0, "impaired_net": 0.0}}})
+    unknown = cell({"path_performance": {"long_term": {**row, "lessons": 8, "impaired": 2, "impaired_net": None}}})
+    assert "what they made is unknown" in unknown
+    served = cell({"path_performance": {"long_term": row}})
+    assert "not served" in served and "none dropped" not in served
 
 
 # ------------------------------------------------------------------ RD20-1 (label)

@@ -63,6 +63,11 @@ NOT_DRAWN = {
                       "its effect is drawn through `restatement`",
     # Component counts behind `ledgered`/`priced`/`n`, drawn as the reason
     # string beside the set-aside total rather than as four separate numbers.
+    # Removed with the shadow panels on 5 Dec 2026 (group G1): the glance table that drew the path's
+    # win rate went, and the learning table draws the verdict and the windows graded of the one
+    # long_term path. The interval fields travel with the record and are read by earned_confidence.
+    "win_rate": "the path table draws the verdict and the windows graded; the rate is read by "
+                "earned_confidence, not by a person",
     "ledgered": "folded into the net's provenance string",
     "priced": "folded into the net's provenance string",
     # `n` is the INDEPENDENT window count -- concurrent lots held over one
@@ -393,7 +398,7 @@ def test_the_restatement_renderer_was_guarded_by_a_substring_only(tmp_path):
 def test_the_provenance_cell_was_guarded_by_a_substring_only(tmp_path):
     """Survivor 31: replacing the provenance cell with a constant passed every
     page test. The cell is drawn here and read back."""
-    pp = {"opening_drive": {"n": 8, "wins": 3, "needs": 22,
+    pp = {"long_term": {"n": 8, "wins": 3, "needs": 22,
                             "net_after_costs": -59.64, "verdict": "insufficient",
                             "venue_recovered": 5, "venue_disagreed": 1,
                             "set_aside": 2, "set_aside_no_fills": 2}}
@@ -409,8 +414,8 @@ def test_a_row_with_no_provenance_fields_claimed_all_recorded_in_its_lesson(
     """``Number(undefined)||0`` turned a legacy row's unknown provenance into
     zero recovered, which the cell then drew as the positive claim "all
     recorded in their own lesson"."""
-    pp = {"mean_reversion": {"n": 3, "wins": 2, "needs": 27,
-                             "net_after_costs": 228.67, "verdict": "insufficient"}}
+    pp = {"long_term": {"n": 3, "wins": 2, "needs": 27,
+                        "net_after_costs": 228.67, "verdict": "insufficient"}}
     out = _draw(tmp_path, {"available": True, "adjustments": [], "summary": "",
                            "path_performance": pp})
     assert "all recorded in their own lesson" not in out["paths"]
@@ -419,9 +424,9 @@ def test_a_row_with_no_provenance_fields_claimed_all_recorded_in_its_lesson(
 
 def test_a_row_that_recorded_zero_recovered_still_says_all_recorded(tmp_path):
     """The other direction: a measured zero is a finding and keeps its words."""
-    pp = {"mean_reversion": {"n": 3, "wins": 2, "needs": 27,
-                             "net_after_costs": 228.67, "verdict": "insufficient",
-                             "venue_recovered": 0, "set_aside": 0}}
+    pp = {"long_term": {"n": 3, "wins": 2, "needs": 27,
+                        "net_after_costs": 228.67, "verdict": "insufficient",
+                        "venue_recovered": 0, "set_aside": 0}}
     out = _draw(tmp_path, {"available": True, "adjustments": [], "summary": "",
                            "path_performance": pp})
     assert "all recorded in their own lesson" in out["paths"]

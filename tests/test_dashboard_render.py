@@ -320,46 +320,6 @@ def test_feature_states_are_coloured_so_planned_never_reads_as_shipped():
         "PLANNED must fall through to the muted class"
 
 
-def test_the_strategy_lab_has_a_panel():
-    """An endpoint with no panel is the same failure one level up.
-
-    `/api/lab` carries the twelve books, their trades and the readiness verdict
-    -- the thing the two-week run exists to produce. It answered 200 from the
-    day it was written and nothing rendered it, which is how this repository
-    has lost subsystems before: built, tested, served, and never looked at.
-    """
-    src = script_source()
-    assert "/api/shadow_learning/lab" in src, "the dashboard never asks for the lab"
-    assert "function renderLab(" in src
-    assert "renderLab(" in src.split("async function refresh(")[1], \
-        "renderLab is defined and never called from the refresh loop"
-
-
-def test_the_lab_panel_states_the_trial_count_beside_the_result():
-    """A leaderboard that does not report N cannot be read.
-
-    Bailey et al.: the expected best in-sample Sharpe from N worthless
-    strategies rises with N, so the same number means different things at N=3
-    and N=45. The panel says it next to the table rather than in a tooltip.
-    """
-    src = script_source()
-    fn = re.search(r"function renderLab\(.*?\n\}", src, re.S)
-    assert fn, "renderLab is gone"
-    assert "n_trials" in fn.group(0)
-
-
-def test_the_lab_panel_never_scores_a_book_below_the_sample_floor():
-    """Thirty trades minimum, and the panel shows the count instead of a grade.
-
-    A book on $0.00 with no trades is not leading anything, and a verdict
-    rendered beside it would say otherwise.
-    """
-    src = script_source()
-    fn = re.search(r"function renderLab\(.*?\n\}", src, re.S)
-    assert "b.trades>=30" in fn.group(0).replace(" ", ""), \
-        "the panel grades books that have not reached the floor"
-
-
 def test_the_script_declares_no_name_twice():
     """A redeclare is a parse error that blanks every panel.
 
@@ -775,7 +735,7 @@ def test_the_reader_check_is_not_satisfied_by_a_comment():
     esc = raw.find('replace(/[&<>"\']/g')
     assert esc != -1, "esc()'s regex is gone, so this test is aimed at nothing"
 
-    marker = "// Provenance in the heading, not in a field nobody opens."
+    marker = "// ---- The paused-by-you strip item (LEARNING-LOOP T3.5, trimmed in the removal of 5 Dec 2026, group G1)."
     assert raw.count(marker) == 1, \
         "the comment this checks against is gone from index.html"
     assert raw.find(marker) > esc, \
@@ -889,11 +849,11 @@ def test_an_unmeasured_factor_is_never_drawn_as_a_measured_zero():
     assert _node_eval(["factorPct"], "factorPct(null)") is None
     assert _node_eval(["factorPct"], "factorPct(0)") == 0
     assert _node_eval(["factorPct"], "factorPct(0.527)") == 53
-    fn = re.search(r"function renderBlockers\(.*?\n\}", script_source(), re.S)
-    assert fn, "renderBlockers is gone"
-    body = fn.group(0).replace(" ", "")
+    # 5 Dec 2026 (removal, group G1): renderBlockers no longer draws the news funnel's factors; the
+    # helper and the two renderers that still use it (n2tBody and its card) are checked as a whole.
+    body = script_source().replace(" ", "")
     assert "(x.value||0)" not in body, "an absent factor still defaults to zero"
-    assert "unmeasured" in fn.group(0), \
+    assert "unmeasured" in script_source(), \
         "an unmeasured factor is not labelled as one"
 
 
@@ -1165,20 +1125,6 @@ def test_the_refusal_log_is_read_by_the_page():
     assert "renderRefusals(" in src.split("async function refresh(")[1], \
         "renderRefusals is defined and never called from the refresh loop"
     assert 'id="refusals"' in _html(), "no element for the refusal log"
-
-
-def test_the_ranked_signals_have_a_panel():
-    """`/api/signals` serves what the cycle actually ranked and nothing read it.
-
-    It is the only place the per-factor breakdown of a decision is visible, and
-    it was fetched by no page while the endpoint's own docstring explained four
-    bugs that had been fixed inside it.
-    """
-    src = script_source()
-    assert "/api/shadow_learning/signals" in src
-    assert "function renderSignals(" in src
-    assert "renderSignals(" in src.split("async function refresh(")[1]
-    assert 'id="signals"' in _html()
 
 
 def test_the_precedent_panel_is_cut_from_shadow_learning():

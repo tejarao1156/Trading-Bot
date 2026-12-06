@@ -25,19 +25,6 @@ def _lab_book(**kw):
     return book
 
 
-def test_a_losing_lab_book_net_was_shown_without_its_minus_sign(tmp_path):
-    payload = {"books": [_lab_book(), _lab_book(book="b2", net=1523.69),
-                         _lab_book(book="b3", net=0.0, trades=0)],
-               "cycles": 5, "n_trials": 27}
-    out = _run(tmp_path, f"""
-renderLab({js(payload)}, null, null);
-__out=__els['lab'].innerHTML;
-""")
-    assert "-$1,683.00" in out, "a book that lost $1,683 was drawn as $1,683"
-    assert "+$1,523.69" in out, "a gain lost its plus sign"
-    assert "+$0.00" not in out, "a flat book was drawn as a gain"
-
-
 # ------------------------------------------------------------------ UIS-1
 def _held_row(**kw):
     row = {"symbol": "TSLA261218P00300000", "quantity": 1, "dte": 28,
@@ -93,8 +80,9 @@ __out={{obj: potentialLineHtml({js(MACD_LAST)}),
     for name, html in out.items():
         assert "{" not in html and "&quot;" not in html, \
             f"{name}: raw JSON in the Potential line: {html}"
-    assert "bar_ts" not in out["obj"] and "closes_at" not in out["obj"]
-    assert "outside the entry window" in out["obj"] and "the session is over" in out["obj"], out["obj"]
+    # 5 Dec 2026 (removal, group G1): MACD/RSI's wording went with its box. A shape the page has no
+    # wording for says so and names its keys; it never prints JSON.
+    assert "no wording for" in out["obj"], out["obj"]
     assert "$300 put 12/18" in out["row"] and "21%" in out["row"], out["row"]
 
 
@@ -195,8 +183,10 @@ __out={{closed, open_, unknown: {{html: __els['blockers'].innerHTML}}}};
         "after the close the panel still read as a live funnel"
     assert "last reading of the session" in out["closed"]["html"]
     assert out["closed"]["tag"].startswith("market closed"), out["closed"]["tag"]
-    assert "Binding now" in out["open_"]["html"] and out["open_"]["tag"] == "10% of 33% needed"
-    assert "Binding now" in out["unknown"]["html"] and "Market closed" not in out["unknown"]["html"], \
+    # 5 Dec 2026 (removal, group G1): the news funnel (its "Binding now" line and tag) is no longer drawn.
+    assert "Market closed" not in out["open_"]["html"] and out["open_"]["tag"] == ""
+    assert "Binding now" not in out["open_"]["html"] and "Binding now" not in out["unknown"]["html"]
+    assert "Market closed" not in out["unknown"]["html"], \
         "an unknown market state was read as closed"
 
 
@@ -295,7 +285,6 @@ def test_home_positions_drew_a_four_minute_old_mark_as_current(tmp_path):
     assert "age unknown" in unknown["rows"]
     unstamped = _draw_home(tmp_path, [_home_row(mark_age_s=3.0, mark_stale=False, mark_source="watch", quote_stamp="unstamped")])
     assert "live" not in unstamped["rows"].split("3 s")[0].rsplit("<span", 1)[1] and "not stamped" in unstamped["rows"]
-
 
 
 # ------------------------------------------------------------------ UIS-12
@@ -404,37 +393,3 @@ def test_a_loss_count_change_was_shown_as_a_gain(tmp_path):
     # A window with no prior period still draws no percentage, and no words for one.
     two = out[out.index("Last 14 d"):out.index("Last 28 d")]
     assert "%" not in two and "vs prior" not in two
-
-
-def test_one_trade_was_shown_as_at_or_above_the_80_percent_bar(tmp_path):
-    """macd_rsi had 1 live-fill trade, a win: the table read "100% ... at or above the 80% bar",
-    a bar the repository judges only from 30 trades (section 5: below it a statistic is insufficient)."""
-    lr = {"path_performance": {"macd_rsi": {"n": 1, "wins": 1},
-                               "long_term": {"n": 40, "wins": 36},
-                               "opening_drive": {"n": 30, "wins": 10}}}
-    out = _run(tmp_path, f"""
-renderShadowStats({js(lr)}, null, null, null);
-__out=__els['shadow-stats'].innerHTML;
-""")
-    one = out[out.index("<td>macd_rsi</td>"):]
-    one = one[:one.index("</tr>")]
-    assert "at or above the 80% bar" not in one, "1 trade was judged against the bar"
-    assert "insufficient" in one and "1 of 30" in one, one
-    forty = out[out.index("<td>long_term</td>"):]
-    assert "at or above the 80% bar" in forty[:forty.index("</tr>")], "a measured row lost its verdict"
-    thirty = out[out.index("<td>opening_drive</td>"):]
-    assert "below the 80% bar" in thirty[:thirty.index("</tr>")]
-
-
-def test_the_shadow_footnote_said_the_tables_agree(tmp_path):
-    """The footnote said this table "reads the same per-strategy grading the table below already
-    shows". It does not: it counts live-venue fills per path, the block above counts modelled
-    picks, and the page itself says they are two records."""
-    lr = {"path_performance": {"macd_rsi": {"n": 3, "wins": 1}}}
-    out = _run(tmp_path, f"""
-renderShadowStats({js(lr)}, null, null, null);
-__out=__els['shadow-stats'].innerHTML;
-""")
-    assert "reads the same per-strategy grading" not in out, "the footnote still says the tables agree"
-    assert "same statistics" not in out
-    assert "different records" in out and "not expected to agree" in out
