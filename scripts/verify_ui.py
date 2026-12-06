@@ -102,10 +102,9 @@ PANELS = [
     ("Switches",            "switches",     False),
     # P-14 (RULES-13): the nine string modes under the boolean tables; it always writes a table or a sentence.
     ("Switch modes",        "switch-modes", False),
-    # P-16 F3 (21 Nov 2026), by section since layout C: the age of a section's figures, drawn first in the three sections
-    # that hold a route read once a minute while the section is closed; empty while the figures are fresh.
-    ("Strategies section age", "sec-age-strategies", True),
-    ("Learning section age",   "sec-age-learning",   True),
+    # P-16 F3 (21 Nov 2026), by section since layout C: the age of a section's figures, drawn first in the one section
+    # (Switches) that holds a route read once a minute while the section is closed; empty while the figures are fresh.
+    # (The Strategies and Learning age lines went in G1 of the removal of 5 Dec 2026: no route of those sections is read slowly now.)
     ("Switches section age",   "sec-age-switches",   True),
     # PANEL-COVERAGE. Painted by the page and never listed here, so a blank one would have
     # gone unnoticed: the existing guard only ran PANELS -> page (every row here exists on

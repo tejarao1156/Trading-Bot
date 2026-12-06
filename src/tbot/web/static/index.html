@@ -662,7 +662,6 @@
   </div></details>
   <details class="sec" id="sec-learning"><summary class="sech"><h2 class="big">Learning and research</h2> <span class="ss" id="sum-learning"></span></summary>
   <div class="pane-grid secbody">
-<div class="cap warn" id="sec-age-learning" hidden></div>
 
   
 
@@ -916,7 +915,6 @@
   </div></details>
   <details class="sec" id="sec-strategies"><summary class="sech"><h2 class="big">Strategies</h2> <span class="ss" id="sum-strategies"></span></summary>
   <div class="pane-grid secbody">
-<div class="cap warn" id="sec-age-strategies" hidden></div>
 
 
   <!-- Long-term strategy (LONG-TERM, 27 Oct 2026; sold the same day since LONG-TERM-SAME-DAY,
@@ -7315,8 +7313,6 @@ function paint(D){
   const {st,acct,pos,hp,mk,cy,nw,cf,lr,pt,fr,bl,rs,ft,pl,tr,qt,wb,
     rf,dd,pv,n2t,mc,ib,sw}=D;
   draw("gstrip",()=>renderGlobalStrip(D));
-  draw("sec-age-strategies",()=>secAgeLine("sec-strategies",D));
-  draw("sec-age-learning",()=>secAgeLine("sec-learning",D));
   draw("sec-age-switches",()=>secAgeLine("sec-switches",D));
   // The loop's cadence, from /api/status (G1, 5 Dec 2026: it was read from /api/news_to_trade before). A missing value keeps the 60 s default.
   if(st&&st.cycle_seconds>0) pageCycleS=Number(st.cycle_seconds);
