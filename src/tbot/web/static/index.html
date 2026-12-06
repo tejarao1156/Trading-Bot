@@ -4526,12 +4526,8 @@ function trendLineHtml(trend){
       +'last 30 days; the longest window here is 28.</div>'
     +`<div style="display:grid;grid-template-columns:1fr 1fr;gap:1px 10px;margin:3px 0 2px">${rows}</div>`:"";
 }
-// signal_desk's "Potential" would otherwise re-list the exact same desk
-// entries ("Per strategy" box's `box.potential`) the "What it ranked this
-// cycle" section already shows in full, under its own heading -- a literal
-// duplicate, not two different views (DASH-DEDUP, 13 Nov 2026). Every OTHER
-// strategy's "Potential" is its own single carried-by row, a short preview
-// with no fuller version elsewhere, so only signal_desk is special-cased.
+// The "Potential" line of a strategy box. After the removal of 5 Dec 2026 the box is long_term's only, and the
+// server serves `potential: null` with a `potential_note` that says the pick is not published to this page.
 function potentialBlockHtml(name,box){
   // UIS-7 (20 Nov 2026): a null potential with a served `potential_note` means the feed is not wired,
   // which is not the same as a quiet cycle.
