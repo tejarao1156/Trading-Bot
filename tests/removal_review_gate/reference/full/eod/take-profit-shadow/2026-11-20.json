@@ -1,0 +1,182 @@
+{
+ "candidates": {
+  "rows": 316,
+  "rules": {
+   "control_15": {
+    "all_paired": 316,
+    "all_sum": null,
+    "fallbacks": 0,
+    "g": null,
+    "graded": 12,
+    "paired": 12,
+    "target_max": 0.15,
+    "target_median": 0.15,
+    "target_min": 0.15,
+    "unpaired": 0
+   },
+   "fixed_10": {
+    "all_paired": 316,
+    "all_sum": -10149.79,
+    "fallbacks": 0,
+    "g": -29.166066,
+    "graded": 12,
+    "paired": 12,
+    "target_max": 0.1,
+    "target_median": 0.1,
+    "target_min": 0.1,
+    "unpaired": 0
+   },
+   "fixed_20": {
+    "all_paired": 316,
+    "all_sum": 8954.82,
+    "fallbacks": 0,
+    "g": 30.832698,
+    "graded": 12,
+    "paired": 12,
+    "target_max": 0.2,
+    "target_median": 0.2,
+    "target_min": 0.2,
+    "unpaired": 0
+   },
+   "reachable": {
+    "all_paired": 316,
+    "all_sum": 1319.97,
+    "fallbacks": 5,
+    "g": 10.416452,
+    "graded": 12,
+    "paired": 12,
+    "target_max": 0.3,
+    "target_median": 0.148641,
+    "target_min": 0.06,
+    "unpaired": 0
+   },
+   "spread_x4": {
+    "all_paired": 316,
+    "all_sum": 459.99,
+    "fallbacks": 0,
+    "g": 2.08329,
+    "graded": 12,
+    "paired": 12,
+    "target_max": 0.199446,
+    "target_median": 0.163265,
+    "target_min": 0.1,
+    "unpaired": 0
+   },
+   "time_left": {
+    "all_paired": 316,
+    "all_sum": -8824.82,
+    "fallbacks": 0,
+    "g": -26.666117,
+    "graded": 12,
+    "paired": 12,
+    "target_max": 0.15,
+    "target_median": 0.111875,
+    "target_min": 0.06,
+    "unpaired": 0
+   },
+   "trail_after_15": {
+    "all_paired": 316,
+    "all_sum": 19424.6,
+    "fallbacks": 0,
+    "g": 69.998558,
+    "graded": 12,
+    "paired": 12,
+    "target_max": 0.3,
+    "target_median": 0.3,
+    "target_min": 0.3,
+    "unpaired": 0
+   }
+  },
+  "thinned": 12
+ },
+ "close": "normal close",
+ "control_hash": "6c23b036c913",
+ "control_hashes": [
+  "6c23b036c913"
+ ],
+ "counted": false,
+ "day": "2026-11-20",
+ "day_type": {
+  "bars": 390,
+  "close": 345.82,
+  "expected": 390,
+  "flip_label": "choppy",
+  "flips": 2,
+  "high": 373.8799,
+  "label": "trend",
+  "low": 344.33,
+  "open": 370.22,
+  "ratio": 0.825722,
+  "why": null
+ },
+ "degraded": false,
+ "family": "tp-shadow-A1",
+ "in_sample": true,
+ "not_counted": [
+  "in sample (before Fri 27 Nov 2026): shown, never counted; the family was chosen on these days",
+  "STALE: the grader's dials table no longer says the live rules (long_term_first_entry_min: the grader's table says 1.0, the live settings say 20.0; long_term_profit_floor_enabled: the grader's table says False, the live settings say True; long_term_profit_floor_level: the grader's table says 0.0, the live settings say 0.05; long_term_stop_fraction: the grader's table says 0.2, the live settings say 0.1; long_term_stop_second_reading: the grader's table says False, the live settings say True): add a dated row and run the session again"
+ ],
+ "notes": [],
+ "real": {
+  "complete": 8,
+  "fidelity": {
+   "lots": 6,
+   "manual": 2,
+   "max_abs": 10.01,
+   "mean_abs": 3.34,
+   "same_reason": 6,
+   "within_15": 6
+  },
+  "left_out": 0,
+  "left_out_why": [],
+  "lots": 8,
+  "manual": 2,
+  "read": true,
+  "rules": {
+   "control_15": {
+    "mean": 122.3632,
+    "n": 8,
+    "sum": 978.91
+   },
+   "fixed_10": {
+    "mean": -38.7492,
+    "n": 8,
+    "sum": -309.99
+   },
+   "fixed_20": {
+    "mean": 21.2496,
+    "n": 8,
+    "sum": 170.0
+   },
+   "reachable": {
+    "mean": 6.2499,
+    "n": 8,
+    "sum": 50.0
+   },
+   "spread_x4": {
+    "mean": -9.3748,
+    "n": 8,
+    "sum": -75.0
+   },
+   "time_left": {
+    "mean": -34.3743,
+    "n": 8,
+    "sum": -274.99
+   },
+   "trail_after_15": {
+    "mean": 73.1235,
+    "n": 8,
+    "sum": 584.99
+   }
+  },
+  "unmatched": 0
+ },
+ "schema": 1,
+ "stale": [
+  "long_term_first_entry_min: the grader's table says 1.0, the live settings say 20.0",
+  "long_term_profit_floor_enabled: the grader's table says False, the live settings say True",
+  "long_term_profit_floor_level: the grader's table says 0.0, the live settings say 0.05",
+  "long_term_stop_fraction: the grader's table says 0.2, the live settings say 0.1",
+  "long_term_stop_second_reading: the grader's table says False, the live settings say True"
+ ]
+}

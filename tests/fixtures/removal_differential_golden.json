@@ -1,0 +1,7281 @@
+{
+ "buy_then_target": {
+  "cycles": [
+   {
+    "at": "2026-12-02T10:00:00-05:00",
+    "exits": {},
+    "intents": [
+     {
+      "contract": "TSLA261230C00435000",
+      "direction": "up",
+      "limit": 8.45,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": false,
+       "cost": 844.9999999999999,
+       "delta": 0.34,
+       "direction": "up",
+       "dte": 28,
+       "entry_read": {
+        "asked": true,
+        "attempt": 1,
+        "book_ask": 8.4,
+        "book_bid": 8.3,
+        "book_quote_age_s": 0.0,
+        "book_stamp": "2026-12-02T10:00:00-05:00",
+        "drift": 0.05,
+        "fresh_age_s": 2.0,
+        "fresh_ask": 8.45,
+        "fresh_bid": 8.3,
+        "fresh_stamp": "2026-12-02T15:00:18+00:00",
+        "latency_ms": 300.0,
+        "mode": "read_resend",
+        "received_at": "2026-12-02T15:00:20+00:00",
+        "requests": 1,
+        "usable": true,
+        "used": true,
+        "why": "ok"
+       },
+       "fires_cap": 10,
+       "fires_today": 0,
+       "quote_age_s": 2.0,
+       "quote_stamp": "2026-12-02T15:00:20+00:00",
+       "spread_fraction": 0.01791044776119386,
+       "target_dte": 28,
+       "why": "+0.28% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 126.75,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00435000 at $8.40 (direction up, cost $840)"
+    ],
+    "orders": [
+     {
+      "concession_ticks": null,
+      "contract": "TSLA261230C00435000",
+      "entry_read": {
+       "asked": true,
+       "attempt": 1,
+       "book_ask": 8.4,
+       "book_bid": 8.3,
+       "book_quote_age_s": 0.0,
+       "book_stamp": "2026-12-02T10:00:00-05:00",
+       "drift": 0.05,
+       "fresh_age_s": 2.0,
+       "fresh_ask": 8.45,
+       "fresh_bid": 8.3,
+       "fresh_stamp": "2026-12-02T15:00:18+00:00",
+       "latency_ms": 300.0,
+       "mode": "read_resend",
+       "received_at": "2026-12-02T15:00:20+00:00",
+       "requests": 1,
+       "usable": true,
+       "used": true,
+       "why": "ok"
+      },
+      "exit": false,
+      "filled": 1,
+      "limit": 8.45,
+      "printed_bid": null,
+      "reason": null,
+      "status": "filled",
+      "strategy": "long_term"
+     }
+    ],
+    "verdicts": [
+     {
+      "allowed": true,
+      "codes": [],
+      "contract": "TSLA261230C00435000",
+      "failures": []
+     }
+    ]
+   },
+   {
+    "at": "2026-12-02T10:05:00-05:00",
+    "exits": {
+     "TSLA261230C00435000": [
+      "hold"
+     ]
+    },
+    "intents": [
+     {
+      "contract": "TSLA261230C00430000",
+      "direction": "up",
+      "limit": 9.1,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": null,
+       "cost": 910.0,
+       "delta": 0.37,
+       "direction": "up",
+       "dte": 28,
+       "fires_cap": 10,
+       "fires_today": 1,
+       "quote_age_s": 0.0,
+       "quote_stamp": null,
+       "spread_fraction": 0.011049723756906037,
+       "target_dte": 28,
+       "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 136.5,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00430000 at $9.10 (direction up, cost $910)"
+    ],
+    "orders": [],
+    "verdicts": [
+     {
+      "allowed": false,
+      "codes": [
+       "R14",
+       "R15"
+      ],
+      "contract": "TSLA261230C00430000",
+      "failures": [
+       "R14: cost $910 exceeds buying power $155",
+       "R15: would deploy $1,849, over 95% of $1,094"
+      ]
+     }
+    ]
+   },
+   {
+    "at": "2026-12-02T10:06:00-05:00",
+    "exits": {},
+    "intents": [
+     {
+      "contract": "TSLA261230C00430000",
+      "direction": "up",
+      "limit": 9.15,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": false,
+       "cost": 915.0,
+       "delta": 0.37,
+       "direction": "up",
+       "dte": 28,
+       "entry_read": {
+        "asked": true,
+        "attempt": 1,
+        "book_ask": 9.1,
+        "book_bid": 9.0,
+        "book_quote_age_s": 0.0,
+        "book_stamp": "2026-12-02T10:06:00-05:00",
+        "drift": 0.05,
+        "fresh_age_s": 2.0,
+        "fresh_ask": 9.15,
+        "fresh_bid": 9.0,
+        "fresh_stamp": "2026-12-02T15:06:18+00:00",
+        "latency_ms": 300.0,
+        "mode": "read_resend",
+        "received_at": "2026-12-02T15:06:20+00:00",
+        "requests": 1,
+        "usable": true,
+        "used": true,
+        "why": "ok"
+       },
+       "fires_cap": 10,
+       "fires_today": 1,
+       "quote_age_s": 2.0,
+       "quote_stamp": "2026-12-02T15:06:20+00:00",
+       "spread_fraction": 0.016528925619834753,
+       "target_dte": 28,
+       "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 137.25,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00430000 at $9.10 (direction up, cost $910)"
+    ],
+    "orders": [
+     {
+      "concession_ticks": 3,
+      "contract": "TSLA261230C00435000",
+      "entry_read": null,
+      "exit": true,
+      "filled": 1,
+      "limit": 9.65,
+      "printed_bid": 9.8,
+      "reason": "long_term_target",
+      "status": "filled",
+      "strategy": "None"
+     },
+     {
+      "concession_ticks": null,
+      "contract": "TSLA261230C00430000",
+      "entry_read": {
+       "asked": true,
+       "attempt": 1,
+       "book_ask": 9.1,
+       "book_bid": 9.0,
+       "book_quote_age_s": 0.0,
+       "book_stamp": "2026-12-02T10:06:00-05:00",
+       "drift": 0.05,
+       "fresh_age_s": 2.0,
+       "fresh_ask": 9.15,
+       "fresh_bid": 9.0,
+       "fresh_stamp": "2026-12-02T15:06:18+00:00",
+       "latency_ms": 300.0,
+       "mode": "read_resend",
+       "received_at": "2026-12-02T15:06:20+00:00",
+       "requests": 1,
+       "usable": true,
+       "used": true,
+       "why": "ok"
+      },
+      "exit": false,
+      "filled": 1,
+      "limit": 9.15,
+      "printed_bid": null,
+      "reason": null,
+      "status": "filled",
+      "strategy": "long_term"
+     }
+    ],
+    "verdicts": [
+     {
+      "allowed": true,
+      "codes": [],
+      "contract": "TSLA261230C00430000",
+      "failures": []
+     }
+    ]
+   },
+   {
+    "at": "2026-12-02T10:08:00-05:00",
+    "exits": {
+     "TSLA261230C00430000": [
+      "hold"
+     ]
+    },
+    "intents": [
+     {
+      "contract": "TSLA261230C00440000",
+      "direction": "up",
+      "limit": 7.7,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": null,
+       "cost": 770.0,
+       "delta": 0.31,
+       "direction": "up",
+       "dte": 28,
+       "fires_cap": 10,
+       "fires_today": 2,
+       "quote_age_s": 0.0,
+       "quote_stamp": null,
+       "spread_fraction": 0.013071895424836671,
+       "target_dte": 28,
+       "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 115.5,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00440000 at $7.70 (direction up, cost $770)"
+    ],
+    "orders": [],
+    "verdicts": [
+     {
+      "allowed": false,
+      "codes": [
+       "R14",
+       "R15"
+      ],
+      "contract": "TSLA261230C00440000",
+      "failures": [
+       "R14: cost $770 exceeds buying power $85",
+       "R15: would deploy $1,675, over 95% of $990"
+      ]
+     }
+    ]
+   }
+  ],
+  "open_lots": [
+   "TSLA261230C00430000"
+  ],
+  "records": {
+   "decision_long_term": [],
+   "long_term_decision_features": [
+    {
+     "cost": 770.0,
+     "delta": 0.31,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 2,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00440000",
+     "open_interest": 3000.0,
+     "quote_age_s": 0.0,
+     "signal": "long_term",
+     "spread_fraction": 0.013072,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    },
+    {
+     "cost": 845.0,
+     "delta": 0.34,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 0,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "open_interest": 3000.0,
+     "quote_age_s": 2.0,
+     "signal": "long_term",
+     "spread_fraction": 0.01791,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.28% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    },
+    {
+     "cost": 910.0,
+     "delta": 0.37,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 1,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "open_interest": 3000.0,
+     "quote_age_s": 0.0,
+     "signal": "long_term",
+     "spread_fraction": 0.01105,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    },
+    {
+     "cost": 915.0,
+     "delta": 0.37,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 1,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "open_interest": 3000.0,
+     "quote_age_s": 2.0,
+     "signal": "long_term",
+     "spread_fraction": 0.016529,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    }
+   ],
+   "long_term_gate_first": [
+    {
+     "direction": "up",
+     "examined_blockers": "{\"R14\": 2, \"R15\": 2}",
+     "first_allowed_ask": null,
+     "first_allowed_book_tier": null,
+     "first_allowed_carried": null,
+     "first_allowed_occ": null,
+     "first_allowed_quote_age_s": null,
+     "first_allowed_rank": null,
+     "live_allowed": 0,
+     "live_occ": "TSLA261230C00440000",
+     "live_refusing": "R15;R14",
+     "market_date": "2026-12-02",
+     "n_examined": 2,
+     "n_ranked": 3,
+     "walk_end": "exhausted"
+    },
+    {
+     "direction": "up",
+     "examined_blockers": "{\"R14\": 3, \"R15\": 3}",
+     "first_allowed_ask": null,
+     "first_allowed_book_tier": null,
+     "first_allowed_carried": null,
+     "first_allowed_occ": null,
+     "first_allowed_quote_age_s": null,
+     "first_allowed_rank": null,
+     "live_allowed": 0,
+     "live_occ": "TSLA261230C00430000",
+     "live_refusing": "R15;R14",
+     "market_date": "2026-12-02",
+     "n_examined": 3,
+     "n_ranked": 4,
+     "walk_end": "exhausted"
+    },
+    {
+     "direction": "up",
+     "examined_blockers": "{}",
+     "first_allowed_ask": 8.45,
+     "first_allowed_book_tier": "warm",
+     "first_allowed_carried": 0,
+     "first_allowed_occ": "TSLA261230C00435000",
+     "first_allowed_quote_age_s": 2.0,
+     "first_allowed_rank": 1,
+     "live_allowed": 1,
+     "live_occ": "TSLA261230C00435000",
+     "live_refusing": null,
+     "market_date": "2026-12-02",
+     "n_examined": 0,
+     "n_ranked": 5,
+     "walk_end": "skipped"
+    },
+    {
+     "direction": "up",
+     "examined_blockers": "{}",
+     "first_allowed_ask": 9.15,
+     "first_allowed_book_tier": "warm",
+     "first_allowed_carried": 0,
+     "first_allowed_occ": "TSLA261230C00430000",
+     "first_allowed_quote_age_s": 2.0,
+     "first_allowed_rank": 1,
+     "live_allowed": 1,
+     "live_occ": "TSLA261230C00430000",
+     "live_refusing": null,
+     "market_date": "2026-12-02",
+     "n_examined": 0,
+     "n_ranked": 4,
+     "walk_end": "skipped"
+    }
+   ],
+   "long_term_prediction": [
+    {
+     "ask": 7.7,
+     "bid": 7.6,
+     "confidence": null,
+     "delta": 0.31,
+     "dte": 28,
+     "entry_price": 7.7,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 7.65,
+     "occ_symbol": "TSLA261230C00440000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": "R15;R14",
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 0,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 440.0,
+     "theta": -0.6,
+     "vega": 0.3
+    },
+    {
+     "ask": 8.45,
+     "bid": 8.3,
+     "confidence": null,
+     "delta": 0.34,
+     "dte": 28,
+     "entry_price": 8.45,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 8.375,
+     "occ_symbol": "TSLA261230C00435000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": null,
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 1,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 435.0,
+     "theta": -0.6,
+     "vega": 0.3
+    },
+    {
+     "ask": 9.1,
+     "bid": 9.0,
+     "confidence": null,
+     "delta": 0.37,
+     "dte": 28,
+     "entry_price": 9.1,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 9.05,
+     "occ_symbol": "TSLA261230C00430000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": "R15;R14",
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 0,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 430.0,
+     "theta": -0.6,
+     "vega": 0.3
+    },
+    {
+     "ask": 9.15,
+     "bid": 9.0,
+     "confidence": null,
+     "delta": 0.37,
+     "dte": 28,
+     "entry_price": 9.15,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 9.075,
+     "occ_symbol": "TSLA261230C00430000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": null,
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 1,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 430.0,
+     "theta": -0.6,
+     "vega": 0.3
+    }
+   ],
+   "long_term_sizing_overlay": [
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    },
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    },
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    },
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00440000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    }
+   ],
+   "rejection_long_term": []
+  },
+  "venue_orders": [
+   {
+    "contract": "TSLA261230C00435000",
+    "limit": 8.45,
+    "reason": null,
+    "side": "buy",
+    "strategy": "long_term"
+   },
+   {
+    "contract": "TSLA261230C00435000",
+    "limit": 9.65,
+    "reason": "long_term_target",
+    "side": "sell",
+    "strategy": "None"
+   },
+   {
+    "contract": "TSLA261230C00430000",
+    "limit": 9.15,
+    "reason": null,
+    "side": "buy",
+    "strategy": "long_term"
+   }
+  ]
+ },
+ "capital_envelope_r21": {
+  "cycles": [
+   {
+    "at": "2026-12-02T10:00:00-05:00",
+    "exits": {
+     "TSLA261230C00440000": [
+      "hold"
+     ],
+     "TSLA261230C00445000": [
+      "hold"
+     ]
+    },
+    "intents": [
+     {
+      "contract": "TSLA261230C00435000",
+      "direction": "up",
+      "limit": 8.4,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": null,
+       "cost": 840.0,
+       "delta": 0.34,
+       "direction": "up",
+       "dte": 28,
+       "fires_cap": 10,
+       "fires_today": 2,
+       "quote_age_s": 0.0,
+       "quote_stamp": null,
+       "spread_fraction": 0.011976047904191572,
+       "target_dte": 28,
+       "why": "+0.28% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 126.0,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00435000 at $8.40 (direction up, cost $840)"
+    ],
+    "orders": [],
+    "verdicts": [
+     {
+      "allowed": false,
+      "codes": [
+       "R21"
+      ],
+      "contract": "TSLA261230C00435000",
+      "failures": [
+       "R21: $1,800 already open in long-term lots plus $840 more would reach $2,640, over the $2,000 long-term capital envelope"
+      ]
+     }
+    ]
+   }
+  ],
+  "open_lots": [
+   "TSLA261230C00440000",
+   "TSLA261230C00445000"
+  ],
+  "records": {
+   "decision_long_term": [],
+   "long_term_decision_features": [
+    {
+     "cost": 840.0,
+     "delta": 0.34,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 2,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "open_interest": 3000.0,
+     "quote_age_s": 0.0,
+     "signal": "long_term",
+     "spread_fraction": 0.011976,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.28% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    }
+   ],
+   "long_term_gate_first": [
+    {
+     "direction": "up",
+     "examined_blockers": "{\"R21\": 2}",
+     "first_allowed_ask": null,
+     "first_allowed_book_tier": null,
+     "first_allowed_carried": null,
+     "first_allowed_occ": null,
+     "first_allowed_quote_age_s": null,
+     "first_allowed_rank": null,
+     "live_allowed": 0,
+     "live_occ": "TSLA261230C00435000",
+     "live_refusing": "R21",
+     "market_date": "2026-12-02",
+     "n_examined": 2,
+     "n_ranked": 3,
+     "walk_end": "exhausted"
+    }
+   ],
+   "long_term_prediction": [
+    {
+     "ask": 8.4,
+     "bid": 8.3,
+     "confidence": null,
+     "delta": 0.34,
+     "dte": 28,
+     "entry_price": 8.4,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 8.35,
+     "occ_symbol": "TSLA261230C00435000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": "R21",
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 0,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 435.0,
+     "theta": -0.6,
+     "vega": 0.3
+    }
+   ],
+   "long_term_sizing_overlay": [
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    }
+   ],
+   "rejection_long_term": []
+  },
+  "venue_orders": []
+ },
+ "cooled_off_contract_next_one_bought": {
+  "cycles": [
+   {
+    "at": "2026-12-02T10:00:00-05:00",
+    "exits": {},
+    "intents": [
+     {
+      "contract": "TSLA261230C00435000",
+      "direction": "up",
+      "limit": 8.45,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": false,
+       "cost": 844.9999999999999,
+       "delta": 0.34,
+       "direction": "up",
+       "dte": 28,
+       "entry_read": {
+        "asked": true,
+        "attempt": 1,
+        "book_ask": 8.4,
+        "book_bid": 8.3,
+        "book_quote_age_s": 0.0,
+        "book_stamp": "2026-12-02T10:00:00-05:00",
+        "drift": 0.05,
+        "fresh_age_s": 2.0,
+        "fresh_ask": 8.45,
+        "fresh_bid": 8.3,
+        "fresh_stamp": "2026-12-02T15:00:18+00:00",
+        "latency_ms": 300.0,
+        "mode": "read_resend",
+        "received_at": "2026-12-02T15:00:20+00:00",
+        "requests": 1,
+        "usable": true,
+        "used": true,
+        "why": "ok"
+       },
+       "fires_cap": 10,
+       "fires_today": 0,
+       "quote_age_s": 2.0,
+       "quote_stamp": "2026-12-02T15:00:20+00:00",
+       "spread_fraction": 0.01791044776119386,
+       "target_dte": 28,
+       "why": "+0.28% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 126.75,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00435000 at $8.40 (direction up, cost $840)"
+    ],
+    "orders": [
+     {
+      "concession_ticks": null,
+      "contract": "TSLA261230C00435000",
+      "entry_read": {
+       "asked": true,
+       "attempt": 1,
+       "book_ask": 8.4,
+       "book_bid": 8.3,
+       "book_quote_age_s": 0.0,
+       "book_stamp": "2026-12-02T10:00:00-05:00",
+       "drift": 0.05,
+       "fresh_age_s": 2.0,
+       "fresh_ask": 8.45,
+       "fresh_bid": 8.3,
+       "fresh_stamp": "2026-12-02T15:00:18+00:00",
+       "latency_ms": 300.0,
+       "mode": "read_resend",
+       "received_at": "2026-12-02T15:00:20+00:00",
+       "requests": 1,
+       "usable": true,
+       "used": true,
+       "why": "ok"
+      },
+      "exit": false,
+      "filled": 1,
+      "limit": 8.45,
+      "printed_bid": null,
+      "reason": null,
+      "status": "filled",
+      "strategy": "long_term"
+     }
+    ],
+    "verdicts": [
+     {
+      "allowed": true,
+      "codes": [],
+      "contract": "TSLA261230C00435000",
+      "failures": []
+     }
+    ]
+   },
+   {
+    "at": "2026-12-02T10:01:00-05:00",
+    "exits": {},
+    "intents": [
+     {
+      "contract": "TSLA261230C00430000",
+      "direction": "up",
+      "limit": 9.15,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": false,
+       "cost": 915.0,
+       "delta": 0.37,
+       "direction": "up",
+       "dte": 28,
+       "entry_read": {
+        "asked": true,
+        "attempt": 1,
+        "book_ask": 9.1,
+        "book_bid": 9.0,
+        "book_quote_age_s": 0.0,
+        "book_stamp": "2026-12-02T10:01:00-05:00",
+        "drift": 0.05,
+        "fresh_age_s": 2.0,
+        "fresh_ask": 9.15,
+        "fresh_bid": 9.0,
+        "fresh_stamp": "2026-12-02T15:01:18+00:00",
+        "latency_ms": 300.0,
+        "mode": "read_resend",
+        "received_at": "2026-12-02T15:01:20+00:00",
+        "requests": 1,
+        "usable": true,
+        "used": true,
+        "why": "ok"
+       },
+       "fires_cap": 10,
+       "fires_today": 1,
+       "quote_age_s": 2.0,
+       "quote_stamp": "2026-12-02T15:01:20+00:00",
+       "spread_fraction": 0.016528925619834753,
+       "target_dte": 28,
+       "why": "+0.29% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 137.25,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00430000 at $9.10 (direction up, cost $910)"
+    ],
+    "orders": [
+     {
+      "concession_ticks": 3,
+      "contract": "TSLA261230C00435000",
+      "entry_read": null,
+      "exit": true,
+      "filled": 1,
+      "limit": 9.65,
+      "printed_bid": 9.8,
+      "reason": "long_term_target",
+      "status": "filled",
+      "strategy": "None"
+     },
+     {
+      "concession_ticks": null,
+      "contract": "TSLA261230C00430000",
+      "entry_read": {
+       "asked": true,
+       "attempt": 1,
+       "book_ask": 9.1,
+       "book_bid": 9.0,
+       "book_quote_age_s": 0.0,
+       "book_stamp": "2026-12-02T10:01:00-05:00",
+       "drift": 0.05,
+       "fresh_age_s": 2.0,
+       "fresh_ask": 9.15,
+       "fresh_bid": 9.0,
+       "fresh_stamp": "2026-12-02T15:01:18+00:00",
+       "latency_ms": 300.0,
+       "mode": "read_resend",
+       "received_at": "2026-12-02T15:01:20+00:00",
+       "requests": 1,
+       "usable": true,
+       "used": true,
+       "why": "ok"
+      },
+      "exit": false,
+      "filled": 1,
+      "limit": 9.15,
+      "printed_bid": null,
+      "reason": null,
+      "status": "filled",
+      "strategy": "long_term"
+     }
+    ],
+    "verdicts": [
+     {
+      "allowed": true,
+      "codes": [],
+      "contract": "TSLA261230C00430000",
+      "failures": []
+     }
+    ]
+   },
+   {
+    "at": "2026-12-02T10:02:00-05:00",
+    "exits": {
+     "TSLA261230C00430000": [
+      "hold"
+     ]
+    },
+    "intents": [
+     {
+      "contract": "TSLA261230C00440000",
+      "direction": "up",
+      "limit": 7.75,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": false,
+       "cost": 775.0,
+       "delta": 0.31,
+       "direction": "up",
+       "dte": 28,
+       "entry_read": {
+        "asked": true,
+        "attempt": 1,
+        "book_ask": 7.7,
+        "book_bid": 7.6,
+        "book_quote_age_s": 0.0,
+        "book_stamp": "2026-12-02T10:02:00-05:00",
+        "drift": 0.05,
+        "fresh_age_s": 2.0,
+        "fresh_ask": 7.75,
+        "fresh_bid": 7.6,
+        "fresh_stamp": "2026-12-02T15:02:18+00:00",
+        "latency_ms": 300.0,
+        "mode": "read_resend",
+        "received_at": "2026-12-02T15:02:20+00:00",
+        "requests": 1,
+        "usable": true,
+        "used": true,
+        "why": "ok"
+       },
+       "fires_cap": 10,
+       "fires_today": 2,
+       "quote_age_s": 2.0,
+       "quote_stamp": "2026-12-02T15:02:20+00:00",
+       "spread_fraction": 0.019543973941368125,
+       "target_dte": 28,
+       "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 116.25,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00440000 at $7.70 (direction up, cost $770)"
+    ],
+    "orders": [
+     {
+      "concession_ticks": null,
+      "contract": "TSLA261230C00440000",
+      "entry_read": {
+       "asked": true,
+       "attempt": 1,
+       "book_ask": 7.7,
+       "book_bid": 7.6,
+       "book_quote_age_s": 0.0,
+       "book_stamp": "2026-12-02T10:02:00-05:00",
+       "drift": 0.05,
+       "fresh_age_s": 2.0,
+       "fresh_ask": 7.75,
+       "fresh_bid": 7.6,
+       "fresh_stamp": "2026-12-02T15:02:18+00:00",
+       "latency_ms": 300.0,
+       "mode": "read_resend",
+       "received_at": "2026-12-02T15:02:20+00:00",
+       "requests": 1,
+       "usable": true,
+       "used": true,
+       "why": "ok"
+      },
+      "exit": false,
+      "filled": 1,
+      "limit": 7.75,
+      "printed_bid": null,
+      "reason": null,
+      "status": "filled",
+      "strategy": "long_term"
+     }
+    ],
+    "verdicts": [
+     {
+      "allowed": true,
+      "codes": [],
+      "contract": "TSLA261230C00440000",
+      "failures": []
+     }
+    ]
+   },
+   {
+    "at": "2026-12-02T10:30:00-05:00",
+    "exits": {
+     "TSLA261230C00430000": [
+      "hold"
+     ],
+     "TSLA261230C00440000": [
+      "hold"
+     ]
+    },
+    "intents": [
+     {
+      "contract": "TSLA261230C00435000",
+      "direction": "up",
+      "limit": 9.9,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": null,
+       "cost": 990.0,
+       "delta": 0.34,
+       "direction": "up",
+       "dte": 28,
+       "fires_cap": 10,
+       "fires_today": 3,
+       "quote_age_s": 0.0,
+       "quote_stamp": null,
+       "spread_fraction": 0.010152284263959354,
+       "target_dte": 28,
+       "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 148.5,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00435000 at $9.90 (direction up, cost $990)"
+    ],
+    "orders": [],
+    "verdicts": [
+     {
+      "allowed": false,
+      "codes": [
+       "R14",
+       "R15",
+       "R21"
+      ],
+      "contract": "TSLA261230C00435000",
+      "failures": [
+       "R14: cost $990 exceeds buying power $310",
+       "R15: would deploy $2,660, over 95% of $1,980",
+       "R21: $1,690 already open in long-term lots plus $990 more would reach $2,680, over the $2,000 long-term capital envelope"
+      ]
+     }
+    ]
+   }
+  ],
+  "open_lots": [
+   "TSLA261230C00430000",
+   "TSLA261230C00440000"
+  ],
+  "records": {
+   "decision_long_term": [],
+   "long_term_decision_features": [
+    {
+     "cost": 775.0,
+     "delta": 0.31,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 2,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00440000",
+     "open_interest": 3000.0,
+     "quote_age_s": 2.0,
+     "signal": "long_term",
+     "spread_fraction": 0.019544,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    },
+    {
+     "cost": 845.0,
+     "delta": 0.34,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 0,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "open_interest": 3000.0,
+     "quote_age_s": 2.0,
+     "signal": "long_term",
+     "spread_fraction": 0.01791,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.28% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    },
+    {
+     "cost": 915.0,
+     "delta": 0.37,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 1,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "open_interest": 3000.0,
+     "quote_age_s": 2.0,
+     "signal": "long_term",
+     "spread_fraction": 0.016529,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.29% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    },
+    {
+     "cost": 990.0,
+     "delta": 0.34,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 3,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "open_interest": 3000.0,
+     "quote_age_s": 0.0,
+     "signal": "long_term",
+     "spread_fraction": 0.010152,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    }
+   ],
+   "long_term_gate_first": [
+    {
+     "direction": "up",
+     "examined_blockers": "{\"R14\": 2, \"R15\": 2, \"R21\": 2}",
+     "first_allowed_ask": null,
+     "first_allowed_book_tier": null,
+     "first_allowed_carried": null,
+     "first_allowed_occ": null,
+     "first_allowed_quote_age_s": null,
+     "first_allowed_rank": null,
+     "live_allowed": 0,
+     "live_occ": "TSLA261230C00435000",
+     "live_refusing": "R15;R14;R21",
+     "market_date": "2026-12-02",
+     "n_examined": 2,
+     "n_ranked": 3,
+     "walk_end": "exhausted"
+    },
+    {
+     "direction": "up",
+     "examined_blockers": "{}",
+     "first_allowed_ask": 7.75,
+     "first_allowed_book_tier": "warm",
+     "first_allowed_carried": 0,
+     "first_allowed_occ": "TSLA261230C00440000",
+     "first_allowed_quote_age_s": 2.0,
+     "first_allowed_rank": 1,
+     "live_allowed": 1,
+     "live_occ": "TSLA261230C00440000",
+     "live_refusing": null,
+     "market_date": "2026-12-02",
+     "n_examined": 0,
+     "n_ranked": 3,
+     "walk_end": "skipped"
+    },
+    {
+     "direction": "up",
+     "examined_blockers": "{}",
+     "first_allowed_ask": 8.45,
+     "first_allowed_book_tier": "warm",
+     "first_allowed_carried": 0,
+     "first_allowed_occ": "TSLA261230C00435000",
+     "first_allowed_quote_age_s": 2.0,
+     "first_allowed_rank": 1,
+     "live_allowed": 1,
+     "live_occ": "TSLA261230C00435000",
+     "live_refusing": null,
+     "market_date": "2026-12-02",
+     "n_examined": 0,
+     "n_ranked": 5,
+     "walk_end": "skipped"
+    },
+    {
+     "direction": "up",
+     "examined_blockers": "{}",
+     "first_allowed_ask": 9.15,
+     "first_allowed_book_tier": "warm",
+     "first_allowed_carried": 0,
+     "first_allowed_occ": "TSLA261230C00430000",
+     "first_allowed_quote_age_s": 2.0,
+     "first_allowed_rank": 1,
+     "live_allowed": 1,
+     "live_occ": "TSLA261230C00430000",
+     "live_refusing": null,
+     "market_date": "2026-12-02",
+     "n_examined": 0,
+     "n_ranked": 4,
+     "walk_end": "skipped"
+    }
+   ],
+   "long_term_prediction": [
+    {
+     "ask": 7.75,
+     "bid": 7.6,
+     "confidence": null,
+     "delta": 0.31,
+     "dte": 28,
+     "entry_price": 7.75,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 7.675,
+     "occ_symbol": "TSLA261230C00440000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": null,
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 1,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 440.0,
+     "theta": -0.6,
+     "vega": 0.3
+    },
+    {
+     "ask": 8.45,
+     "bid": 8.3,
+     "confidence": null,
+     "delta": 0.34,
+     "dte": 28,
+     "entry_price": 8.45,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 8.375,
+     "occ_symbol": "TSLA261230C00435000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": null,
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 1,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 435.0,
+     "theta": -0.6,
+     "vega": 0.3
+    },
+    {
+     "ask": 9.15,
+     "bid": 9.0,
+     "confidence": null,
+     "delta": 0.37,
+     "dte": 28,
+     "entry_price": 9.15,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 9.075,
+     "occ_symbol": "TSLA261230C00430000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": null,
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 1,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 430.0,
+     "theta": -0.6,
+     "vega": 0.3
+    },
+    {
+     "ask": 9.9,
+     "bid": 9.8,
+     "confidence": null,
+     "delta": 0.34,
+     "dte": 28,
+     "entry_price": 9.9,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 9.85,
+     "occ_symbol": "TSLA261230C00435000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": "R15;R14;R21",
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 0,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 435.0,
+     "theta": -0.6,
+     "vega": 0.3
+    }
+   ],
+   "long_term_sizing_overlay": [
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    },
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    },
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    },
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00440000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    }
+   ],
+   "rejection_long_term": []
+  },
+  "venue_orders": [
+   {
+    "contract": "TSLA261230C00435000",
+    "limit": 8.45,
+    "reason": null,
+    "side": "buy",
+    "strategy": "long_term"
+   },
+   {
+    "contract": "TSLA261230C00435000",
+    "limit": 9.65,
+    "reason": "long_term_target",
+    "side": "sell",
+    "strategy": "None"
+   },
+   {
+    "contract": "TSLA261230C00430000",
+    "limit": 9.15,
+    "reason": null,
+    "side": "buy",
+    "strategy": "long_term"
+   },
+   {
+    "contract": "TSLA261230C00440000",
+    "limit": 7.75,
+    "reason": null,
+    "side": "buy",
+    "strategy": "long_term"
+   }
+  ]
+ },
+ "entry_cancelled_then_resent": {
+  "cycles": [
+   {
+    "at": "2026-12-02T10:00:00-05:00",
+    "exits": {},
+    "intents": [
+     {
+      "contract": "TSLA261230C00435000",
+      "direction": "up",
+      "limit": 8.45,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": false,
+       "cost": 844.9999999999999,
+       "delta": 0.34,
+       "direction": "up",
+       "dte": 28,
+       "entry_read": {
+        "asked": true,
+        "attempt": 2,
+        "book_ask": 8.4,
+        "book_bid": 8.3,
+        "book_quote_age_s": 0.0,
+        "book_stamp": "2026-12-02T10:00:00-05:00",
+        "drift": 0.05,
+        "first_limit": 8.45,
+        "fresh_age_s": 2.0,
+        "fresh_ask": 8.45,
+        "fresh_bid": 8.3,
+        "fresh_stamp": "2026-12-02T15:00:18+00:00",
+        "latency_ms": 300.0,
+        "mode": "read_resend",
+        "received_at": "2026-12-02T15:00:20+00:00",
+        "requests": 1,
+        "resend_of": "dx1",
+        "usable": true,
+        "used": true,
+        "why": "ok"
+       },
+       "fires_cap": 10,
+       "fires_today": 0,
+       "quote_age_s": 2.0,
+       "quote_stamp": "2026-12-02T15:00:20+00:00",
+       "spread_fraction": 0.01791044776119386,
+       "target_dte": 28,
+       "why": "+0.28% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 126.75,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00435000 at $8.40 (direction up, cost $840)",
+     "long_term: re-send after a cancel with no fill: TSLA261230C00435000: first limit $8.45, new read ask $8.45, 8 s of submit budget"
+    ],
+    "orders": [
+     {
+      "concession_ticks": null,
+      "contract": "TSLA261230C00435000",
+      "entry_read": {
+       "asked": true,
+       "attempt": 1,
+       "book_ask": 8.4,
+       "book_bid": 8.3,
+       "book_quote_age_s": 0.0,
+       "book_stamp": "2026-12-02T10:00:00-05:00",
+       "drift": 0.05,
+       "fresh_age_s": 2.0,
+       "fresh_ask": 8.45,
+       "fresh_bid": 8.3,
+       "fresh_stamp": "2026-12-02T15:00:18+00:00",
+       "latency_ms": 300.0,
+       "mode": "read_resend",
+       "received_at": "2026-12-02T15:00:20+00:00",
+       "requests": 1,
+       "usable": true,
+       "used": true,
+       "why": "ok"
+      },
+      "exit": false,
+      "filled": 0,
+      "limit": 8.45,
+      "printed_bid": null,
+      "reason": null,
+      "status": "cancelled",
+      "strategy": "long_term"
+     },
+     {
+      "concession_ticks": null,
+      "contract": "TSLA261230C00435000",
+      "entry_read": {
+       "asked": true,
+       "attempt": 2,
+       "book_ask": 8.4,
+       "book_bid": 8.3,
+       "book_quote_age_s": 0.0,
+       "book_stamp": "2026-12-02T10:00:00-05:00",
+       "drift": 0.05,
+       "first_limit": 8.45,
+       "fresh_age_s": 2.0,
+       "fresh_ask": 8.45,
+       "fresh_bid": 8.3,
+       "fresh_stamp": "2026-12-02T15:00:18+00:00",
+       "latency_ms": 300.0,
+       "mode": "read_resend",
+       "received_at": "2026-12-02T15:00:20+00:00",
+       "requests": 1,
+       "resend_of": "dx1",
+       "usable": true,
+       "used": true,
+       "why": "ok"
+      },
+      "exit": false,
+      "filled": 1,
+      "limit": 8.45,
+      "printed_bid": null,
+      "reason": null,
+      "status": "filled",
+      "strategy": "long_term"
+     }
+    ],
+    "verdicts": [
+     {
+      "allowed": true,
+      "codes": [],
+      "contract": "TSLA261230C00435000",
+      "failures": []
+     }
+    ]
+   },
+   {
+    "at": "2026-12-02T10:05:00-05:00",
+    "exits": {
+     "TSLA261230C00435000": [
+      "hold"
+     ]
+    },
+    "intents": [
+     {
+      "contract": "TSLA261230C00430000",
+      "direction": "up",
+      "limit": 9.1,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": null,
+       "cost": 910.0,
+       "delta": 0.37,
+       "direction": "up",
+       "dte": 28,
+       "fires_cap": 10,
+       "fires_today": 1,
+       "quote_age_s": 0.0,
+       "quote_stamp": null,
+       "spread_fraction": 0.011049723756906037,
+       "target_dte": 28,
+       "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 136.5,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00430000 at $9.10 (direction up, cost $910)"
+    ],
+    "orders": [],
+    "verdicts": [
+     {
+      "allowed": false,
+      "codes": [
+       "R14",
+       "R15"
+      ],
+      "contract": "TSLA261230C00430000",
+      "failures": [
+       "R14: cost $910 exceeds buying power $155",
+       "R15: would deploy $1,745, over 95% of $990"
+      ]
+     }
+    ]
+   }
+  ],
+  "open_lots": [
+   "TSLA261230C00435000"
+  ],
+  "records": {
+   "decision_long_term": [],
+   "long_term_decision_features": [
+    {
+     "cost": 845.0,
+     "delta": 0.34,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 0,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "open_interest": 3000.0,
+     "quote_age_s": 2.0,
+     "signal": "long_term",
+     "spread_fraction": 0.01791,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.28% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    },
+    {
+     "cost": 910.0,
+     "delta": 0.37,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 1,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "open_interest": 3000.0,
+     "quote_age_s": 0.0,
+     "signal": "long_term",
+     "spread_fraction": 0.01105,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    }
+   ],
+   "long_term_gate_first": [
+    {
+     "direction": "up",
+     "examined_blockers": "{\"R14\": 3, \"R15\": 3}",
+     "first_allowed_ask": null,
+     "first_allowed_book_tier": null,
+     "first_allowed_carried": null,
+     "first_allowed_occ": null,
+     "first_allowed_quote_age_s": null,
+     "first_allowed_rank": null,
+     "live_allowed": 0,
+     "live_occ": "TSLA261230C00430000",
+     "live_refusing": "R15;R14",
+     "market_date": "2026-12-02",
+     "n_examined": 3,
+     "n_ranked": 4,
+     "walk_end": "exhausted"
+    },
+    {
+     "direction": "up",
+     "examined_blockers": "{}",
+     "first_allowed_ask": 8.45,
+     "first_allowed_book_tier": "warm",
+     "first_allowed_carried": 0,
+     "first_allowed_occ": "TSLA261230C00435000",
+     "first_allowed_quote_age_s": 2.0,
+     "first_allowed_rank": 1,
+     "live_allowed": 1,
+     "live_occ": "TSLA261230C00435000",
+     "live_refusing": null,
+     "market_date": "2026-12-02",
+     "n_examined": 0,
+     "n_ranked": 5,
+     "walk_end": "skipped"
+    }
+   ],
+   "long_term_prediction": [
+    {
+     "ask": 8.45,
+     "bid": 8.3,
+     "confidence": null,
+     "delta": 0.34,
+     "dte": 28,
+     "entry_price": 8.45,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 8.375,
+     "occ_symbol": "TSLA261230C00435000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": null,
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 1,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 435.0,
+     "theta": -0.6,
+     "vega": 0.3
+    },
+    {
+     "ask": 9.1,
+     "bid": 9.0,
+     "confidence": null,
+     "delta": 0.37,
+     "dte": 28,
+     "entry_price": 9.1,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 9.05,
+     "occ_symbol": "TSLA261230C00430000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": "R15;R14",
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 0,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 430.0,
+     "theta": -0.6,
+     "vega": 0.3
+    }
+   ],
+   "long_term_sizing_overlay": [
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    },
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    }
+   ],
+   "rejection_long_term": []
+  },
+  "venue_orders": [
+   {
+    "contract": "TSLA261230C00435000",
+    "limit": 8.45,
+    "reason": null,
+    "side": "buy",
+    "strategy": "long_term"
+   },
+   {
+    "contract": "TSLA261230C00435000",
+    "limit": 8.45,
+    "reason": null,
+    "side": "buy",
+    "strategy": "long_term"
+   }
+  ]
+ },
+ "entry_read_refused_falls_back_to_the_chain_row": {
+  "cycles": [
+   {
+    "at": "2026-12-02T10:00:00-05:00",
+    "exits": {},
+    "intents": [
+     {
+      "contract": "TSLA261230C00435000",
+      "direction": "up",
+      "limit": 8.4,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": null,
+       "cost": 840.0,
+       "delta": 0.34,
+       "direction": "up",
+       "dte": 28,
+       "fires_cap": 10,
+       "fires_today": 0,
+       "quote_age_s": 0.0,
+       "quote_stamp": null,
+       "spread_fraction": 0.011976047904191572,
+       "target_dte": 28,
+       "why": "+0.28% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 126.0,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: entry read gave nothing, priced off the chain row: TSLA261230C00435000: nothing was asked (no answer was scripted)",
+     "long_term: proposed TSLA261230C00435000 at $8.40 (direction up, cost $840)"
+    ],
+    "orders": [
+     {
+      "concession_ticks": null,
+      "contract": "TSLA261230C00435000",
+      "entry_read": {
+       "asked": false,
+       "attempt": 1,
+       "book_ask": 8.4,
+       "book_bid": 8.3,
+       "book_quote_age_s": 0.0,
+       "book_stamp": "2026-12-02T10:00:00-05:00",
+       "fresh_age_s": null,
+       "latency_ms": null,
+       "mode": "read_resend",
+       "requests": 0,
+       "usable": false,
+       "used": false,
+       "why": "nothing was asked (no answer was scripted)"
+      },
+      "exit": false,
+      "filled": 1,
+      "limit": 8.4,
+      "printed_bid": null,
+      "reason": null,
+      "status": "filled",
+      "strategy": "long_term"
+     }
+    ],
+    "verdicts": [
+     {
+      "allowed": true,
+      "codes": [],
+      "contract": "TSLA261230C00435000",
+      "failures": []
+     }
+    ]
+   },
+   {
+    "at": "2026-12-02T10:20:00-05:00",
+    "exits": {
+     "TSLA261230C00435000": [
+      "hold"
+     ]
+    },
+    "intents": [
+     {
+      "contract": "TSLA261230C00430000",
+      "direction": "up",
+      "limit": 9.1,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": null,
+       "cost": 910.0,
+       "delta": 0.37,
+       "direction": "up",
+       "dte": 28,
+       "entry_read": {
+        "asked": true,
+        "attempt": 1,
+        "book_ask": 9.1,
+        "book_bid": 9.0,
+        "book_quote_age_s": 0.0,
+        "book_stamp": "2026-12-02T10:20:00-05:00",
+        "fresh_age_s": 2.0,
+        "fresh_ask": 9.15,
+        "fresh_bid": 0.0,
+        "fresh_stamp": "2026-12-02T15:20:18+00:00",
+        "latency_ms": 300.0,
+        "mode": "read_resend",
+        "received_at": "2026-12-02T15:20:20+00:00",
+        "requests": 1,
+        "usable": false,
+        "used": true,
+        "why": "the read shows no two-sided market (bid 0.0, ask 9.15)"
+       },
+       "fires_cap": 10,
+       "fires_today": 1,
+       "quote_age_s": 0.0,
+       "quote_stamp": null,
+       "spread_fraction": 0.011049723756906037,
+       "target_dte": 28,
+       "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 136.5,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00430000 at $9.10 (direction up, cost $910)",
+     "long_term: refused on the fresh quote: TSLA261230C00430000: the read shows no two-sided market (bid 0.0, ask 9.15)"
+    ],
+    "orders": [],
+    "verdicts": [
+     {
+      "allowed": false,
+      "codes": [
+       "R3"
+      ],
+      "contract": "TSLA261230C00430000",
+      "failures": [
+       "R3: TSLA261230C00430000 the read shows no two-sided market (bid 0.0, ask 9.15)"
+      ]
+     }
+    ]
+   },
+   {
+    "at": "2026-12-02T10:40:00-05:00",
+    "exits": {
+     "TSLA261230C00435000": [
+      "hold"
+     ]
+    },
+    "intents": [
+     {
+      "contract": "TSLA261230C00430000",
+      "direction": "up",
+      "limit": 9.1,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": null,
+       "cost": 910.0,
+       "delta": 0.37,
+       "direction": "up",
+       "dte": 28,
+       "fires_cap": 10,
+       "fires_today": 1,
+       "quote_age_s": 0.0,
+       "quote_stamp": null,
+       "spread_fraction": 0.011049723756906037,
+       "target_dte": 28,
+       "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 136.5,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: entry read gave nothing, priced off the chain row: TSLA261230C00430000: its stamp is 120s old, past the 30s the exits accept",
+     "long_term: proposed TSLA261230C00430000 at $9.10 (direction up, cost $910)"
+    ],
+    "orders": [
+     {
+      "concession_ticks": null,
+      "contract": "TSLA261230C00430000",
+      "entry_read": {
+       "asked": true,
+       "attempt": 1,
+       "book_ask": 9.1,
+       "book_bid": 9.0,
+       "book_quote_age_s": 0.0,
+       "book_stamp": "2026-12-02T10:40:00-05:00",
+       "fresh_age_s": 120.0,
+       "fresh_ask": 9.15,
+       "fresh_bid": 9.0,
+       "fresh_stamp": "2026-12-02T15:38:20+00:00",
+       "latency_ms": 300.0,
+       "mode": "read_resend",
+       "received_at": "2026-12-02T15:40:20+00:00",
+       "requests": 1,
+       "usable": false,
+       "used": false,
+       "why": "its stamp is 120s old, past the 30s the exits accept"
+      },
+      "exit": false,
+      "filled": 1,
+      "limit": 9.1,
+      "printed_bid": null,
+      "reason": null,
+      "status": "filled",
+      "strategy": "long_term"
+     }
+    ],
+    "verdicts": [
+     {
+      "allowed": true,
+      "codes": [],
+      "contract": "TSLA261230C00430000",
+      "failures": []
+     }
+    ]
+   }
+  ],
+  "open_lots": [
+   "TSLA261230C00430000",
+   "TSLA261230C00435000"
+  ],
+  "records": {
+   "decision_long_term": [],
+   "long_term_decision_features": [
+    {
+     "cost": 840.0,
+     "delta": 0.34,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 0,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "open_interest": 3000.0,
+     "quote_age_s": 0.0,
+     "signal": "long_term",
+     "spread_fraction": 0.011976,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.28% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    },
+    {
+     "cost": 910.0,
+     "delta": 0.37,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 1,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "open_interest": 3000.0,
+     "quote_age_s": 0.0,
+     "signal": "long_term",
+     "spread_fraction": 0.01105,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    },
+    {
+     "cost": 910.0,
+     "delta": 0.37,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 1,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "open_interest": 3000.0,
+     "quote_age_s": 0.0,
+     "signal": "long_term",
+     "spread_fraction": 0.01105,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    }
+   ],
+   "long_term_gate_first": [
+    {
+     "direction": "up",
+     "examined_blockers": "{}",
+     "first_allowed_ask": 7.7,
+     "first_allowed_book_tier": "warm",
+     "first_allowed_carried": null,
+     "first_allowed_occ": "TSLA261230C00440000",
+     "first_allowed_quote_age_s": 0.0,
+     "first_allowed_rank": 2,
+     "live_allowed": 0,
+     "live_occ": "TSLA261230C00430000",
+     "live_refusing": "R3",
+     "market_date": "2026-12-02",
+     "n_examined": 1,
+     "n_ranked": 4,
+     "walk_end": "found"
+    },
+    {
+     "direction": "up",
+     "examined_blockers": "{}",
+     "first_allowed_ask": 8.4,
+     "first_allowed_book_tier": "warm",
+     "first_allowed_carried": null,
+     "first_allowed_occ": "TSLA261230C00435000",
+     "first_allowed_quote_age_s": 0.0,
+     "first_allowed_rank": 1,
+     "live_allowed": 1,
+     "live_occ": "TSLA261230C00435000",
+     "live_refusing": null,
+     "market_date": "2026-12-02",
+     "n_examined": 0,
+     "n_ranked": 5,
+     "walk_end": "skipped"
+    },
+    {
+     "direction": "up",
+     "examined_blockers": "{}",
+     "first_allowed_ask": 9.1,
+     "first_allowed_book_tier": "warm",
+     "first_allowed_carried": null,
+     "first_allowed_occ": "TSLA261230C00430000",
+     "first_allowed_quote_age_s": 0.0,
+     "first_allowed_rank": 1,
+     "live_allowed": 1,
+     "live_occ": "TSLA261230C00430000",
+     "live_refusing": null,
+     "market_date": "2026-12-02",
+     "n_examined": 0,
+     "n_ranked": 4,
+     "walk_end": "skipped"
+    }
+   ],
+   "long_term_prediction": [
+    {
+     "ask": 8.4,
+     "bid": 8.3,
+     "confidence": null,
+     "delta": 0.34,
+     "dte": 28,
+     "entry_price": 8.4,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 8.35,
+     "occ_symbol": "TSLA261230C00435000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": null,
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 1,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 435.0,
+     "theta": -0.6,
+     "vega": 0.3
+    },
+    {
+     "ask": 9.1,
+     "bid": 9.0,
+     "confidence": null,
+     "delta": 0.37,
+     "dte": 28,
+     "entry_price": 9.1,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 9.05,
+     "occ_symbol": "TSLA261230C00430000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": "R3",
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 0,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 430.0,
+     "theta": -0.6,
+     "vega": 0.3
+    },
+    {
+     "ask": 9.1,
+     "bid": 9.0,
+     "confidence": null,
+     "delta": 0.37,
+     "dte": 28,
+     "entry_price": 9.1,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 9.05,
+     "occ_symbol": "TSLA261230C00430000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": null,
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 1,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 430.0,
+     "theta": -0.6,
+     "vega": 0.3
+    }
+   ],
+   "long_term_sizing_overlay": [
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    },
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    },
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    }
+   ],
+   "rejection_long_term": []
+  },
+  "venue_orders": [
+   {
+    "contract": "TSLA261230C00435000",
+    "limit": 8.4,
+    "reason": null,
+    "side": "buy",
+    "strategy": "long_term"
+   },
+   {
+    "contract": "TSLA261230C00430000",
+    "limit": 9.1,
+    "reason": null,
+    "side": "buy",
+    "strategy": "long_term"
+   }
+  ]
+ },
+ "event_flatten": {
+  "cycles": [
+   {
+    "at": "2026-12-30T10:00:00-05:00",
+    "exits": {},
+    "intents": [],
+    "notes": [],
+    "orders": [
+     {
+      "concession_ticks": 3,
+      "contract": "TSLA270127C00440000",
+      "entry_read": null,
+      "exit": true,
+      "filled": 1,
+      "limit": 7.55,
+      "printed_bid": 7.7,
+      "reason": "long_term_event_flatten",
+      "status": "filled",
+      "strategy": "None"
+     }
+    ],
+    "verdicts": []
+   },
+   {
+    "at": "2026-12-30T10:01:00-05:00",
+    "exits": {},
+    "intents": [],
+    "notes": [],
+    "orders": [],
+    "verdicts": []
+   }
+  ],
+  "open_lots": [],
+  "records": {
+   "decision_long_term": [],
+   "long_term_decision_features": [],
+   "long_term_gate_first": [],
+   "long_term_prediction": [],
+   "long_term_sizing_overlay": [],
+   "rejection_long_term": []
+  },
+  "venue_orders": [
+   {
+    "contract": "TSLA270127C00440000",
+    "limit": 7.55,
+    "reason": "long_term_event_flatten",
+    "side": "sell",
+    "strategy": "None"
+   }
+  ]
+ },
+ "first_entry_cutoff_r23": {
+  "cycles": [
+   {
+    "at": "2026-12-02T09:49:00-05:00",
+    "exits": {},
+    "intents": [],
+    "notes": [],
+    "orders": [],
+    "verdicts": []
+   },
+   {
+    "at": "2026-12-02T09:50:00-05:00",
+    "exits": {},
+    "intents": [
+     {
+      "contract": "TSLA261230C00435000",
+      "direction": "up",
+      "limit": 8.45,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": false,
+       "cost": 844.9999999999999,
+       "delta": 0.34,
+       "direction": "up",
+       "dte": 28,
+       "entry_read": {
+        "asked": true,
+        "attempt": 1,
+        "book_ask": 8.4,
+        "book_bid": 8.3,
+        "book_quote_age_s": 0.0,
+        "book_stamp": "2026-12-02T09:50:00-05:00",
+        "drift": 0.05,
+        "fresh_age_s": 2.0,
+        "fresh_ask": 8.45,
+        "fresh_bid": 8.3,
+        "fresh_stamp": "2026-12-02T14:50:18+00:00",
+        "latency_ms": 300.0,
+        "mode": "read_resend",
+        "received_at": "2026-12-02T14:50:20+00:00",
+        "requests": 1,
+        "usable": true,
+        "used": true,
+        "why": "ok"
+       },
+       "fires_cap": 10,
+       "fires_today": 0,
+       "quote_age_s": 2.0,
+       "quote_stamp": "2026-12-02T14:50:20+00:00",
+       "spread_fraction": 0.01791044776119386,
+       "target_dte": 28,
+       "why": "+0.16% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 126.75,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00435000 at $8.40 (direction up, cost $840)"
+    ],
+    "orders": [
+     {
+      "concession_ticks": null,
+      "contract": "TSLA261230C00435000",
+      "entry_read": {
+       "asked": true,
+       "attempt": 1,
+       "book_ask": 8.4,
+       "book_bid": 8.3,
+       "book_quote_age_s": 0.0,
+       "book_stamp": "2026-12-02T09:50:00-05:00",
+       "drift": 0.05,
+       "fresh_age_s": 2.0,
+       "fresh_ask": 8.45,
+       "fresh_bid": 8.3,
+       "fresh_stamp": "2026-12-02T14:50:18+00:00",
+       "latency_ms": 300.0,
+       "mode": "read_resend",
+       "received_at": "2026-12-02T14:50:20+00:00",
+       "requests": 1,
+       "usable": true,
+       "used": true,
+       "why": "ok"
+      },
+      "exit": false,
+      "filled": 1,
+      "limit": 8.45,
+      "printed_bid": null,
+      "reason": null,
+      "status": "filled",
+      "strategy": "long_term"
+     }
+    ],
+    "verdicts": [
+     {
+      "allowed": true,
+      "codes": [],
+      "contract": "TSLA261230C00435000",
+      "failures": []
+     }
+    ]
+   }
+  ],
+  "open_lots": [
+   "TSLA261230C00435000"
+  ],
+  "records": {
+   "decision_long_term": [],
+   "long_term_decision_features": [
+    {
+     "cost": 845.0,
+     "delta": 0.34,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 0,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "open_interest": 3000.0,
+     "quote_age_s": 2.0,
+     "signal": "long_term",
+     "spread_fraction": 0.01791,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.16% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    }
+   ],
+   "long_term_gate_first": [
+    {
+     "direction": "up",
+     "examined_blockers": "{}",
+     "first_allowed_ask": 8.45,
+     "first_allowed_book_tier": "warm",
+     "first_allowed_carried": 0,
+     "first_allowed_occ": "TSLA261230C00435000",
+     "first_allowed_quote_age_s": 2.0,
+     "first_allowed_rank": 1,
+     "live_allowed": 1,
+     "live_occ": "TSLA261230C00435000",
+     "live_refusing": null,
+     "market_date": "2026-12-02",
+     "n_examined": 0,
+     "n_ranked": 5,
+     "walk_end": "skipped"
+    }
+   ],
+   "long_term_prediction": [
+    {
+     "ask": 8.45,
+     "bid": 8.3,
+     "confidence": null,
+     "delta": 0.34,
+     "dte": 28,
+     "entry_price": 8.45,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 8.375,
+     "occ_symbol": "TSLA261230C00435000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": null,
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 1,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 435.0,
+     "theta": -0.6,
+     "vega": 0.3
+    }
+   ],
+   "long_term_sizing_overlay": [
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    }
+   ],
+   "rejection_long_term": []
+  },
+  "venue_orders": [
+   {
+    "contract": "TSLA261230C00435000",
+    "limit": 8.45,
+    "reason": null,
+    "side": "buy",
+    "strategy": "long_term"
+   }
+  ]
+ },
+ "half_day_session_end": {
+  "cycles": [
+   {
+    "at": "2026-12-24T12:20:00-05:00",
+    "exits": {
+     "TSLA270121C00435000": [
+      "hold"
+     ]
+    },
+    "intents": [],
+    "notes": [],
+    "orders": [],
+    "verdicts": []
+   },
+   {
+    "at": "2026-12-24T12:40:00-05:00",
+    "exits": {},
+    "intents": [],
+    "notes": [],
+    "orders": [
+     {
+      "concession_ticks": 6,
+      "contract": "TSLA270121C00435000",
+      "entry_read": null,
+      "exit": true,
+      "filled": 1,
+      "limit": 8.1,
+      "printed_bid": 8.4,
+      "reason": "long_term_session_end",
+      "status": "filled",
+      "strategy": "None"
+     }
+    ],
+    "verdicts": []
+   }
+  ],
+  "open_lots": [],
+  "records": {
+   "decision_long_term": [],
+   "long_term_decision_features": [],
+   "long_term_gate_first": [],
+   "long_term_prediction": [],
+   "long_term_sizing_overlay": [],
+   "rejection_long_term": []
+  },
+  "venue_orders": [
+   {
+    "contract": "TSLA270121C00435000",
+    "limit": 8.1,
+    "reason": "long_term_session_end",
+    "side": "sell",
+    "strategy": "None"
+   }
+  ]
+ },
+ "hard_stop": {
+  "cycles": [
+   {
+    "at": "2026-12-02T10:00:00-05:00",
+    "exits": {},
+    "intents": [
+     {
+      "contract": "TSLA261230C00435000",
+      "direction": "up",
+      "limit": 8.45,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": false,
+       "cost": 844.9999999999999,
+       "delta": 0.34,
+       "direction": "up",
+       "dte": 28,
+       "entry_read": {
+        "asked": true,
+        "attempt": 1,
+        "book_ask": 8.4,
+        "book_bid": 8.3,
+        "book_quote_age_s": 0.0,
+        "book_stamp": "2026-12-02T10:00:00-05:00",
+        "drift": 0.05,
+        "fresh_age_s": 2.0,
+        "fresh_ask": 8.45,
+        "fresh_bid": 8.3,
+        "fresh_stamp": "2026-12-02T15:00:18+00:00",
+        "latency_ms": 300.0,
+        "mode": "read_resend",
+        "received_at": "2026-12-02T15:00:20+00:00",
+        "requests": 1,
+        "usable": true,
+        "used": true,
+        "why": "ok"
+       },
+       "fires_cap": 10,
+       "fires_today": 0,
+       "quote_age_s": 2.0,
+       "quote_stamp": "2026-12-02T15:00:20+00:00",
+       "spread_fraction": 0.01791044776119386,
+       "target_dte": 28,
+       "why": "+0.28% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 126.75,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00435000 at $8.40 (direction up, cost $840)"
+    ],
+    "orders": [
+     {
+      "concession_ticks": null,
+      "contract": "TSLA261230C00435000",
+      "entry_read": {
+       "asked": true,
+       "attempt": 1,
+       "book_ask": 8.4,
+       "book_bid": 8.3,
+       "book_quote_age_s": 0.0,
+       "book_stamp": "2026-12-02T10:00:00-05:00",
+       "drift": 0.05,
+       "fresh_age_s": 2.0,
+       "fresh_ask": 8.45,
+       "fresh_bid": 8.3,
+       "fresh_stamp": "2026-12-02T15:00:18+00:00",
+       "latency_ms": 300.0,
+       "mode": "read_resend",
+       "received_at": "2026-12-02T15:00:20+00:00",
+       "requests": 1,
+       "usable": true,
+       "used": true,
+       "why": "ok"
+      },
+      "exit": false,
+      "filled": 1,
+      "limit": 8.45,
+      "printed_bid": null,
+      "reason": null,
+      "status": "filled",
+      "strategy": "long_term"
+     }
+    ],
+    "verdicts": [
+     {
+      "allowed": true,
+      "codes": [],
+      "contract": "TSLA261230C00435000",
+      "failures": []
+     }
+    ]
+   },
+   {
+    "at": "2026-12-02T10:01:00-05:00",
+    "exits": {},
+    "intents": [
+     {
+      "contract": "TSLA261230C00430000",
+      "direction": "up",
+      "limit": 9.1,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": null,
+       "cost": 910.0,
+       "delta": 0.37,
+       "direction": "up",
+       "dte": 28,
+       "fires_cap": 10,
+       "fires_today": 1,
+       "quote_age_s": 0.0,
+       "quote_stamp": null,
+       "spread_fraction": 0.011049723756906037,
+       "target_dte": 28,
+       "why": "+0.29% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 136.5,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00430000 at $9.10 (direction up, cost $910)"
+    ],
+    "orders": [
+     {
+      "concession_ticks": 3,
+      "contract": "TSLA261230C00435000",
+      "entry_read": null,
+      "exit": true,
+      "filled": 1,
+      "limit": 6.95,
+      "printed_bid": 7.1,
+      "reason": "long_term_stop",
+      "status": "filled",
+      "strategy": "None"
+     }
+    ],
+    "verdicts": [
+     {
+      "allowed": false,
+      "codes": [
+       "R14",
+       "R15"
+      ],
+      "contract": "TSLA261230C00430000",
+      "failures": [
+       "R14: cost $910 exceeds buying power $850",
+       "R15: would deploy $910, over 95% of $850"
+      ]
+     }
+    ]
+   }
+  ],
+  "open_lots": [],
+  "records": {
+   "decision_long_term": [],
+   "long_term_decision_features": [
+    {
+     "cost": 845.0,
+     "delta": 0.34,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 0,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "open_interest": 3000.0,
+     "quote_age_s": 2.0,
+     "signal": "long_term",
+     "spread_fraction": 0.01791,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.28% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    },
+    {
+     "cost": 910.0,
+     "delta": 0.37,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 1,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "open_interest": 3000.0,
+     "quote_age_s": 0.0,
+     "signal": "long_term",
+     "spread_fraction": 0.01105,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.29% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    }
+   ],
+   "long_term_gate_first": [
+    {
+     "direction": "up",
+     "examined_blockers": "{}",
+     "first_allowed_ask": 7.7,
+     "first_allowed_book_tier": "warm",
+     "first_allowed_carried": null,
+     "first_allowed_occ": "TSLA261230C00440000",
+     "first_allowed_quote_age_s": 0.0,
+     "first_allowed_rank": 2,
+     "live_allowed": 0,
+     "live_occ": "TSLA261230C00430000",
+     "live_refusing": "R15;R14",
+     "market_date": "2026-12-02",
+     "n_examined": 1,
+     "n_ranked": 4,
+     "walk_end": "found"
+    },
+    {
+     "direction": "up",
+     "examined_blockers": "{}",
+     "first_allowed_ask": 8.45,
+     "first_allowed_book_tier": "warm",
+     "first_allowed_carried": 0,
+     "first_allowed_occ": "TSLA261230C00435000",
+     "first_allowed_quote_age_s": 2.0,
+     "first_allowed_rank": 1,
+     "live_allowed": 1,
+     "live_occ": "TSLA261230C00435000",
+     "live_refusing": null,
+     "market_date": "2026-12-02",
+     "n_examined": 0,
+     "n_ranked": 5,
+     "walk_end": "skipped"
+    }
+   ],
+   "long_term_prediction": [
+    {
+     "ask": 8.45,
+     "bid": 8.3,
+     "confidence": null,
+     "delta": 0.34,
+     "dte": 28,
+     "entry_price": 8.45,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 8.375,
+     "occ_symbol": "TSLA261230C00435000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": null,
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 1,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 435.0,
+     "theta": -0.6,
+     "vega": 0.3
+    },
+    {
+     "ask": 9.1,
+     "bid": 9.0,
+     "confidence": null,
+     "delta": 0.37,
+     "dte": 28,
+     "entry_price": 9.1,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 9.05,
+     "occ_symbol": "TSLA261230C00430000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": "R15;R14",
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 0,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 430.0,
+     "theta": -0.6,
+     "vega": 0.3
+    }
+   ],
+   "long_term_sizing_overlay": [
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    },
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    }
+   ],
+   "rejection_long_term": []
+  },
+  "venue_orders": [
+   {
+    "contract": "TSLA261230C00435000",
+    "limit": 8.45,
+    "reason": null,
+    "side": "buy",
+    "strategy": "long_term"
+   },
+   {
+    "contract": "TSLA261230C00435000",
+    "limit": 6.95,
+    "reason": "long_term_stop",
+    "side": "sell",
+    "strategy": "None"
+   }
+  ]
+ },
+ "held_top_contract_next_one_bought": {
+  "cycles": [
+   {
+    "at": "2026-12-02T10:00:00-05:00",
+    "exits": {},
+    "intents": [
+     {
+      "contract": "TSLA261230C00435000",
+      "direction": "up",
+      "limit": 8.45,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": false,
+       "cost": 844.9999999999999,
+       "delta": 0.34,
+       "direction": "up",
+       "dte": 28,
+       "entry_read": {
+        "asked": true,
+        "attempt": 1,
+        "book_ask": 8.4,
+        "book_bid": 8.3,
+        "book_quote_age_s": 0.0,
+        "book_stamp": "2026-12-02T10:00:00-05:00",
+        "drift": 0.05,
+        "fresh_age_s": 2.0,
+        "fresh_ask": 8.45,
+        "fresh_bid": 8.3,
+        "fresh_stamp": "2026-12-02T15:00:18+00:00",
+        "latency_ms": 300.0,
+        "mode": "read_resend",
+        "received_at": "2026-12-02T15:00:20+00:00",
+        "requests": 1,
+        "usable": true,
+        "used": true,
+        "why": "ok"
+       },
+       "fires_cap": 10,
+       "fires_today": 0,
+       "quote_age_s": 2.0,
+       "quote_stamp": "2026-12-02T15:00:20+00:00",
+       "spread_fraction": 0.01791044776119386,
+       "target_dte": 28,
+       "why": "+0.28% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 126.75,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00435000 at $8.40 (direction up, cost $840)"
+    ],
+    "orders": [
+     {
+      "concession_ticks": null,
+      "contract": "TSLA261230C00435000",
+      "entry_read": {
+       "asked": true,
+       "attempt": 1,
+       "book_ask": 8.4,
+       "book_bid": 8.3,
+       "book_quote_age_s": 0.0,
+       "book_stamp": "2026-12-02T10:00:00-05:00",
+       "drift": 0.05,
+       "fresh_age_s": 2.0,
+       "fresh_ask": 8.45,
+       "fresh_bid": 8.3,
+       "fresh_stamp": "2026-12-02T15:00:18+00:00",
+       "latency_ms": 300.0,
+       "mode": "read_resend",
+       "received_at": "2026-12-02T15:00:20+00:00",
+       "requests": 1,
+       "usable": true,
+       "used": true,
+       "why": "ok"
+      },
+      "exit": false,
+      "filled": 1,
+      "limit": 8.45,
+      "printed_bid": null,
+      "reason": null,
+      "status": "filled",
+      "strategy": "long_term"
+     }
+    ],
+    "verdicts": [
+     {
+      "allowed": true,
+      "codes": [],
+      "contract": "TSLA261230C00435000",
+      "failures": []
+     }
+    ]
+   },
+   {
+    "at": "2026-12-02T10:02:00-05:00",
+    "exits": {
+     "TSLA261230C00435000": [
+      "hold"
+     ]
+    },
+    "intents": [
+     {
+      "contract": "TSLA261230C00430000",
+      "direction": "up",
+      "limit": 9.15,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": false,
+       "cost": 915.0,
+       "delta": 0.37,
+       "direction": "up",
+       "dte": 28,
+       "entry_read": {
+        "asked": true,
+        "attempt": 1,
+        "book_ask": 9.1,
+        "book_bid": 9.0,
+        "book_quote_age_s": 0.0,
+        "book_stamp": "2026-12-02T10:02:00-05:00",
+        "drift": 0.05,
+        "fresh_age_s": 2.0,
+        "fresh_ask": 9.15,
+        "fresh_bid": 9.0,
+        "fresh_stamp": "2026-12-02T15:02:18+00:00",
+        "latency_ms": 300.0,
+        "mode": "read_resend",
+        "received_at": "2026-12-02T15:02:20+00:00",
+        "requests": 1,
+        "usable": true,
+        "used": true,
+        "why": "ok"
+       },
+       "fires_cap": 10,
+       "fires_today": 1,
+       "quote_age_s": 2.0,
+       "quote_stamp": "2026-12-02T15:02:20+00:00",
+       "spread_fraction": 0.016528925619834753,
+       "target_dte": 28,
+       "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 137.25,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00430000 at $9.10 (direction up, cost $910)"
+    ],
+    "orders": [
+     {
+      "concession_ticks": null,
+      "contract": "TSLA261230C00430000",
+      "entry_read": {
+       "asked": true,
+       "attempt": 1,
+       "book_ask": 9.1,
+       "book_bid": 9.0,
+       "book_quote_age_s": 0.0,
+       "book_stamp": "2026-12-02T10:02:00-05:00",
+       "drift": 0.05,
+       "fresh_age_s": 2.0,
+       "fresh_ask": 9.15,
+       "fresh_bid": 9.0,
+       "fresh_stamp": "2026-12-02T15:02:18+00:00",
+       "latency_ms": 300.0,
+       "mode": "read_resend",
+       "received_at": "2026-12-02T15:02:20+00:00",
+       "requests": 1,
+       "usable": true,
+       "used": true,
+       "why": "ok"
+      },
+      "exit": false,
+      "filled": 1,
+      "limit": 9.15,
+      "printed_bid": null,
+      "reason": null,
+      "status": "filled",
+      "strategy": "long_term"
+     }
+    ],
+    "verdicts": [
+     {
+      "allowed": true,
+      "codes": [],
+      "contract": "TSLA261230C00430000",
+      "failures": []
+     }
+    ]
+   },
+   {
+    "at": "2026-12-02T10:04:00-05:00",
+    "exits": {
+     "TSLA261230C00430000": [
+      "hold"
+     ],
+     "TSLA261230C00435000": [
+      "hold"
+     ]
+    },
+    "intents": [
+     {
+      "contract": "TSLA261230C00440000",
+      "direction": "up",
+      "limit": 7.7,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": null,
+       "cost": 770.0,
+       "delta": 0.31,
+       "direction": "up",
+       "dte": 28,
+       "fires_cap": 10,
+       "fires_today": 2,
+       "quote_age_s": 0.0,
+       "quote_stamp": null,
+       "spread_fraction": 0.013071895424836671,
+       "target_dte": 28,
+       "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 115.5,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00440000 at $7.70 (direction up, cost $770)"
+    ],
+    "orders": [],
+    "verdicts": [
+     {
+      "allowed": false,
+      "codes": [
+       "R14",
+       "R15",
+       "R21"
+      ],
+      "contract": "TSLA261230C00440000",
+      "failures": [
+       "R14: cost $770 exceeds buying power $240",
+       "R15: would deploy $2,510, over 95% of $1,980",
+       "R21: $1,760 already open in long-term lots plus $770 more would reach $2,530, over the $2,000 long-term capital envelope"
+      ]
+     }
+    ]
+   }
+  ],
+  "open_lots": [
+   "TSLA261230C00430000",
+   "TSLA261230C00435000"
+  ],
+  "records": {
+   "decision_long_term": [],
+   "long_term_decision_features": [
+    {
+     "cost": 770.0,
+     "delta": 0.31,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 2,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00440000",
+     "open_interest": 3000.0,
+     "quote_age_s": 0.0,
+     "signal": "long_term",
+     "spread_fraction": 0.013072,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    },
+    {
+     "cost": 845.0,
+     "delta": 0.34,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 0,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "open_interest": 3000.0,
+     "quote_age_s": 2.0,
+     "signal": "long_term",
+     "spread_fraction": 0.01791,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.28% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    },
+    {
+     "cost": 915.0,
+     "delta": 0.37,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 1,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "open_interest": 3000.0,
+     "quote_age_s": 2.0,
+     "signal": "long_term",
+     "spread_fraction": 0.016529,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    }
+   ],
+   "long_term_gate_first": [
+    {
+     "direction": "up",
+     "examined_blockers": "{\"R14\": 2, \"R15\": 2, \"R21\": 2}",
+     "first_allowed_ask": null,
+     "first_allowed_book_tier": null,
+     "first_allowed_carried": null,
+     "first_allowed_occ": null,
+     "first_allowed_quote_age_s": null,
+     "first_allowed_rank": null,
+     "live_allowed": 0,
+     "live_occ": "TSLA261230C00440000",
+     "live_refusing": "R15;R14;R21",
+     "market_date": "2026-12-02",
+     "n_examined": 2,
+     "n_ranked": 3,
+     "walk_end": "exhausted"
+    },
+    {
+     "direction": "up",
+     "examined_blockers": "{}",
+     "first_allowed_ask": 8.45,
+     "first_allowed_book_tier": "warm",
+     "first_allowed_carried": 0,
+     "first_allowed_occ": "TSLA261230C00435000",
+     "first_allowed_quote_age_s": 2.0,
+     "first_allowed_rank": 1,
+     "live_allowed": 1,
+     "live_occ": "TSLA261230C00435000",
+     "live_refusing": null,
+     "market_date": "2026-12-02",
+     "n_examined": 0,
+     "n_ranked": 5,
+     "walk_end": "skipped"
+    },
+    {
+     "direction": "up",
+     "examined_blockers": "{}",
+     "first_allowed_ask": 9.15,
+     "first_allowed_book_tier": "warm",
+     "first_allowed_carried": 0,
+     "first_allowed_occ": "TSLA261230C00430000",
+     "first_allowed_quote_age_s": 2.0,
+     "first_allowed_rank": 1,
+     "live_allowed": 1,
+     "live_occ": "TSLA261230C00430000",
+     "live_refusing": null,
+     "market_date": "2026-12-02",
+     "n_examined": 0,
+     "n_ranked": 4,
+     "walk_end": "skipped"
+    }
+   ],
+   "long_term_prediction": [
+    {
+     "ask": 7.7,
+     "bid": 7.6,
+     "confidence": null,
+     "delta": 0.31,
+     "dte": 28,
+     "entry_price": 7.7,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 7.65,
+     "occ_symbol": "TSLA261230C00440000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": "R15;R14;R21",
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 0,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 440.0,
+     "theta": -0.6,
+     "vega": 0.3
+    },
+    {
+     "ask": 8.45,
+     "bid": 8.3,
+     "confidence": null,
+     "delta": 0.34,
+     "dte": 28,
+     "entry_price": 8.45,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 8.375,
+     "occ_symbol": "TSLA261230C00435000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": null,
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 1,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 435.0,
+     "theta": -0.6,
+     "vega": 0.3
+    },
+    {
+     "ask": 9.15,
+     "bid": 9.0,
+     "confidence": null,
+     "delta": 0.37,
+     "dte": 28,
+     "entry_price": 9.15,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 9.075,
+     "occ_symbol": "TSLA261230C00430000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": null,
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 1,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 430.0,
+     "theta": -0.6,
+     "vega": 0.3
+    }
+   ],
+   "long_term_sizing_overlay": [
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    },
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    },
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00440000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    }
+   ],
+   "rejection_long_term": []
+  },
+  "venue_orders": [
+   {
+    "contract": "TSLA261230C00435000",
+    "limit": 8.45,
+    "reason": null,
+    "side": "buy",
+    "strategy": "long_term"
+   },
+   {
+    "contract": "TSLA261230C00430000",
+    "limit": 9.15,
+    "reason": null,
+    "side": "buy",
+    "strategy": "long_term"
+   }
+  ]
+ },
+ "max_hold": {
+  "cycles": [
+   {
+    "at": "2026-12-02T10:00:00-05:00",
+    "exits": {},
+    "intents": [],
+    "notes": [],
+    "orders": [
+     {
+      "concession_ticks": 3,
+      "contract": "TSLA261230C00445000",
+      "entry_read": null,
+      "exit": true,
+      "filled": 1,
+      "limit": 6.85,
+      "printed_bid": 7.0,
+      "reason": "long_term_max_hold",
+      "status": "filled",
+      "strategy": "None"
+     }
+    ],
+    "verdicts": []
+   },
+   {
+    "at": "2026-12-02T10:01:00-05:00",
+    "exits": {},
+    "intents": [],
+    "notes": [],
+    "orders": [],
+    "verdicts": []
+   }
+  ],
+  "open_lots": [],
+  "records": {
+   "decision_long_term": [],
+   "long_term_decision_features": [],
+   "long_term_gate_first": [],
+   "long_term_prediction": [],
+   "long_term_sizing_overlay": [],
+   "rejection_long_term": []
+  },
+  "venue_orders": [
+   {
+    "contract": "TSLA261230C00445000",
+    "limit": 6.85,
+    "reason": "long_term_max_hold",
+    "side": "sell",
+    "strategy": "None"
+   }
+  ]
+ },
+ "one_side_r22": {
+  "cycles": [
+   {
+    "at": "2026-12-02T10:00:00-05:00",
+    "exits": {
+     "TSLA261230C00435000": [
+      "hold"
+     ]
+    },
+    "intents": [
+     {
+      "contract": "TSLA261230P00365000",
+      "direction": "down",
+      "limit": 8.4,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": null,
+       "cost": 840.0,
+       "delta": -0.34,
+       "direction": "down",
+       "dte": 28,
+       "fires_cap": 10,
+       "fires_today": 1,
+       "quote_age_s": 0.0,
+       "quote_stamp": null,
+       "spread_fraction": 0.011976047904191572,
+       "target_dte": 28,
+       "why": "-0.28% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 126.0,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230P00365000 at $8.40 (direction down, cost $840)"
+    ],
+    "orders": [],
+    "verdicts": [
+     {
+      "allowed": false,
+      "codes": [
+       "R22"
+      ],
+      "contract": "TSLA261230P00365000",
+      "failures": [
+       "R22: a long-term call lot is already open, so a long-term put is not bought beside it (long_term_one_side_only)"
+      ]
+     }
+    ]
+   },
+   {
+    "at": "2026-12-02T10:01:00-05:00",
+    "exits": {
+     "TSLA261230C00435000": [
+      "hold"
+     ]
+    },
+    "intents": [
+     {
+      "contract": "TSLA261230P00365000",
+      "direction": "down",
+      "limit": 8.4,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": null,
+       "cost": 840.0,
+       "delta": -0.34,
+       "direction": "down",
+       "dte": 28,
+       "fires_cap": 10,
+       "fires_today": 1,
+       "quote_age_s": 0.0,
+       "quote_stamp": null,
+       "spread_fraction": 0.011976047904191572,
+       "target_dte": 28,
+       "why": "-0.29% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 126.0,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230P00365000 at $8.40 (direction down, cost $840)"
+    ],
+    "orders": [],
+    "verdicts": [
+     {
+      "allowed": false,
+      "codes": [
+       "R22"
+      ],
+      "contract": "TSLA261230P00365000",
+      "failures": [
+       "R22: a long-term call lot is already open, so a long-term put is not bought beside it (long_term_one_side_only)"
+      ]
+     }
+    ]
+   }
+  ],
+  "open_lots": [
+   "TSLA261230C00435000"
+  ],
+  "records": {
+   "decision_long_term": [],
+   "long_term_decision_features": [
+    {
+     "cost": 840.0,
+     "delta": -0.34,
+     "direction": "down",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 1,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230P00365000",
+     "open_interest": 3000.0,
+     "quote_age_s": 0.0,
+     "signal": "long_term",
+     "spread_fraction": 0.011976,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "-0.28% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    },
+    {
+     "cost": 840.0,
+     "delta": -0.34,
+     "direction": "down",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 1,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230P00365000",
+     "open_interest": 3000.0,
+     "quote_age_s": 0.0,
+     "signal": "long_term",
+     "spread_fraction": 0.011976,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "-0.29% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    }
+   ],
+   "long_term_gate_first": [
+    {
+     "direction": "down",
+     "examined_blockers": "{\"R22\": 4}",
+     "first_allowed_ask": null,
+     "first_allowed_book_tier": null,
+     "first_allowed_carried": null,
+     "first_allowed_occ": null,
+     "first_allowed_quote_age_s": null,
+     "first_allowed_rank": null,
+     "live_allowed": 0,
+     "live_occ": "TSLA261230P00365000",
+     "live_refusing": "R22",
+     "market_date": "2026-12-02",
+     "n_examined": 4,
+     "n_ranked": 5,
+     "walk_end": "exhausted"
+    },
+    {
+     "direction": "down",
+     "examined_blockers": "{\"R22\": 4}",
+     "first_allowed_ask": null,
+     "first_allowed_book_tier": null,
+     "first_allowed_carried": null,
+     "first_allowed_occ": null,
+     "first_allowed_quote_age_s": null,
+     "first_allowed_rank": null,
+     "live_allowed": 0,
+     "live_occ": "TSLA261230P00365000",
+     "live_refusing": "R22",
+     "market_date": "2026-12-02",
+     "n_examined": 4,
+     "n_ranked": 5,
+     "walk_end": "exhausted"
+    }
+   ],
+   "long_term_prediction": [
+    {
+     "ask": 8.4,
+     "bid": 8.3,
+     "confidence": null,
+     "delta": -0.34,
+     "dte": 28,
+     "entry_price": 8.4,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 8.35,
+     "occ_symbol": "TSLA261230P00365000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": "R22",
+     "resolution": null,
+     "resolved": 0,
+     "right": "P",
+     "risk_allowed": 0,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 365.0,
+     "theta": -0.6,
+     "vega": 0.3
+    },
+    {
+     "ask": 8.4,
+     "bid": 8.3,
+     "confidence": null,
+     "delta": -0.34,
+     "dte": 28,
+     "entry_price": 8.4,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 8.35,
+     "occ_symbol": "TSLA261230P00365000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": "R22",
+     "resolution": null,
+     "resolved": 0,
+     "right": "P",
+     "risk_allowed": 0,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 365.0,
+     "theta": -0.6,
+     "vega": 0.3
+    }
+   ],
+   "long_term_sizing_overlay": [
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230P00365000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    },
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230P00365000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    }
+   ],
+   "rejection_long_term": []
+  },
+  "venue_orders": []
+ },
+ "profit_floor_sale_and_pause": {
+  "cycles": [
+   {
+    "at": "2026-12-02T10:00:00-05:00",
+    "exits": {},
+    "intents": [
+     {
+      "contract": "TSLA261230C00435000",
+      "direction": "up",
+      "limit": 8.45,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": false,
+       "cost": 844.9999999999999,
+       "delta": 0.34,
+       "direction": "up",
+       "dte": 28,
+       "entry_read": {
+        "asked": true,
+        "attempt": 1,
+        "book_ask": 8.4,
+        "book_bid": 8.3,
+        "book_quote_age_s": 0.0,
+        "book_stamp": "2026-12-02T10:00:00-05:00",
+        "drift": 0.05,
+        "fresh_age_s": 2.0,
+        "fresh_ask": 8.45,
+        "fresh_bid": 8.3,
+        "fresh_stamp": "2026-12-02T15:00:18+00:00",
+        "latency_ms": 300.0,
+        "mode": "read_resend",
+        "received_at": "2026-12-02T15:00:20+00:00",
+        "requests": 1,
+        "usable": true,
+        "used": true,
+        "why": "ok"
+       },
+       "fires_cap": 10,
+       "fires_today": 0,
+       "quote_age_s": 2.0,
+       "quote_stamp": "2026-12-02T15:00:20+00:00",
+       "spread_fraction": 0.01791044776119386,
+       "target_dte": 28,
+       "why": "+0.28% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 126.75,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00435000 at $8.40 (direction up, cost $840)"
+    ],
+    "orders": [
+     {
+      "concession_ticks": null,
+      "contract": "TSLA261230C00435000",
+      "entry_read": {
+       "asked": true,
+       "attempt": 1,
+       "book_ask": 8.4,
+       "book_bid": 8.3,
+       "book_quote_age_s": 0.0,
+       "book_stamp": "2026-12-02T10:00:00-05:00",
+       "drift": 0.05,
+       "fresh_age_s": 2.0,
+       "fresh_ask": 8.45,
+       "fresh_bid": 8.3,
+       "fresh_stamp": "2026-12-02T15:00:18+00:00",
+       "latency_ms": 300.0,
+       "mode": "read_resend",
+       "received_at": "2026-12-02T15:00:20+00:00",
+       "requests": 1,
+       "usable": true,
+       "used": true,
+       "why": "ok"
+      },
+      "exit": false,
+      "filled": 1,
+      "limit": 8.45,
+      "printed_bid": null,
+      "reason": null,
+      "status": "filled",
+      "strategy": "long_term"
+     }
+    ],
+    "verdicts": [
+     {
+      "allowed": true,
+      "codes": [],
+      "contract": "TSLA261230C00435000",
+      "failures": []
+     }
+    ]
+   },
+   {
+    "at": "2026-12-02T10:01:00-05:00",
+    "exits": {
+     "TSLA261230C00435000": [
+      "hold"
+     ]
+    },
+    "intents": [
+     {
+      "contract": "TSLA261230C00430000",
+      "direction": "up",
+      "limit": 9.1,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": null,
+       "cost": 910.0,
+       "delta": 0.37,
+       "direction": "up",
+       "dte": 28,
+       "fires_cap": 10,
+       "fires_today": 1,
+       "quote_age_s": 0.0,
+       "quote_stamp": null,
+       "spread_fraction": 0.011049723756906037,
+       "target_dte": 28,
+       "why": "+0.29% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 136.5,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00430000 at $9.10 (direction up, cost $910)"
+    ],
+    "orders": [],
+    "verdicts": [
+     {
+      "allowed": false,
+      "codes": [
+       "R14",
+       "R15"
+      ],
+      "contract": "TSLA261230C00430000",
+      "failures": [
+       "R14: cost $910 exceeds buying power $155",
+       "R15: would deploy $1,849, over 95% of $1,094"
+      ]
+     }
+    ]
+   },
+   {
+    "at": "2026-12-02T10:02:00-05:00",
+    "exits": {
+     "TSLA261230C00435000": [
+      "hold"
+     ]
+    },
+    "intents": [
+     {
+      "contract": "TSLA261230C00430000",
+      "direction": "up",
+      "limit": 9.1,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": null,
+       "cost": 910.0,
+       "delta": 0.37,
+       "direction": "up",
+       "dte": 28,
+       "fires_cap": 10,
+       "fires_today": 1,
+       "quote_age_s": 0.0,
+       "quote_stamp": null,
+       "spread_fraction": 0.011049723756906037,
+       "target_dte": 28,
+       "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 136.5,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00430000 at $9.10 (direction up, cost $910)"
+    ],
+    "orders": [],
+    "verdicts": [
+     {
+      "allowed": false,
+      "codes": [
+       "R14",
+       "R15"
+      ],
+      "contract": "TSLA261230C00430000",
+      "failures": [
+       "R14: cost $910 exceeds buying power $155",
+       "R15: would deploy $1,819, over 95% of $1,064"
+      ]
+     }
+    ]
+   },
+   {
+    "at": "2026-12-02T10:03:00-05:00",
+    "exits": {},
+    "intents": [],
+    "notes": [
+     "long_term: paused, a lot was sold by the profit floor 0 trading minutes ago; no new long_term entry (any contract, any side) until 15 trading minutes have passed (no entry in TSLA261230C00430000)",
+     "long_term: proposed TSLA261230C00430000 at $9.10 (direction up, cost $910)"
+    ],
+    "orders": [
+     {
+      "concession_ticks": 3,
+      "contract": "TSLA261230C00435000",
+      "entry_read": null,
+      "exit": true,
+      "filled": 1,
+      "limit": 8.6,
+      "printed_bid": 8.79,
+      "reason": "long_term_profit_floor",
+      "status": "filled",
+      "strategy": "None"
+     }
+    ],
+    "verdicts": []
+   },
+   {
+    "at": "2026-12-02T10:08:00-05:00",
+    "exits": {},
+    "intents": [],
+    "notes": [
+     "long_term: paused, a lot was sold by the profit floor 5 trading minutes ago; no new long_term entry (any contract, any side) until 15 trading minutes have passed (no entry in TSLA261230C00430000)",
+     "long_term: proposed TSLA261230C00430000 at $9.10 (direction up, cost $910)"
+    ],
+    "orders": [],
+    "verdicts": []
+   },
+   {
+    "at": "2026-12-02T10:20:00-05:00",
+    "exits": {
+     "TSLA261230C00435000": [
+      "long_term_profit_floor"
+     ]
+    },
+    "intents": [
+     {
+      "contract": "TSLA261230C00435000",
+      "direction": "up",
+      "limit": 8.94,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": false,
+       "cost": 894.0,
+       "delta": 0.34,
+       "direction": "up",
+       "dte": 28,
+       "entry_read": {
+        "asked": true,
+        "attempt": 1,
+        "book_ask": 8.89,
+        "book_bid": 8.79,
+        "book_quote_age_s": 0.0,
+        "book_stamp": "2026-12-02T10:20:00-05:00",
+        "drift": 0.05,
+        "fresh_age_s": 2.0,
+        "fresh_ask": 8.94,
+        "fresh_bid": 8.79,
+        "fresh_stamp": "2026-12-02T15:20:18+00:00",
+        "latency_ms": 300.0,
+        "mode": "read_resend",
+        "received_at": "2026-12-02T15:20:20+00:00",
+        "requests": 1,
+        "usable": true,
+        "used": true,
+        "why": "ok"
+       },
+       "fires_cap": 10,
+       "fires_today": 1,
+       "quote_age_s": 2.0,
+       "quote_stamp": "2026-12-02T15:20:20+00:00",
+       "spread_fraction": 0.016920473773265693,
+       "target_dte": 28,
+       "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 134.1,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00435000 at $8.89 (direction up, cost $889)"
+    ],
+    "orders": [
+     {
+      "concession_ticks": null,
+      "contract": "TSLA261230C00435000",
+      "entry_read": {
+       "asked": true,
+       "attempt": 1,
+       "book_ask": 8.89,
+       "book_bid": 8.79,
+       "book_quote_age_s": 0.0,
+       "book_stamp": "2026-12-02T10:20:00-05:00",
+       "drift": 0.05,
+       "fresh_age_s": 2.0,
+       "fresh_ask": 8.94,
+       "fresh_bid": 8.79,
+       "fresh_stamp": "2026-12-02T15:20:18+00:00",
+       "latency_ms": 300.0,
+       "mode": "read_resend",
+       "received_at": "2026-12-02T15:20:20+00:00",
+       "requests": 1,
+       "usable": true,
+       "used": true,
+       "why": "ok"
+      },
+      "exit": false,
+      "filled": 1,
+      "limit": 8.94,
+      "printed_bid": null,
+      "reason": null,
+      "status": "filled",
+      "strategy": "long_term"
+     }
+    ],
+    "verdicts": [
+     {
+      "allowed": true,
+      "codes": [],
+      "contract": "TSLA261230C00435000",
+      "failures": []
+     }
+    ]
+   }
+  ],
+  "open_lots": [
+   "TSLA261230C00435000"
+  ],
+  "records": {
+   "decision_long_term": [],
+   "long_term_decision_features": [
+    {
+     "cost": 845.0,
+     "delta": 0.34,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 0,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "open_interest": 3000.0,
+     "quote_age_s": 2.0,
+     "signal": "long_term",
+     "spread_fraction": 0.01791,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.28% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    },
+    {
+     "cost": 894.0,
+     "delta": 0.34,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 1,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "open_interest": 3000.0,
+     "quote_age_s": 2.0,
+     "signal": "long_term",
+     "spread_fraction": 0.01692,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    },
+    {
+     "cost": 910.0,
+     "delta": 0.37,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 1,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "open_interest": 3000.0,
+     "quote_age_s": 0.0,
+     "signal": "long_term",
+     "spread_fraction": 0.01105,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.29% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    },
+    {
+     "cost": 910.0,
+     "delta": 0.37,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 1,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "open_interest": 3000.0,
+     "quote_age_s": 0.0,
+     "signal": "long_term",
+     "spread_fraction": 0.01105,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    }
+   ],
+   "long_term_gate_first": [
+    {
+     "direction": "up",
+     "examined_blockers": "{\"R14\": 3, \"R15\": 3}",
+     "first_allowed_ask": null,
+     "first_allowed_book_tier": null,
+     "first_allowed_carried": null,
+     "first_allowed_occ": null,
+     "first_allowed_quote_age_s": null,
+     "first_allowed_rank": null,
+     "live_allowed": 0,
+     "live_occ": "TSLA261230C00430000",
+     "live_refusing": "R15;R14",
+     "market_date": "2026-12-02",
+     "n_examined": 3,
+     "n_ranked": 4,
+     "walk_end": "exhausted"
+    },
+    {
+     "direction": "up",
+     "examined_blockers": "{\"R14\": 3, \"R15\": 3}",
+     "first_allowed_ask": null,
+     "first_allowed_book_tier": null,
+     "first_allowed_carried": null,
+     "first_allowed_occ": null,
+     "first_allowed_quote_age_s": null,
+     "first_allowed_rank": null,
+     "live_allowed": 0,
+     "live_occ": "TSLA261230C00430000",
+     "live_refusing": "R15;R14",
+     "market_date": "2026-12-02",
+     "n_examined": 3,
+     "n_ranked": 4,
+     "walk_end": "exhausted"
+    },
+    {
+     "direction": "up",
+     "examined_blockers": "{}",
+     "first_allowed_ask": 8.45,
+     "first_allowed_book_tier": "warm",
+     "first_allowed_carried": 0,
+     "first_allowed_occ": "TSLA261230C00435000",
+     "first_allowed_quote_age_s": 2.0,
+     "first_allowed_rank": 1,
+     "live_allowed": 1,
+     "live_occ": "TSLA261230C00435000",
+     "live_refusing": null,
+     "market_date": "2026-12-02",
+     "n_examined": 0,
+     "n_ranked": 5,
+     "walk_end": "skipped"
+    },
+    {
+     "direction": "up",
+     "examined_blockers": "{}",
+     "first_allowed_ask": 8.94,
+     "first_allowed_book_tier": "warm",
+     "first_allowed_carried": 0,
+     "first_allowed_occ": "TSLA261230C00435000",
+     "first_allowed_quote_age_s": 2.0,
+     "first_allowed_rank": 1,
+     "live_allowed": 1,
+     "live_occ": "TSLA261230C00435000",
+     "live_refusing": null,
+     "market_date": "2026-12-02",
+     "n_examined": 0,
+     "n_ranked": 5,
+     "walk_end": "skipped"
+    }
+   ],
+   "long_term_prediction": [
+    {
+     "ask": 8.45,
+     "bid": 8.3,
+     "confidence": null,
+     "delta": 0.34,
+     "dte": 28,
+     "entry_price": 8.45,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 8.375,
+     "occ_symbol": "TSLA261230C00435000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": null,
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 1,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 435.0,
+     "theta": -0.6,
+     "vega": 0.3
+    },
+    {
+     "ask": 8.94,
+     "bid": 8.79,
+     "confidence": null,
+     "delta": 0.34,
+     "dte": 28,
+     "entry_price": 8.94,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 8.865,
+     "occ_symbol": "TSLA261230C00435000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": null,
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 1,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 435.0,
+     "theta": -0.6,
+     "vega": 0.3
+    },
+    {
+     "ask": 9.1,
+     "bid": 9.0,
+     "confidence": null,
+     "delta": 0.37,
+     "dte": 28,
+     "entry_price": 9.1,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 9.05,
+     "occ_symbol": "TSLA261230C00430000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": "R15;R14",
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 0,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 430.0,
+     "theta": -0.6,
+     "vega": 0.3
+    },
+    {
+     "ask": 9.1,
+     "bid": 9.0,
+     "confidence": null,
+     "delta": 0.37,
+     "dte": 28,
+     "entry_price": 9.1,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 9.05,
+     "occ_symbol": "TSLA261230C00430000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": "R15;R14",
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 0,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 430.0,
+     "theta": -0.6,
+     "vega": 0.3
+    }
+   ],
+   "long_term_sizing_overlay": [
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    },
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    },
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    },
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    }
+   ],
+   "rejection_long_term": []
+  },
+  "venue_orders": [
+   {
+    "contract": "TSLA261230C00435000",
+    "limit": 8.45,
+    "reason": null,
+    "side": "buy",
+    "strategy": "long_term"
+   },
+   {
+    "contract": "TSLA261230C00435000",
+    "limit": 8.6,
+    "reason": "long_term_profit_floor",
+    "side": "sell",
+    "strategy": "None"
+   },
+   {
+    "contract": "TSLA261230C00435000",
+    "limit": 8.94,
+    "reason": null,
+    "side": "buy",
+    "strategy": "long_term"
+   }
+  ]
+ },
+ "restart_seeds": {
+  "after_restart": {
+   "cycles": [
+    {
+     "at": "2026-12-02T10:10:00-05:00",
+     "exits": {},
+     "intents": [
+      {
+       "contract": "TSLA261230C00430000",
+       "direction": "up",
+       "limit": 9.15,
+       "long_term": {
+        "book_tier": "warm",
+        "carried": false,
+        "cost": 915.0,
+        "delta": 0.37,
+        "direction": "up",
+        "dte": 28,
+        "entry_read": {
+         "asked": true,
+         "attempt": 1,
+         "book_ask": 9.1,
+         "book_bid": 9.0,
+         "book_quote_age_s": 0.0,
+         "book_stamp": "2026-12-02T10:10:00-05:00",
+         "drift": 0.05,
+         "fresh_age_s": 2.0,
+         "fresh_ask": 9.15,
+         "fresh_bid": 9.0,
+         "fresh_stamp": "2026-12-02T15:10:18+00:00",
+         "latency_ms": 300.0,
+         "mode": "read_resend",
+         "received_at": "2026-12-02T15:10:20+00:00",
+         "requests": 1,
+         "usable": true,
+         "used": true,
+         "why": "ok"
+        },
+        "fires_cap": 10,
+        "fires_today": 0,
+        "quote_age_s": 2.0,
+        "quote_stamp": "2026-12-02T15:10:20+00:00",
+        "spread_fraction": 0.016528925619834753,
+        "target_dte": 28,
+        "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+       },
+       "profit_target": 137.25,
+       "qty": 1,
+       "side": "buy"
+      }
+     ],
+     "notes": [
+      "long_term: proposed TSLA261230C00430000 at $9.10 (direction up, cost $910)"
+     ],
+     "orders": [
+      {
+       "concession_ticks": null,
+       "contract": "TSLA261230C00430000",
+       "entry_read": {
+        "asked": true,
+        "attempt": 1,
+        "book_ask": 9.1,
+        "book_bid": 9.0,
+        "book_quote_age_s": 0.0,
+        "book_stamp": "2026-12-02T10:10:00-05:00",
+        "drift": 0.05,
+        "fresh_age_s": 2.0,
+        "fresh_ask": 9.15,
+        "fresh_bid": 9.0,
+        "fresh_stamp": "2026-12-02T15:10:18+00:00",
+        "latency_ms": 300.0,
+        "mode": "read_resend",
+        "received_at": "2026-12-02T15:10:20+00:00",
+        "requests": 1,
+        "usable": true,
+        "used": true,
+        "why": "ok"
+       },
+       "exit": false,
+       "filled": 1,
+       "limit": 9.15,
+       "printed_bid": null,
+       "reason": null,
+       "status": "filled",
+       "strategy": "long_term"
+      }
+     ],
+     "verdicts": [
+      {
+       "allowed": true,
+       "codes": [],
+       "contract": "TSLA261230C00430000",
+       "failures": []
+      }
+     ]
+    }
+   ],
+   "open_lots": [
+    "TSLA261230C00430000"
+   ],
+   "records": {
+    "decision_long_term": [],
+    "long_term_decision_features": [
+     {
+      "cost": 845.0,
+      "delta": 0.34,
+      "direction": "up",
+      "dte": 28,
+      "fires_cap": 10,
+      "fires_today": 0,
+      "market_date": "2026-12-02",
+      "occ_symbol": "TSLA261230C00435000",
+      "open_interest": 3000.0,
+      "quote_age_s": 2.0,
+      "signal": "long_term",
+      "spread_fraction": 0.01791,
+      "target_dte": 28,
+      "underlying_age_s": 0.0,
+      "volume": 1000.0,
+      "why": "+0.28% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+     },
+     {
+      "cost": 915.0,
+      "delta": 0.37,
+      "direction": "up",
+      "dte": 28,
+      "fires_cap": 10,
+      "fires_today": 0,
+      "market_date": "2026-12-02",
+      "occ_symbol": "TSLA261230C00430000",
+      "open_interest": 3000.0,
+      "quote_age_s": 2.0,
+      "signal": "long_term",
+      "spread_fraction": 0.016529,
+      "target_dte": 28,
+      "underlying_age_s": 0.0,
+      "volume": 1000.0,
+      "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+     },
+     {
+      "cost": 915.0,
+      "delta": 0.37,
+      "direction": "up",
+      "dte": 28,
+      "fires_cap": 10,
+      "fires_today": 1,
+      "market_date": "2026-12-02",
+      "occ_symbol": "TSLA261230C00430000",
+      "open_interest": 3000.0,
+      "quote_age_s": 2.0,
+      "signal": "long_term",
+      "spread_fraction": 0.016529,
+      "target_dte": 28,
+      "underlying_age_s": 0.0,
+      "volume": 1000.0,
+      "why": "+0.29% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+     }
+    ],
+    "long_term_gate_first": [
+     {
+      "direction": "up",
+      "examined_blockers": "{}",
+      "first_allowed_ask": 8.45,
+      "first_allowed_book_tier": "warm",
+      "first_allowed_carried": 0,
+      "first_allowed_occ": "TSLA261230C00435000",
+      "first_allowed_quote_age_s": 2.0,
+      "first_allowed_rank": 1,
+      "live_allowed": 1,
+      "live_occ": "TSLA261230C00435000",
+      "live_refusing": null,
+      "market_date": "2026-12-02",
+      "n_examined": 0,
+      "n_ranked": 5,
+      "walk_end": "skipped"
+     },
+     {
+      "direction": "up",
+      "examined_blockers": "{}",
+      "first_allowed_ask": 9.15,
+      "first_allowed_book_tier": "warm",
+      "first_allowed_carried": 0,
+      "first_allowed_occ": "TSLA261230C00430000",
+      "first_allowed_quote_age_s": 2.0,
+      "first_allowed_rank": 1,
+      "live_allowed": 1,
+      "live_occ": "TSLA261230C00430000",
+      "live_refusing": null,
+      "market_date": "2026-12-02",
+      "n_examined": 0,
+      "n_ranked": 4,
+      "walk_end": "skipped"
+     },
+     {
+      "direction": "up",
+      "examined_blockers": "{}",
+      "first_allowed_ask": 9.15,
+      "first_allowed_book_tier": "warm",
+      "first_allowed_carried": 0,
+      "first_allowed_occ": "TSLA261230C00430000",
+      "first_allowed_quote_age_s": 2.0,
+      "first_allowed_rank": 1,
+      "live_allowed": 1,
+      "live_occ": "TSLA261230C00430000",
+      "live_refusing": null,
+      "market_date": "2026-12-02",
+      "n_examined": 0,
+      "n_ranked": 4,
+      "walk_end": "skipped"
+     }
+    ],
+    "long_term_prediction": [
+     {
+      "ask": 8.45,
+      "bid": 8.3,
+      "confidence": null,
+      "delta": 0.34,
+      "dte": 28,
+      "entry_price": 8.45,
+      "exit_price": null,
+      "exit_source": null,
+      "expiry": "2026-12-30",
+      "gamma": 0.01,
+      "hold_hours": 1.0,
+      "iv": 0.45,
+      "market_date": "2026-12-02",
+      "mid": 8.375,
+      "occ_symbol": "TSLA261230C00435000",
+      "pnl_dollars": null,
+      "pnl_pct": null,
+      "quantity": 1,
+      "refusing_rule": null,
+      "resolution": null,
+      "resolved": 0,
+      "right": "C",
+      "risk_allowed": 1,
+      "root": "TSLA",
+      "signal": "long_term",
+      "spot": 400.0,
+      "spot_source": "webull_chain",
+      "strike": 435.0,
+      "theta": -0.6,
+      "vega": 0.3
+     },
+     {
+      "ask": 9.15,
+      "bid": 9.0,
+      "confidence": null,
+      "delta": 0.37,
+      "dte": 28,
+      "entry_price": 9.15,
+      "exit_price": null,
+      "exit_source": null,
+      "expiry": "2026-12-30",
+      "gamma": 0.01,
+      "hold_hours": 1.0,
+      "iv": 0.45,
+      "market_date": "2026-12-02",
+      "mid": 9.075,
+      "occ_symbol": "TSLA261230C00430000",
+      "pnl_dollars": null,
+      "pnl_pct": null,
+      "quantity": 1,
+      "refusing_rule": null,
+      "resolution": null,
+      "resolved": 0,
+      "right": "C",
+      "risk_allowed": 1,
+      "root": "TSLA",
+      "signal": "long_term",
+      "spot": 400.0,
+      "spot_source": "webull_chain",
+      "strike": 430.0,
+      "theta": -0.6,
+      "vega": 0.3
+     },
+     {
+      "ask": 9.15,
+      "bid": 9.0,
+      "confidence": null,
+      "delta": 0.37,
+      "dte": 28,
+      "entry_price": 9.15,
+      "exit_price": null,
+      "exit_source": null,
+      "expiry": "2026-12-30",
+      "gamma": 0.01,
+      "hold_hours": 1.0,
+      "iv": 0.45,
+      "market_date": "2026-12-02",
+      "mid": 9.075,
+      "occ_symbol": "TSLA261230C00430000",
+      "pnl_dollars": null,
+      "pnl_pct": null,
+      "quantity": 1,
+      "refusing_rule": null,
+      "resolution": null,
+      "resolved": 0,
+      "right": "C",
+      "risk_allowed": 1,
+      "root": "TSLA",
+      "signal": "long_term",
+      "spot": 400.0,
+      "spot_source": "webull_chain",
+      "strike": 430.0,
+      "theta": -0.6,
+      "vega": 0.3
+     }
+    ],
+    "long_term_sizing_overlay": [
+     {
+      "basis": "iv_inverse_v1",
+      "iv_used": 0.45,
+      "market_date": "2026-12-02",
+      "occ_symbol": "TSLA261230C00430000",
+      "signal": "long_term",
+      "vol_aware_quantity": 1.111111
+     },
+     {
+      "basis": "iv_inverse_v1",
+      "iv_used": 0.45,
+      "market_date": "2026-12-02",
+      "occ_symbol": "TSLA261230C00430000",
+      "signal": "long_term",
+      "vol_aware_quantity": 1.111111
+     },
+     {
+      "basis": "iv_inverse_v1",
+      "iv_used": 0.45,
+      "market_date": "2026-12-02",
+      "occ_symbol": "TSLA261230C00435000",
+      "signal": "long_term",
+      "vol_aware_quantity": 1.111111
+     }
+    ],
+    "rejection_long_term": []
+   },
+   "venue_orders": [
+    {
+     "contract": "TSLA261230C00430000",
+     "limit": 9.15,
+     "reason": null,
+     "side": "buy",
+     "strategy": "long_term"
+    }
+   ]
+  },
+  "cycles": [
+   {
+    "at": "2026-12-02T10:00:00-05:00",
+    "exits": {},
+    "intents": [
+     {
+      "contract": "TSLA261230C00435000",
+      "direction": "up",
+      "limit": 8.45,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": false,
+       "cost": 844.9999999999999,
+       "delta": 0.34,
+       "direction": "up",
+       "dte": 28,
+       "entry_read": {
+        "asked": true,
+        "attempt": 1,
+        "book_ask": 8.4,
+        "book_bid": 8.3,
+        "book_quote_age_s": 0.0,
+        "book_stamp": "2026-12-02T10:00:00-05:00",
+        "drift": 0.05,
+        "fresh_age_s": 2.0,
+        "fresh_ask": 8.45,
+        "fresh_bid": 8.3,
+        "fresh_stamp": "2026-12-02T15:00:18+00:00",
+        "latency_ms": 300.0,
+        "mode": "read_resend",
+        "received_at": "2026-12-02T15:00:20+00:00",
+        "requests": 1,
+        "usable": true,
+        "used": true,
+        "why": "ok"
+       },
+       "fires_cap": 10,
+       "fires_today": 0,
+       "quote_age_s": 2.0,
+       "quote_stamp": "2026-12-02T15:00:20+00:00",
+       "spread_fraction": 0.01791044776119386,
+       "target_dte": 28,
+       "why": "+0.28% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 126.75,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00435000 at $8.40 (direction up, cost $840)"
+    ],
+    "orders": [
+     {
+      "concession_ticks": null,
+      "contract": "TSLA261230C00435000",
+      "entry_read": {
+       "asked": true,
+       "attempt": 1,
+       "book_ask": 8.4,
+       "book_bid": 8.3,
+       "book_quote_age_s": 0.0,
+       "book_stamp": "2026-12-02T10:00:00-05:00",
+       "drift": 0.05,
+       "fresh_age_s": 2.0,
+       "fresh_ask": 8.45,
+       "fresh_bid": 8.3,
+       "fresh_stamp": "2026-12-02T15:00:18+00:00",
+       "latency_ms": 300.0,
+       "mode": "read_resend",
+       "received_at": "2026-12-02T15:00:20+00:00",
+       "requests": 1,
+       "usable": true,
+       "used": true,
+       "why": "ok"
+      },
+      "exit": false,
+      "filled": 1,
+      "limit": 8.45,
+      "printed_bid": null,
+      "reason": null,
+      "status": "filled",
+      "strategy": "long_term"
+     }
+    ],
+    "verdicts": [
+     {
+      "allowed": true,
+      "codes": [],
+      "contract": "TSLA261230C00435000",
+      "failures": []
+     }
+    ]
+   },
+   {
+    "at": "2026-12-02T10:01:00-05:00",
+    "exits": {},
+    "intents": [
+     {
+      "contract": "TSLA261230C00430000",
+      "direction": "up",
+      "limit": 9.15,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": false,
+       "cost": 915.0,
+       "delta": 0.37,
+       "direction": "up",
+       "dte": 28,
+       "entry_read": {
+        "asked": true,
+        "attempt": 1,
+        "book_ask": 9.1,
+        "book_bid": 9.0,
+        "book_quote_age_s": 0.0,
+        "book_stamp": "2026-12-02T10:01:00-05:00",
+        "drift": 0.05,
+        "fresh_age_s": 2.0,
+        "fresh_ask": 9.15,
+        "fresh_bid": 9.0,
+        "fresh_stamp": "2026-12-02T15:01:18+00:00",
+        "latency_ms": 300.0,
+        "mode": "read_resend",
+        "received_at": "2026-12-02T15:01:20+00:00",
+        "requests": 1,
+        "usable": true,
+        "used": true,
+        "why": "ok"
+       },
+       "fires_cap": 10,
+       "fires_today": 1,
+       "quote_age_s": 2.0,
+       "quote_stamp": "2026-12-02T15:01:20+00:00",
+       "spread_fraction": 0.016528925619834753,
+       "target_dte": 28,
+       "why": "+0.29% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 137.25,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00430000 at $9.10 (direction up, cost $910)"
+    ],
+    "orders": [
+     {
+      "concession_ticks": 3,
+      "contract": "TSLA261230C00435000",
+      "entry_read": null,
+      "exit": true,
+      "filled": 1,
+      "limit": 9.65,
+      "printed_bid": 9.8,
+      "reason": "long_term_target",
+      "status": "filled",
+      "strategy": "None"
+     },
+     {
+      "concession_ticks": null,
+      "contract": "TSLA261230C00430000",
+      "entry_read": {
+       "asked": true,
+       "attempt": 1,
+       "book_ask": 9.1,
+       "book_bid": 9.0,
+       "book_quote_age_s": 0.0,
+       "book_stamp": "2026-12-02T10:01:00-05:00",
+       "drift": 0.05,
+       "fresh_age_s": 2.0,
+       "fresh_ask": 9.15,
+       "fresh_bid": 9.0,
+       "fresh_stamp": "2026-12-02T15:01:18+00:00",
+       "latency_ms": 300.0,
+       "mode": "read_resend",
+       "received_at": "2026-12-02T15:01:20+00:00",
+       "requests": 1,
+       "usable": true,
+       "used": true,
+       "why": "ok"
+      },
+      "exit": false,
+      "filled": 1,
+      "limit": 9.15,
+      "printed_bid": null,
+      "reason": null,
+      "status": "filled",
+      "strategy": "long_term"
+     }
+    ],
+    "verdicts": [
+     {
+      "allowed": true,
+      "codes": [],
+      "contract": "TSLA261230C00430000",
+      "failures": []
+     }
+    ]
+   }
+  ],
+  "open_lots": [
+   "TSLA261230C00430000"
+  ],
+  "records": {
+   "decision_long_term": [],
+   "long_term_decision_features": [
+    {
+     "cost": 845.0,
+     "delta": 0.34,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 0,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "open_interest": 3000.0,
+     "quote_age_s": 2.0,
+     "signal": "long_term",
+     "spread_fraction": 0.01791,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.28% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    },
+    {
+     "cost": 915.0,
+     "delta": 0.37,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 0,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "open_interest": 3000.0,
+     "quote_age_s": 2.0,
+     "signal": "long_term",
+     "spread_fraction": 0.016529,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    },
+    {
+     "cost": 915.0,
+     "delta": 0.37,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 1,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "open_interest": 3000.0,
+     "quote_age_s": 2.0,
+     "signal": "long_term",
+     "spread_fraction": 0.016529,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.29% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    }
+   ],
+   "long_term_gate_first": [
+    {
+     "direction": "up",
+     "examined_blockers": "{}",
+     "first_allowed_ask": 8.45,
+     "first_allowed_book_tier": "warm",
+     "first_allowed_carried": 0,
+     "first_allowed_occ": "TSLA261230C00435000",
+     "first_allowed_quote_age_s": 2.0,
+     "first_allowed_rank": 1,
+     "live_allowed": 1,
+     "live_occ": "TSLA261230C00435000",
+     "live_refusing": null,
+     "market_date": "2026-12-02",
+     "n_examined": 0,
+     "n_ranked": 5,
+     "walk_end": "skipped"
+    },
+    {
+     "direction": "up",
+     "examined_blockers": "{}",
+     "first_allowed_ask": 9.15,
+     "first_allowed_book_tier": "warm",
+     "first_allowed_carried": 0,
+     "first_allowed_occ": "TSLA261230C00430000",
+     "first_allowed_quote_age_s": 2.0,
+     "first_allowed_rank": 1,
+     "live_allowed": 1,
+     "live_occ": "TSLA261230C00430000",
+     "live_refusing": null,
+     "market_date": "2026-12-02",
+     "n_examined": 0,
+     "n_ranked": 4,
+     "walk_end": "skipped"
+    },
+    {
+     "direction": "up",
+     "examined_blockers": "{}",
+     "first_allowed_ask": 9.15,
+     "first_allowed_book_tier": "warm",
+     "first_allowed_carried": 0,
+     "first_allowed_occ": "TSLA261230C00430000",
+     "first_allowed_quote_age_s": 2.0,
+     "first_allowed_rank": 1,
+     "live_allowed": 1,
+     "live_occ": "TSLA261230C00430000",
+     "live_refusing": null,
+     "market_date": "2026-12-02",
+     "n_examined": 0,
+     "n_ranked": 4,
+     "walk_end": "skipped"
+    }
+   ],
+   "long_term_prediction": [
+    {
+     "ask": 8.45,
+     "bid": 8.3,
+     "confidence": null,
+     "delta": 0.34,
+     "dte": 28,
+     "entry_price": 8.45,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 8.375,
+     "occ_symbol": "TSLA261230C00435000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": null,
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 1,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 435.0,
+     "theta": -0.6,
+     "vega": 0.3
+    },
+    {
+     "ask": 9.15,
+     "bid": 9.0,
+     "confidence": null,
+     "delta": 0.37,
+     "dte": 28,
+     "entry_price": 9.15,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 9.075,
+     "occ_symbol": "TSLA261230C00430000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": null,
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 1,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 430.0,
+     "theta": -0.6,
+     "vega": 0.3
+    },
+    {
+     "ask": 9.15,
+     "bid": 9.0,
+     "confidence": null,
+     "delta": 0.37,
+     "dte": 28,
+     "entry_price": 9.15,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 9.075,
+     "occ_symbol": "TSLA261230C00430000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": null,
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 1,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 430.0,
+     "theta": -0.6,
+     "vega": 0.3
+    }
+   ],
+   "long_term_sizing_overlay": [
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    },
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    },
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    }
+   ],
+   "rejection_long_term": []
+  },
+  "venue_orders": [
+   {
+    "contract": "TSLA261230C00435000",
+    "limit": 8.45,
+    "reason": null,
+    "side": "buy",
+    "strategy": "long_term"
+   },
+   {
+    "contract": "TSLA261230C00435000",
+    "limit": 9.65,
+    "reason": "long_term_target",
+    "side": "sell",
+    "strategy": "None"
+   },
+   {
+    "contract": "TSLA261230C00430000",
+    "limit": 9.15,
+    "reason": null,
+    "side": "buy",
+    "strategy": "long_term"
+   }
+  ]
+ },
+ "second_reading_stop": {
+  "cycles": [
+   {
+    "at": "2026-12-02T10:00:00-05:00",
+    "exits": {},
+    "intents": [
+     {
+      "contract": "TSLA261230C00435000",
+      "direction": "up",
+      "limit": 8.45,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": false,
+       "cost": 844.9999999999999,
+       "delta": 0.34,
+       "direction": "up",
+       "dte": 28,
+       "entry_read": {
+        "asked": true,
+        "attempt": 1,
+        "book_ask": 8.4,
+        "book_bid": 8.3,
+        "book_quote_age_s": 0.0,
+        "book_stamp": "2026-12-02T10:00:00-05:00",
+        "drift": 0.05,
+        "fresh_age_s": 2.0,
+        "fresh_ask": 8.45,
+        "fresh_bid": 8.3,
+        "fresh_stamp": "2026-12-02T15:00:18+00:00",
+        "latency_ms": 300.0,
+        "mode": "read_resend",
+        "received_at": "2026-12-02T15:00:20+00:00",
+        "requests": 1,
+        "usable": true,
+        "used": true,
+        "why": "ok"
+       },
+       "fires_cap": 10,
+       "fires_today": 0,
+       "quote_age_s": 2.0,
+       "quote_stamp": "2026-12-02T15:00:20+00:00",
+       "spread_fraction": 0.01791044776119386,
+       "target_dte": 28,
+       "why": "+0.28% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 126.75,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00435000 at $8.40 (direction up, cost $840)"
+    ],
+    "orders": [
+     {
+      "concession_ticks": null,
+      "contract": "TSLA261230C00435000",
+      "entry_read": {
+       "asked": true,
+       "attempt": 1,
+       "book_ask": 8.4,
+       "book_bid": 8.3,
+       "book_quote_age_s": 0.0,
+       "book_stamp": "2026-12-02T10:00:00-05:00",
+       "drift": 0.05,
+       "fresh_age_s": 2.0,
+       "fresh_ask": 8.45,
+       "fresh_bid": 8.3,
+       "fresh_stamp": "2026-12-02T15:00:18+00:00",
+       "latency_ms": 300.0,
+       "mode": "read_resend",
+       "received_at": "2026-12-02T15:00:20+00:00",
+       "requests": 1,
+       "usable": true,
+       "used": true,
+       "why": "ok"
+      },
+      "exit": false,
+      "filled": 1,
+      "limit": 8.45,
+      "printed_bid": null,
+      "reason": null,
+      "status": "filled",
+      "strategy": "long_term"
+     }
+    ],
+    "verdicts": [
+     {
+      "allowed": true,
+      "codes": [],
+      "contract": "TSLA261230C00435000",
+      "failures": []
+     }
+    ]
+   },
+   {
+    "at": "2026-12-02T10:01:00-05:00",
+    "exits": {
+     "TSLA261230C00435000": [
+      "hold"
+     ]
+    },
+    "intents": [
+     {
+      "contract": "TSLA261230C00430000",
+      "direction": "up",
+      "limit": 9.1,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": null,
+       "cost": 910.0,
+       "delta": 0.37,
+       "direction": "up",
+       "dte": 28,
+       "fires_cap": 10,
+       "fires_today": 1,
+       "quote_age_s": 0.0,
+       "quote_stamp": null,
+       "spread_fraction": 0.011049723756906037,
+       "target_dte": 28,
+       "why": "+0.29% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 136.5,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00430000 at $9.10 (direction up, cost $910)"
+    ],
+    "orders": [],
+    "verdicts": [
+     {
+      "allowed": false,
+      "codes": [
+       "R14",
+       "R15"
+      ],
+      "contract": "TSLA261230C00430000",
+      "failures": [
+       "R14: cost $910 exceeds buying power $155",
+       "R15: would deploy $1,667, over 95% of $912"
+      ]
+     }
+    ]
+   },
+   {
+    "at": "2026-12-02T10:02:00-05:00",
+    "exits": {},
+    "intents": [
+     {
+      "contract": "TSLA261230C00430000",
+      "direction": "up",
+      "limit": 9.1,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": null,
+       "cost": 910.0,
+       "delta": 0.37,
+       "direction": "up",
+       "dte": 28,
+       "fires_cap": 10,
+       "fires_today": 1,
+       "quote_age_s": 0.0,
+       "quote_stamp": null,
+       "spread_fraction": 0.011049723756906037,
+       "target_dte": 28,
+       "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 136.5,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00430000 at $9.10 (direction up, cost $910)"
+    ],
+    "orders": [
+     {
+      "concession_ticks": 3,
+      "contract": "TSLA261230C00435000",
+      "entry_read": null,
+      "exit": true,
+      "filled": 1,
+      "limit": 7.35,
+      "printed_bid": 7.52,
+      "reason": "long_term_stop",
+      "status": "filled",
+      "strategy": "None"
+     }
+    ],
+    "verdicts": [
+     {
+      "allowed": false,
+      "codes": [
+       "R14",
+       "R15"
+      ],
+      "contract": "TSLA261230C00430000",
+      "failures": [
+       "R14: cost $910 exceeds buying power $890",
+       "R15: would deploy $910, over 95% of $890"
+      ]
+     }
+    ]
+   },
+   {
+    "at": "2026-12-02T10:03:00-05:00",
+    "exits": {},
+    "intents": [
+     {
+      "contract": "TSLA261230C00430000",
+      "direction": "up",
+      "limit": 9.1,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": null,
+       "cost": 910.0,
+       "delta": 0.37,
+       "direction": "up",
+       "dte": 28,
+       "fires_cap": 10,
+       "fires_today": 1,
+       "quote_age_s": 0.0,
+       "quote_stamp": null,
+       "spread_fraction": 0.011049723756906037,
+       "target_dte": 28,
+       "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 136.5,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00430000 at $9.10 (direction up, cost $910)"
+    ],
+    "orders": [],
+    "verdicts": [
+     {
+      "allowed": false,
+      "codes": [
+       "R14",
+       "R15"
+      ],
+      "contract": "TSLA261230C00430000",
+      "failures": [
+       "R14: cost $910 exceeds buying power $890",
+       "R15: would deploy $910, over 95% of $890"
+      ]
+     }
+    ]
+   }
+  ],
+  "open_lots": [],
+  "records": {
+   "decision_long_term": [],
+   "long_term_decision_features": [
+    {
+     "cost": 845.0,
+     "delta": 0.34,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 0,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "open_interest": 3000.0,
+     "quote_age_s": 2.0,
+     "signal": "long_term",
+     "spread_fraction": 0.01791,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.28% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    },
+    {
+     "cost": 910.0,
+     "delta": 0.37,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 1,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "open_interest": 3000.0,
+     "quote_age_s": 0.0,
+     "signal": "long_term",
+     "spread_fraction": 0.01105,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.29% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    },
+    {
+     "cost": 910.0,
+     "delta": 0.37,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 1,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "open_interest": 3000.0,
+     "quote_age_s": 0.0,
+     "signal": "long_term",
+     "spread_fraction": 0.01105,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    },
+    {
+     "cost": 910.0,
+     "delta": 0.37,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 1,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "open_interest": 3000.0,
+     "quote_age_s": 0.0,
+     "signal": "long_term",
+     "spread_fraction": 0.01105,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    }
+   ],
+   "long_term_gate_first": [
+    {
+     "direction": "up",
+     "examined_blockers": "{\"R14\": 3, \"R15\": 3}",
+     "first_allowed_ask": null,
+     "first_allowed_book_tier": null,
+     "first_allowed_carried": null,
+     "first_allowed_occ": null,
+     "first_allowed_quote_age_s": null,
+     "first_allowed_rank": null,
+     "live_allowed": 0,
+     "live_occ": "TSLA261230C00430000",
+     "live_refusing": "R15;R14",
+     "market_date": "2026-12-02",
+     "n_examined": 3,
+     "n_ranked": 4,
+     "walk_end": "exhausted"
+    },
+    {
+     "direction": "up",
+     "examined_blockers": "{}",
+     "first_allowed_ask": 7.7,
+     "first_allowed_book_tier": "warm",
+     "first_allowed_carried": null,
+     "first_allowed_occ": "TSLA261230C00440000",
+     "first_allowed_quote_age_s": 0.0,
+     "first_allowed_rank": 2,
+     "live_allowed": 0,
+     "live_occ": "TSLA261230C00430000",
+     "live_refusing": "R15;R14",
+     "market_date": "2026-12-02",
+     "n_examined": 1,
+     "n_ranked": 4,
+     "walk_end": "found"
+    },
+    {
+     "direction": "up",
+     "examined_blockers": "{}",
+     "first_allowed_ask": 7.7,
+     "first_allowed_book_tier": "warm",
+     "first_allowed_carried": null,
+     "first_allowed_occ": "TSLA261230C00440000",
+     "first_allowed_quote_age_s": 0.0,
+     "first_allowed_rank": 2,
+     "live_allowed": 0,
+     "live_occ": "TSLA261230C00430000",
+     "live_refusing": "R15;R14",
+     "market_date": "2026-12-02",
+     "n_examined": 1,
+     "n_ranked": 4,
+     "walk_end": "found"
+    },
+    {
+     "direction": "up",
+     "examined_blockers": "{}",
+     "first_allowed_ask": 8.45,
+     "first_allowed_book_tier": "warm",
+     "first_allowed_carried": 0,
+     "first_allowed_occ": "TSLA261230C00435000",
+     "first_allowed_quote_age_s": 2.0,
+     "first_allowed_rank": 1,
+     "live_allowed": 1,
+     "live_occ": "TSLA261230C00435000",
+     "live_refusing": null,
+     "market_date": "2026-12-02",
+     "n_examined": 0,
+     "n_ranked": 5,
+     "walk_end": "skipped"
+    }
+   ],
+   "long_term_prediction": [
+    {
+     "ask": 8.45,
+     "bid": 8.3,
+     "confidence": null,
+     "delta": 0.34,
+     "dte": 28,
+     "entry_price": 8.45,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 8.375,
+     "occ_symbol": "TSLA261230C00435000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": null,
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 1,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 435.0,
+     "theta": -0.6,
+     "vega": 0.3
+    },
+    {
+     "ask": 9.1,
+     "bid": 9.0,
+     "confidence": null,
+     "delta": 0.37,
+     "dte": 28,
+     "entry_price": 9.1,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 9.05,
+     "occ_symbol": "TSLA261230C00430000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": "R15;R14",
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 0,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 430.0,
+     "theta": -0.6,
+     "vega": 0.3
+    },
+    {
+     "ask": 9.1,
+     "bid": 9.0,
+     "confidence": null,
+     "delta": 0.37,
+     "dte": 28,
+     "entry_price": 9.1,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 9.05,
+     "occ_symbol": "TSLA261230C00430000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": "R15;R14",
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 0,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 430.0,
+     "theta": -0.6,
+     "vega": 0.3
+    },
+    {
+     "ask": 9.1,
+     "bid": 9.0,
+     "confidence": null,
+     "delta": 0.37,
+     "dte": 28,
+     "entry_price": 9.1,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 9.05,
+     "occ_symbol": "TSLA261230C00430000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": "R15;R14",
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 0,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 430.0,
+     "theta": -0.6,
+     "vega": 0.3
+    }
+   ],
+   "long_term_sizing_overlay": [
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    },
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    },
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    },
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    }
+   ],
+   "rejection_long_term": []
+  },
+  "venue_orders": [
+   {
+    "contract": "TSLA261230C00435000",
+    "limit": 8.45,
+    "reason": null,
+    "side": "buy",
+    "strategy": "long_term"
+   },
+   {
+    "contract": "TSLA261230C00435000",
+    "limit": 7.35,
+    "reason": "long_term_stop",
+    "side": "sell",
+    "strategy": "None"
+   }
+  ]
+ },
+ "session_end_sale": {
+  "cycles": [
+   {
+    "at": "2026-12-02T10:00:00-05:00",
+    "exits": {},
+    "intents": [
+     {
+      "contract": "TSLA261230C00435000",
+      "direction": "up",
+      "limit": 8.45,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": false,
+       "cost": 844.9999999999999,
+       "delta": 0.34,
+       "direction": "up",
+       "dte": 28,
+       "entry_read": {
+        "asked": true,
+        "attempt": 1,
+        "book_ask": 8.4,
+        "book_bid": 8.3,
+        "book_quote_age_s": 0.0,
+        "book_stamp": "2026-12-02T10:00:00-05:00",
+        "drift": 0.05,
+        "fresh_age_s": 2.0,
+        "fresh_ask": 8.45,
+        "fresh_bid": 8.3,
+        "fresh_stamp": "2026-12-02T15:00:18+00:00",
+        "latency_ms": 300.0,
+        "mode": "read_resend",
+        "received_at": "2026-12-02T15:00:20+00:00",
+        "requests": 1,
+        "usable": true,
+        "used": true,
+        "why": "ok"
+       },
+       "fires_cap": 10,
+       "fires_today": 0,
+       "quote_age_s": 2.0,
+       "quote_stamp": "2026-12-02T15:00:20+00:00",
+       "spread_fraction": 0.01791044776119386,
+       "target_dte": 28,
+       "why": "+0.28% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 126.75,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00435000 at $8.40 (direction up, cost $840)"
+    ],
+    "orders": [
+     {
+      "concession_ticks": null,
+      "contract": "TSLA261230C00435000",
+      "entry_read": {
+       "asked": true,
+       "attempt": 1,
+       "book_ask": 8.4,
+       "book_bid": 8.3,
+       "book_quote_age_s": 0.0,
+       "book_stamp": "2026-12-02T10:00:00-05:00",
+       "drift": 0.05,
+       "fresh_age_s": 2.0,
+       "fresh_ask": 8.45,
+       "fresh_bid": 8.3,
+       "fresh_stamp": "2026-12-02T15:00:18+00:00",
+       "latency_ms": 300.0,
+       "mode": "read_resend",
+       "received_at": "2026-12-02T15:00:20+00:00",
+       "requests": 1,
+       "usable": true,
+       "used": true,
+       "why": "ok"
+      },
+      "exit": false,
+      "filled": 1,
+      "limit": 8.45,
+      "printed_bid": null,
+      "reason": null,
+      "status": "filled",
+      "strategy": "long_term"
+     }
+    ],
+    "verdicts": [
+     {
+      "allowed": true,
+      "codes": [],
+      "contract": "TSLA261230C00435000",
+      "failures": []
+     }
+    ]
+   },
+   {
+    "at": "2026-12-02T15:20:00-05:00",
+    "exits": {
+     "TSLA261230C00435000": [
+      "hold"
+     ]
+    },
+    "intents": [
+     {
+      "contract": "TSLA261230C00430000",
+      "direction": "up",
+      "limit": 9.1,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": null,
+       "cost": 910.0,
+       "delta": 0.37,
+       "direction": "up",
+       "dte": 28,
+       "fires_cap": 10,
+       "fires_today": 1,
+       "quote_age_s": 0.0,
+       "quote_stamp": null,
+       "spread_fraction": 0.011049723756906037,
+       "target_dte": 28,
+       "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 136.5,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00430000 at $9.10 (direction up, cost $910)"
+    ],
+    "orders": [],
+    "verdicts": [
+     {
+      "allowed": false,
+      "codes": [
+       "R14",
+       "R15"
+      ],
+      "contract": "TSLA261230C00430000",
+      "failures": [
+       "R14: cost $910 exceeds buying power $155",
+       "R15: would deploy $1,745, over 95% of $990"
+      ]
+     }
+    ]
+   },
+   {
+    "at": "2026-12-02T15:30:00-05:00",
+    "exits": {
+     "TSLA261230C00435000": [
+      "hold"
+     ]
+    },
+    "intents": [],
+    "notes": [],
+    "orders": [],
+    "verdicts": []
+   },
+   {
+    "at": "2026-12-02T15:40:00-05:00",
+    "exits": {},
+    "intents": [],
+    "notes": [],
+    "orders": [
+     {
+      "concession_ticks": 6,
+      "contract": "TSLA261230C00435000",
+      "entry_read": null,
+      "exit": true,
+      "filled": 1,
+      "limit": 8.0,
+      "printed_bid": 8.3,
+      "reason": "long_term_session_end",
+      "status": "filled",
+      "strategy": "None"
+     }
+    ],
+    "verdicts": []
+   }
+  ],
+  "open_lots": [],
+  "records": {
+   "decision_long_term": [],
+   "long_term_decision_features": [
+    {
+     "cost": 845.0,
+     "delta": 0.34,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 0,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "open_interest": 3000.0,
+     "quote_age_s": 2.0,
+     "signal": "long_term",
+     "spread_fraction": 0.01791,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.28% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    },
+    {
+     "cost": 910.0,
+     "delta": 0.37,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 1,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "open_interest": 3000.0,
+     "quote_age_s": 0.0,
+     "signal": "long_term",
+     "spread_fraction": 0.01105,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    }
+   ],
+   "long_term_gate_first": [
+    {
+     "direction": "up",
+     "examined_blockers": "{\"R14\": 3, \"R15\": 3}",
+     "first_allowed_ask": null,
+     "first_allowed_book_tier": null,
+     "first_allowed_carried": null,
+     "first_allowed_occ": null,
+     "first_allowed_quote_age_s": null,
+     "first_allowed_rank": null,
+     "live_allowed": 0,
+     "live_occ": "TSLA261230C00430000",
+     "live_refusing": "R15;R14",
+     "market_date": "2026-12-02",
+     "n_examined": 3,
+     "n_ranked": 4,
+     "walk_end": "exhausted"
+    },
+    {
+     "direction": "up",
+     "examined_blockers": "{}",
+     "first_allowed_ask": 8.45,
+     "first_allowed_book_tier": "warm",
+     "first_allowed_carried": 0,
+     "first_allowed_occ": "TSLA261230C00435000",
+     "first_allowed_quote_age_s": 2.0,
+     "first_allowed_rank": 1,
+     "live_allowed": 1,
+     "live_occ": "TSLA261230C00435000",
+     "live_refusing": null,
+     "market_date": "2026-12-02",
+     "n_examined": 0,
+     "n_ranked": 5,
+     "walk_end": "skipped"
+    }
+   ],
+   "long_term_prediction": [
+    {
+     "ask": 8.45,
+     "bid": 8.3,
+     "confidence": null,
+     "delta": 0.34,
+     "dte": 28,
+     "entry_price": 8.45,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 8.375,
+     "occ_symbol": "TSLA261230C00435000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": null,
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 1,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 435.0,
+     "theta": -0.6,
+     "vega": 0.3
+    },
+    {
+     "ask": 9.1,
+     "bid": 9.0,
+     "confidence": null,
+     "delta": 0.37,
+     "dte": 28,
+     "entry_price": 9.1,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 9.05,
+     "occ_symbol": "TSLA261230C00430000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": "R15;R14",
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 0,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 430.0,
+     "theta": -0.6,
+     "vega": 0.3
+    }
+   ],
+   "long_term_sizing_overlay": [
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    },
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    }
+   ],
+   "rejection_long_term": []
+  },
+  "venue_orders": [
+   {
+    "contract": "TSLA261230C00435000",
+    "limit": 8.45,
+    "reason": null,
+    "side": "buy",
+    "strategy": "long_term"
+   },
+   {
+    "contract": "TSLA261230C00435000",
+    "limit": 8.0,
+    "reason": "long_term_session_end",
+    "side": "sell",
+    "strategy": "None"
+   }
+  ]
+ },
+ "stale_close_sale": {
+  "cycles": [
+   {
+    "at": "2026-12-02T10:00:00-05:00",
+    "exits": {},
+    "intents": [
+     {
+      "contract": "TSLA261230C00435000",
+      "direction": "up",
+      "limit": 8.45,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": false,
+       "cost": 844.9999999999999,
+       "delta": 0.34,
+       "direction": "up",
+       "dte": 28,
+       "entry_read": {
+        "asked": true,
+        "attempt": 1,
+        "book_ask": 8.4,
+        "book_bid": 8.3,
+        "book_quote_age_s": 0.0,
+        "book_stamp": "2026-12-02T10:00:00-05:00",
+        "drift": 0.05,
+        "fresh_age_s": 2.0,
+        "fresh_ask": 8.45,
+        "fresh_bid": 8.3,
+        "fresh_stamp": "2026-12-02T15:00:18+00:00",
+        "latency_ms": 300.0,
+        "mode": "read_resend",
+        "received_at": "2026-12-02T15:00:20+00:00",
+        "requests": 1,
+        "usable": true,
+        "used": true,
+        "why": "ok"
+       },
+       "fires_cap": 10,
+       "fires_today": 0,
+       "quote_age_s": 2.0,
+       "quote_stamp": "2026-12-02T15:00:20+00:00",
+       "spread_fraction": 0.01791044776119386,
+       "target_dte": 28,
+       "why": "+0.28% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 126.75,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00435000 at $8.40 (direction up, cost $840)"
+    ],
+    "orders": [
+     {
+      "concession_ticks": null,
+      "contract": "TSLA261230C00435000",
+      "entry_read": {
+       "asked": true,
+       "attempt": 1,
+       "book_ask": 8.4,
+       "book_bid": 8.3,
+       "book_quote_age_s": 0.0,
+       "book_stamp": "2026-12-02T10:00:00-05:00",
+       "drift": 0.05,
+       "fresh_age_s": 2.0,
+       "fresh_ask": 8.45,
+       "fresh_bid": 8.3,
+       "fresh_stamp": "2026-12-02T15:00:18+00:00",
+       "latency_ms": 300.0,
+       "mode": "read_resend",
+       "received_at": "2026-12-02T15:00:20+00:00",
+       "requests": 1,
+       "usable": true,
+       "used": true,
+       "why": "ok"
+      },
+      "exit": false,
+      "filled": 1,
+      "limit": 8.45,
+      "printed_bid": null,
+      "reason": null,
+      "status": "filled",
+      "strategy": "long_term"
+     }
+    ],
+    "verdicts": [
+     {
+      "allowed": true,
+      "codes": [],
+      "contract": "TSLA261230C00435000",
+      "failures": []
+     }
+    ]
+   },
+   {
+    "at": "2026-12-02T15:20:00-05:00",
+    "exits": {
+     "TSLA261230C00435000": [
+      "hold"
+     ]
+    },
+    "intents": [
+     {
+      "contract": "TSLA261230C00430000",
+      "direction": "up",
+      "limit": 9.1,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": null,
+       "cost": 910.0,
+       "delta": 0.37,
+       "direction": "up",
+       "dte": 28,
+       "fires_cap": 10,
+       "fires_today": 1,
+       "quote_age_s": 0.0,
+       "quote_stamp": null,
+       "spread_fraction": 0.011049723756906037,
+       "target_dte": 28,
+       "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 136.5,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00430000 at $9.10 (direction up, cost $910)"
+    ],
+    "orders": [],
+    "verdicts": [
+     {
+      "allowed": false,
+      "codes": [
+       "R14",
+       "R15"
+      ],
+      "contract": "TSLA261230C00430000",
+      "failures": [
+       "R14: cost $910 exceeds buying power $155",
+       "R15: would deploy $1,745, over 95% of $990"
+      ]
+     }
+    ]
+   },
+   {
+    "at": "2026-12-02T15:35:00-05:00",
+    "exits": {
+     "TSLA261230C00435000": [
+      "hold"
+     ]
+    },
+    "intents": [],
+    "notes": [],
+    "orders": [],
+    "verdicts": []
+   },
+   {
+    "at": "2026-12-02T15:41:00-05:00",
+    "exits": {
+     "TSLA261230C00435000": [
+      "hold"
+     ]
+    },
+    "intents": [],
+    "notes": [],
+    "orders": [],
+    "verdicts": []
+   },
+   {
+    "at": "2026-12-02T15:49:00-05:00",
+    "exits": {
+     "TSLA261230C00435000": [
+      "hold"
+     ]
+    },
+    "intents": [],
+    "notes": [],
+    "orders": [],
+    "verdicts": []
+   },
+   {
+    "at": "2026-12-02T15:50:00-05:00",
+    "exits": {},
+    "intents": [],
+    "notes": [],
+    "orders": [
+     {
+      "concession_ticks": 6,
+      "contract": "TSLA261230C00435000",
+      "entry_read": null,
+      "exit": true,
+      "filled": 1,
+      "limit": 8.0,
+      "printed_bid": 8.3,
+      "reason": "long_term_session_end_stale",
+      "status": "filled",
+      "strategy": "None"
+     }
+    ],
+    "verdicts": []
+   },
+   {
+    "at": "2026-12-02T15:55:00-05:00",
+    "exits": {},
+    "intents": [],
+    "notes": [],
+    "orders": [],
+    "verdicts": []
+   }
+  ],
+  "open_lots": [],
+  "records": {
+   "decision_long_term": [],
+   "long_term_decision_features": [
+    {
+     "cost": 845.0,
+     "delta": 0.34,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 0,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "open_interest": 3000.0,
+     "quote_age_s": 2.0,
+     "signal": "long_term",
+     "spread_fraction": 0.01791,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.28% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    },
+    {
+     "cost": 910.0,
+     "delta": 0.37,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 1,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "open_interest": 3000.0,
+     "quote_age_s": 0.0,
+     "signal": "long_term",
+     "spread_fraction": 0.01105,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    }
+   ],
+   "long_term_gate_first": [
+    {
+     "direction": "up",
+     "examined_blockers": "{\"R14\": 3, \"R15\": 3}",
+     "first_allowed_ask": null,
+     "first_allowed_book_tier": null,
+     "first_allowed_carried": null,
+     "first_allowed_occ": null,
+     "first_allowed_quote_age_s": null,
+     "first_allowed_rank": null,
+     "live_allowed": 0,
+     "live_occ": "TSLA261230C00430000",
+     "live_refusing": "R15;R14",
+     "market_date": "2026-12-02",
+     "n_examined": 3,
+     "n_ranked": 4,
+     "walk_end": "exhausted"
+    },
+    {
+     "direction": "up",
+     "examined_blockers": "{}",
+     "first_allowed_ask": 8.45,
+     "first_allowed_book_tier": "warm",
+     "first_allowed_carried": 0,
+     "first_allowed_occ": "TSLA261230C00435000",
+     "first_allowed_quote_age_s": 2.0,
+     "first_allowed_rank": 1,
+     "live_allowed": 1,
+     "live_occ": "TSLA261230C00435000",
+     "live_refusing": null,
+     "market_date": "2026-12-02",
+     "n_examined": 0,
+     "n_ranked": 5,
+     "walk_end": "skipped"
+    }
+   ],
+   "long_term_prediction": [
+    {
+     "ask": 8.45,
+     "bid": 8.3,
+     "confidence": null,
+     "delta": 0.34,
+     "dte": 28,
+     "entry_price": 8.45,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 8.375,
+     "occ_symbol": "TSLA261230C00435000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": null,
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 1,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 435.0,
+     "theta": -0.6,
+     "vega": 0.3
+    },
+    {
+     "ask": 9.1,
+     "bid": 9.0,
+     "confidence": null,
+     "delta": 0.37,
+     "dte": 28,
+     "entry_price": 9.1,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 9.05,
+     "occ_symbol": "TSLA261230C00430000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": "R15;R14",
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 0,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 430.0,
+     "theta": -0.6,
+     "vega": 0.3
+    }
+   ],
+   "long_term_sizing_overlay": [
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    },
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    }
+   ],
+   "rejection_long_term": []
+  },
+  "venue_orders": [
+   {
+    "contract": "TSLA261230C00435000",
+    "limit": 8.45,
+    "reason": null,
+    "side": "buy",
+    "strategy": "long_term"
+   },
+   {
+    "contract": "TSLA261230C00435000",
+    "limit": 8.0,
+    "reason": "long_term_session_end_stale",
+    "side": "sell",
+    "strategy": "None"
+   }
+  ]
+ },
+ "stop_reading_reset": {
+  "cycles": [
+   {
+    "at": "2026-12-02T10:00:00-05:00",
+    "exits": {},
+    "intents": [
+     {
+      "contract": "TSLA261230C00435000",
+      "direction": "up",
+      "limit": 8.45,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": false,
+       "cost": 844.9999999999999,
+       "delta": 0.34,
+       "direction": "up",
+       "dte": 28,
+       "entry_read": {
+        "asked": true,
+        "attempt": 1,
+        "book_ask": 8.4,
+        "book_bid": 8.3,
+        "book_quote_age_s": 0.0,
+        "book_stamp": "2026-12-02T10:00:00-05:00",
+        "drift": 0.05,
+        "fresh_age_s": 2.0,
+        "fresh_ask": 8.45,
+        "fresh_bid": 8.3,
+        "fresh_stamp": "2026-12-02T15:00:18+00:00",
+        "latency_ms": 300.0,
+        "mode": "read_resend",
+        "received_at": "2026-12-02T15:00:20+00:00",
+        "requests": 1,
+        "usable": true,
+        "used": true,
+        "why": "ok"
+       },
+       "fires_cap": 10,
+       "fires_today": 0,
+       "quote_age_s": 2.0,
+       "quote_stamp": "2026-12-02T15:00:20+00:00",
+       "spread_fraction": 0.01791044776119386,
+       "target_dte": 28,
+       "why": "+0.28% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 126.75,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00435000 at $8.40 (direction up, cost $840)"
+    ],
+    "orders": [
+     {
+      "concession_ticks": null,
+      "contract": "TSLA261230C00435000",
+      "entry_read": {
+       "asked": true,
+       "attempt": 1,
+       "book_ask": 8.4,
+       "book_bid": 8.3,
+       "book_quote_age_s": 0.0,
+       "book_stamp": "2026-12-02T10:00:00-05:00",
+       "drift": 0.05,
+       "fresh_age_s": 2.0,
+       "fresh_ask": 8.45,
+       "fresh_bid": 8.3,
+       "fresh_stamp": "2026-12-02T15:00:18+00:00",
+       "latency_ms": 300.0,
+       "mode": "read_resend",
+       "received_at": "2026-12-02T15:00:20+00:00",
+       "requests": 1,
+       "usable": true,
+       "used": true,
+       "why": "ok"
+      },
+      "exit": false,
+      "filled": 1,
+      "limit": 8.45,
+      "printed_bid": null,
+      "reason": null,
+      "status": "filled",
+      "strategy": "long_term"
+     }
+    ],
+    "verdicts": [
+     {
+      "allowed": true,
+      "codes": [],
+      "contract": "TSLA261230C00435000",
+      "failures": []
+     }
+    ]
+   },
+   {
+    "at": "2026-12-02T10:01:00-05:00",
+    "exits": {
+     "TSLA261230C00435000": [
+      "hold"
+     ]
+    },
+    "intents": [
+     {
+      "contract": "TSLA261230C00430000",
+      "direction": "up",
+      "limit": 9.1,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": null,
+       "cost": 910.0,
+       "delta": 0.37,
+       "direction": "up",
+       "dte": 28,
+       "fires_cap": 10,
+       "fires_today": 1,
+       "quote_age_s": 0.0,
+       "quote_stamp": null,
+       "spread_fraction": 0.011049723756906037,
+       "target_dte": 28,
+       "why": "+0.29% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 136.5,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00430000 at $9.10 (direction up, cost $910)"
+    ],
+    "orders": [],
+    "verdicts": [
+     {
+      "allowed": false,
+      "codes": [
+       "R14",
+       "R15"
+      ],
+      "contract": "TSLA261230C00430000",
+      "failures": [
+       "R14: cost $910 exceeds buying power $155",
+       "R15: would deploy $1,667, over 95% of $912"
+      ]
+     }
+    ]
+   },
+   {
+    "at": "2026-12-02T10:02:00-05:00",
+    "exits": {
+     "TSLA261230C00435000": [
+      "hold"
+     ]
+    },
+    "intents": [
+     {
+      "contract": "TSLA261230C00430000",
+      "direction": "up",
+      "limit": 9.1,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": null,
+       "cost": 910.0,
+       "delta": 0.37,
+       "direction": "up",
+       "dte": 28,
+       "fires_cap": 10,
+       "fires_today": 1,
+       "quote_age_s": 0.0,
+       "quote_stamp": null,
+       "spread_fraction": 0.011049723756906037,
+       "target_dte": 28,
+       "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 136.5,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00430000 at $9.10 (direction up, cost $910)"
+    ],
+    "orders": [],
+    "verdicts": [
+     {
+      "allowed": false,
+      "codes": [
+       "R14",
+       "R15"
+      ],
+      "contract": "TSLA261230C00430000",
+      "failures": [
+       "R14: cost $910 exceeds buying power $155",
+       "R15: would deploy $1,735, over 95% of $980"
+      ]
+     }
+    ]
+   },
+   {
+    "at": "2026-12-02T10:03:00-05:00",
+    "exits": {
+     "TSLA261230C00435000": [
+      "hold"
+     ]
+    },
+    "intents": [
+     {
+      "contract": "TSLA261230C00430000",
+      "direction": "up",
+      "limit": 9.1,
+      "long_term": {
+       "book_tier": "warm",
+       "carried": null,
+       "cost": 910.0,
+       "delta": 0.37,
+       "direction": "up",
+       "dte": 28,
+       "fires_cap": 10,
+       "fires_today": 1,
+       "quote_age_s": 0.0,
+       "quote_stamp": null,
+       "spread_fraction": 0.011049723756906037,
+       "target_dte": 28,
+       "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+      },
+      "profit_target": 136.5,
+      "qty": 1,
+      "side": "buy"
+     }
+    ],
+    "notes": [
+     "long_term: proposed TSLA261230C00430000 at $9.10 (direction up, cost $910)"
+    ],
+    "orders": [],
+    "verdicts": [
+     {
+      "allowed": false,
+      "codes": [
+       "R14",
+       "R15"
+      ],
+      "contract": "TSLA261230C00430000",
+      "failures": [
+       "R14: cost $910 exceeds buying power $155",
+       "R15: would deploy $1,667, over 95% of $912"
+      ]
+     }
+    ]
+   }
+  ],
+  "open_lots": [
+   "TSLA261230C00435000"
+  ],
+  "records": {
+   "decision_long_term": [],
+   "long_term_decision_features": [
+    {
+     "cost": 845.0,
+     "delta": 0.34,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 0,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "open_interest": 3000.0,
+     "quote_age_s": 2.0,
+     "signal": "long_term",
+     "spread_fraction": 0.01791,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.28% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    },
+    {
+     "cost": 910.0,
+     "delta": 0.37,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 1,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "open_interest": 3000.0,
+     "quote_age_s": 0.0,
+     "signal": "long_term",
+     "spread_fraction": 0.01105,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.29% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    },
+    {
+     "cost": 910.0,
+     "delta": 0.37,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 1,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "open_interest": 3000.0,
+     "quote_age_s": 0.0,
+     "signal": "long_term",
+     "spread_fraction": 0.01105,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    },
+    {
+     "cost": 910.0,
+     "delta": 0.37,
+     "direction": "up",
+     "dte": 28,
+     "fires_cap": 10,
+     "fires_today": 1,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "open_interest": 3000.0,
+     "quote_age_s": 0.0,
+     "signal": "long_term",
+     "spread_fraction": 0.01105,
+     "target_dte": 28,
+     "underlying_age_s": 0.0,
+     "volume": 1000.0,
+     "why": "+0.30% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 2.0 minutes old"
+    }
+   ],
+   "long_term_gate_first": [
+    {
+     "direction": "up",
+     "examined_blockers": "{\"R14\": 3, \"R15\": 3}",
+     "first_allowed_ask": null,
+     "first_allowed_book_tier": null,
+     "first_allowed_carried": null,
+     "first_allowed_occ": null,
+     "first_allowed_quote_age_s": null,
+     "first_allowed_rank": null,
+     "live_allowed": 0,
+     "live_occ": "TSLA261230C00430000",
+     "live_refusing": "R15;R14",
+     "market_date": "2026-12-02",
+     "n_examined": 3,
+     "n_ranked": 4,
+     "walk_end": "exhausted"
+    },
+    {
+     "direction": "up",
+     "examined_blockers": "{\"R14\": 3, \"R15\": 3}",
+     "first_allowed_ask": null,
+     "first_allowed_book_tier": null,
+     "first_allowed_carried": null,
+     "first_allowed_occ": null,
+     "first_allowed_quote_age_s": null,
+     "first_allowed_rank": null,
+     "live_allowed": 0,
+     "live_occ": "TSLA261230C00430000",
+     "live_refusing": "R15;R14",
+     "market_date": "2026-12-02",
+     "n_examined": 3,
+     "n_ranked": 4,
+     "walk_end": "exhausted"
+    },
+    {
+     "direction": "up",
+     "examined_blockers": "{\"R14\": 3, \"R15\": 3}",
+     "first_allowed_ask": null,
+     "first_allowed_book_tier": null,
+     "first_allowed_carried": null,
+     "first_allowed_occ": null,
+     "first_allowed_quote_age_s": null,
+     "first_allowed_rank": null,
+     "live_allowed": 0,
+     "live_occ": "TSLA261230C00430000",
+     "live_refusing": "R15;R14",
+     "market_date": "2026-12-02",
+     "n_examined": 3,
+     "n_ranked": 4,
+     "walk_end": "exhausted"
+    },
+    {
+     "direction": "up",
+     "examined_blockers": "{}",
+     "first_allowed_ask": 8.45,
+     "first_allowed_book_tier": "warm",
+     "first_allowed_carried": 0,
+     "first_allowed_occ": "TSLA261230C00435000",
+     "first_allowed_quote_age_s": 2.0,
+     "first_allowed_rank": 1,
+     "live_allowed": 1,
+     "live_occ": "TSLA261230C00435000",
+     "live_refusing": null,
+     "market_date": "2026-12-02",
+     "n_examined": 0,
+     "n_ranked": 5,
+     "walk_end": "skipped"
+    }
+   ],
+   "long_term_prediction": [
+    {
+     "ask": 8.45,
+     "bid": 8.3,
+     "confidence": null,
+     "delta": 0.34,
+     "dte": 28,
+     "entry_price": 8.45,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 8.375,
+     "occ_symbol": "TSLA261230C00435000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": null,
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 1,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 435.0,
+     "theta": -0.6,
+     "vega": 0.3
+    },
+    {
+     "ask": 9.1,
+     "bid": 9.0,
+     "confidence": null,
+     "delta": 0.37,
+     "dte": 28,
+     "entry_price": 9.1,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 9.05,
+     "occ_symbol": "TSLA261230C00430000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": "R15;R14",
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 0,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 430.0,
+     "theta": -0.6,
+     "vega": 0.3
+    },
+    {
+     "ask": 9.1,
+     "bid": 9.0,
+     "confidence": null,
+     "delta": 0.37,
+     "dte": 28,
+     "entry_price": 9.1,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 9.05,
+     "occ_symbol": "TSLA261230C00430000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": "R15;R14",
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 0,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 430.0,
+     "theta": -0.6,
+     "vega": 0.3
+    },
+    {
+     "ask": 9.1,
+     "bid": 9.0,
+     "confidence": null,
+     "delta": 0.37,
+     "dte": 28,
+     "entry_price": 9.1,
+     "exit_price": null,
+     "exit_source": null,
+     "expiry": "2026-12-30",
+     "gamma": 0.01,
+     "hold_hours": 1.0,
+     "iv": 0.45,
+     "market_date": "2026-12-02",
+     "mid": 9.05,
+     "occ_symbol": "TSLA261230C00430000",
+     "pnl_dollars": null,
+     "pnl_pct": null,
+     "quantity": 1,
+     "refusing_rule": "R15;R14",
+     "resolution": null,
+     "resolved": 0,
+     "right": "C",
+     "risk_allowed": 0,
+     "root": "TSLA",
+     "signal": "long_term",
+     "spot": 400.0,
+     "spot_source": "webull_chain",
+     "strike": 430.0,
+     "theta": -0.6,
+     "vega": 0.3
+    }
+   ],
+   "long_term_sizing_overlay": [
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    },
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    },
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00430000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    },
+    {
+     "basis": "iv_inverse_v1",
+     "iv_used": 0.45,
+     "market_date": "2026-12-02",
+     "occ_symbol": "TSLA261230C00435000",
+     "signal": "long_term",
+     "vol_aware_quantity": 1.111111
+    }
+   ],
+   "rejection_long_term": []
+  },
+  "venue_orders": [
+   {
+    "contract": "TSLA261230C00435000",
+    "limit": 8.45,
+    "reason": null,
+    "side": "buy",
+    "strategy": "long_term"
+   }
+  ]
+ },
+ "untagged_lots_shared_ladder": {
+  "cycles": [
+   {
+    "at": "2026-12-02T10:00:00-05:00",
+    "exits": {
+     "TSLA261230C00430000": [
+      "hold"
+     ],
+     "TSLA261230C00435000": [
+      "hold"
+     ]
+    },
+    "intents": [],
+    "notes": [],
+    "orders": [],
+    "verdicts": []
+   },
+   {
+    "at": "2026-12-02T10:01:00-05:00",
+    "exits": {},
+    "intents": [],
+    "notes": [],
+    "orders": [
+     {
+      "concession_ticks": 6,
+      "contract": "TSLA261230C00430000",
+      "entry_read": null,
+      "exit": true,
+      "filled": 1,
+      "limit": 5.7,
+      "printed_bid": 6.0,
+      "reason": "stop",
+      "status": "filled",
+      "strategy": "None"
+     },
+     {
+      "concession_ticks": 3,
+      "contract": "TSLA261230C00435000",
+      "entry_read": null,
+      "exit": true,
+      "filled": 1,
+      "limit": 8.35,
+      "printed_bid": 8.5,
+      "reason": "target",
+      "status": "filled",
+      "strategy": "None"
+     }
+    ],
+    "verdicts": []
+   },
+   {
+    "at": "2026-12-02T10:02:00-05:00",
+    "exits": {},
+    "intents": [],
+    "notes": [],
+    "orders": [],
+    "verdicts": []
+   }
+  ],
+  "open_lots": [],
+  "records": {
+   "decision_long_term": [],
+   "long_term_decision_features": [],
+   "long_term_gate_first": [],
+   "long_term_prediction": [],
+   "long_term_sizing_overlay": [],
+   "rejection_long_term": []
+  },
+  "venue_orders": [
+   {
+    "contract": "TSLA261230C00430000",
+    "limit": 5.7,
+    "reason": "stop",
+    "side": "sell",
+    "strategy": "None"
+   },
+   {
+    "contract": "TSLA261230C00435000",
+    "limit": 8.35,
+    "reason": "target",
+    "side": "sell",
+    "strategy": "None"
+   }
+  ]
+ }
+}
