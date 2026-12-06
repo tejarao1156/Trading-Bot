@@ -19,6 +19,7 @@ import subprocess
 import pytest
 
 from tests._model_layer_removed import exists_or_removed, import_unless_removed, removed_test
+
 # G0 of the 5 Dec 2026 removal (plan R-F (2)): the rule loop's modules are imported lazily, inside the test that reads them, and skip only when they are on the removed-names list.
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]

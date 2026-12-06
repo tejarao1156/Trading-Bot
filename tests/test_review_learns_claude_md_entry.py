@@ -22,7 +22,13 @@ import pytest
 
 from tbot.research import practice_splits as ps
 from tbot.research import rule_review as rr
-from tests._model_layer_removed import exists_or_removed, import_if_present, read_unless_removed, removed_path, removed_test
+from tests._model_layer_removed import (
+    exists_or_removed,
+    import_if_present,
+    read_unless_removed,
+    removed_path,
+    removed_test,
+)
 from tests.test_night_21_nov_claude_md_entries import _found_in_transcript, _transcript
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]

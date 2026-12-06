@@ -18,7 +18,6 @@ import datetime as dt
 from tbot.market_calendar import ET
 from tests._paper_change_support import SEED_IDS
 
-
 EXPECTED_IDS = SEED_IDS
 """The exact id set of the real table, in order. A group that adds a row appends its id here (the removal's rows come last)."""
 

@@ -11,6 +11,7 @@ These checks read the source text of the 15 files and ask git. Where there is no
 from __future__ import annotations
 
 import ast
+import itertools
 import os
 import pathlib
 import subprocess
@@ -118,7 +119,7 @@ def test_the_daily_invariants_test_lost_the_pin_of_its_commit_list():
     for sha in INVARIANTS_COMMITS:
         assert _git("cat-file", "-e", f"{sha}^{{commit}}").returncode == 0, f"{sha} is not a commit of this repository"
         assert _git("log", "-1", "--format=%H", sha, "--", INVARIANTS_TEST).stdout.strip().startswith(sha), f"{sha} did not edit {INVARIANTS_TEST}"
-    for newer, older in zip(INVARIANTS_COMMITS, INVARIANTS_COMMITS[1:]):
+    for newer, older in itertools.pairwise(INVARIANTS_COMMITS):
         assert _git("merge-base", "--is-ancestor", older, newer).returncode == 0, f"{older} is not an ancestor of {newer}"
 
 
