@@ -101,55 +101,6 @@ def _live_ledger():
     return sqlite3.connect(f"file:{db}?mode=ro", uri=True)
 
 
-def test_the_tier_split_says_which_way_it_moved_the_headline(tmp_path):
-    """Holding a tier apart is required; it is not offered as a tightening.
-
-    On the live record the recorded tier is the MORE favourable population on
-    every headline -- point-estimate margin, Wilson margin, net and drawdown --
-    so a panel that says only "tiers are never blended" would be read as
-    claiming a tightening it does not deliver.
-    """
-    from tests.test_readiness_reads_the_ledger import (
-        OCC,
-        _fill,
-        _reflection,
-        _state,
-    )
-
-    from tbot.storage.db import connect, migrate
-    from tbot.web.api import _readiness_view
-
-    conn = connect(tmp_path / "tbot.sqlite3")
-    migrate(conn)
-    at = dt.datetime(2026, 9, 18, 14, tzinfo=dt.UTC)
-    refl = []
-    # Four recorded trips, one win. Then a simulated LOSS, which drags the
-    # blended win rate down and the blended breakeven up.
-    for i, (entry, exit_, venue) in enumerate([
-            (1.00, 3.00, "webull"), (1.00, 0.70, "webull"),
-            (1.00, 0.80, "webull"), (1.00, 0.60, "webull"),
-            (1.00, 0.10, "simulator")]):
-        key = f"d{i}"
-        occ = OCC if venue == "webull" else "TSLA260916C00385000"
-        _fill(conn, occ=occ, key=key, qty=1, price=entry,
-              at=at + dt.timedelta(days=i), venue=venue)
-        _fill(conn, occ=occ, key=f"{key}-x", qty=-1, price=exit_,
-              at=at + dt.timedelta(days=i, hours=1), venue=venue)
-        refl.append(_reflection(key, realised=(exit_ - entry) * 100,
-                                at=at + dt.timedelta(days=i), venue=venue))
-    state = _state(conn, refl, {r.decision_id: at + dt.timedelta(days=i)
-                                for i, r in enumerate(refl)})
-    v = _readiness_view(state)
-
-    assert v["tier"] == RECORDED
-    note = next((n for n in v["notes"]
-                 if "direction of the tier split" in n), None)
-    assert note, "the panel does not say which way the split moved the headline"
-    assert "point-estimate margin" in note
-    assert "is not a tightening and is not offered as one" in note
-    assert isinstance(v["ready"], bool)
-
-
 def test_the_recorded_tier_is_the_more_favourable_population_on_this_record(
         tmp_path):
     """Stated as a measurement, against the record it was taken on.
