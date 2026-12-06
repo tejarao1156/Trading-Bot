@@ -177,8 +177,26 @@ def _closure(fn, name: str):
 _MISSING = object()
 
 
-def built_app_problems(app) -> list[str]:
-    """The boot check of every group, on a built app with ``long_term_enabled`` true. ``[]`` is a pass."""
+def requote_problems(app, *, builder_present: bool) -> list[str]:
+    """``exit_requote`` is ``None`` EXACTLY when the chain builder is ``None``, ``exit_retry_max_in_cycle`` is 0, or the build is ``read_only`` (a reporting
+    build), and set otherwise (``_make_exit_requote``, ``app.py``). Both directions are checked. ``builder_present`` says whether the built app has a Webull
+    chain builder: the boot check has none (no ``.env``, so no Webull reader and no builder), so it passes ``False`` and the value must read ``None``; a test
+    that stands a builder in passes ``True`` and then the "set" half is checked as well. A builder never removes the check to make it pass."""
+    engine = app.engine
+    should_be_none = (not builder_present) or int(app.config["exit_retry_max_in_cycle"]) <= 0 or bool(app.read_only)
+    if should_be_none and engine.exit_requote is not None:
+        why = ("there is no Webull chain builder" if not builder_present
+               else "exit_retry_max_in_cycle is 0" if int(app.config["exit_retry_max_in_cycle"]) <= 0 else "the build is read-only")
+        return [f"engine.exit_requote is set although {why} (it must be None here)"]
+    if not should_be_none and engine.exit_requote is None:
+        return ["engine.exit_requote is None although a chain builder is present, exit_retry_max_in_cycle is above 0 and the build is not read-only: "
+                "the in-cycle retry of a sale is priced off the cycle's book"]
+    return []
+
+
+def built_app_problems(app, *, builder_present: bool = False) -> list[str]:
+    """The boot check of every group, on a built app with ``long_term_enabled`` true. ``[]`` is a pass. ``builder_present`` is ``False`` for the boot
+    check (no ``.env``, so no builder): see :func:`requote_problems`."""
     problems: list[str] = []
     engine = app.engine
     if app.config.get("long_term_enabled") is not True:
@@ -186,11 +204,7 @@ def built_app_problems(app) -> list[str]:
     for hook in ("long_term_lot", "long_term_trades_today_fn", "refresh_promoted_strategies", "known_order_key"):
         if getattr(engine, hook, None) is None:
             problems.append(f"engine.{hook} is not set")
-    # exit_requote is None exactly when the chain builder is None, exit_retry_max_in_cycle is 0, or the build is read-only, and set otherwise.
-    # The boot check has no .env, so no Webull reader and no builder: it must read None. No check here has a builder, so the "set" half is held
-    # by the syntax pin of the argument expression; a builder never removes this check to make it pass.
-    if int(app.config["exit_retry_max_in_cycle"]) > 0 and not app.read_only and engine.exit_requote is not None:
-        problems.append("engine.exit_requote is set although the boot check has no Webull chain builder (it must read None here)")
+    problems += requote_problems(app, builder_present=builder_present)
     if engine.position_snapshot_conn is not app.conn:
         problems.append("engine.position_snapshot_conn is not the ledger connection: position_price_snapshot rows stop (INV-01, the evening table)")
     if app.dashboard.portfolio is not engine.portfolio:
