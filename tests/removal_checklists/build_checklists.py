@@ -76,6 +76,7 @@ KEPT_NAMES = {  # a string a kept file is known by: (what it is)
     "test_pyth_is_gone": "tests/test_pyth_is_gone.py",
     "test_the_removed_names_list": "tests/test_the_removed_names_list.py",
     "test_the_entry_tests_pin_their_revert_anchors": "tests/test_the_entry_tests_pin_their_revert_anchors.py",
+    "test_review_learns_claude_md_entry": "tests/test_review_learns_claude_md_entry.py (keep-list row 14)",
 }
 PINNED_15 = (
     "test_cache_boot_warning_claude_md_entry", "test_decision_rows_claude_md_entry", "test_evening_arms_claude_md_entry", "test_monday_rules_claude_md_entry",

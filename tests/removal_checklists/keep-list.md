@@ -19,9 +19,14 @@ A file below that does not exist yet is built by the group named in the last col
 | 11 | `CLAUDE.md` with the removal's entry; the removal's entry test; every test that reads `CLAUDE.md` and was edited to accept a dated note | the entry and its notes | PRE; each group that writes a figure's dated note (R-F (1)) |
 | 12 | `docs/rules-snapshot/` | Step 0: the saved rules, settings, rule files and review skill (byte for byte) | G0a |
 | 13 | `tests/removal_checklists/` | this folder (R-F's checklist, R-G's lists, the keep list, the generator) | G0a |
+| 14 | `tests/test_review_learns_claude_md_entry.py` | in its G0 form (it imports `tests/_model_layer_removed.py` for a lazy read). The helper's text names every test file that imports it, and `tests/test_pyth_is_gone.py` holds the importers equal to the named files; on the rollback tree the old form of this one file does not import the helper, and that check fails. Found by the independent verifier of G0 (two-tree check: 1 failed of 1,180). The other lazy-read files already import the helper in their `34d2eecf` form (`test_learning_loop_claude_md_entry.py`, `test_night_21_nov_claude_md_entries.py`) or are on this list for another row (`test_half_day_rehearsal_claude_md_entry.py`, row 3; `test_decision_rows_claude_md_entry.py` and `test_replay_r7_claude_md_entry.py`, row 2) | G0a (G0d adds the row) |
 
-The kept tests that G0a edited under R-F (2) for a lazy read are NOT on the keep list: they pass on both trees, so the rollback may restore them to the
-`34d2eecf` form. They are `test_learning_loop_claude_md_entry.py`, `test_night_21_nov_claude_md_entries.py`,
-`test_review_learns_claude_md_entry.py`, and the order-site edits in 16 more files (`tests/_order_sites.py` is the one file they import). Restoring a file to
-`34d2eecf` form on the rollback tree is correct only while the file's own checks hold on the old code, which they do (the old code is back).
-Question for the coordinator: if a restored `34d2eecf` form of these files must also be on the keep list (to keep the lazy reads and the site pin on the rollback tree), say so; the list grows by those paths.
+
+The kept tests that G0a edited under R-F (2) for a lazy read are NOT all on the keep list. Two of them already import the helper in their `34d2eecf` form, so
+they pass on both trees: `test_learning_loop_claude_md_entry.py` and `test_night_21_nov_claude_md_entries.py`. A third, `test_review_learns_claude_md_entry.py`, does
+NOT: its `34d2eecf` form has no import of `tests/_model_layer_removed.py`, and the helper names it, so it is on the list (row 14). (The first text of this paragraph said that
+every lazy-read edit passes on both trees. That was false for this file, and the two-tree check of the independent verifier found it.) The order-site edits in 16 more files (`tests/_order_sites.py`
+is the one file they import) still pass on both trees and are NOT on the list. Restoring a file to `34d2eecf` form on the rollback tree is correct only while the file's own
+checks hold on the old code, which they do (the old code is back), and while no kept test reads it. A test that reads a kept file must itself pass on the rollback tree: the two-tree check
+(plan R-G) runs the tests of `R-G-tests-that-read-a-kept-file.txt` on that tree after every group.
+Question for the coordinator: if a restored `34d2eecf` form of the other lazy-read or site-pin files must also be on the keep list (to keep the lazy reads and the site pin on the rollback tree), say so; the list grows by those paths.

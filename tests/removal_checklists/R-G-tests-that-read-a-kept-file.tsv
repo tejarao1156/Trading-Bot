@@ -125,6 +125,7 @@ tests/test_review_compare_script.py	src/tbot/research/paper_changes.py
 tests/test_review_learns_claude_md_entry.py	CLAUDE.md
 tests/test_review_learns_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
 tests/test_review_learns_claude_md_entry.py	tests/_model_layer_removed.py (the removed-names helper)
+tests/test_review_learns_claude_md_entry.py	tests/test_review_learns_claude_md_entry.py (keep-list row 14)
 tests/test_rule_review_cannot_reach_the_live_desk.py	src/tbot/research/paper_changes.py
 tests/test_spy_and_qqq_are_gone.py	tests/_model_layer_removed.py (the removed-names helper)
 tests/test_spy_and_qqq_are_gone.py	tests/fixtures/removed_with_*.json (the removed-names lists)
