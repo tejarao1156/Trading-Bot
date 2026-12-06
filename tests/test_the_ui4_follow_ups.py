@@ -245,8 +245,3 @@ def test_the_old_exit_arms_key_was_offered_as_a_control_that_does_nothing(tmp_pa
 
 # ===================================================================== (3) the drive's start
 PAGE = INDEX.read_text(encoding="utf-8")
-
-
-def features_row(config):
-    body = TestClient(create_app(DashboardState(config=config))).get("/api/features").json()
-    return next(r for r in body["features"] if r["name"] == "opening drive")
