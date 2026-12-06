@@ -111,8 +111,15 @@ def test_the_hunk_added_an_order_site_or_a_request_site():
     if base.returncode != 0:
         pytest.skip("the base revision is not in this repository")
     text = _patched_text()
-    for needle in ("broker.submit(", "OrderIntent("):
-        assert text.count(needle) == base.stdout.count(needle), needle
+    # G0a of the 5 Dec 2026 removal (plan R-F (1)): the pin is the SITE rule (tests/_order_sites.py) applied to both sides, not a text count of the base:
+    # the removal deletes order sites of app.py, so a count compared with the base would fail on it for the right reason.
+    from tests._order_sites import order_sites
+
+    for side in (base.stdout, text):
+        assert side.count("broker.submit(") == 0
+    before, after = order_sites(base.stdout), order_sites(text)
+    assert set(after) <= set(before), f"the hunk added an order site in {sorted(set(after) - set(before))}"
+    assert all(count <= before[name] for name, count in after.items()), "the hunk added a second OrderIntent( to a function"
 
 
 # ============================================================ the JOIN CHECK (fails until the hunk is applied)

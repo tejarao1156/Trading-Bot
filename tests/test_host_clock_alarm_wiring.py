@@ -20,6 +20,7 @@ import tbot
 import tbot.app as app_module
 from tbot.app import TAIL_LOCAL_MIN_ROOM_S, TAIL_MAX_CONSECUTIVE_SKIPS, Application, build
 from tbot.ops import clock_lead as cl
+from tests._order_sites import assert_order_sites
 from tests.test_cycle_tail_budget import AT, Rig
 
 SRC = ROOT / "src" / "tbot"
@@ -230,8 +231,8 @@ def test_the_clock_alarm_reached_a_decision(monkeypatch):
 
     engine = (SRC / "engine.py").read_text()
     app_text = (SRC / "app.py").read_text()
-    assert (engine.count("broker.submit("), engine.count("OrderIntent(")) == (3, 2)
-    assert (app_text.count("broker.submit("), app_text.count("OrderIntent(")) == (0, 4)
+    # G0a of the 5 Dec 2026 removal (plan R-F (1)): the order sites are a SITE pin (tests/_order_sites.py), true on every tree of the removal and on the rollback tree
+    assert_order_sites(engine, app_text)
 
     importers = sorted(p.relative_to(SRC).as_posix() for p in SRC.rglob("*.py") if p.name != "clock_lead.py"
                        and re.search(r"^\s*(from|import) tbot\.ops\.clock_lead|^\s*from tbot\.ops import .*clock_lead",

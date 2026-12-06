@@ -30,6 +30,7 @@ import tbot.config as cfg
 import tbot.paper_trading.compute.long_term_entry_record as rec
 from tbot.data.bars import Bar, BarSeries
 from tbot.market_calendar import session_for
+from tests._order_sites import assert_order_sites
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
@@ -289,8 +290,8 @@ def test_the_entry_order_sites_were_not_the_counts_the_code_has():
     assert "`broker.submit(` 3 and `OrderIntent(` 2 in `engine.py`, 0 and 4 in `app.py`" in _entry()
     engine = (ROOT / "src" / "tbot" / "engine.py").read_text()
     app = (ROOT / "src" / "tbot" / "app.py").read_text()
-    assert (engine.count("broker.submit("), engine.count("OrderIntent(")) == (3, 2)
-    assert (app.count("broker.submit("), app.count("OrderIntent(")) == (0, 4)
+    # G0a of the 5 Dec 2026 removal (plan R-F (1)): the order sites are a SITE pin (tests/_order_sites.py), true on every tree of the removal and on the rollback tree
+    assert_order_sites(engine, app)
 
 
 def test_the_entry_hid_the_unbound_local_it_found():

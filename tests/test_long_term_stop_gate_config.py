@@ -31,6 +31,7 @@ from tbot.paper_trading.compute import long_term as lt
 from tbot.paper_trading.risk import long_term_exits as lte
 from tbot.shadow_learning.rules.frozen import FrozenConfig
 from tbot.storage.config_table import BOUNDS, NEVER_SHARED, validate_overlay
+from tests._order_sites import assert_order_sites
 
 COUNT = "long_term_max_stops_per_day"
 PAUSE = "long_term_pause_after_stop_min"
@@ -256,8 +257,8 @@ def test_the_stop_boot_line_raised_and_stopped_the_boot(caplog):
 def test_the_stop_gate_build_added_an_order_site():
     """No order site in the engine or the application: `broker.submit(` 3 and `OrderIntent(` 2 in `engine.py`, 0 and 4 in `app.py`."""
     engine, app = (SRC / "engine.py").read_text(), (SRC / "app.py").read_text()
-    assert (engine.count("broker.submit("), engine.count("OrderIntent(")) == (3, 2)
-    assert (app.count("broker.submit("), app.count("OrderIntent(")) == (0, 4)
+    # G0a of the 5 Dec 2026 removal (plan R-F (1)): the order sites are a SITE pin (tests/_order_sites.py), true on every tree of the removal and on the rollback tree
+    assert_order_sites(engine, app)
 
 
 def test_the_stop_keys_were_read_by_a_rule_or_the_replay():

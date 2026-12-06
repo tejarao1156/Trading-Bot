@@ -30,6 +30,7 @@ from tbot.paper_trading.compute.long_term import LongTermProfile, profile_from_c
 from tbot.paper_trading.risk import long_term_exits as lte
 from tbot.risk.exits import ExitReason
 from tbot.storage.config_table import BOUNDS, validate_overlay
+from tests._order_sites import assert_order_sites
 from tests.test_long_term_profit_floor_engine import OCC, Rig, at
 
 ON, HARD = "long_term_stop_second_reading", "long_term_stop_hard_fraction"
@@ -701,8 +702,8 @@ def test_the_daily_review_read_the_hard_line_from_a_stale_place():
 def test_the_stop_second_reading_build_added_an_order_site():
     engine = (SRC / "engine.py").read_text()
     app = (SRC / "app.py").read_text()
-    assert (engine.count("broker.submit("), engine.count("OrderIntent(")) == (3, 2)
-    assert (app.count("broker.submit("), app.count("OrderIntent(")) == (0, 4)
+    # G0a of the 5 Dec 2026 removal (plan R-F (1)): the order sites are a SITE pin (tests/_order_sites.py), true on every tree of the removal and on the rollback tree
+    assert_order_sites(engine, app)
 
 
 def test_the_replay_figures_moved():

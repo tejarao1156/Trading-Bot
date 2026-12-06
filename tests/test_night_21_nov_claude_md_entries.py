@@ -34,6 +34,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from tests._model_layer_removed import import_if_present, removed_path, removed_test
+from tests._order_sites import assert_order_sites
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
@@ -962,8 +963,8 @@ def test_the_sell_entry_was_amended_without_keeping_its_old_words():
 def test_the_night_build_added_an_order_site():
     """No order site was added by the night build. Counted on the tree, as the verifiers counted."""
     engine, app = _source("src/tbot/engine.py"), _source("src/tbot/app.py")
-    assert (engine.count("broker.submit("), engine.count("OrderIntent(")) == (3, 2)
-    assert (app.count("broker.submit("), app.count("OrderIntent(")) == (0, 4)
+    # G0a of the 5 Dec 2026 removal (plan R-F (1)): the order sites are a SITE pin (tests/_order_sites.py), true on every tree of the removal and on the rollback tree
+    assert_order_sites(engine, app)
     assert "LANE_RECONCILE_SKIP_S" not in engine + app
     assert "_note_reconcile_ok" not in engine and "_reconcile_skip_why" not in engine
 

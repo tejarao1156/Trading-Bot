@@ -23,6 +23,7 @@ from tbot.paper_trading.risk import long_term_exits as lte
 from tbot.paper_trading.storage.long_term_log import LongTermLog
 from tbot.risk.exits import ExitReason, ExitRules
 from tbot.risk.portfolio import Portfolio
+from tests._order_sites import assert_order_sites
 from tests.test_held_read_engine import (
     OCC as HELD_OCC,
 )
@@ -276,8 +277,8 @@ def test_the_floor_build_added_an_order_site():
     floor sale is a decision of ``decide`` that goes into the existing SELL leg."""
     engine = (SRC / "engine.py").read_text()
     app = (SRC / "app.py").read_text()
-    assert (engine.count("broker.submit("), engine.count("OrderIntent(")) == (3, 2)
-    assert (app.count("broker.submit("), app.count("OrderIntent(")) == (0, 4)
+    # G0a of the 5 Dec 2026 removal (plan R-F (1)): the order sites are a SITE pin (tests/_order_sites.py), true on every tree of the removal and on the rollback tree
+    assert_order_sites(engine, app)
 
 
 def test_the_floor_reason_was_filed_as_a_profit_sale():

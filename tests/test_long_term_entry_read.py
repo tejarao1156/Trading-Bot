@@ -41,6 +41,7 @@ from tests._entry_read_support import (
     result_of,
     shape,
 )
+from tests._order_sites import assert_order_sites
 
 SRC = Path(tbot.__file__).resolve().parent
 FRESH = result_of(read_of(5.10, 5.20))
@@ -430,8 +431,8 @@ def test_the_entry_read_build_added_an_order_site():
     app, exactly as on the wave-3 base (00b15ecc). The fresh intent is a ``dataclasses.replace`` of the proposer's."""
     engine = (SRC / "engine.py").read_text()
     app = (SRC / "app.py").read_text()
-    assert (engine.count("broker.submit("), engine.count("OrderIntent(")) == (3, 2)
-    assert (app.count("broker.submit("), app.count("OrderIntent(")) == (0, 4)
+    # G0a of the 5 Dec 2026 removal (plan R-F (1)): the order sites are a SITE pin (tests/_order_sites.py), true on every tree of the removal and on the rollback tree
+    assert_order_sites(engine, app)
 
 
 def test_the_entry_reader_is_wired_and_the_judge_has_a_caller():

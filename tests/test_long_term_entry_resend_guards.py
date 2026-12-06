@@ -16,6 +16,7 @@ from tests._entry_read_support import (
     read_of,
     result_of,
 )
+from tests._order_sites import assert_order_sites
 
 FIRST = result_of(read_of(5.10, 5.20))
 SECOND = result_of(read_of(5.20, 5.30))
@@ -60,5 +61,5 @@ def test_the_resend_did_its_first_room_check():
 def test_the_fix_round_changed_no_order_site():
     root = Path(app_module.__file__).resolve().parent
     engine, app = (root / "engine.py").read_text(), (root / "app.py").read_text()
-    assert (engine.count("broker.submit("), engine.count("OrderIntent(")) == (3, 2)
-    assert (app.count("broker.submit("), app.count("OrderIntent(")) == (0, 4)
+    # G0a of the 5 Dec 2026 removal (plan R-F (1)): the order sites are a SITE pin (tests/_order_sites.py), true on every tree of the removal and on the rollback tree
+    assert_order_sites(engine, app)
