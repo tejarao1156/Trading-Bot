@@ -3,15 +3,12 @@ drive, the `/api/learning` field, and the one page sentence (map item P3-4) with
 """
 from __future__ import annotations
 
-from pathlib import Path
-
 from fastapi import testclient as fastapi_testclient
 
 from tbot.learning import calibration, earned
 from tbot.learning.calibration import Calibration
 from tbot.web.api import DashboardState, create_app
 
-PAGE = Path(__file__).resolve().parents[1] / "src" / "tbot" / "web" / "static" / "index.html"
 MARK = {"n": 31, "wins": 10, "floor": 30, "seen_at": "2026-11-21T20:00:00+00:00", "seen_by": "boot"}
 
 
