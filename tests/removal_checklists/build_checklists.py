@@ -26,25 +26,25 @@ HERE = pathlib.Path(__file__).resolve().parent
 TESTS = ROOT / "tests"
 
 # ------------------------------------------------------------------------------------------------ what the removal takes out (plan Table 1)
-PACKAGES = {  # a whole package goes (B14: shadow_learning/ and paper_trading/learning/ hold only __init__.py afterwards)
-    "tbot.shadow_learning": "G4 to G10 (by module)",
-    "tbot.paper_trading.learning": "G10",
+PACKAGES = {  # a whole package goes (B14: shadow_learning/ and paper_trading/learning/ hold only __init__.py afterwards); names without the leading package name
+    "shadow_learning": "G4 to G10 (by module)",
+    "paper_trading.learning": "G10",
 }
-MODULES = {  # module -> group (path-qualified names of Table 1 and the notes of the groups' rows)
-    "tbot.learning.promotion": "G1", "tbot.storage.promotion": "G1",
-    "tbot.learning.drive_earn_back": "G9", "tbot.learning.drive_lock_boot": "G9", "tbot.compute.contract_selection": "G9",
-    "tbot.compute.premarket": "G9", "tbot.learning.premarket": "G9", "tbot.storage.premarket_call": "G9", "tbot.research.cost_alternatives": "G9",
-    "tbot.learning.desk_shadow_bar_boot": "G7", "tbot.research.desk_fates": "G7", "tbot.storage.signal_silence": "G7",
-    "tbot.storage.signal_desk_features": "G7", "tbot.learning.reading_prior": "G7",
-    "tbot.storage.watch_log": "G8", "tbot.data.watch_bars": "G8",
-    "tbot.research.strategy": "G6", "tbot.research.backtest": "G6", "tbot.risk.exit_arms": "G6", "tbot.storage.exit_shadow": "G6",
-    "tbot.risk.lot_clock": "G6", "tbot.research.kronos_watcher": "G6", "tbot.research.kronos_replay": "G6", "tbot.compute.kronos_forecast": "G6",
-    "tbot.storage.kronos_log": "G6",
-    "tbot.learning.parameter_tuner": "G5", "tbot.learning.parameter_candidates": "G5", "tbot.research.promotion_freeze": "G5",
-    "tbot.ops.change_ledger": "G5", "tbot.learning.change_ledger_door": "G5",
-    "tbot.learning.rule_loop_door": "G4", "tbot.learning.rule_loop_boot": "G4", "tbot.research.od_arms": "G4",
-    "tbot.research.decision_rows": "G10", "tbot.research.eod_review_entry_rows": "G10", "tbot.research.eod_review_arm_rows": "G10",
-    "tbot.learning.long_term_entry_readings": "G10 (X7)",
+MODULES = {  # module name WITHOUT the leading package name (the code adds it: a dotted old path in a test is a stale boundary to the moved-module guards) -> group (path-qualified names of Table 1 and the notes of the groups' rows)
+    "learning.promotion": "G1", "storage.promotion": "G1",
+    "learning.drive_earn_back": "G9", "learning.drive_lock_boot": "G9", "compute.contract_selection": "G9",
+    "compute.premarket": "G9", "learning.premarket": "G9", "storage.premarket_call": "G9", "research.cost_alternatives": "G9",
+    "learning.desk_shadow_bar_boot": "G7", "research.desk_fates": "G7", "storage.signal_silence": "G7",
+    "storage.signal_desk_features": "G7", "learning.reading_prior": "G7",
+    "storage.watch_log": "G8", "data.watch_bars": "G8",
+    "research.strategy": "G6", "research.backtest": "G6", "risk.exit_arms": "G6", "storage.exit_shadow": "G6",
+    "risk.lot_clock": "G6", "research.kronos_watcher": "G6", "research.kronos_replay": "G6", "compute.kronos_forecast": "G6",
+    "storage.kronos_log": "G6",
+    "learning.parameter_tuner": "G5", "learning.parameter_candidates": "G5", "research.promotion_freeze": "G5",
+    "ops.change_ledger": "G5", "learning.change_ledger_door": "G5",
+    "learning.rule_loop_door": "G4", "learning.rule_loop_boot": "G4", "research.od_arms": "G4",
+    "research.decision_rows": "G10", "research.eod_review_entry_rows": "G10", "research.eod_review_arm_rows": "G10",
+    "learning.long_term_entry_readings": "G10 (X7)",
 }
 DEAD_PATHS = {  # scripts and files named in Table 1 (path -> group)
     "scripts/apply_shadow_step.py": "G5", "scripts/approve_shadow_steps.py": "G5", "scripts/review_freeze.py": "G5",
@@ -113,6 +113,9 @@ def _imports(tree: ast.Module):
 
 
 def _group_of_module(module: str) -> str | None:
+    if not module.startswith("tbot."):
+        return None
+    module = module[len("tbot."):]
     for name, group in MODULES.items():
         if module == name or module.startswith(name + "."):
             return group
@@ -161,7 +164,7 @@ def search_rf() -> list[tuple[str, str, int, str, str]]:
                 if dead in value:
                     rows.append(("C path of a removed file in a string", rel, line, group, f"{dead} [{lazy}]"))
             for mod, group in MODULES.items():
-                tail = "src/" + mod.replace(".", "/") + ".py"
+                tail = "src/tbot/" + mod.replace(".", "/") + ".py"
                 if tail in value:
                     rows.append(("C path of a removed file in a string", rel, line, group, f"{tail} [{lazy}]"))
         # (a) order sites and (d) counts that compare with source text or another file

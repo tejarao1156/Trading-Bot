@@ -1950,19 +1950,19 @@ C path of a removed file in a string	tests/test_registration_pin_step.py	522	G4	
 C path of a removed file in a string	tests/test_registration_pin_step.py	524	G4	rules/seed/ [not lazy]
 C path of a removed file in a string	tests/test_rehearse_open_script.py	290	G3	scripts/rehearse_open.py [not lazy]
 C path of a removed file in a string	tests/test_rehearse_open_script.py	291	G3	scripts/rehearse_open.py [not lazy]
-C path of a removed file in a string	tests/test_review_learns_claude_md_entry.py	36	G5 (rewritten)	docs/rules-daily/README.md [lazy]
-C path of a removed file in a string	tests/test_review_learns_claude_md_entry.py	148	G5	scripts/review_freeze.py [lazy]
-C path of a removed file in a string	tests/test_review_learns_claude_md_entry.py	149	G5	src/tbot/research/promotion_freeze.py [lazy]
-C path of a removed file in a string	tests/test_review_learns_claude_md_entry.py	168	G5	scripts/review_freeze.py [lazy]
-C path of a removed file in a string	tests/test_review_learns_claude_md_entry.py	176	G5	scripts/review_freeze.py [lazy]
-C path of a removed file in a string	tests/test_review_learns_claude_md_entry.py	182	G5 (rewritten)	hunks/daily-review-SKILL.md [lazy]
-C path of a removed file in a string	tests/test_review_learns_claude_md_entry.py	233	G5	scripts/apply_shadow_step.py [lazy]
-C path of a removed file in a string	tests/test_review_learns_claude_md_entry.py	233	G5 (rewritten)	docs/rules-daily/README.md [lazy]
-C path of a removed file in a string	tests/test_review_learns_claude_md_entry.py	233	G5 (rewritten)	hunks/daily-review-SKILL.md [lazy]
-C path of a removed file in a string	tests/test_review_learns_claude_md_entry.py	235	G5	src/tbot/ops/change_ledger.py [lazy]
-C path of a removed file in a string	tests/test_review_learns_claude_md_entry.py	239	G5	scripts/approve_shadow_steps.py [lazy]
-C path of a removed file in a string	tests/test_review_learns_claude_md_entry.py	239	G5	scripts/review_freeze.py [lazy]
-C path of a removed file in a string	tests/test_review_learns_claude_md_entry.py	239	G5	src/tbot/research/promotion_freeze.py [lazy]
+C path of a removed file in a string	tests/test_review_learns_claude_md_entry.py	42	G5 (rewritten)	docs/rules-daily/README.md [lazy]
+C path of a removed file in a string	tests/test_review_learns_claude_md_entry.py	154	G5	scripts/review_freeze.py [lazy]
+C path of a removed file in a string	tests/test_review_learns_claude_md_entry.py	155	G5	src/tbot/research/promotion_freeze.py [lazy]
+C path of a removed file in a string	tests/test_review_learns_claude_md_entry.py	174	G5	scripts/review_freeze.py [lazy]
+C path of a removed file in a string	tests/test_review_learns_claude_md_entry.py	182	G5	scripts/review_freeze.py [lazy]
+C path of a removed file in a string	tests/test_review_learns_claude_md_entry.py	188	G5 (rewritten)	hunks/daily-review-SKILL.md [lazy]
+C path of a removed file in a string	tests/test_review_learns_claude_md_entry.py	239	G5	scripts/apply_shadow_step.py [lazy]
+C path of a removed file in a string	tests/test_review_learns_claude_md_entry.py	239	G5 (rewritten)	docs/rules-daily/README.md [lazy]
+C path of a removed file in a string	tests/test_review_learns_claude_md_entry.py	239	G5 (rewritten)	hunks/daily-review-SKILL.md [lazy]
+C path of a removed file in a string	tests/test_review_learns_claude_md_entry.py	241	G5	src/tbot/ops/change_ledger.py [lazy]
+C path of a removed file in a string	tests/test_review_learns_claude_md_entry.py	245	G5	scripts/approve_shadow_steps.py [lazy]
+C path of a removed file in a string	tests/test_review_learns_claude_md_entry.py	245	G5	scripts/review_freeze.py [lazy]
+C path of a removed file in a string	tests/test_review_learns_claude_md_entry.py	245	G5	src/tbot/research/promotion_freeze.py [lazy]
 C path of a removed file in a string	tests/test_review_learns_fix_round1.py	48	G5	scripts/approve_shadow_steps.py [not lazy]
 C path of a removed file in a string	tests/test_review_learns_fix_round1.py	139	G5	scripts/apply_shadow_step.py [not lazy]
 C path of a removed file in a string	tests/test_rule_loop_ops_docs.py	28	G4	scripts/rule_loop.py [not lazy]
@@ -2024,12 +2024,12 @@ D count compared with a text, a list or another file	tests/test_pyth_is_gone.py	
 D count compared with a text, a list or another file	tests/test_pyth_is_gone.py	459	ANY group that changes the figure (R-F (1))	assert len(files) == 8, [f.name for f in files]
 D count compared with a text, a list or another file	tests/test_remove_pyth_claude_md_entry.py	276	ANY group that changes the figure (R-F (1))	assert len(names) >= 24, names
 D count compared with a text, a list or another file	tests/test_remove_spy_qqq_claude_md_entry.py	303	ANY group that changes the figure (R-F (1))	assert len(names) >= 17, names
-D count compared with a text, a list or another file	tests/test_replay_r7_claude_md_entry.py	109	ANY group that changes the figure (R-F (1))	assert len(names) >= 15, names
+D count compared with a text, a list or another file	tests/test_replay_r7_claude_md_entry.py	110	ANY group that changes the figure (R-F (1))	assert len(names) >= 15, names
 D count compared with a text, a list or another file	tests/test_research_daily.py	299	ANY group that changes the figure (R-F (1))	assert len(first_files) == 2
 D count compared with a text, a list or another file	tests/test_research_daily.py	309	ANY group that changes the figure (R-F (1))	assert len(second_files) == 2 and second_files != first_files
 D count compared with a text, a list or another file	tests/test_research_daily.py	447	ANY group that changes the figure (R-F (1))	assert len(handed) == 2, "both ledger readers should have been run"
 D count compared with a text, a list or another file	tests/test_retired_model_keys_ignore_the_environment.py	197	ANY group that changes the figure (R-F (1))	assert len(files) == 8, [f.name for f in files]
-D count compared with a text, a list or another file	tests/test_review_learns_claude_md_entry.py	160	ANY group that changes the figure (R-F (1))	assert len(names) >= 35, names
+D count compared with a text, a list or another file	tests/test_review_learns_claude_md_entry.py	166	ANY group that changes the figure (R-F (1))	assert len(names) >= 35, names
 D count compared with a text, a list or another file	tests/test_rule_replay_inputs.py	180	ANY group that changes the figure (R-F (1))	assert len(one.bar_files) == 5
 D count compared with a text, a list or another file	tests/test_rule_seed_notes.py	127	ANY group that changes the figure (R-F (1))	assert len([n for n in names if SEEDS[n]["status_wanted"] == "candidate"]) == 2
 D count compared with a text, a list or another file	tests/test_spy_and_qqq_are_gone.py	397	ANY group that changes the figure (R-F (1))	assert len(files) == 8, [f.name for f in files]
@@ -2074,8 +2074,8 @@ E named test function required in a file	tests/test_night_quote_claude_md_entry.
 E named test function required in a file	tests/test_opening_drive_arms_claude_md_entry.py	103	ANY group that deletes the test (R-F (3))	missing = sorted(n for n in names if f"def {n}(" not in haystack)
 E named test function required in a file	tests/test_remove_pyth_claude_md_entry.py	281	ANY group that deletes the test (R-F (3))	assert f"def {name}(" in corpus, f"{name} is not a test of this build"
 E named test function required in a file	tests/test_remove_spy_qqq_claude_md_entry.py	308	ANY group that deletes the test (R-F (3))	assert f"def {name}(" in corpus or removed_test(name), f"{name} is not a test of this build"
-E named test function required in a file	tests/test_replay_r7_claude_md_entry.py	110	ANY group that deletes the test (R-F (3))	absent = sorted(n for n in names if f"def {n}(" not in corpus and not removed_test(n))
-E named test function required in a file	tests/test_review_learns_claude_md_entry.py	161	ANY group that deletes the test (R-F (3))	absent = sorted(n for n in names if f"def {n}(" not in corpus and not removed_test(n))
+E named test function required in a file	tests/test_replay_r7_claude_md_entry.py	111	ANY group that deletes the test (R-F (3))	absent = sorted(n for n in names if f"def {n}(" not in corpus and not removed_test(n))
+E named test function required in a file	tests/test_review_learns_claude_md_entry.py	167	ANY group that deletes the test (R-F (3))	absent = sorted(n for n in names if f"def {n}(" not in corpus and not removed_test(n))
 E named test function required in a file	tests/test_stall_tracer_off_claude_md_entry.py	80	ANY group that deletes the test (R-F (3))	assert f"def {name}(" in tests_text and name in entry
 E named test function required in a file	tests/test_state_archive_claude_md_entry.py	141	ANY group that deletes the test (R-F (3))	assert f"def {test}(" in sources or removed_test(test), (
 E named test function required in a file	tests/test_take_profit_shadow_claude_md_entry.py	245	ANY group that deletes the test (R-F (3))	assert f"def {test}(" in defined, f"the entry names {test}, which no test file defines"
@@ -2144,11 +2144,11 @@ F read of a document or rule file of a removed feature	tests/test_registration_p
 F read of a document or rule file of a removed feature	tests/test_review_decide_order.py	156	G4, G5	rules-daily [not lazy]
 F read of a document or rule file of a removed feature	tests/test_review_decide_order.py	337	G4, G5	rules-daily [not lazy]
 F read of a document or rule file of a removed feature	tests/test_review_decide_order.py	345	G4, G5	rules-daily [not lazy]
-F read of a document or rule file of a removed feature	tests/test_review_learns_claude_md_entry.py	36	G4, G5	docs/rules-daily/README.md [lazy]
-F read of a document or rule file of a removed feature	tests/test_review_learns_claude_md_entry.py	182	G4, G5	hunks/daily-review-SKILL.md [lazy]
-F read of a document or rule file of a removed feature	tests/test_review_learns_claude_md_entry.py	182	G4, G5	hunks/daily-review-SKILL.md is gone and is not on the removed-names list [lazy]
-F read of a document or rule file of a removed feature	tests/test_review_learns_claude_md_entry.py	233	G4, G5	docs/rules-daily/README.md [lazy]
-F read of a document or rule file of a removed feature	tests/test_review_learns_claude_md_entry.py	233	G4, G5	hunks/daily-review-SKILL.md [lazy]
+F read of a document or rule file of a removed feature	tests/test_review_learns_claude_md_entry.py	42	G4, G5	docs/rules-daily/README.md [lazy]
+F read of a document or rule file of a removed feature	tests/test_review_learns_claude_md_entry.py	188	G4, G5	hunks/daily-review-SKILL.md [lazy]
+F read of a document or rule file of a removed feature	tests/test_review_learns_claude_md_entry.py	188	G4, G5	hunks/daily-review-SKILL.md is gone and is not on the removed-names list [lazy]
+F read of a document or rule file of a removed feature	tests/test_review_learns_claude_md_entry.py	239	G4, G5	docs/rules-daily/README.md [lazy]
+F read of a document or rule file of a removed feature	tests/test_review_learns_claude_md_entry.py	239	G4, G5	hunks/daily-review-SKILL.md [lazy]
 F read of a document or rule file of a removed feature	tests/test_review_learns_fix_round1.py	127	G4, G5	rules-daily [not lazy]
 F read of a document or rule file of a removed feature	tests/test_review_learns_fix_round1.py	438	G4, G5	rules-daily [not lazy]
 F read of a document or rule file of a removed feature	tests/test_review_learns_fix_round1.py	442	G4, G5	rules-daily [not lazy]
