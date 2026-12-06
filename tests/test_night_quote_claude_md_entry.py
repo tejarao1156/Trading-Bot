@@ -30,6 +30,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
 ET = ZoneInfo("America/New_York")
 ENTRY_TEST = "tests/test_night_quote_claude_md_entry.py"
+ORDER_AT = "d6f31c75"
+"""The commit the stated revert order is applied at: this test's own last edit before the 5 Dec 2026 removal (plan X13). It is pinned and not found
+with ``git log -1``, because the removal edits this file and a found anchor would move with every edit (``tests/test_the_entry_tests_pin_their_revert_anchors.py``)."""
 LEAD = ("- **The second TSLA price is asked only inside the exchange's extended session: the loop no longer asks the stockanalysis quote at night, on "
         "weekends or on market holidays, and the page says \"not asked\" where it said \"no reading\" (N1, 26 Nov 2026)")
 P1 = "- **The Pyth standby price source was removed: the bot asks nobody for a TSLA price it cannot read (P1, 26 Nov 2026)"
@@ -407,9 +410,10 @@ def _clone_at(tmp_path: pathlib.Path, name: str, commit: str) -> pathlib.Path:
     return clone
 
 
-def _last_edit(path: str) -> str:
-    last = _git(ROOT, "log", "-1", "--format=%H", "--", path)
-    assert last.returncode == 0 and last.stdout.strip(), f"git knows no commit that edited {path}: commit this test before running it"
+def _anchor_commit(path: str) -> str:
+    """The pinned commit ``ORDER_AT`` (this test's own last edit before the 5 Dec 2026 removal), checked to be a commit that edited ``path``."""
+    last = _git(ROOT, "log", "-1", "--format=%H", ORDER_AT, "--", path)
+    assert last.returncode == 0 and last.stdout.strip().startswith(ORDER_AT), f"{ORDER_AT} is not a commit that edited {path}"
     return last.stdout.strip()
 
 
@@ -423,7 +427,7 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
         pytest.skip("not a git checkout (no .git)")
     for sha in (BASE, *shas):
         assert _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0, f"{sha} is not a commit here"
-    entry_commit = _last_edit(ENTRY_TEST)
+    entry_commit = _anchor_commit(ENTRY_TEST)
     clone = _clone_at(tmp_path, "clone", entry_commit)
     done = _git(clone, "revert", "--no-commit", entry_commit, *shas)
     assert done.returncode == 0, f"git revert --no-commit {entry_commit[:8]} {' '.join(shas)} failed: {done.stdout[-300:]} {done.stderr[-300:]}"
@@ -470,7 +474,7 @@ def test_the_n1_order_and_then_the_p1_order_did_not_apply(tmp_path):
         pytest.skip("not a git checkout (no .git)")
     for sha in (BASE, P1_TREE, *n1, *p1):
         assert _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0, f"{sha} is not a commit here"
-    entry_commit = _last_edit(ENTRY_TEST)
+    entry_commit = _anchor_commit(ENTRY_TEST)
     ident = ("-c", "user.name=test", "-c", "user.email=test@example.invalid")
     chain = _clone_at(tmp_path, "chain", entry_commit)
     done = _git(chain, "revert", "--no-commit", entry_commit, *n1)
@@ -489,17 +493,19 @@ def test_the_n1_order_and_then_the_p1_order_did_not_apply(tmp_path):
 
 
 def test_the_order_test_was_tried_at_head_and_not_at_the_commit_that_last_edited_the_test():
-    """The order tests must not use HEAD: at the join HEAD holds other items' commits, which this order does not revert."""
+    """The order tests must not use HEAD: at the join HEAD holds other items' commits, which this order does not revert. Since the 5 Dec 2026
+    removal (plan X13) the anchor is the pinned commit ``ORDER_AT``, which edited this file, not whatever commit edits it last."""
     tree = ast.parse(pathlib.Path(__file__).read_text())
     for name in ("test_the_stated_revert_order_did_not_apply", "test_the_n1_order_and_then_the_p1_order_did_not_apply"):
         func = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
         calls = [[a.value if isinstance(a, ast.Constant) else None for a in c.args]
-                 for c in ast.walk(func) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id in {"_clone_at", "_last_edit"}]
+                 for c in ast.walk(func) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id in {"_clone_at", "_anchor_commit"}]
         assert calls, f"{name} does not clone at a commit it computed"
         assert not [c for c in calls if "HEAD" in c], f"{name} was tried at HEAD"
-        assert any(isinstance(n, ast.Name) and n.id == "_last_edit" for n in ast.walk(func)) or any(
-            isinstance(n, ast.Call) and getattr(n.func, "id", "") == "_last_edit" for n in ast.walk(func)), (
-            f"{name} does not take the commit that last edited this test")
+        assert any(isinstance(n, ast.Call) and getattr(n.func, "id", "") == "_anchor_commit" for n in ast.walk(func)), (
+            f"{name} does not take the pinned commit that edited this test")
+        assert not any(isinstance(n, ast.Name) and n.id == "_last_edit" for n in ast.walk(func)), f"{name} found its anchor with a moving last edit"
+    assert re.fullmatch(r"[0-9a-f]{8}", ORDER_AT), "the anchor is not a pinned short sha"
 
 
 # ---------------------------------------------------------------------------------------------- fix round 1 (the review of 26 Nov 2026)

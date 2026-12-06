@@ -25,11 +25,16 @@ import subprocess
 
 import pytest
 
+from tests._order_sites import assert_order_sites
+from tests._paper_change_support import SEED_IDS
 from tests._transcript_stamp import eastern_stamp
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
 ENTRY_TEST = "tests/test_evening_arms_claude_md_entry.py"
+ORDER_AT = "34d2eecf"
+"""The commit the stated revert order is applied at: this test's own last edit before the 5 Dec 2026 removal (plan X13). It is pinned and not found
+with ``git log -1``, because the removal edits this file and a found anchor would move with every edit (``tests/test_the_entry_tests_pin_their_revert_anchors.py``)."""
 LEAD = "- **The evening comparison: his target in paper days, every arm replayed through the live exit function"
 WHATIF = "- **The what-if re-grade: each graded what-if row replayed through the live exit"
 NOTE = "*Amended 27 Nov 2026 (W3; the entry \"The evening comparison"
@@ -254,11 +259,14 @@ def test_the_entry_stated_a_constant_the_code_does_not_hold():
 def test_the_entry_counted_the_change_rows_wrongly():
     pc = _module("tbot.research.paper_changes")
     entry = _entry()
-    assert len(pc.PAPER_CHANGES) == 14 and "fourteen rows" in entry, "the table holds 14 rows after part (b): ten of 18 to 27 Nov, R1 step 1 and three pending"
-    pending = sorted(c.id for c in pc.PAPER_CHANGES if c.pending)
+    # Limited to the 14 seed rows (G0 of the 5 Dec 2026 removal, plan X12): the removal adds rows of its own, pending and then stamped; the exact id set of the whole
+    # table is held by tests/test_paper_change_rows.py.
+    seed = [c for c in pc.PAPER_CHANGES if c.id in SEED_IDS]
+    assert [c.id for c in seed] == list(SEED_IDS) and "fourteen rows" in entry, "the 14 seed rows are present after part (b): ten of 18 to 27 Nov, R1 step 1 and three pending"
+    pending = sorted(c.id for c in seed if c.pending)
     assert pending == [] and "Three are PENDING" in entry, pending   # the J28 go-live commit (29 Nov 2026) cleared the flag; the entry keeps the record and says so below
     assert "Amended 29 Nov 2026 (J28 go-live commit" in entry and "no longer PENDING" in entry
-    for change in pc.PAPER_CHANGES:
+    for change in seed:
         assert change.id.split("+")[0] in entry, f"the entry does not name the change {change.id}"
 
 
@@ -379,8 +387,8 @@ def test_the_entry_claimed_a_second_bot_loaded_module():
 
 def test_the_entry_said_the_order_sites_moved():
     engine, app = (ROOT / "src/tbot/engine.py").read_text(), (ROOT / "src/tbot/app.py").read_text()
-    assert (engine.count("broker.submit("), engine.count("OrderIntent(")) == (3, 2)
-    assert (app.count("broker.submit("), app.count("OrderIntent(")) == (0, 4)
+    # G0a of the 5 Dec 2026 removal (plan R-F (1)): the order sites are a SITE pin (tests/_order_sites.py), true on every tree of the removal and on the rollback tree
+    assert_order_sites(engine, app)
     assert "`broker.submit(` 3 and `OrderIntent(` 2 in `engine.py`, 0 and 4 in `app.py`" in _entry()
 
 
@@ -490,8 +498,8 @@ def test_a_commit_of_the_build_was_left_out_of_the_order():
     order = _order()
     if not (ROOT / ".git").exists():
         pytest.skip("not a git checkout (no .git)")
-    last = _git(ROOT, "log", "-1", "--format=%H", "--", ENTRY_TEST).stdout.strip()
-    assert last, f"git knows no commit that edited {ENTRY_TEST}"
+    last = _git(ROOT, "log", "-1", "--format=%H", ORDER_AT, "--", ENTRY_TEST).stdout.strip()
+    assert last.startswith(ORDER_AT), f"{ORDER_AT} is not a commit that edited {ENTRY_TEST}"
     listed = _git(ROOT, "rev-list", "--no-merges", f"{RL_MERGE}..{last}^").stdout.split()
     assert {s[:8] for s in listed} == set(order["part_b"]), f"the order and the history of part (b) differ: {sorted({s[:8] for s in listed} ^ set(order['part_b']))}"
     first = _git(ROOT, "rev-list", "--no-merges", f"{MERGE}..{ENTRY_A}^").stdout.split()
@@ -510,8 +518,8 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
         pytest.skip("not a git checkout (no .git)")
     for sha in (BASE, *_all_shas(order)):
         assert _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0, f"{sha} is not a commit here"
-    last = _git(ROOT, "log", "-1", "--format=%H", "--", ENTRY_TEST)
-    assert last.returncode == 0 and last.stdout.strip(), f"git knows no commit that edited {ENTRY_TEST}: commit this test before running it"
+    last = _git(ROOT, "log", "-1", "--format=%H", ORDER_AT, "--", ENTRY_TEST)
+    assert last.returncode == 0 and last.stdout.strip().startswith(ORDER_AT), f"{ORDER_AT} is not a commit that edited {ENTRY_TEST}"
     entry_commit = last.stdout.strip()
     clone = tmp_path / "clone"
     made = _git(tmp_path, "clone", "--shared", "--no-checkout", "-q", str(ROOT), str(clone))
@@ -534,14 +542,16 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
 
 
 def test_the_order_test_was_tried_at_head_and_not_at_the_commit_that_last_edited_the_test():
-    """The order test must not use HEAD: at the join HEAD holds other items' commits, which this order does not revert."""
+    """The order test must not use HEAD: at the join HEAD holds other items' commits, which this order does not revert. Since the 5 Dec 2026
+    removal (plan X13) the anchor is the pinned commit ``ORDER_AT``, which edited this file, not whatever commit edits it last."""
     tree = ast.parse(pathlib.Path(__file__).read_text())
     func = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "test_the_stated_revert_order_did_not_apply")
-    calls = [[a.value if isinstance(a, ast.Constant) else None for a in c.args[1:]]
+    calls = [[a.value if isinstance(a, ast.Constant) else ("ORDER_AT" if isinstance(a, ast.Name) and a.id == "ORDER_AT" else None) for a in c.args[1:]]
              for c in ast.walk(func) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == "_git"]
-    assert ["log", "-1", "--format=%H", "--", None] in calls, "the order is not applied at the commit that last edited this test"
+    assert ["log", "-1", "--format=%H", "ORDER_AT", "--", None] in calls, "the order is not applied at the pinned commit that edited this test"
     assert ["checkout", "--detach", "-q", None] in calls
     assert not [c for c in calls if "HEAD" in c], "the order was tried at HEAD"
+    assert re.fullmatch(r"[0-9a-f]{8}", ORDER_AT), "the anchor is not a pinned short sha"
 
 
 def test_the_stated_order_was_not_newest_first():

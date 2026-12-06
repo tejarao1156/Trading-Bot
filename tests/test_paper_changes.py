@@ -16,6 +16,7 @@ import itertools
 import pathlib
 
 from tests._evening_arms_support import starts
+from tests._paper_change_support import SEED_IDS
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 MODULE = ROOT / "src" / "tbot" / "research" / "paper_changes.py"
@@ -51,8 +52,9 @@ def test_the_seeds_instants_were_not_the_bots_own_start_rows():
     """The ten changes of 18 to 27 Nov, derived from a copy of the real `process start` rows (17 to 27 Nov), land on the start the brief names. The four rows added in
     W3 fix round 1 (R1 step 1, written 27 Nov 18:59, after the last start row of the copy, and the three pending rows) are loaded by no row of this copy."""
     m = pc()
-    got = {c.id: m.derive_live_from(c, starts()) for c in m.PAPER_CHANGES}
+    got = {c.id: m.derive_live_from(c, starts()) for c in m.PAPER_CHANGES if c.id in SEED_IDS}   # limited to the 14 seed rows (G0 of the removal, plan X12): the exact id set is in test_paper_change_rows.py
     added = {"more-warm-batches", "stop-2readings", "first-entry-20", "build-id-token"}
+    assert set(got) == set(SEED_IDS), "the 14 seed ids are not all present"
     assert set(got) - added == set(LOADED_BY), sorted((set(got) - added) ^ set(LOADED_BY))
     for cid, derived in got.items():
         if cid in added:

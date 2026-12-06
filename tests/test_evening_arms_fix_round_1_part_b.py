@@ -26,6 +26,7 @@ import pytest
 from tbot.market_calendar import ET
 from tbot.research.what_if_ladder import LONG_TERM_LADDER, dials_at
 from tests._evening_arms_support import MON, at, ea, flat, lot, points
+from tests._paper_change_support import SEED_IDS
 from tests.test_evening_arms_script import SETTINGS, _book, _inputs, _paths, _script, _trip
 from tests.test_long_term_profit_floor_engine import DAY as ENGINE_DAY
 from tests.test_long_term_profit_floor_engine import OCC as ENGINE_OCC
@@ -372,7 +373,7 @@ def test_a_pending_change_was_called_live_by_a_start_row():
     pc = _pc()
     starts = [dt.datetime(2026, 12, 1, 6, 0, 0, tzinfo=ET)]
     table = _pending_table(pc)
-    pending = [c for c in table if c.pending]
+    pending = [c for c in table if c.pending and c.id in SEED_IDS]   # limited to the 14 seed rows (G0, plan X12): the removal adds pending rows of its own
     assert {c.id for c in pending} == set(PENDING_IDS)
     for change in pending:
         assert pc.derive_live_from(change, starts) is None, change.id
@@ -398,19 +399,21 @@ def test_a_setting_of_a_pending_rule_was_called_listed():
 
 def test_a_pending_row_took_the_last_listed_commit():
     """The guard compares the build with the last LISTED commit: a pending row carries none, so the files of RL and of E2 are an UNLISTED PAPER CHANGE until the go-live
-    commit gives the rows their commit and clears the flag."""
+    commit gives the rows their commit and clears the flag. (The two checks that read the last listed commit of the whole table moved on 6 Dec 2026, G0 of the removal,
+    plan X12, into ``tests/test_paper_change_rows.py``; here the check is limited to the 14 seed rows.)"""
     pc = _pc()
-    table = _pending_table(pc)
+    table = [c for c in _pending_table(pc) if c.id in SEED_IDS]
     last = next(c.commit for c in reversed(table) if c.commit)
     assert last == "9c22ab19", last
     assert all(c.commit is None for c in table if c.pending)
-    assert next(c.commit for c in reversed(pc.PAPER_CHANGES) if c.commit) == GO_LIVE_COMMIT   # the real table after the go-live commit
+    seed_rows = [c for c in pc.PAPER_CHANGES if c.id in SEED_IDS]
+    assert next(c.commit for c in reversed(seed_rows) if c.commit) == GO_LIVE_COMMIT   # the seed rows after the J28 go-live commit
 
 
 def test_a_pending_row_was_printed_as_a_period():
     """The log prints the pending rows apart, with the word PENDING and the reason, and prints no start for them."""
     pc = _pc()
-    assert not pc.pending_lines(), "after the go-live commit no row of the real table is pending"
+    assert not pc.pending_lines([c for c in pc.PAPER_CHANGES if c.id in SEED_IDS]), "after the J28 go-live commit no seed row of the real table is pending"
     text = "\n".join(pc.pending_lines(_pending_table(pc)))
     assert text.count("PENDING") >= 3 and "stop-2readings" in text and "first-entry-20" in text and "build-id-token" in text
     assert "go-live" in text.lower()
