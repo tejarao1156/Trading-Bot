@@ -303,7 +303,7 @@ def test_the_exit_requote_argument_gives_none_exactly_when_the_plan_says(source,
 
     engine_call = next(c for c in w._calls(w._function(ast.parse(source), "build"), "Engine"))
     expression = ast.unparse(w._keywords(engine_call)["exit_requote"])
-    got = eval(expression, {"_make_exit_requote": _make_exit_requote, "webull_chain_builder": builder,  # noqa: S307 - our own source text, no input
+    got = eval(expression, {"_make_exit_requote": _make_exit_requote, "webull_chain_builder": builder,
                             "config": {"exit_retry_max_in_cycle": retry}, "read_only": read_only})
     should_be_none = builder is None or retry == 0 or read_only
     assert (got is None) is should_be_none, (expression, builder, retry, read_only, got)
