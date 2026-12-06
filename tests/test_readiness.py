@@ -333,3 +333,14 @@ def test_a_comfortable_margin_reads_as_a_plain_verdict():
     r = assess_readiness(_book())
     assert r.ready and r.margin >= 0.05
     assert r.summary().startswith("READY on")
+
+
+def test_the_readiness_gate_cannot_inherit_a_capital_figure_from_a_previous_era():
+    """`starting_capital` has no default, so no caller can silently take one.
+
+    It defaulted to 5,000.0 -- the account as it was, not as it is -- and the
+    live desk's call passed nothing for it. A default account size is a number
+    that goes stale silently, which is the whole failure.
+    """
+    with pytest.raises(TypeError):
+        _assess_readiness([], n_trials=1)
