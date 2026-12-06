@@ -302,17 +302,20 @@ def test_the_panel_guard_found_the_page_it_was_meant_to_scan():
     helpers = [h for hs in painted.values() for h in hs]
     pane_sections = [s for s in page.sections if s["pane"] in TABS]
     assert helpers.count("dr") == 0, "dr() is back: the tabs went and every panel is painted through draw()"
-    assert helpers.count("draw") >= 45, helpers.count("draw")
-    assert len(page.elements) >= 160, len(page.elements)
-    assert len(pane_sections) >= 30, len(pane_sections)
+    assert helpers.count("draw") >= 40, helpers.count("draw")
+    assert len(page.elements) >= 145, len(page.elements)
+    assert len(pane_sections) >= 27, len(pane_sections)
     assert all(s["heading"] for s in pane_sections), "a section heading was not read"
-    assert len(rows) >= 70, len(rows)
-    assert len([i for i in painted if i in rows]) >= 35, "too few painted ids are rows"
-    assert len(written_into(page, script)) >= 130
+    assert len(rows) >= 58, len(rows)
+    assert len([i for i in painted if i in rows]) >= 33, "too few painted ids are rows"
+    assert len(written_into(page, script)) >= 120
     # the three of the original six still drawn (fcastnote/n2t/precedent are cut, see above),
     # and the two sections painted by other means
-    for eid in ("signals", "freshness", "learnpaths", "readysummary"):
+    for eid in ("freshness", "learnpaths", "blockers"):
         assert eid in rows, f"#{eid} is no longer a row"
+    # removed on 5 Dec 2026 (group G1): the ranked-signals panel and the readiness summary
+    for eid in ("signals", "readysummary", "exitarms", "premarket"):
+        assert eid not in rows, f"#{eid}'s panel is removed; it should not be a row any more"
     assert "router" not in rows, "#router (the model layer's panel) was removed on 25 Nov 2026 (D12)"
     for eid in ("fcastnote", "n2t", "precedent"):
         assert eid not in rows, f"#{eid}'s panel is cut; it should not be a row any more"
@@ -368,14 +371,13 @@ def test_the_guard_reports_a_section_painted_by_direct_assignment():
 
 def test_the_guard_reports_a_row_that_was_deleted():
     page, script, rows = _real()
-    for gone in ("signals", "freshness", "exitarms", "premarket"):
+    for gone in ("freshness", "blockers", "stratfeatures", "positions"):
         fewer = {k: v for k, v in rows.items() if k != gone}
         assert any(f"#{gone} " in f for f in ids_without_a_row(page, script, fewer, EXCUSED)), gone
-    # the two sections painted by other means are found by the section rule alone
-    fewer = {k: v for k, v in rows.items() if k not in ("learnpaths", "readysummary")}
+    # the section painted by other means is found by the section rule alone
+    fewer = {k: v for k, v in rows.items() if k != "learnpaths"}
     found = sections_without_a_row(page, script, fewer, EXCUSED_SECTIONS)
     assert any("How each strategy is grading" in f for f in found), found
-    assert any("Has anything earned real money" in f for f in found), found
 
 
 def test_the_guard_reports_an_excuse_that_went_stale():
@@ -417,9 +419,8 @@ def test_the_guard_reports_a_row_on_an_element_nobody_visits():
 # tab -- both endpoints are still fetched unconditionally (proved elsewhere), just no longer
 # painted into a row this guard can drive in a real browser.
 NEW_ROWS_BY_ENDPOINT = {
-    "/api/signals": ["signals"],
     "/api/freshness": ["freshness"],
-    "/api/learning": ["learnpaths", "readysummary"],
+    "/api/learning": ["learnpaths"],
     # STRATEGY-SPACE's own row (/api/strategies, the sp-* ids) removed 12 Nov 2026 along with
     # the endpoint itself (0/36 sides ever cleared to trade; see
     # docs/LAYER-CLEANUP-PLAN-2026-11-12.md).
