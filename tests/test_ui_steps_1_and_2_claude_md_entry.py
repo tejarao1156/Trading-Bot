@@ -322,8 +322,10 @@ def test_the_entry_named_a_test_that_does_not_exist():
     files = entry[entry.rindex("Files:"):]
     listed = re.findall(r"`((?:tests|src|scripts)/[A-Za-z0-9_/]+\.py|src/tbot/web/static/index\.html)`", files)
     assert len(listed) >= 8, listed
+    from tests._model_layer_removed import exists_or_removed
+
     for rel in listed:
-        assert (ROOT / rel).exists(), rel
+        assert exists_or_removed(ROOT, rel), rel      # a file that a removal deleted is on the removed-names list
 
 
 def test_the_entry_claimed_a_gate_nobody_ran():
