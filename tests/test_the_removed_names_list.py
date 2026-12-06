@@ -23,6 +23,17 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 LIST = ROOT / "tests" / "fixtures" / "removed_with_the_removal_of_5_dec_2026.json"
 
 
+def _raises_not_skips(call, error):
+    """``pytest.raises`` lets a skip pass through as a SKIPPED test; a helper that skips for a name not on the list must FAIL the test, so this says so."""
+    try:
+        call()
+    except pytest.skip.Exception:
+        pytest.fail("the helper skipped for a name that is not on the removed-names list")
+    except error:
+        return
+    pytest.fail(f"the helper raised nothing (expected {error.__name__})")
+
+
 def test_the_removal_list_lost_its_shape():
     data = json.loads(LIST.read_text())
     assert set(data) == {"base", "files", "tests", "folders"}, sorted(data)
@@ -48,8 +59,7 @@ def test_the_helper_did_not_merge_the_removal_list():
 
 def test_a_removed_module_was_imported_at_load_and_stopped_the_collection(monkeypatch):
     """``import_unless_removed`` skips the calling test when the module is missing AND on the list, and re-raises when it is missing and not on the list."""
-    with pytest.raises(ModuleNotFoundError):
-        removed.import_unless_removed("tbot.a_module_nobody_wrote")                       # missing, not on the list: still an error
+    _raises_not_skips(lambda: removed.import_unless_removed("tbot.a_module_nobody_wrote"), ModuleNotFoundError)   # missing, not on the list: still an error
     monkeypatch.setattr(removed, "FILES", removed.FILES | {"src/tbot/a_module_nobody_wrote.py"})
     with pytest.raises(pytest.skip.Exception):
         removed.import_unless_removed("tbot.a_module_nobody_wrote")                       # missing and on the list: the test skips
@@ -67,15 +77,13 @@ def test_a_present_module_that_imports_a_missing_one_was_hidden_by_the_skip(monk
     (pkg / "leaf.py").write_text("import tbot.a_module_nobody_wrote  # noqa: F401\n")
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.setattr(removed, "FILES", removed.FILES | {"src/tbot/a_module_nobody_wrote.py"})
-    with pytest.raises(ModuleNotFoundError):
-        removed.import_unless_removed("g0a_probe_pkg.leaf")
+    _raises_not_skips(lambda: removed.import_unless_removed("g0a_probe_pkg.leaf"), ModuleNotFoundError)
 
 
 def test_a_removed_file_was_read_and_failed_the_kept_test(monkeypatch):
     """``read_unless_removed`` returns the text of a file that is there, skips when the file is absent and on the list, and raises when it is absent and not."""
     assert "removed" in removed.read_unless_removed(ROOT, "tests/_model_layer_removed.py")
-    with pytest.raises(FileNotFoundError):
-        removed.read_unless_removed(ROOT, "src/tbot/a_file_nobody_wrote.py")
+    _raises_not_skips(lambda: removed.read_unless_removed(ROOT, "src/tbot/a_file_nobody_wrote.py"), FileNotFoundError)
     monkeypatch.setattr(removed, "FILES", removed.FILES | {"src/tbot/a_file_nobody_wrote.py"})
     with pytest.raises(pytest.skip.Exception):
         removed.read_unless_removed(ROOT, "src/tbot/a_file_nobody_wrote.py")
@@ -93,7 +101,6 @@ def test_a_check_that_needed_a_removed_module_dropped_the_whole_test(monkeypatch
     """``import_if_present`` gives ``None`` for a module that is missing and on the list (the caller keeps its other checks), the module when it is there, and raises
     when it is missing and not on the list."""
     assert removed.import_if_present("tbot.config").__name__ == "tbot.config"
-    with pytest.raises(ModuleNotFoundError):
-        removed.import_if_present("tbot.a_module_nobody_wrote")
+    _raises_not_skips(lambda: removed.import_if_present("tbot.a_module_nobody_wrote"), ModuleNotFoundError)
     monkeypatch.setattr(removed, "FILES", removed.FILES | {"src/tbot/a_module_nobody_wrote.py"})
     assert removed.import_if_present("tbot.a_module_nobody_wrote") is None
