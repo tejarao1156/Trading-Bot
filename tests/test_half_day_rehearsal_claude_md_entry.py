@@ -29,6 +29,8 @@ import subprocess
 
 import pytest
 
+from tests._model_layer_removed import exists_or_removed, import_if_present, removed_test
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
 LEAD = "- **The half-day rehearsal: every stage of a 13:00 early close on the real `Engine.tick`"
@@ -162,12 +164,12 @@ def test_the_entry_named_a_file_or_a_test_that_does_not_exist():
     entry = _entry()
     paths = set(re.findall(r"`((?:src|tests|scripts|docs)/[A-Za-z0-9_./-]+\.[a-z]+)`", entry))
     assert len(paths) >= 8, paths
-    missing = sorted(p for p in paths if not (ROOT / p).exists() and not p.startswith("docs/audit/"))
+    missing = sorted(p for p in paths if not exists_or_removed(ROOT, p) and not p.startswith("docs/audit/"))   # G0 of the 5 Dec 2026 removal (R-F (2)): a path on the removed-names list may be absent
     assert not missing, f"the entry names files that are not on the tree: {missing}"
-    corpus = "\n".join((ROOT / f).read_text() for f in TEST_FILES)
+    corpus = "\n".join((ROOT / f).read_text() for f in TEST_FILES if (ROOT / f).exists() or not exists_or_removed(ROOT, f))
     names = set(re.findall(r"`(test_[a-z0-9_]+)`", entry))
     assert len(names) >= 20, names
-    absent = sorted(n for n in names if f"def {n}(" not in corpus)
+    absent = sorted(n for n in names if f"def {n}(" not in corpus and not removed_test(n))
     assert not absent, f"the entry names tests that no listed file defines: {absent}"
 
 
@@ -181,13 +183,12 @@ def test_the_entry_called_a_defect_fixed_that_is_not_or_the_other_way_round():
     assert "**Not fixed here;**" in d4.split("D5:")[0]
     assert "Text only" in d5
     # the code agrees about D1: the Lab's books are still cut, and the tool says so
-    import importlib
-
-    lab = importlib.import_module("tbot.shadow_learning.research.lab")
-    cut = [b.book_id for b in lab.SCHEDULED_BOOKS if b.schedule is not None and b.schedule.minutes_after_open == 180]
-    assert sorted(cut) == ["K1230_call", "K1230_call_dte1_7", "K1230_call_dte22_45"]
-    for book in cut:
-        assert f"`{book}`" in entry, book
+    lab = import_if_present("tbot.shadow_learning.research.lab")   # G0 of the 5 Dec 2026 removal (R-F (2)): None once the Strategy Lab is removed (G6)
+    if lab is not None:
+        cut = [b.book_id for b in lab.SCHEDULED_BOOKS if b.schedule is not None and b.schedule.minutes_after_open == 180]
+        assert sorted(cut) == ["K1230_call", "K1230_call_dte1_7", "K1230_call_dte22_45"]
+        for book in cut:
+            assert f"`{book}`" in entry, book
 
 
 # ---------------------------------------------------------------------------------------------- the rollback order

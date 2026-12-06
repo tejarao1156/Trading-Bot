@@ -600,12 +600,12 @@ def test_a_text_still_described_the_pyth_source_as_live(rel, phrase):
 
 
 def test_the_helper_said_the_wrong_number_of_importers_and_of_files_with_pyth_tests():
-    """The helper ``tests/_model_layer_removed.py`` counts its importers and the files that lost Pyth tests. Held to the tree: seven test files
-    import it, and the Pyth tests removed from files that stay were three files' (``test_measure_webull_chain.py``,
-    ``test_standby_price_sources.py`` and ``test_macd_rsi_watch_wiring.py``)."""
+    """The helper ``tests/_model_layer_removed.py`` names its importers and the files that lost Pyth tests. Held to the tree: the test files that import it are exactly
+    the ones its text names (G0 of the 5 Dec 2026 removal made this a list and not a count, because every group that adds a lazy read adds an importer), and the Pyth
+    tests removed from files that stay were three files' (``test_measure_webull_chain.py``, ``test_standby_price_sources.py`` and ``test_macd_rsi_watch_wiring.py``)."""
     text = " ".join((ROOT / "tests" / "_model_layer_removed.py").read_text(encoding="utf-8").split())
-    importers = [p.name for p in sorted((ROOT / "tests").glob("*.py"))
-                 if p.name != "_model_layer_removed.py" and "_model_layer_removed" in p.read_text(encoding="utf-8")]
-    assert len(importers) == 7, importers
-    assert "seven test files import it" in text, text[:1600]
+    importers = {p.name for p in sorted((ROOT / "tests").glob("*.py"))
+                 if p.name != "_model_layer_removed.py" and "_model_layer_removed" in p.read_text(encoding="utf-8")}
+    named = set(re.findall(r"test_[a-z0-9_]+\.py", text))
+    assert importers == named, f"importers not named in the helper text: {sorted(importers - named)}; named and not importers: {sorted(named - importers)}"
     assert "the Pyth tests inside three others" in text, text[:1600]

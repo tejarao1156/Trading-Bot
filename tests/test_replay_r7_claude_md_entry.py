@@ -18,8 +18,8 @@ import subprocess
 
 import pytest
 
-from tbot.shadow_learning.rules import interpret
-from tbot.shadow_learning.rules.research import replay
+from tests._model_layer_removed import exists_or_removed, import_unless_removed, removed_test
+# G0 of the 5 Dec 2026 removal (plan R-F (2)): the rule loop's modules are imported lazily, inside the test that reads them, and skip only when they are on the removed-names list.
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
@@ -97,15 +97,17 @@ def test_the_entry_named_a_function_a_file_or_a_test_that_does_not_exist():
     for name in ("_r7_is_off_for", "paper_r7_off", "tier_from_mode", "GATE_TABLES", "not_as_live", "Engine._rule_context",
                  "Engine._r7_off_candidate"):
         assert re.search(r"`[^`]*" + re.escape(name) + r"[^`]*`", entry), f"the entry does not name {name}"
+    replay = import_unless_removed("tbot.shadow_learning.rules.research.replay")
+    interpret = import_unless_removed("tbot.shadow_learning.rules.interpret")
     assert hasattr(replay, "_r7_is_off_for") and hasattr(interpret, "GATE_TABLES") and hasattr(interpret.Plan, "order_tag")
     paths = set(re.findall(r"`((?:src|tests|scripts|docs|rules)/[A-Za-z0-9_@./-]+\.[a-z]+)`", entry))
     assert len(paths) >= 8, paths
-    missing = sorted(p for p in paths if not (ROOT / p).exists() and not p.startswith("docs/audit/"))
+    missing = sorted(p for p in paths if not exists_or_removed(ROOT, p) and not p.startswith("docs/audit/"))
     assert not missing, f"the entry names files that are not on the tree: {missing}"
-    corpus = "\n".join((ROOT / f).read_text() for f in TEST_FILES)
+    corpus = "\n".join((ROOT / f).read_text() for f in TEST_FILES if (ROOT / f).exists() or not exists_or_removed(ROOT, f))   # a listed test file that is on the removed-names list is not read
     names = set(re.findall(r"`(test_[a-z0-9_]+)`", entry))
     assert len(names) >= 15, names
-    absent = sorted(n for n in names if f"def {n}(" not in corpus)
+    absent = sorted(n for n in names if f"def {n}(" not in corpus and not removed_test(n))
     assert not absent, f"the entry names tests that no listed file defines: {absent}"
 
 

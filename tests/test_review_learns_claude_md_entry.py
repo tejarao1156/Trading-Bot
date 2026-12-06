@@ -21,13 +21,21 @@ import subprocess
 import pytest
 
 from tbot.research import practice_splits as ps
-from tbot.research import promotion_freeze as pf
 from tbot.research import rule_review as rr
+from tests._model_layer_removed import exists_or_removed, import_if_present, read_unless_removed, removed_path, removed_test
 from tests.test_night_21_nov_claude_md_entries import _found_in_transcript, _transcript
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
-README = (ROOT / "docs" / "rules-daily" / "README.md").read_text()
+pf = import_if_present("tbot.research.promotion_freeze")
+"""The freeze module is read lazily (plan R-F (2)): ``None`` when a removal took it out and the removed-names list names it; a module that is missing and not on the list still raises."""
+
+
+def _readme() -> str:
+    """The daily review's README, read lazily: the calling test skips when a removal took the file out and the removed-names list names it."""
+    return read_unless_removed(ROOT, "docs/rules-daily/README.md")
+
+
 LEAD = "- **The daily review learns from trades: every trade is looked at"
 POINTER_REVIEW = '*Amended 22 Nov 2026 (DR-LEARN; the entry "The daily review learns from trades" below in this section).* A no-trade day'
 POINTER_MONEY = '*Amended 22 Nov 2026 (DR-LEARN; the entry "The daily review learns from trades" below in this section).* A tightening step'
@@ -95,8 +103,8 @@ def test_a_quotation_of_his_was_edited_into_a_paraphrase():
     assert "22 Nov 2026, 14:02:51 ET" in entry
     assert "stray quote mark" in entry, "the sixth message is a bare 'advice on all' that ends with a stray quote mark: the entry says so"
     for words in ("4, 6 and 7", "never mess it", "Not stopping it"):
-        assert words in entry or words in _flat(README), words
-    assert "Not stopping it" in README and "if a rule is working and making money never mess it" in _flat(README)
+        assert words in entry or words in _flat(_readme()), words
+    assert "Not stopping it" in _readme() and "if a rule is working and making money never mess it" in _flat(_readme())
 
 
 def test_the_entry_left_out_the_readings_or_a_section_of_the_file_style():
@@ -126,7 +134,7 @@ def test_the_entry_named_a_constant_a_function_or_a_default_the_code_does_not_ha
                   "paper_step", "LONG_TERM_BREAK")),
             (rr, ("decide", "_evidence_candidate", "_is_split_tighten", "_money_window", "judge_changes", "judge_money", "split_windows",
                   "PAPER_PROPOSAL_KEYS", "PAPER_HELD_KEYS", "PaperProposal", "paper_proposals", "PROFIT_LOCK_COVERS_LOOSEN", "Condition")),
-            (pf, ("read_freeze", "Freeze"))):
+            *(((pf, ("read_freeze", "Freeze")),) if pf is not None else ())):
         for name in names:
             assert re.search(rf"`(?:[A-Za-z_]+\.)*{re.escape(name)}(?:\.[A-Za-z_]+)?`", entry), f"the entry does not name {name}"
             assert hasattr(module, name), f"the code has no {name}"
@@ -138,34 +146,40 @@ def test_the_entry_named_a_constant_a_function_or_a_default_the_code_does_not_ha
     for key in rr.PAPER_PROPOSAL_KEYS:
         assert f"`{key}`" in entry
     assert "`shadow_auto_promotion_enabled`" in entry and "`scripts/review_freeze.py`" in entry
+    assert pf is not None or removed_path("src/tbot/research/promotion_freeze.py"), "the freeze module is gone and is not on the removed-names list"
 
 
 def test_the_entry_named_a_file_or_a_test_that_does_not_exist():
     entry = _entry() + " " + _pointer(POINTER_REVIEW) + " " + _pointer(POINTER_MONEY)
     paths = set(re.findall(r"`((?:src|tests|scripts|docs|hunks)/[A-Za-z0-9_./-]+\.[a-z]+)`", entry))
     assert len(paths) >= 15, paths
-    missing = sorted(p for p in paths if not (ROOT / p).exists() and not p.startswith("docs/audit/"))
+    missing = sorted(p for p in paths if not exists_or_removed(ROOT, p) and not p.startswith("docs/audit/"))
     assert not missing, f"the entry names files that are not on the tree: {missing}"
-    corpus = "\n".join((ROOT / f).read_text() for f in TEST_FILES)
+    corpus = "\n".join((ROOT / f).read_text() for f in TEST_FILES if (ROOT / f).exists() or not removed_path(f))
     names = set(re.findall(r"`(test_[a-z0-9_]+)`", entry))
     assert len(names) >= 35, names
-    absent = sorted(n for n in names if f"def {n}(" not in corpus)
+    absent = sorted(n for n in names if f"def {n}(" not in corpus and not removed_test(n))
     assert not absent, f"the entry names tests that no listed file defines: {absent}"
 
 
 def test_the_readme_named_a_rule_or_a_command_that_is_not_there():
-    flat = _flat(README)
+    flat = _flat(_readme())
     for words in ("Amended 22 Nov 2026 (DR-LEARN", "reach is at least one", "5 independent", "Welch t is at least 2.0", "FIXED list of splits",
                   "9. **Every trade is looked at", "10. **Frozen for promotion", "scripts/review_freeze.py", "FREEZE BROKEN",
                   "`long_term_stop_fraction` and `long_term_target_dte`", "14:07:37", "14:13:07"):
         assert words in flat, words
-    assert (ROOT / "scripts" / "review_freeze.py").is_file()
-    source = (ROOT / "scripts" / "review_freeze.py").read_text()
-    for flag in ("--words", "--apply", "--data-dir"):
-        assert f'"{flag}"' in source, flag
-    skill = (ROOT / "hunks" / "daily-review-SKILL.md").read_text()
-    for words in ("Every trade and why no trade", "The fixed split list", "Frozen for promotion", "review_freeze.py", "reach >= 1"):
-        assert words in skill, words
+    if (ROOT / "scripts" / "review_freeze.py").is_file():
+        source = (ROOT / "scripts" / "review_freeze.py").read_text()
+        for flag in ("--words", "--apply", "--data-dir"):
+            assert f'"{flag}"' in source, flag
+    else:
+        assert removed_path("scripts/review_freeze.py"), "scripts/review_freeze.py is gone and is not on the removed-names list"
+    if (ROOT / "hunks" / "daily-review-SKILL.md").is_file():
+        skill = (ROOT / "hunks" / "daily-review-SKILL.md").read_text()
+        for words in ("Every trade and why no trade", "The fixed split list", "Frozen for promotion", "review_freeze.py", "reach >= 1"):
+            assert words in skill, words
+    else:
+        assert removed_path("hunks/daily-review-SKILL.md"), "hunks/daily-review-SKILL.md is gone and is not on the removed-names list"
 
 
 # ---------------------------------------------------------------------------------------------- where it is filed

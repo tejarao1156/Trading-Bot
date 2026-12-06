@@ -33,7 +33,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from tests._model_layer_removed import removed_path, removed_test
+from tests._model_layer_removed import import_if_present, removed_path, removed_test
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
@@ -807,15 +807,16 @@ NIGHT["amend_same_day"] = _para("*Amended 21 Nov 2026 (the break list; LEARN-3 a
 def test_the_learn_entry_named_a_constant_or_a_field_the_code_does_not_have():
     from tbot import config as cfg
     from tbot.learning import calibration, tier_promotion
-    from tbot.shadow_learning.rules import frozen
     from tbot.storage import config_sync
+    frozen = import_if_present("tbot.shadow_learning.rules.frozen")   # G0 of the 5 Dec 2026 removal (R-F (2)): None once the rule loop is removed
 
     entry = NIGHT["learn"]
     assert tier_promotion.ENTRY_MATCH_TOLERANCE_S == 2.0
     assert frozenset({"long_term"}) == tier_promotion.ORDER_PLACING_STRATEGIES
     fields = tier_promotion.EligibilitySnapshot.__dataclass_fields__
     assert "unfilled_what_if" in fields and "trade_definition" in fields
-    assert frozen.LIVE_ENTRY_MAX_AGE_S == 300.0
+    if frozen is not None:
+        assert frozen.LIVE_ENTRY_MAX_AGE_S == 300.0
     assert calibration.MANUAL_EXIT_REASON == "operator_manual"
     assert len(cfg.ACKNOWLEDGED_SHADOW_ROWS) == 10
     # D12 (25 Nov 2026): `daily_review.MIN_PANEL_ANSWERED` and `last_completed_session_day` went with the model layer.

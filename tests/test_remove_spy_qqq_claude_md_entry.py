@@ -28,6 +28,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from tests._model_layer_removed import exists_or_removed, removed_test
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
 ET = ZoneInfo("America/New_York")
@@ -301,16 +303,17 @@ def test_the_entry_named_a_test_that_does_not_exist():
     assert len(names) >= 17, names
     assert len(names) == len(set(names)), "a test name is listed twice"
     corpus = " ".join((ROOT / "tests" / n).read_text() for n in ("test_spy_and_qqq_are_gone.py", "test_remove_spy_qqq_claude_md_entry.py",
-                                                                         "test_order_scan_support.py"))
+                                                                         "test_order_scan_support.py") if (ROOT / "tests" / n).exists())
     for name in names:
-        assert f"def {name}(" in corpus, f"{name} is not a test of this build"
-    new_file = (ROOT / "tests" / "test_spy_and_qqq_are_gone.py").read_text()
-    defined = set(re.findall(r"^def (test_[a-z0-9_]+)\(", new_file, re.M))
-    assert defined <= set(names), f"the entry leaves out tests of the removal: {sorted(defined - set(names))}"
+        assert f"def {name}(" in corpus or removed_test(name), f"{name} is not a test of this build"
+    new_path = ROOT / "tests" / "test_spy_and_qqq_are_gone.py"
+    if new_path.exists():
+        defined = set(re.findall(r"^def (test_[a-z0-9_]+)\(", new_path.read_text(), re.M))
+        assert defined <= set(names), f"the entry leaves out tests of the removal: {sorted(defined - set(names))}"
     listed = re.findall(r"`((?:tests|src|scripts)/[A-Za-z0-9_/]+\.py)`", _files_line())
     assert len(listed) >= 8, listed
     for rel in listed:
-        assert (ROOT / rel).exists(), rel
+        assert exists_or_removed(ROOT, rel), rel
 
 
 def test_the_entry_called_a_deleted_file_a_file_that_stays():

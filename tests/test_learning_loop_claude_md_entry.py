@@ -14,7 +14,7 @@ from __future__ import annotations
 import pathlib
 import re
 
-from tests._model_layer_removed import removed_path
+from tests._model_layer_removed import read_unless_removed, removed_path
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
@@ -116,8 +116,8 @@ def test_the_carry_rule_paragraph_left_out_two_rules_and_named_the_wrong_home():
 def test_the_two_added_carry_rules_are_in_replay_py():
     """Both sentences describe code that exists on this branch: the judged-rule sentence is in
     the module docstring, and the end-of-recording close is `_end_of_session`."""
-    replay = (ROOT / "src" / "tbot" / "shadow_learning" / "rules" / "research"
-              / "replay.py").read_text()
+    # G0 of the 5 Dec 2026 removal (R-F (2)): the rule loop's files are read lazily and the test skips when they are on the removed-names list.
+    replay = read_unless_removed(ROOT, "src/tbot/shadow_learning/rules/research/replay.py")
     flat = " ".join(replay.split())
     assert "one rule's unpriced lot never changes another rule's result" in flat
     assert "bid no older than its band's own measured 90th-percentile quote age" in flat
@@ -190,6 +190,8 @@ def test_a_text_said_p27_or_p28_was_open_after_he_decided_them():
         assert "(open as decision P28)" not in text, name
     for name in ("src/tbot/shadow_learning/rules/research/report.py",
                  "src/tbot/shadow_learning/rules/research/nightly.py"):
+        if not (ROOT / name).exists() and removed_path(name):
+            continue                                        # G0 of the 5 Dec 2026 removal (R-F (2)): a file on the removed-names list may be absent
         text = _flat((ROOT / name).read_text())
         assert "not claimed as decided" not in text, name
         assert "Decided 17 Nov 2026" in text or "decided on 17 Nov 2026" in text, name
@@ -242,8 +244,9 @@ def test_the_entry_named_a_file_that_is_not_on_this_branch():
     # D12 (25 Nov 2026): the Apply gate's files were removed on purpose with the model layer.
     missing = sorted(path for path in named if not (ROOT / path).exists() and not removed_path(path))
     assert not missing, f"the entries name files that do not exist: {missing}"
-    script = (ROOT / "scripts" / "rule_loop.py").read_text()
-    assert "nightly" in script and "approve" in script
+    if (ROOT / "scripts" / "rule_loop.py").exists() or not removed_path("scripts/rule_loop.py"):
+        script = (ROOT / "scripts" / "rule_loop.py").read_text()
+        assert "nightly" in script and "approve" in script
 
 
 def test_the_boot_line_paragraph_described_a_call_that_does_not_exist():

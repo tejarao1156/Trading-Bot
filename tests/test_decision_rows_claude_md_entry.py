@@ -22,6 +22,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from tests._model_layer_removed import exists_or_removed, removed_test
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
 THIS = "tests/test_decision_rows_claude_md_entry.py"
@@ -208,7 +210,7 @@ def _named_paths(text: str) -> set[str]:
 def test_the_entry_named_a_file_that_does_not_exist():
     paths = _named_paths(_entry())
     assert len(paths) >= 5, paths
-    missing = sorted(p for p in paths if not (ROOT / p).exists())
+    missing = sorted(p for p in paths if not exists_or_removed(ROOT, p))   # G0 of the 5 Dec 2026 removal (R-F (2)): a path on the removed-names list may be absent
     assert missing == [], missing
 
 
@@ -217,8 +219,11 @@ def test_the_entry_named_a_test_that_does_not_exist():
     names = set(re.findall(r"`(test_[a-z0-9_]+)`", text))
     assert len(names) >= 30, len(names)
     haystack = "\n".join(p.read_text(encoding="utf-8") for p in (ROOT / "tests").glob("test_*.py"))
-    missing = sorted(n for n in names if f"def {n}(" not in haystack)
+    missing = sorted(n for n in names if f"def {n}(" not in haystack and not removed_test(n))
     assert missing == [], missing
+    if not (ROOT / "tests" / "test_decision_rows.py").exists():
+        assert exists_or_removed(ROOT, "tests/test_decision_rows.py"), "tests/test_decision_rows.py is gone and is not on the removed-names list"
+        return                                         # the module's own test file was removed with its module (G9/G10): there is nothing left to hold the entry to
     in_file = (ROOT / "tests" / "test_decision_rows.py").read_text(encoding="utf-8")
     not_listed = sorted(n for n in re.findall(r"^def (test_[a-z0-9_]+)\(", in_file, flags=re.M) if n not in names
                         and n not in {"test_the_code_under_test_is_this_checkout", "test_the_ten_sessions_fixture_is_the_ledger_it_says_it_is"})
