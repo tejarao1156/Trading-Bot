@@ -428,14 +428,10 @@ def _free_book_at(tmp: pathlib.Path, day: dt.date, hour: int, minute: int, secon
     return collect(w)
 
 
-def s_last_entry_buffer_1530_full_day(tmp: pathlib.Path) -> dict:
-    """15:30 on a full session (the flatten is 15:40): a candidate on a free book is refused by the last-entry buffer (ten minutes and one cycle before the
-    flatten: refused from 15:29:00), with the engine's own words; no order is sent."""
-    return _free_book_at(tmp, DAY, 15, 30)
-
-
 def s_last_entry_buffer_1529_full_day(tmp: pathlib.Path) -> dict:
-    """15:29:00, the first second of the buffer: refused. A buffer one minute shorter would let this buy go."""
+    """15:29:00 on a full session (the flatten is 15:40), the first second of the buffer (ten minutes and one cycle before the flatten): a candidate on a free
+    book is refused with the engine's own words and no order is sent. A buffer one minute shorter would let this buy go. (At 15:30:00 the proposer has no
+    candidate at all: its direction window, 360 minutes from the open, has ended; so the edge is tested at 15:29:00.)"""
     return _free_book_at(tmp, DAY, 15, 29)
 
 
@@ -481,7 +477,6 @@ SCENARIOS: dict[str, Callable[[pathlib.Path], dict]] = {
     "untagged_trend_exit": s_untagged_trend_exit,
     "untagged_trail_exit": s_untagged_trail_exit,
     "a_long_term_lot_read_as_untagged": s_a_long_term_lot_read_as_untagged,
-    "last_entry_buffer_1530_full_day": s_last_entry_buffer_1530_full_day,
     "last_entry_buffer_1529_full_day": s_last_entry_buffer_1529_full_day,
     "last_entry_buffer_1528_full_day": s_last_entry_buffer_1528_full_day,
     "last_entry_buffer_1230_half_day": s_last_entry_buffer_1230_half_day,
