@@ -245,3 +245,65 @@ def test_the_boot_check_fails_on_each_lost_link(tmp_path):
         engine.long_term_lot = original
     finally:
         app.close()
+
+
+# ------------------------------------------------------------------------------------------------ exit_requote, both directions (G0 fix round 1, part c)
+# The plan (X23 b): ``exit_requote`` is ``None`` EXACTLY when the chain builder is ``None``, ``exit_retry_max_in_cycle`` is 0, or the build is
+# ``read_only``, and set otherwise. The first build of the boot check flagged only one case (set while retry > 0 and not read-only). The three
+# tests below check every case, in both directions: the boot check on a built app, the argument expression of ``build()`` (run against the real
+# ``_make_exit_requote`` with a stand-in builder), and the function itself.
+_CASES = [
+    # (builder present, exit_retry_max_in_cycle, read_only, the engine's exit_requote is set) -> is a problem
+    pytest.param(False, 3, False, False, False, id="no-builder-none-ok"),
+    pytest.param(False, 3, False, True, True, id="no-builder-but-set"),
+    pytest.param(True, 0, False, False, False, id="retry-0-none-ok"),
+    pytest.param(True, 0, False, True, True, id="retry-0-but-set"),
+    pytest.param(True, 3, True, False, False, id="read-only-none-ok"),
+    pytest.param(True, 3, True, True, True, id="read-only-but-set"),
+    pytest.param(True, 3, False, True, False, id="normal-set-ok"),
+    pytest.param(True, 3, False, False, True, id="normal-but-none"),
+]
+
+
+@pytest.mark.parametrize(("builder", "retry", "read_only", "is_set", "problem"), _CASES)
+def test_exit_requote_none_exactly_when_the_plan_says_in_both_directions(tmp_path, builder, retry, read_only, is_set, problem):
+    """``exit_requote`` set although it must be None (no builder, retry 0, read-only), and None although it must be set (a builder, retry above 0,
+    not read-only), are both named by the boot check. A check that flags one direction only passes the other lost link in silence."""
+    from tbot.app import build
+
+    app = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true", "TBOT_LONG_TERM_ENABLED": "true"})
+    try:
+        app.config["exit_retry_max_in_cycle"] = retry
+        app.read_only = read_only
+        app.engine.exit_requote = (lambda occ: None) if is_set else None
+        found = [p for p in w.built_app_problems(app, builder_present=builder) if "exit_requote" in p]
+        assert bool(found) is problem, (found, builder, retry, read_only, is_set)
+    finally:
+        app.read_only = False
+        app.close()
+
+
+class _Builder:
+    """A stand-in for the Webull chain builder: ``_make_exit_requote`` only keeps a reference to it until a sale is retried."""
+
+    def refresh(self, *args, **kwargs):          # pragma: no cover - never called here
+        raise AssertionError("the exit reader must not be called while it is built")
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+@pytest.mark.parametrize("retry", [0, 1, 3])
+@pytest.mark.parametrize("builder", [None, _Builder()], ids=["no-builder", "builder"])
+def test_the_exit_requote_argument_gives_none_exactly_when_the_plan_says(source, builder, retry, read_only):
+    """The argument expression ``build()`` hands to ``Engine(exit_requote=...)``, run against the real ``_make_exit_requote``: None for no builder,
+    retry 0 and a read-only build, a reader otherwise. A lost ``read_only=read_only``, a ``>= 0`` for the ``> 0`` and a function that forgets the
+    read-only case each change one row of this table."""
+    import ast
+
+    from tbot.app import _make_exit_requote
+
+    engine_call = next(c for c in w._calls(w._function(ast.parse(source), "build"), "Engine"))
+    expression = ast.unparse(w._keywords(engine_call)["exit_requote"])
+    got = eval(expression, {"_make_exit_requote": _make_exit_requote, "webull_chain_builder": builder,
+                            "config": {"exit_retry_max_in_cycle": retry}, "read_only": read_only})
+    should_be_none = builder is None or retry == 0 or read_only
+    assert (got is None) is should_be_none, (expression, builder, retry, read_only, got)

@@ -18,11 +18,15 @@ Tests named after the mistake:
   the proposer's ``long_term_log=``, the ``bar_stage=``) means no buy at all.
 * ``test_the_order_through_build_differed_from_the_proposers`` -- an order was sent, but not the one the real proposer gives on that chain.
 * ``test_a_held_lot_was_not_read_by_long_terms_exit`` -- ``long_term_lot=`` lost: the shared ladder would sell the lot.
-* ``test_a_restart_forgot_what_the_ledger_remembers`` -- a seed call lost or moved inside a block that swallows errors.
+* ``test_a_restart_forgot_what_the_ledger_remembers`` -- a seed call lost or moved inside a block that swallows errors. It checks the
+  effect of each of the four seeds, not only that each is called: the stop count, the day's spend and trade count (against the ledger, with
+  an untagged round trip beside the ``long_term`` ones), the R7-exempt friction, and the profit cool-off of the contracts sold for a
+  profit (the target sale and the floor sale). A seed that is still called but does nothing fails a named assertion.
 * ``test_a_half_day_close_sent_an_order`` -- the 13:00 close.
 """
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import json
 import pathlib
@@ -192,6 +196,36 @@ def _drive_a_day_of_sales(w: World):
     return history
 
 
+def _file_an_untagged_round_trip(w: World) -> float:
+    """An entry and a sale of a contract that no ``long_term`` order touched, filed in the ledger through the engine's own ``on_order`` hook (what
+    ``record_order`` writes for any venue order). The day's spend seed leaves ``long_term`` entries out, so without a non-``long_term`` entry the
+    spend the seed must recover would be 0 and a seed that does nothing would read the same. Returns the premium of the entry in dollars."""
+    taken = {o.intent.legs[0].quote.occ_symbol for o in w.venue.placed.values()}
+    chain = support.build_chain(w.day, w.state["now"])
+    quote = next(q for q in chain if q.occ_symbol not in taken)
+    template = next(iter(w.venue.placed.values())).intent
+    when_in, when_out = when(w.day, 10, 28), when(w.day, 10, 29)
+    leg_in = dataclasses.replace(template.legs[0], quote=quote)
+    side_out = next(o for o in w.venue.placed.values() if (o.intent.meta or {}).get("exit")).intent.legs[0].side
+    buy = dataclasses.replace(template, legs=[leg_in], quantity=1, limit_price=quote.ask, submitted_at=when_in, meta={})
+    sell = dataclasses.replace(buy, legs=[dataclasses.replace(leg_in, side=side_out)], limit_price=round(quote.ask + 0.2, 2),
+                               submitted_at=when_out, meta={"exit": True, "reason": "stop"})
+    for intent, key in ((buy, "untagged-entry"), (sell, "untagged-exit")):
+        w.app.engine.on_order(w.venue.submit(intent, key))
+    return quote.ask * 100.0
+
+
+def _ledger_numbers(conn) -> tuple[float, float]:
+    """The ledger's own figures, worked out by SQL and not by the seeds: the premium of the entry fills that no ``long_term`` order made, and
+    the friction the ``long_term`` fills added (half the spread at the fill, per contract of 100)."""
+    spend = conn.execute(
+        "SELECT COALESCE(SUM(price * 100.0 * qty), 0) FROM fill WHERE qty > 0 AND order_id NOT IN (SELECT order_id FROM long_term_fills)").fetchone()[0]
+    friction = conn.execute(
+        "SELECT COALESCE(SUM(ABS(spread_at_fill) * 100.0 * ABS(qty) / 2.0), 0) FROM long_term_fills "
+        "WHERE spread_at_fill IS NOT NULL AND spread_at_fill != 0").fetchone()[0]
+    return float(spend), float(friction)
+
+
 def test_a_restart_forgot_what_the_ledger_remembers(tmp_path, monkeypatch):
     first = World(tmp_path, monkeypatch)
     try:
@@ -204,6 +238,12 @@ def test_a_restart_forgot_what_the_ledger_remembers(tmp_path, monkeypatch):
         buys_today = sum(1 for what, _occ in history if what == "buy")
         assert buys_today == 4, history
         stopped = next(occ for what, occ in history if what == "long_term_stop")
+        target_sold = next(occ for what, occ in history if what == "long_term_target")
+        floor_sold = next(occ for what, occ in history if what == "long_term_profit_floor")
+        untagged_premium = _file_an_untagged_round_trip(first)
+        ledger_spend, ledger_friction = _ledger_numbers(first.app.conn)
+        assert ledger_spend == pytest.approx(untagged_premium) and ledger_spend > 0, (ledger_spend, untagged_premium)
+        assert ledger_friction > 0, "the long_term fills carry no spread: the friction seed has nothing to recover"
     finally:
         first.close()
     (tmp_path / "long_term.json").unlink(missing_ok=True)                 # the fills are in the ledger and not in the long_term file
@@ -226,6 +266,18 @@ def test_a_restart_forgot_what_the_ledger_remembers(tmp_path, monkeypatch):
         assert all(second.app.engine.long_term_lot(p) for p in lots), "a lot the ledger holds was not tagged long_term again (the seed)"
         assert second.app.engine.long_term_trades_today_fn(stamp) == buys_today
         assert len(second.app.engine._long_term_stops) == 1, "the stop sale of today was not remembered"
+        engine = second.app.engine
+        # the day's spend and trade count equal the ledger's (the long_term entries are left out, as the live path leaves them out)
+        assert engine.spent_today(stamp) == pytest.approx(ledger_spend), (engine.spent_today(stamp), ledger_spend)
+        assert engine.trades_today(stamp) == 1, engine.trades_today(stamp)
+        # the friction of the long_term fills is the figure the ledger holds (R7 leaves it out for the other strategies)
+        assert engine._r7_exempt_friction.get(DAY, 0.0) == pytest.approx(ledger_friction), (engine._r7_exempt_friction, ledger_friction)
+        # the contracts sold for a profit are still cooling off: the target sale and the floor sale
+        inside = support.at(DAY, 10, 10).astimezone(dt.UTC)
+        cooled = engine.cooled_off(inside)
+        assert {target_sold, floor_sold} <= set(cooled), (sorted(cooled), target_sold, floor_sold)
+        assert cooled[target_sold].kind == "profit" and cooled[floor_sold].kind == "profit", cooled
+        assert floor_sold in engine._profit_floor_sales, "the floor sale was not remembered (it starts the entry pause)"
         second.warm()
         second.run(10, 31)
         bought = [o.intent.legs[0].quote.occ_symbol for o in second.entries()]
