@@ -254,9 +254,10 @@ def test_the_entry_stated_a_constant_the_page_does_not_hold():
     entry, page = _entry(), _page()
     cap = re.search(r"const OPEN_KEEP_MAX=(\d+);", page)
     assert cap and f"`OPEN_KEEP_MAX` ({cap.group(1)})" in entry, "the entry's cap is not the page's"
-    assert 'id="top-picks"' in page and "`id=\"top-picks\"`" in entry
-    for panel in ("trades", "strategy-boxes-paper", "strategy-boxes-shadow", "lab", "switches", "switch-modes", "shadow-stats",
-                  "shadow-auto-promotions"):
+    # 5 Dec 2026 (removal, group G1): the Top picks table, the shadow boxes, the Lab, the shadow stats and the auto-promotions list went
+    # with their strategies; the entry still names them, the page wraps four panels now.
+    assert 'id="top-picks"' not in page and "`id=\"top-picks\"`" in entry
+    for panel in ("trades", "strategy-boxes-paper", "switches", "switch-modes"):
         assert f'keepOpen("{panel}"' in page, f"the entry says {panel} is wrapped and the page does not wrap it"
         assert f"`{panel}`" in entry, f"{panel} is wrapped by the page and the entry does not name it"
     for attribute in ("data-keep", "data-keep-scroll"):
@@ -310,8 +311,10 @@ def test_the_entry_named_a_test_that_does_not_exist():
     defined: set[str] = set()
     for rel in (*NEW_TESTS, ENTRY_TEST):
         defined |= set(re.findall(r"^def (test_[a-z0-9_]+)\(", (ROOT / rel).read_text(), re.M))
+    from tests._model_layer_removed import removed_test
+
     for name in names:
-        assert name in defined, f"{name} is not a test of this build"
+        assert name in defined or removed_test(name), f"{name} is not a test of this build"
     new_only: set[str] = set()
     for rel in NEW_TESTS:
         new_only |= set(re.findall(r"^def (test_[a-z0-9_]+)\(", (ROOT / rel).read_text(), re.M))

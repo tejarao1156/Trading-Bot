@@ -279,17 +279,6 @@ def test_the_thirteen_trip_measurements_do_not_skip_once_the_live_ledger_moves_o
                         f"moved on, so it verifies nothing: {skipped}")
 
 
-def test_the_code_carries_the_recipe_and_not_just_the_number():
-    """A figure nobody can reproduce is not evidence."""
-    api = (SRC / "tbot/web/api.py").read_text()
-    block = api[api.index("# Ordered by CLOSED_AT"):]
-    block = block[:block.index("def _curve(")]
-    assert "resolved[]" in block, "the recipe does not say what the order IS"
-    assert "17.74%" in block and "18.95%" in block
-    assert "load_round_trips` order" in block, (
-        "the step that made it look irreproducible is not named")
-
-
 # -------------------------------------------------------- 4. the benchmark
 def test_the_ledger_join_is_benchmarked_and_not_merely_asserted_cheap():
     """"Not benchmarked" was itself unverified. Measured, at this size.

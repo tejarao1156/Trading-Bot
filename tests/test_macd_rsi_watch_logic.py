@@ -426,7 +426,7 @@ def test_a_shadow_trade_sent_an_order():
     from tests._order_scan_support import order_capability_findings, tbot_closure
 
     for module in ("shadow_learning/research/macd_rsi_watcher.py", "shadow_learning/compute/macd_rsi_watch.py",
-                   "data/watch_bars.py", "storage/watch_log.py", "web/macd_rsi_watch_view.py"):
+                   "data/watch_bars.py", "storage/watch_log.py"):
         path = SRC / "tbot" / module
         assert order_capability_findings(path, SRC) == [], module
     closure = tbot_closure(SRC / "tbot" / "shadow_learning" / "research" / "macd_rsi_watcher.py", SRC)
@@ -436,7 +436,7 @@ def test_a_shadow_trade_sent_an_order():
     # and, as `test_exactly_one_place_in_the_live_path_reads_this_module` demands, only the
     # application reads the quotes module: no file of the watcher spells its name
     for module in ("shadow_learning/research/macd_rsi_watcher.py", "shadow_learning/compute/macd_rsi_watch.py",
-                   "data/watch_bars.py", "storage/watch_log.py", "web/macd_rsi_watch_view.py"):
+                   "data/watch_bars.py", "storage/watch_log.py"):
         assert "webull_quotes" not in (SRC / "tbot" / module).read_text(), module
 
 

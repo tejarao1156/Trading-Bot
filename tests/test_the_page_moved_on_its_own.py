@@ -219,9 +219,8 @@ def test_an_element_had_the_name_of_a_place_in_the_address():
         for pattern in (rf'\$\(\s*["\']{tab}["\']\s*\)', rf'getElementById\(\s*["\']{tab}["\']\s*\)',
                         rf'\bid=["\']{tab}["\']', rf'dr\(\s*["\'][a-z]+["\']\s*,\s*["\']{tab}["\']'):
             assert not re.search(pattern, HTML), f"the page still names the tab {tab!r} as an element: {pattern}"
-    # The renamed table body is where the page now draws the graded top picks.
-    assert 'id="top-picks"' in HTML
-    assert '$("top-picks")' in HTML and 'draw("top-picks"' in HTML
+    # 5 Dec 2026 (removal, group G1): the Top picks table (renamed `top-picks` on 26 Nov) went with the shadow strategies.
+    assert 'id="top-picks"' not in HTML and 'id="shadow"' not in HTML
 
 
 # ----------------------------------------------------------------- B4: words that point to places that are not there
@@ -297,7 +296,6 @@ def test_a_sentence_named_a_place_by_position_in_the_page_source():
     assert "recorded and not applied \u2014 see the Trades tab" not in HTML
     assert "Read only: this tab has no control" not in HTML
     assert 'see "What it ranked this cycle" above' not in HTML
-    assert 'see "What it ranked this cycle" for ' in HTML
 
 
 # ----------------------------------------------------------------- the node harness (no layout, no location)

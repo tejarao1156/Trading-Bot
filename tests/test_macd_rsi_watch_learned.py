@@ -297,18 +297,8 @@ def test_the_learned_profile_ran_in_the_live_profile_s_rows_or_asked_the_venue(t
     # no row of the live profile was written for TSLA, and no venue request was made for it
     assert not [r for r in rows if r.get("profile") == "base"]
     assert [c for c in quotes.calls if c["symbol"] == "TSLA"] == [], "the unit asked the venue"
-    # the TSLA page shows it as its own labelled line, never in the live profile's lists
-    from tbot.web import macd_rsi_watch_view as view
-
-    page = view.payload({}, tmp_path, "TSLA", close + dt.timedelta(minutes=10),
-                        traded_provider=lambda s, d: {"available": True, "rows": []})
-    assert page["learned"]["name"] == "learned_15m" and page["learned"]["shadow_only"] is True
-    assert "+16.3 bp" in page["learned"]["label"] and "spans zero" in page["learned"]["label"]
-    assert page["learned"]["signals"] and page["learned"]["trades"]
-    assert page["learned"]["trades"][0]["entry_px"] == opens[0]["entry_px"]
-    assert all("learned" not in s["signal_key"] for s in (page.get("signals") or []))
-    spy = view.payload({}, tmp_path, "SPY", close + dt.timedelta(minutes=10))
-    assert "learned" not in spy, "SPY showed TSLA's learned profile"
+    # 5 Dec 2026 (removal, group G1): the TSLA page of the MACD/RSI watch (`web/macd_rsi_watch_view.py`) is gone; the rows above are
+    # the record the watcher writes.
 
 
 def test_the_learned_profile_ran_without_a_tsla_tape(tmp_path):

@@ -462,7 +462,8 @@ def _blank_or_hidden(page, eids: list[str]) -> list[str]:
     return out
 
 
-@pytest.mark.parametrize("tab", ["sec-strategies", "sec-learning", "sec-health"])
+# 5 Dec 2026 (removal, group G1): no new row sits in the Strategies section any more (its panels went with the strategies).
+@pytest.mark.parametrize("tab", ["sec-learning", "sec-health"])
 def test_a_panel_this_guard_added_said_so_when_its_endpoint_did_not_answer(browser, tab):
     """The answered state is the existing tab test's. This is the other one: every endpoint
     that feeds a new row unanswered at once, on a page whose header still answers."""

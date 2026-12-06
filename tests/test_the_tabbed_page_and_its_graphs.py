@@ -301,7 +301,8 @@ def test_the_graphs_tab_fetched_with_a_non_get(tmp_path):
            "const __calls=[]; const __f=globalThis.fetch;"
            "globalThis.fetch=(p,i)=>{ __calls.push([String(p), i===undefined?null:i]); return __f(p,i); };")
     calls = go(tmp_path, S.routes(), "onHashChange(); __out=__calls;", pre=pre)
-    assert len(calls) >= 34
+    # 5 Dec 2026 (removal, group G1): the page makes 29 reads per refresh (it made 42).
+    assert len(calls) >= 29
     for url, init in calls:
         assert url.startswith("/api/"), url
         assert init is None or set(init) <= {"signal"}, (url, init)
@@ -621,16 +622,15 @@ def test_every_tab_was_redrawn_on_every_poll(tmp_path):
     a closed section too (each in its own `draw`, so one that throws does not stop the others), and an address that names an old tab
     changes nothing about that. Opening a section is a click on a `<details>`: it makes no request and moves no data (the page lock)."""
     body = """
-const before={lab:__els['lab'].innerHTML, graphs:__els['gr-equity'].innerHTML,
+const before={graphs:__els['gr-equity'].innerHTML,
               home:__els['home-today'].innerHTML, hdr:__els['c-live'].textContent};
 const n0=Object.values(__fetches).reduce((a,b)=>a+b,0);
 window.location={hash:'#shadow'}; onHashChange();
 const n1=Object.values(__fetches).reduce((a,b)=>a+b,0);
-__out={before, labAfter:__els['lab'].innerHTML, hasWant:typeof want, hasCur:typeof currentTab, requests:n1-n0};"""
+__out={before, hasWant:typeof want, hasCur:typeof currentTab, requests:n1-n0};"""
     out = go(tmp_path, S.routes(), body, pre="window.location={hash:'#paper'}; applyTab();")
     b = out["before"]
-    assert b["lab"] and b["graphs"] and b["home"] and b["hdr"], "a panel was not drawn at the first poll"
-    assert out["labAfter"], "the Lab was blank after the address changed"
+    assert b["graphs"] and b["home"] and b["hdr"], "a panel was not drawn at the first poll"
     assert out["hasWant"] == "undefined" and out["hasCur"] == "undefined", "the page still holds a per-tab draw gate"
     assert out["requests"] == 0, "a hash change made a request"
 

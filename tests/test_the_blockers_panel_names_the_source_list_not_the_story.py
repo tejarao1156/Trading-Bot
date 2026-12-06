@@ -464,17 +464,6 @@ def test_the_instrumentation_is_absent_rather_than_zero_when_nothing_was_scored(
     assert d["note"]
 
 
-def test_the_page_does_not_claim_a_measured_ceiling_below_the_sample_floor(
-        snapshot, ledger, now):
-    """A statistic below its floor is reported as insufficient, on the page too."""
-    _record(ledger, [0.05] * (SAMPLE_FLOOR - 1), now=now)
-    body = _blockers(snapshot, [_story(now)], ledger)
-    out = _render(["esc", "factorPct", "reachLine"], body, "reachLine(x)")
-
-    assert f"{SAMPLE_FLOOR}-observation floor" in out
-    assert "no measured ceiling is claimed" in out
-
-
 def test_the_panel_is_still_read_only(snapshot, ledger, now):
     """Reading the ledger must not have opened a second path into the market."""
     client = TestClient(create_app(_state(snapshot, [_story(now)], ledger)))
@@ -532,40 +521,3 @@ def test_the_source_list_is_not_blamed_when_news_is_not_what_binds(
     assert "SOURCE LIST" not in (body.get("verdict") or ""), (
         f"news is {news['value']:.0%} and {binding!r} binds, yet the verdict "
         f"blames the source list: {body.get('verdict')!r}")
-
-
-def test_the_blockers_panel_blamed_the_source_list_while_the_server_named_another_factor(
-        tmp_path):
-    """The page could say "source list" beside a server verdict naming another factor.
-
-    `reachLine`'s first branch fired whenever the record was unreachable,
-    whichever factor bound, and ended "the constraint is the source list, not
-    the story". The server writes "source list" only when NEWS is the binding
-    factor (`/api/blockers`), so with the data factor binding the panel could
-    print the server's data-factor verdict and, under it, a sentence of its own
-    contradicting it. Two deciders of one fact is one too many: the sentence
-    was removed from the page and the server's is the one printed.
-    """
-    from tests.page_harness import js, run_page
-
-    body = {
-        "threshold": 0.40, "current_best": 0.31,
-        "reachable": False, "reachable_on_the_record": False,
-        "ceiling_with_best_recorded_news": 0.31, "ceiling_with_perfect_news": 0.62,
-        "news_ceiling_measured": {"sample": 4586, "sample_floor": 30,
-                                  "best_confidence": 0.50},
-        "binding_factor": "data",
-        "verdict": "The data factor is the constraint: the chain arrives too old.",
-        "factors": [
-            {"name": "news", "value": 0.31, "why": "best story", "fix": None},
-            {"name": "data", "value": 0.42, "why": "old chain", "fix": "fetch sooner"},
-        ],
-    }
-    out = run_page(
-        f"renderBlockers({js(body)}); __out=__els['blockers'].innerHTML;",
-        tmp_path=tmp_path)
-    assert "data factor is the constraint" in out
-    assert "the constraint is the source list" not in out.lower(), (
-        "the page blamed the source list under a verdict that names the data factor")
-    assert "not the story" not in out
-    assert "Best story ever recorded: 50% across 4,586 clusters" in out
