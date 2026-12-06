@@ -21,6 +21,7 @@ from tests._removal_differential_support import (
     collect,
     cycle,
     expiry_for,
+    history_tape,
     occ_for,
     patched_engine_time,
 )
@@ -160,8 +161,9 @@ def s_entry_cancelled_then_resent(tmp: pathlib.Path) -> dict:
 
 
 def s_first_entry_cutoff_r23(tmp: pathlib.Path) -> dict:
-    """At 09:49 the first-entry rule (no long_term buy before open + 20 minutes) refuses; at 09:50 the buy goes."""
-    w = build_world(tmp)
+    """At 09:49 the first-entry rule (no long_term buy before open + 20 minutes) refuses a candidate that HAS a direction (the tape is up +0.5% by 09:40);
+    at 09:50 the buy goes."""
+    w = build_world(tmp, tape="early_up")
     with patched_engine_time(w):
         cycle(w, at(DAY, 9, 49))
         cycle(w, at(DAY, 9, 50))
@@ -250,6 +252,174 @@ def s_restart_seeds(tmp: pathlib.Path) -> dict:
     return out
 
 
+def s_other_proposers_ahead(tmp: pathlib.Path) -> dict:
+    """The drive (a call), MACD/RSI (a put) and ``long_term`` (a call) all propose at 10:00 on one tape, in that order; the first two stay shadow (their tier
+    holds the order), so only ``long_term`` buys. ``long_term``'s rows must be the same with the other two proposers gone."""
+    w = build_world(tmp, cash=2000.0, others=True, tape=history_tape(DAY))
+    with patched_engine_time(w):
+        occ, paid = _bought(w)
+        if occ:
+            cycle(w, at(DAY, 10, 1))
+            cycle(w, at(DAY, 10, 5), bids={occ: round(paid * 1.16, 2)})
+    out = collect(w)
+    out["_other_proposers"] = w.other                                     # what the others put forward (read by a test that is tolerant of removal)
+    return out
+
+
+def s_drive_on_the_same_contract(tmp: pathlib.Path) -> dict:
+    """The drive and ``long_term`` nominate the SAME contract (the three nearer calls are not in the book): the drive's intent comes first and is held by its
+    tier; ``long_term``'s is evaluated after it, allowed and sent. At the next cycle the held contract is out of both lists."""
+    w = build_world(tmp, cash=2000.0, others=True, tape=history_tape(DAY))
+    w.chain_drop = tuple(occ_for(expiry_for(DAY), k) for k in (425.0, 430.0, 435.0))
+    with patched_engine_time(w):
+        cycle(w, at(DAY, 10, 0))
+        cycle(w, at(DAY, 10, 1))
+    out = collect(w)
+    out["_other_proposers"] = w.other
+    return out
+
+
+def s_r20_daily_cap(tmp: pathlib.Path) -> dict:
+    """``long_term_max_fires_per_day`` is 1: the first buy is made and sold; a buy of another contract after the cooling-off is refused by R20."""
+    w = build_world(tmp, cash=2000.0, extra_rows={"long_term_max_fires_per_day": 1})
+    with patched_engine_time(w):
+        occ, paid = _bought(w)
+        if occ:
+            cycle(w, at(DAY, 10, 1), bids={occ: round(paid * 1.16, 2)})
+            cycle(w, at(DAY, 10, 2))
+            cycle(w, at(DAY, 10, 30))
+    return collect(w)
+
+
+def s_stop_count_halts_the_day(tmp: pathlib.Path) -> dict:
+    """``long_term_max_stops_per_day`` is 1: after the hard stop of the first lot, no new ``long_term`` entry is made that day (the gate drops the candidate)."""
+    w = build_world(tmp, cash=2000.0, extra_rows={"long_term_max_stops_per_day": 1})
+    with patched_engine_time(w):
+        occ, paid = _bought(w)
+        if occ:
+            cycle(w, at(DAY, 10, 1), bids={occ: round(paid * 0.84, 2)})
+            cycle(w, at(DAY, 10, 2))
+            cycle(w, at(DAY, 10, 40))
+    return collect(w)
+
+
+def s_pause_after_a_stop(tmp: pathlib.Path) -> dict:
+    """``long_term_pause_after_stop_min`` is 20: after a stop no entry is made for 20 trading minutes, then the next contract is bought."""
+    w = build_world(tmp, cash=2000.0, extra_rows={"long_term_pause_after_stop_min": 20.0})
+    with patched_engine_time(w):
+        occ, paid = _bought(w)
+        if occ:
+            cycle(w, at(DAY, 10, 1), bids={occ: round(paid * 0.84, 2)})
+            cycle(w, at(DAY, 10, 5))
+            cycle(w, at(DAY, 10, 25))
+    return collect(w)
+
+
+def s_expiry_exit(tmp: pathlib.Path) -> dict:
+    """A lot of a contract that expired yesterday is still in the book (its expiry date has passed): ``long_term``'s first rung sells it as expired."""
+    w = build_world(tmp, tape="flat", lots=({"strike": 435.0, "right": "C", "paid": 8.40, "expiry": dt.date(2026, 12, 1), "bid": 0.05},))
+    with patched_engine_time(w):
+        cycle(w, at(DAY, 10, 0))
+        cycle(w, at(DAY, 10, 1))
+    return collect(w)
+
+
+def _untagged(strike: float, paid: float, **extra) -> dict:
+    return {"strike": strike, "right": "C", "paid": paid, "tagged": False, "bid": paid, **extra}
+
+
+def s_untagged_quick_profit(tmp: pathlib.Path) -> dict:
+    """An untagged lot is up $40 (the shared ladder's quick profit: the larger of $12 and 4% of the price paid, $33.60 here): sold as quick_profit."""
+    w = build_world(tmp, tape="flat", lots=(_untagged(435.0, 8.40),))
+    with patched_engine_time(w):
+        cycle(w, at(DAY, 10, 0))
+        cycle(w, at(DAY, 10, 1), bids={occ_for(expiry_for(DAY), 435.0): 8.80})
+        cycle(w, at(DAY, 10, 2))
+    return collect(w)
+
+
+def s_untagged_giveback_before_at_and_after_the_start(tmp: pathlib.Path) -> dict:
+    """Three untagged lots of one shape (a peak of +$20, then back $10): opened BEFORE the process started (no peak was observed by this process: held),
+    AT the start instant, and AFTER it. The give-back rung's own arm state decides which of them is sold."""
+    start = at(DAY, 9, 45)
+    lots = (_untagged(430.0, 9.10, opened_at=at(DAY, 9, 30)), _untagged(435.0, 8.40, opened_at=start), _untagged(440.0, 7.70, opened_at=at(DAY, 9, 50)))
+    w = build_world(tmp, tape="flat", lots=lots, process_started=start, cash=3000.0)
+    a, b, c = (occ_for(expiry_for(DAY), k) for k in (430.0, 435.0, 440.0))
+    with patched_engine_time(w):
+        cycle(w, at(DAY, 10, 0))
+        cycle(w, at(DAY, 10, 1), bids={a: 9.30, b: 8.60, c: 7.90})
+        cycle(w, at(DAY, 10, 2), bids={a: 9.20, b: 8.50, c: 7.80})
+        cycle(w, at(DAY, 10, 3))
+    return collect(w)
+
+
+def s_untagged_giveback_rebought_contract(tmp: pathlib.Path) -> dict:
+    """An untagged lot is sold by the give-back rung; the SAME contract is bought again at the venue (a new fill, a new lot): its peak starts afresh and the
+    rung sells it again after its own peak and fall."""
+    from tbot.broker.base import Fill
+    w = build_world(tmp, tape="flat", lots=(_untagged(435.0, 8.40, opened_at=at(DAY, 9, 50)),), process_started=at(DAY, 9, 45))
+    occ = occ_for(expiry_for(DAY), 435.0)
+    with patched_engine_time(w):
+        cycle(w, at(DAY, 10, 0))
+        cycle(w, at(DAY, 10, 1), bids={occ: 8.60})
+        cycle(w, at(DAY, 10, 2), bids={occ: 8.50})
+        cycle(w, at(DAY, 10, 3))
+        w.portfolio.apply_fill(Fill(occ_symbol=occ, quantity=1, price=8.40, fees=0.0, filled_at=at(DAY, 10, 4), spread_at_fill=0.04), fill_key="rebuy-435")
+        w.untagged.add(occ)
+        cycle(w, at(DAY, 10, 5), bids={occ: 8.40})
+        cycle(w, at(DAY, 10, 6), bids={occ: 8.60})
+        cycle(w, at(DAY, 10, 7), bids={occ: 8.50})
+        cycle(w, at(DAY, 10, 8))
+    return collect(w)
+
+
+def s_untagged_trend_exit(tmp: pathlib.Path) -> dict:
+    """An untagged call lot is in profit (+$20) while the one-minute tape falls through its channel: the trend rung (``exit_trend_mode`` act) sells it."""
+    w = build_world(tmp, tape="down", lots=(_untagged(435.0, 8.40),))
+    occ = occ_for(expiry_for(DAY), 435.0)
+    with patched_engine_time(w):
+        cycle(w, at(DAY, 10, 0), bids={occ: 8.60})
+        cycle(w, at(DAY, 10, 1), bids={occ: 8.60})
+        cycle(w, at(DAY, 10, 2), bids={occ: 8.60})
+    return collect(w)
+
+
+def s_untagged_trail_exit(tmp: pathlib.Path) -> dict:
+    """An untagged lot opened after the process started: 31 quiet cycles give the trail its minimum volatility sample, the bid then rises to +$120
+    (a high-water mark high enough for the trail to sit above the price paid, the give-back and quick-profit rungs off) and falls back by more than the trailing stop allows: sold as trail."""
+    w = build_world(tmp, tape="flat", lots=(_untagged(435.0, 8.40, opened_at=at(DAY, 9, 50)),), process_started=at(DAY, 9, 45),
+                    extra_rows={"giveback_enabled": False, "quick_profit_enabled": False})
+    occ = occ_for(expiry_for(DAY), 435.0)
+    with patched_engine_time(w):
+        for minute in range(0, 36):
+            cycle(w, at(DAY, 9, 55) + dt.timedelta(minutes=minute))
+        cycle(w, at(DAY, 10, 31), bids={occ: 9.60})
+        cycle(w, at(DAY, 10, 32), bids={occ: 9.60})
+        cycle(w, at(DAY, 10, 33), bids={occ: 8.50})
+        cycle(w, at(DAY, 10, 34), bids={occ: 8.20})
+        cycle(w, at(DAY, 10, 35))
+    return collect(w)
+
+
+def s_a_long_term_lot_read_as_untagged(tmp: pathlib.Path) -> dict:
+    """The lot-side hook raises for ``long_term``'s own lot (``_is_long_term_lot``): the engine reads it as untagged and the SHARED ladder manages it that cycle
+    (quick profit at +$40), where ``long_term``'s own ladder would hold to +15%; R21 still counts it (an unreadable lot is counted)."""
+    w = build_world(tmp, cash=2000.0)
+    with patched_engine_time(w):
+        occ, _paid = _bought(w)
+        if occ:
+            real = w.engine.long_term_lot
+
+            def boom(_pos):
+                raise RuntimeError("the lot hook failed")
+
+            w.engine.long_term_lot = boom
+            cycle(w, at(DAY, 10, 1), bids={occ: round(_paid + 0.40, 2)})
+            w.engine.long_term_lot = real
+            cycle(w, at(DAY, 10, 2))
+    return collect(w)
+
+
 SCENARIOS: dict[str, Callable[[pathlib.Path], dict]] = {
     "buy_then_target": s_buy_then_target,
     "second_reading_stop": s_second_reading_stop,
@@ -270,4 +440,16 @@ SCENARIOS: dict[str, Callable[[pathlib.Path], dict]] = {
     "untagged_lots_shared_ladder": s_untagged_lots_shared_ladder,
     "half_day_session_end": s_half_day_session_end,
     "restart_seeds": s_restart_seeds,
+    "other_proposers_ahead": s_other_proposers_ahead,
+    "drive_on_the_same_contract": s_drive_on_the_same_contract,
+    "r20_daily_cap": s_r20_daily_cap,
+    "stop_count_halts_the_day": s_stop_count_halts_the_day,
+    "pause_after_a_stop": s_pause_after_a_stop,
+    "expiry_exit": s_expiry_exit,
+    "untagged_quick_profit": s_untagged_quick_profit,
+    "untagged_giveback_before_at_and_after_the_start": s_untagged_giveback_before_at_and_after_the_start,
+    "untagged_giveback_rebought_contract": s_untagged_giveback_rebought_contract,
+    "untagged_trend_exit": s_untagged_trend_exit,
+    "untagged_trail_exit": s_untagged_trail_exit,
+    "a_long_term_lot_read_as_untagged": s_a_long_term_lot_read_as_untagged,
 }
