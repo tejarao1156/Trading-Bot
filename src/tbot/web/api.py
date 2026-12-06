@@ -5654,47 +5654,6 @@ underlying age -- added here beside the fields this tuple already carried."""
 
 
 
-def _od_readout_from_drive(drive: dict | None) -> dict[str, Any] | None:
-    """A `long_term` trade's own od_* readout, flattened straight from its real order's
-    recorded `why_bought['drive']` -- the exact sub-dict `_decision_features`
-    (`tbot.learning.shadow`) flattens for `opening_drive`, which `long_term` shares.
-
-    Deliberately NOT a join against `shadow_decision_features` by `(cycle_at, occ_symbol)`:
-    a `long_term` round trip's `opened_at` is its FILL time (`roundtrips.py`'s own words,
-    "the lot's fill time"), not the decision cycle's `cycle_at` -- the two are not guaranteed
-    to be the same instant, so a key-equality join here could silently match nothing, or
-    worse, drift. The order's own recorded belief carries no such risk. `volume`/
-    `open_interest` are not available through this path -- `None`, not a fabricated zero.
-
-    `od_why`/`od_bar_age_s`/`od_in_window` (OD-MAXIMAL-CAPTURE, 13 Nov 2026) are
-    `DriveReading`'s own `why`/`bar_age_s`/`in_window` fields -- confirmed live in code:
-    `app._drive_meta` already writes them into this exact `drive` sub-dict under their bare
-    names (not `od_`-prefixed, since that prefix is only `shadow_decision_features`'s own
-    column-naming convention), so they were already reaching this function unread before
-    tonight; this is the first line that actually surfaces them. `od_quote_age_s`/
-    `od_underlying_age_s` stay `None` here, unlike those three: they are never written into
-    `drive` itself (`tbot.learning.shadow.decision_features`'s own docstring -- they "live on
-    the intent itself, not inside its `drive` sub-dict"), so there is no key in this dict for
-    them to read, and `_why_bought` (`roundtrips.py`) carries no second field they could come
-    from either. `None`, not a fabricated reading, the same as `volume`/`open_interest`.
-    """
-    if not drive:
-        return None
-    chart = drive.get("chart") or {}
-    trend = drive.get("trend") or {}
-    return {
-        "od_move": drive.get("move"), "od_session_open": drive.get("session_open"),
-        "od_last": drive.get("last"), "od_macd_hist": chart.get("macd_hist"),
-        "od_ema": chart.get("ema"), "od_rsi": chart.get("rsi"),
-        "od_close": chart.get("close"), "od_bars": chart.get("bars"),
-        "od_adx": trend.get("adx"),
-        "od_why": drive.get("why"), "od_bar_age_s": drive.get("bar_age_s"),
-        "od_in_window": drive.get("in_window"),
-        "od_quote_age_s": None, "od_underlying_age_s": None,
-        "volume": None, "open_interest": None,
-    }
-
-
 """Every `signal_desk_decision_features` reading column `_signal_desk_feature_readout`
 surfaces, beside the `(cycle_at, signal_name)` key it joins on. `market_date` and
 `recorded_at` are write-bookkeeping, not a reading, and stay out, the same as
@@ -5715,15 +5674,13 @@ def _long_term_box(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
                 "all": {"wins": [], "losses": []}, "last_trade_at": None,
                 "trend": _trade_count_trend([], now),
                 "summary": {"today": dict(_zero_window), "week": dict(_zero_window),
-                           "all_time": dict(_zero_window)},
-                "features_note": None}
+                           "all_time": dict(_zero_window)}}
     read = read_round_trips(state.conn)
     trips = [] if read is None else [
         t for t in read[0] if (t.why_bought or {}).get("strategy") == "long_term"]
     entries = [
         {"occ_symbol": t.occ_symbol, "opened_at": t.opened_at.isoformat(),
-         "closed_at": t.closed_at.isoformat(), "pnl_dollars": t.net, "won": t.won,
-         "features": _od_readout_from_drive((t.why_bought or {}).get("drive"))}
+         "closed_at": t.closed_at.isoformat(), "pnl_dollars": t.net, "won": t.won}
         for t in sorted(trips, key=lambda t: t.closed_at, reverse=True)]
     last_at = entries[0]["closed_at"] if entries else None
     trend = _trade_count_trend(entries, now)
@@ -5736,10 +5693,7 @@ def _long_term_box(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
     open_rows = state.portfolio.positions.values() if state.portfolio else []
     open_entries = [
         {"occ_symbol": p.occ_symbol,
-         "opened_at": p.opened_at.isoformat() if p.opened_at else None,
-         # A live `Position` carries no order meta, so no `drive` reading is available for
-         # it this way -- `None`, not a fabricated readout (CLAUDE.md section 2).
-         "features": None}
+         "opened_at": p.opened_at.isoformat() if p.opened_at else None}
         for p in open_rows if p.quantity]
     # Today/this week/all-time win-loss counts, read from the FULL, unwindowed
     # `trips` -- the same filtered-by-strategy list `trend` above reads --
@@ -5755,7 +5709,6 @@ def _long_term_box(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
         "last_trade_at": last_at,
         "trend": trend,
         "summary": summary,
-        "features_note": None,
     }
 
 
