@@ -27,6 +27,9 @@ DOC_COMMIT = "082659947fdf05f02610a99698f1a1561ec80831"
 CODE_COMMITS = [DOC_COMMIT, CODE_COMMIT]
 """The two commits that changed `src/tbot/app.py`, newest first: the docstring correction after the verifier, then the code commit."""
 THIS = "tests/test_stall_tracer_off_claude_md_entry.py"
+ORDER_AT = "643c8f53"
+"""The commit the stated revert order is applied at: this test's own last edit before the 5 Dec 2026 removal (plan X13). It is pinned and not found
+with ``git log -1``, because the removal edits this file and a found anchor would move with every edit (``tests/test_the_entry_tests_pin_their_revert_anchors.py``)."""
 QUOTE = "i am sleeping auto intelligently approve items and complete by tmw mng"
 TRANSCRIPT = pathlib.Path.home() / ".claude/projects/-Users-tejaraognadra-Documents-GitHub-https--github-com-tejarao1156-Trading-Bot-git/bac5f3c9-f843-4f92-9562-e6d5652e3ae0.jsonl"
 
@@ -103,9 +106,9 @@ def test_the_stated_revert_order_did_not_apply():
         assert have.returncode == 0, f"{sha} is not a commit of this repository (a squash or a rebase?)"
     base = _git(ROOT, "cat-file", "-e", f"{BASE}^{{commit}}")
     assert base.returncode == 0, f"{BASE} is not a commit of this repository"
-    last = _git(ROOT, "log", "-1", "--no-merges", "--format=%H", "--", THIS)
+    last = _git(ROOT, "log", "-1", "--no-merges", "--format=%H", ORDER_AT, "--", THIS)
     at = last.stdout.strip()
-    assert last.returncode == 0 and at, "this test has no commit of its own yet"
+    assert last.returncode == 0 and at.startswith(ORDER_AT), f"{ORDER_AT} is not a commit that edited {THIS}"
     import tempfile
     with tempfile.TemporaryDirectory() as tmp:
         clone = pathlib.Path(tmp) / "clone"

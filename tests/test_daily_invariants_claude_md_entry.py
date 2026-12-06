@@ -32,6 +32,10 @@ from tbot.research import daily_invariants as di
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
 THIS = "tests/test_daily_invariants_claude_md_entry.py"
+ENTRY_COMMITS = ("acc15250", "c6aab11e", "39ec1905", "f830b35f", "f9581f57")
+"""The commits that edited this test before the 5 Dec 2026 removal (plan X13), newest first. The stated revert order reverts every one of them, so the
+list is pinned and not read from ``git log -- THIS``: the removal edits this file, and a read list would grow with every edit
+(``tests/test_the_entry_tests_pin_their_revert_anchors.py``)."""
 LEAD = "- **Three of the register's invariants as daily checks of the end-of-day review: INV-01, INV-03 and INV-04"
 BASE = "20529576"
 """The head this build was made from (the wave-5 go-live record): ``src``, ``scripts`` and ``tests`` equal it after the revert order."""
@@ -313,10 +317,11 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
         f"the entry names the commits of the fix rounds, the guard, the tests and the code, newest first: {stated}")
     if not (ROOT / ".git").exists():
         pytest.skip("not a git checkout (no .git)")
-    log = _git(ROOT, "log", "--format=%H", "--", THIS)
-    assert log.returncode == 0, f"git cannot read the history of {THIS}: {log.stderr.strip()[:200]}"
-    entry_commits = log.stdout.split()
-    assert entry_commits, f"no commit has edited {THIS}: the entry and its test are not committed, or the history was rewritten"
+    entry_commits = []
+    for sha in ENTRY_COMMITS:
+        found = _git(ROOT, "log", "-1", "--format=%H", sha, "--", THIS)
+        assert found.returncode == 0 and found.stdout.strip().startswith(sha), f"{sha} is not a commit that edited {THIS} (a rebase or a squash renamed it?)"
+        entry_commits.append(found.stdout.strip())
     full = []
     for sha in (BASE, *stated):
         found = _git(ROOT, "rev-parse", "--verify", "-q", f"{sha}^{{commit}}")

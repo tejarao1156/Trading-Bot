@@ -42,6 +42,9 @@ FLOOR_LEAD = "- **A profit floor for `long_term`: an armed lot is sold back at i
 POINTER = ('*Amended 26 Nov 2026 (REACHABLE-RANGE, option B; the entry "The reachable range of a `long_term` buy" below in this section).*')
 BASE = "1590431c"
 """The live ``base_tsla`` this build was made on (the head of P1's fix round 1)."""
+ORDER_AT = "71abfab8"
+"""The commit the stated revert order is applied at: this test's own last edit before the 5 Dec 2026 removal (plan X13). It is pinned and not found
+with ``git log -1``, because the removal edits this file and a found anchor would move with every edit (``tests/test_the_entry_tests_pin_their_revert_anchors.py``)."""
 CODE_COMMITS = ("3a5643d4", "a3830acc", "3dc9639a", "91c6b99f", "4f5e0b63", "c00fb93d", "de251822", "bd609322", "4488b3cf", "47969e19", "4b92587c", "b7f18f49")
 """The commits of this build before the commit that last edited this test, newest first. The commit that last edited this test is reverted first and
 is not named (it cannot name itself)."""
@@ -438,8 +441,8 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
         pytest.skip("not a git checkout (no .git)")
     for sha in (BASE, *shas):
         assert _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0, f"{sha} is not a commit here"
-    last = _git(ROOT, "log", "-1", "--format=%H", "--", ENTRY_TEST)
-    assert last.returncode == 0 and last.stdout.strip(), f"git knows no commit that edited {ENTRY_TEST}: commit this test before running it"
+    last = _git(ROOT, "log", "-1", "--format=%H", ORDER_AT, "--", ENTRY_TEST)
+    assert last.returncode == 0 and last.stdout.strip().startswith(ORDER_AT), f"{ORDER_AT} is not a commit that edited {ENTRY_TEST}"
     entry_commit = last.stdout.strip()
     clone = tmp_path / "clone"
     ceiling = tmp_path.parent

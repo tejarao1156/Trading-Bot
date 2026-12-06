@@ -32,6 +32,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
 ET = ZoneInfo("America/New_York")
 ENTRY_TEST = "tests/test_ui_layout_c_group1_claude_md_entry.py"
+ORDER_AT = "0fef1a6d"
+"""The commit the stated revert order is applied at: this test's own last edit before the 5 Dec 2026 removal (plan X13). It is pinned and not found
+with ``git log -1``, because the removal edits this file and a found anchor would move with every edit (``tests/test_the_entry_tests_pin_their_revert_anchors.py``)."""
 LEAD = "- **One page in two columns: the held lots and the money line first, a side column of closed sections"
 OLD_LEAD = "- **The page stops moving on its own and keeps what the reader opened (dashboard steps 1 and 2: B1 to B4, 26 Nov 2026)"
 HONESTY = "## 8. Honesty"
@@ -472,10 +475,10 @@ def _stated_order() -> list[str]:
 
 
 def _last_edit() -> str:
-    """The commit that last edited this test: the entry's own commit, which the entry cannot name."""
-    found = _git(ROOT, "log", "-1", "--format=%H", "--", ENTRY_TEST)
+    """The pinned commit ``ORDER_AT``: this test's own last edit before the 5 Dec 2026 removal, which the entry cannot name (a commit cannot name itself)."""
+    found = _git(ROOT, "log", "-1", "--format=%H", ORDER_AT, "--", ENTRY_TEST)
     commit = found.stdout.strip()
-    assert found.returncode == 0 and commit, "git log finds no commit that edited this test (it is not committed yet)"
+    assert found.returncode == 0 and commit.startswith(ORDER_AT), f"{ORDER_AT} is not a commit that edited this test"
     return commit
 
 
@@ -538,7 +541,8 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
 
 
 def test_the_order_test_was_tried_at_head_and_not_at_the_commit_that_last_edited_the_test():
-    """The order test must not use HEAD: at the join HEAD holds other items' commits, which this order does not revert."""
+    """The order test must not use HEAD: at the join HEAD holds other items' commits, which this order does not revert. Since the 5 Dec 2026
+    removal (plan X13) the anchor is the pinned commit ``ORDER_AT``, which edited this file, not whatever commit edits it last."""
     tree = ast.parse(pathlib.Path(__file__).read_text())
     clone = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_clone_at_the_last_edit")
     calls = [[a.value if isinstance(a, ast.Constant) else None for a in c.args[1:]]
@@ -548,6 +552,8 @@ def test_the_order_test_was_tried_at_head_and_not_at_the_commit_that_last_edited
     last = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_last_edit")
     constants = [a.value for c in ast.walk(last) if isinstance(c, ast.Call) for a in c.args if isinstance(a, ast.Constant)]
     assert "log" in constants and "-1" in constants and "HEAD" not in constants
+    assert any(isinstance(n, ast.Name) and n.id == "ORDER_AT" for n in ast.walk(last)), "the anchor is not the pinned commit"
+    assert re.fullmatch(r"[0-9a-f]{8}", ORDER_AT), "the anchor is not a pinned short sha"
 
 
 # ---------------------------------------------------------------------------------------------- fix round 1 (the review of 26 Nov 2026)

@@ -39,6 +39,9 @@ MERGE = "507332fc"
 PRE_MERGE = "47ec62e3"
 """The head of fix round 1: the last commit that edited this test before the merge. The record order is applied here, and only here: on a head that holds the merge it conflicts."""
 THIS = "tests/test_monday_rules_claude_md_entry.py"
+ORDER_AT = "18bdc9a3"
+"""The commit the stated revert order is applied at: this test's own last edit before the 5 Dec 2026 removal (plan X13). It is pinned and not found
+with ``git log -1``, because the removal edits this file and a found anchor would move with every edit (``tests/test_the_entry_tests_pin_their_revert_anchors.py``)."""
 
 A_START = "- **No `long_term` buy in the first 20 minutes after the open (R23, LONG-TERM-FIRST-ENTRY, 27 Nov 2026)"
 A_END = "\n- **The gate-first picker, in shadow"
@@ -499,8 +502,8 @@ def _commit(clone: pathlib.Path, message: str) -> subprocess.CompletedProcess:
 
 
 def _last() -> str:
-    last = _git(ROOT, "log", "-1", "--no-merges", "--format=%H", "--", THIS).stdout.strip()
-    assert last, "this test has no commit yet"
+    last = _git(ROOT, "log", "-1", "--no-merges", "--format=%H", ORDER_AT, "--", THIS).stdout.strip()
+    assert last.startswith(ORDER_AT), f"{ORDER_AT} is not a commit that edited {THIS}"
     return last
 
 
@@ -590,7 +593,9 @@ def test_the_order_before_the_merge_did_not_apply_at_its_own_head():
 
 
 def test_the_order_test_was_tried_at_head_and_not_at_the_commit_that_last_edited_the_test():
-    """The anchor is the commit that last edited this file, found with ``git log -1 --no-merges -- THIS``; a clone is checked out there, never at HEAD."""
+    """The anchor is the pinned commit ``ORDER_AT``, this file's own last edit before the 5 Dec 2026 removal (plan X13), found with ``git log -1 --no-merges ORDER_AT -- THIS``;
+    a clone is checked out there, never at HEAD."""
     text = pathlib.Path(__file__).read_text()
-    assert '"log", "-1", "--no-merges", "--format=%H", "--", THIS' in text
+    assert '"log", "-1", "--no-merges", "--format=%H", ORDER_AT, "--", THIS' in text
+    assert re.fullmatch(r"[0-9a-f]{8}", ORDER_AT), "the anchor is not a pinned short sha"
     assert "_clone_at(tmp, last)" in text and ('checkout", "--quiet", "' + 'HEAD"') not in text, "the clone was checked out at HEAD"

@@ -33,6 +33,9 @@ LEAD = "- **Money figures: n and a standard error beside every total"
 POINTER = "*Amended 25 Nov 2026 (MONEY-FIGURES;"
 BASE = "20529576"
 THIS_TEST = "tests/test_money_figures_claude_md_entry.py"
+ORDER_AT = "470f318c"
+"""The commit the stated revert order is applied at: this test's own last edit before the 5 Dec 2026 removal (plan X13). It is pinned and not found
+with ``git log -1``, because the removal edits this file and a found anchor would move with every edit (``tests/test_the_entry_tests_pin_their_revert_anchors.py``)."""
 TEST_FILES = ("tests/test_pnl_summary.py", "tests/test_money_totals_carry_n_and_se.py", "tests/test_money_totals_on_the_page.py",
               "tests/test_money_figures_review.py", "tests/test_money_figures_rule_review.py", "tests/test_kill3_line.py",
               "tests/test_the_money_summary_cannot_reach_a_decision.py", "tests/test_money_figures_fix_round.py", THIS_TEST)
@@ -197,9 +200,10 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
         pytest.skip("not a git checkout (no .git)")
     missing = [sha for sha in (BASE, *shas) if _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}").returncode != 0]
     assert not missing, f"the order names commits that are not in this repository: {missing}"
-    last = _git(ROOT, "log", "-1", "--format=%H", "--", THIS_TEST)
+    last = _git(ROOT, "log", "-1", "--format=%H", ORDER_AT, "--", THIS_TEST)
     assert last.returncode == 0, last.stderr[-200:]
-    head = last.stdout.strip() or _git(ROOT, "rev-parse", "HEAD").stdout.strip()      # an uncommitted test file: HEAD
+    head = last.stdout.strip()
+    assert head.startswith(ORDER_AT), f"{ORDER_AT} is not a commit that edited {THIS_TEST} (git log found {head[:8]!r})"
     clone = tmp_path / "clone"
     made = _git(tmp_path, "clone", "--shared", "--no-checkout", "-q", str(ROOT), str(clone))
     assert made.returncode == 0, f"git clone --shared failed: {made.stderr.strip()[:200]}"

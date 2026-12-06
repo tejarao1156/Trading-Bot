@@ -29,6 +29,9 @@ NEXT_ENTRY = "- **The Sell button sells within seconds"
 POINTER_4 = '*Amended 24 Nov 2026 (REPLAY-R7; the entry "The rule loop\'s replay applies R7" below in this section).*'
 POINTER_5 = '*Amended 24 Nov 2026 (REPLAY-R7; the entry "The rule loop\'s replay applies R7" in section 4).*'
 BASE = "20529576"
+ORDER_AT = "a2c4e104"
+"""The commit the stated revert order is applied at: this test's own last edit before the 5 Dec 2026 removal (plan X13). It is pinned and not found
+with ``git log -1``, because the removal edits this file and a found anchor would move with every edit (``tests/test_the_entry_tests_pin_their_revert_anchors.py``)."""
 TEST_FILES = ("tests/test_the_replay_refused_a_long_term_buy_by_r7_that_the_live_engine_allows.py",
               "tests/test_replay_r7_claude_md_entry.py")
 OLD_SENTENCE = ("the Strategy Lab, the replays and the nightly rule loop never set it, so they keep R7")
@@ -219,11 +222,11 @@ def _order_shas() -> list[str]:
 
 
 def _head_of_this_test(repo) -> str:
-    """The commit that last edited THIS test: the head for the scratch clone, never HEAD. At a join head other items have edited the files the
+    """The pinned commit that last edited THIS test before the 5 Dec 2026 removal: the head for the scratch clone, never HEAD. At a join head other items have edited the files the
     order names (``config.py``), so applying the order at HEAD can never give the base text there (the join's trial merges showed it red)."""
-    out = _git(repo, "log", "-1", "--no-merges", "--format=%H", "--", TEST_PATH)
+    out = _git(repo, "log", "-1", "--no-merges", "--format=%H", ORDER_AT, "--", TEST_PATH)
     sha = out.stdout.strip()
-    assert sha, f"no commit edits {TEST_PATH} yet: commit the test first (the order is applied at the commit that last edited it)"
+    assert sha.startswith(ORDER_AT), f"{ORDER_AT} is not a commit that edited {TEST_PATH} (git log found {sha[:8]!r})"
     return sha
 
 

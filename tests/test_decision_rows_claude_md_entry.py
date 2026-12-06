@@ -25,6 +25,9 @@ import pytest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
 THIS = "tests/test_decision_rows_claude_md_entry.py"
+ORDER_AT = "d52d08db"
+"""The commit the stated revert order is applied at: this test's own last edit before the 5 Dec 2026 removal (plan X13). It is pinned and not found
+with ``git log -1``, because the removal edits this file and a found anchor would move with every edit (``tests/test_the_entry_tests_pin_their_revert_anchors.py``)."""
 LEAD = "- **Rows, decisions and windows, counted apart: one row is not one decision (DECISION-ROWS"
 BASE = "20529576"
 """The live `base_tsla` this branch was built from (the wave-5 go-live record). `src`, `scripts` and `tests` equal it once the order is applied."""
@@ -245,8 +248,8 @@ def test_the_stated_revert_order_did_not_apply_at_the_last_commit_that_edited_th
     commits), not at HEAD, where the join's other commits sit. Afterwards `src`, `scripts` and `tests` equal the base, except this file."""
     if not _has_git():
         pytest.skip("no .git here (an export): the order cannot be applied")
-    where = _git(ROOT, "log", "-1", "--format=%H", "--", THIS).stdout.strip()
-    assert where, f"git knows no commit of {THIS}: commit the entry test before it is run (a .git exists, so this is a failure)"
+    where = _git(ROOT, "log", "-1", "--format=%H", ORDER_AT, "--", THIS).stdout.strip()
+    assert where.startswith(ORDER_AT), f"{ORDER_AT} is not a commit that edited {THIS} (a .git exists, so this is a failure)"
     clone = tmp_path / "clone"
     made = subprocess.run(["git", "clone", "--shared", "--no-checkout", "-q", str(ROOT), str(clone)], capture_output=True, text=True,
                           timeout=300, env=_clean_env(), check=False)
@@ -264,10 +267,11 @@ def test_the_stated_revert_order_did_not_apply_at_the_last_commit_that_edited_th
 
 
 def test_the_revert_order_was_applied_at_head_and_not_at_the_commit_that_edited_the_entry_test():
-    """A guard on the guard: this file must find its commit by the last commit that edited it, and must not clone or reset at HEAD. The
-    needles are built from pieces so that this assertion does not contain them."""
+    """A guard on the guard: this file must find its commit by the pinned commit ``ORDER_AT`` (its own last edit before the 5 Dec 2026 removal, plan
+    X13), and must not clone or reset at HEAD. The needles are built from pieces so that this assertion does not contain them."""
     source = pathlib.Path(__file__).read_text(encoding="utf-8")
-    assert '"log", "-1", ' + '"--format=%H", "--", THIS' in source
+    assert '"log", "-1", ' + '"--format=%H", ORDER_AT, "--", THIS' in source
+    assert re.fullmatch(r"[0-9a-f]{8}", ORDER_AT), "the anchor is not a pinned short sha"
     assert '"checkout", "--detach", ' + '"-q", where' in source
     assert not re.search(r"""["']rev-parse["'],\s*["']HEAD["']""", source)
 
