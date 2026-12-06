@@ -275,7 +275,7 @@ def _aside(page: str) -> str:
     return page[page.index('<aside class="cside"'):page.index("</aside>")]
 
 
-def test_the_entry_stated_a_constant_the_page_does_not_hold():
+def test_the_entry_stated_a_constant_the_page_does_not_hold(snapshot, tmp_path):
     """The numbers the entry gives for the page are the page's: the side column and its seven sections in order, the two wide sections, the
     nine titles, the order of `SECTIONS`, the storage key, the slow-read interval, the widths and the heights the CSS holds, and the 42 reads."""
     entry, page = _entry(), _page()
@@ -301,8 +301,22 @@ def test_the_entry_stated_a_constant_the_page_does_not_hold():
     assert "margin-left:calc(398px - 100vw + var(--sbw,0px))" not in _paragraph("**What changes, the frame", "**What changes, step 3")
     assert "45vh" in page and "60vh" in page and "45% of the screen high (60% under 1,100 px)" in entry
     reads = set(re.findall(r'get\("(/api/[a-z_/]+)', page))
-    # 5 Dec 2026 (removal, group G1): the page reads 29 routes now; the entry's 42 is the record of 26 Nov.
-    assert len(reads) == 29 and "reads 42 routes at each poll where it read 50" in entry
+    # 5 Dec 2026 (removal, group G1): the count of reads changes from group to group (R-F (1)): the page reads 42 routes on the tree of 26 Nov and
+    # fewer after the removal. So the pin is "every route the page reads is served" (here: by the app itself) and "none of the eight stopped routes is read".
+    # The entry's 42 stays the record of 26 Nov.
+    assert reads and "reads 42 routes at each poll where it read 50" in entry
+    from fastapi.routing import APIRoute
+
+    from tbot.config import load_config
+    from tbot.ops.health import SourceRegistry
+    from tbot.risk.portfolio import Portfolio
+    from tbot.web.api import DashboardState, create_app
+
+    served = {r.path for r in create_app(DashboardState(
+        config={**load_config(env={}), "data_dir": str(tmp_path), "dry_run": True},
+        portfolio=Portfolio(starting_cash=5000.0), registry=SourceRegistry(), snapshot=snapshot)).routes if isinstance(r, APIRoute)}
+    for read in sorted(reads):
+        assert read in served, f"the page reads {read}, which the API does not serve"
     for path in EIGHT:
         assert f"`{path}`" in entry, f"the entry does not name the stopped read {path}"
         assert not any(read.endswith(path.split("/api/", 1)[1]) for read in reads), f"the page still reads {path}"

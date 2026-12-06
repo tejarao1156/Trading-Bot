@@ -99,35 +99,21 @@ B import of a removed module at load	tests/test_a_lab_row_showed_net_and_equity_
 B import of a removed module at load	tests/test_a_lab_row_showed_net_and_equity_over_different_trades.py	39	G4 to G10 (by module)	tbot.shadow_learning.research.lab_gates.LIVE [not lazy]
 B import of a removed module at load	tests/test_a_lab_row_showed_net_and_equity_over_different_trades.py	40	G4 to G10 (by module)	tbot.shadow_learning.research.lab_journal [not lazy]
 B import of a removed module at load	tests/test_a_lab_row_showed_net_and_equity_over_different_trades.py	40	G4 to G10 (by module)	tbot.shadow_learning.research.lab_journal.LabJournal [not lazy]
-B import of a removed module at load	tests/test_a_path_could_be_promoted_by_hand.py	19	G1	tbot.learning.promotion [not lazy]
 B import of a removed module at load	tests/test_a_postmortem_row_was_written_twice_or_overwritten.py	24	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive [not lazy]
 B import of a removed module at load	tests/test_a_postmortem_row_was_written_twice_or_overwritten.py	24	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.read_drive [not lazy]
-B import of a removed module at load	tests/test_a_promotion_flipped_mid_session.py	22	G1	tbot.storage.promotion [not lazy]
-B import of a removed module at load	tests/test_a_ready_path_with_a_matching_fingerprint_is_admitted.py	22	G1	tbot.learning.promotion [not lazy]
 B import of a removed module at load	tests/test_a_reconcile_discovered_fill_does_not_backdate_the_drive_cooldown.py	33	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive [not lazy]
 B import of a removed module at load	tests/test_a_reconcile_discovered_fill_does_not_backdate_the_drive_cooldown.py	33	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.OpeningDriveLog [not lazy]
 B import of a removed module at load	tests/test_a_reconcile_discovered_fill_does_not_backdate_the_drive_cooldown.py	33	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.STRATEGY [not lazy]
-B import of a removed module at load	tests/test_a_refuted_path_was_promoted.py	23	G1	tbot.learning.promotion [not lazy]
-B import of a removed module at load	tests/test_a_reverted_configuration_inherited_the_evidence_in_between.py	29	G1	tbot.learning.promotion [not lazy]
-B import of a removed module at load	tests/test_a_reverted_configuration_inherited_the_evidence_in_between.py	31	G1	tbot.storage.promotion [not lazy]
 B import of a removed module at load	tests/test_a_row_the_shadow_mechanism_itself_wrote_is_not_reported_stale.py	33	G4 to G10 (by module)	tbot.shadow_learning.learning [not lazy]
 B import of a removed module at load	tests/test_a_row_the_shadow_mechanism_itself_wrote_is_not_reported_stale.py	33	G4 to G10 (by module)	tbot.shadow_learning.learning.shadow_auto_promotion [not lazy]
-B import of a removed module at load	tests/test_a_same_day_old_configuration_trade_counted_for_the_new_one.py	29	G1	tbot.learning.promotion [not lazy]
-B import of a removed module at load	tests/test_a_same_day_old_configuration_trade_counted_for_the_new_one.py	31	G1	tbot.storage.promotion [not lazy]
-B import of a removed module at load	tests/test_a_simulated_round_trip_counted_toward_promotion.py	21	G1	tbot.learning.promotion [not lazy]
 B import of a removed module at load	tests/test_a_source_that_was_off_was_recorded_as_zero_social_clusters.py	33	G9	tbot.compute.premarket [not lazy]
 B import of a removed module at load	tests/test_a_source_that_was_off_was_recorded_as_zero_social_clusters.py	34	G9	tbot.compute.premarket [not lazy]
 B import of a removed module at load	tests/test_a_source_that_was_off_was_recorded_as_zero_social_clusters.py	34	G9	tbot.compute.premarket.NewsVote [not lazy]
 B import of a removed module at load	tests/test_a_source_that_was_off_was_recorded_as_zero_social_clusters.py	35	G9	tbot.learning.premarket [not lazy]
 B import of a removed module at load	tests/test_a_source_that_was_off_was_recorded_as_zero_social_clusters.py	35	G9	tbot.learning.premarket.build_view [not lazy]
 B import of a removed module at load	tests/test_a_source_that_was_off_was_recorded_as_zero_social_clusters.py	36	G9	tbot.storage.premarket_call [not lazy]
-B import of a removed module at load	tests/test_a_strategy_reads_a_key_its_fingerprint_does_not_hold.py	28	G1	tbot.learning.promotion [not lazy]
-B import of a removed module at load	tests/test_a_strategy_was_promoted_on_in_sample_trades.py	27	G1	tbot.learning.promotion [not lazy]
-B import of a removed module at load	tests/test_a_strategy_was_promoted_on_the_first_day_of_a_new_configuration.py	31	G1	tbot.learning.promotion [not lazy]
-B import of a removed module at load	tests/test_a_strategy_was_promoted_on_the_first_day_of_a_new_configuration.py	33	G1	tbot.storage.promotion [not lazy]
 B import of a removed module at load	tests/test_an_exit_priced_off_a_stale_bid_rested_above_the_market.py	47	G4 to G10 (by module)	tbot.shadow_learning.research [not lazy]
 B import of a removed module at load	tests/test_an_exit_priced_off_a_stale_bid_rested_above_the_market.py	47	G4 to G10 (by module)	tbot.shadow_learning.research.lab [not lazy]
-B import of a removed module at load	tests/test_an_impaired_hold_counted_toward_promotion.py	24	G1	tbot.learning.promotion [not lazy]
 B import of a removed module at load	tests/test_an_unreadable_lab_journal_read_as_a_fresh_one.py	16	G4 to G10 (by module)	tbot.shadow_learning.research.lab_journal [not lazy]
 B import of a removed module at load	tests/test_an_unreadable_lab_journal_read_as_a_fresh_one.py	16	G4 to G10 (by module)	tbot.shadow_learning.research.lab_journal.LabJournal [not lazy]
 B import of a removed module at load	tests/test_apply_shadow_step.py	16	G5	tbot.learning.change_ledger_door [not lazy]
@@ -185,7 +171,6 @@ B import of a removed module at load	tests/test_chart_gate_refire.py	40	G4 to G1
 B import of a removed module at load	tests/test_chart_gate_refire.py	40	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.MOVE_CHANGE_AGREES_KEY [not lazy]
 B import of a removed module at load	tests/test_chart_gate_refire.py	40	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.MOVE_CHANGE_KEY [not lazy]
 B import of a removed module at load	tests/test_chart_gate_refire.py	40	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.OpeningDriveLog [not lazy]
-B import of a removed module at load	tests/test_concurrent_lots_counted_as_independent_promotion_evidence.py	21	G1	tbot.learning.promotion [not lazy]
 B import of a removed module at load	tests/test_config_sync_ledger_acknowledgement.py	19	G5	tbot.ops.change_ledger [not lazy]
 B import of a removed module at load	tests/test_cost_alternatives.py	39	G9	tbot.research.cost_alternatives [not lazy]
 B import of a removed module at load	tests/test_cost_alternatives.py	41	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive [not lazy]
@@ -234,8 +219,8 @@ B import of a removed module at load	tests/test_desk_shadow_bar.py	27	G4 to G10 
 B import of a removed module at load	tests/test_desk_shadow_bar.py	35	G4 to G10 (by module)	tbot.shadow_learning.compute.signal_desk [not lazy]
 B import of a removed module at load	tests/test_desk_shadow_bar.py	35	G4 to G10 (by module)	tbot.shadow_learning.compute.signal_desk.LIVE_SIGNALS [not lazy]
 B import of a removed module at load	tests/test_desk_shadow_bar.py	35	G4 to G10 (by module)	tbot.shadow_learning.compute.signal_desk.propose_signal_desk [not lazy]
-B import of a removed module at load	tests/test_desk_what_if_rows_are_counterfactual.py	17	G4 to G10 (by module)	tbot.shadow_learning.compute.signal_desk [not lazy]
-B import of a removed module at load	tests/test_desk_what_if_rows_are_counterfactual.py	17	G4 to G10 (by module)	tbot.shadow_learning.compute.signal_desk.LIVE_SIGNALS [not lazy]
+B import of a removed module at load	tests/test_desk_what_if_rows_are_counterfactual.py	15	G4 to G10 (by module)	tbot.shadow_learning.compute.signal_desk [not lazy]
+B import of a removed module at load	tests/test_desk_what_if_rows_are_counterfactual.py	15	G4 to G10 (by module)	tbot.shadow_learning.compute.signal_desk.LIVE_SIGNALS [not lazy]
 B import of a removed module at load	tests/test_drive_earn_back.py	17	G4 to G10 (by module)	tbot.shadow_learning.learning.drive_earn_back [not lazy]
 B import of a removed module at load	tests/test_drive_earn_back.py	17	G4 to G10 (by module)	tbot.shadow_learning.learning.drive_earn_back.NIGHTLY_STATE_FILENAME [not lazy]
 B import of a removed module at load	tests/test_drive_earn_back.py	17	G4 to G10 (by module)	tbot.shadow_learning.learning.drive_earn_back.maybe_run_nightly [not lazy]
@@ -299,11 +284,6 @@ B import of a removed module at load	tests/test_eod_review_hypotheses.py	15	G5	t
 B import of a removed module at load	tests/test_eod_review_hypotheses.py	15	G5	tbot.learning.parameter_tuner.DEAD_ZONE_FRACTION [not lazy]
 B import of a removed module at load	tests/test_eod_review_hypotheses.py	18	G4 to G10 (by module)	tbot.shadow_learning.research.lab_gates [not lazy]
 B import of a removed module at load	tests/test_eod_review_hypotheses.py	18	G4 to G10 (by module)	tbot.shadow_learning.research.lab_gates.NEVER_LOOSENED [not lazy]
-B import of a removed module at load	tests/test_every_path_a_producer_can_stamp_is_in_all_paths.py	19	G1	tbot.learning.promotion [not lazy]
-B import of a removed module at load	tests/test_every_path_a_producer_can_stamp_is_in_all_paths.py	20	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive [not lazy]
-B import of a removed module at load	tests/test_every_path_a_producer_can_stamp_is_in_all_paths.py	20	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.STRATEGY [not lazy]
-B import of a removed module at load	tests/test_every_path_a_producer_can_stamp_is_in_all_paths.py	21	G4 to G10 (by module)	tbot.shadow_learning.compute.signal_desk [not lazy]
-B import of a removed module at load	tests/test_every_path_a_producer_can_stamp_is_in_all_paths.py	21	G4 to G10 (by module)	tbot.shadow_learning.compute.signal_desk.LIVE_SIGNALS [not lazy]
 B import of a removed module at load	tests/test_exit_arms.py	26	G6	tbot.risk.exit_arms [not lazy]
 B import of a removed module at load	tests/test_exit_arms.py	29	G6	tbot.risk.exit_arms [not lazy]
 B import of a removed module at load	tests/test_exit_arms.py	29	G6	tbot.risk.exit_arms.ALL_ARMS [not lazy]
@@ -453,21 +433,21 @@ B import of a removed module at load	tests/test_lab_signal_provenance.py	34	G4 t
 B import of a removed module at load	tests/test_lab_signal_provenance.py	34	G4 to G10 (by module)	tbot.shadow_learning.compute.signal_desk.propose_signal_desk [not lazy]
 B import of a removed module at load	tests/test_lab_signal_provenance.py	35	G4 to G10 (by module)	tbot.shadow_learning.research.lab_signals [not lazy]
 B import of a removed module at load	tests/test_lab_signal_provenance.py	35	G4 to G10 (by module)	tbot.shadow_learning.research.lab_signals.reading_for [not lazy]
-B import of a removed module at load	tests/test_learn_arms_shadow.py	32	G9	tbot.compute.contract_selection [not lazy]
-B import of a removed module at load	tests/test_learn_arms_shadow.py	44	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive [not lazy]
-B import of a removed module at load	tests/test_learn_arms_shadow.py	44	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.ARM_COST_GATE [not lazy]
-B import of a removed module at load	tests/test_learn_arms_shadow.py	44	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.ARM_RICH_SKIP [not lazy]
-B import of a removed module at load	tests/test_learn_arms_shadow.py	44	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.ARM_SPREAD [not lazy]
-B import of a removed module at load	tests/test_learn_arms_shadow.py	44	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.ArmPick [not lazy]
-B import of a removed module at load	tests/test_learn_arms_shadow.py	44	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.DriveFilter [not lazy]
-B import of a removed module at load	tests/test_learn_arms_shadow.py	44	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.arm_picks [not lazy]
-B import of a removed module at load	tests/test_learn_arms_shadow.py	44	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.select_contract [not lazy]
-B import of a removed module at load	tests/test_learn_rich_shadow.py	39	G9	tbot.compute.contract_selection [not lazy]
-B import of a removed module at load	tests/test_learn_rich_shadow.py	51	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive [not lazy]
-B import of a removed module at load	tests/test_learn_rich_shadow.py	51	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.DriveFilter [not lazy]
-B import of a removed module at load	tests/test_learn_rich_shadow.py	51	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.drive_funnel [not lazy]
-B import of a removed module at load	tests/test_learn_rich_shadow.py	51	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.rank_like_the_drive [not lazy]
-B import of a removed module at load	tests/test_learn_rich_shadow.py	51	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.select_contract [not lazy]
+B import of a removed module at load	tests/test_learn_arms_shadow.py	31	G9	tbot.compute.contract_selection [not lazy]
+B import of a removed module at load	tests/test_learn_arms_shadow.py	43	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive [not lazy]
+B import of a removed module at load	tests/test_learn_arms_shadow.py	43	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.ARM_COST_GATE [not lazy]
+B import of a removed module at load	tests/test_learn_arms_shadow.py	43	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.ARM_RICH_SKIP [not lazy]
+B import of a removed module at load	tests/test_learn_arms_shadow.py	43	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.ARM_SPREAD [not lazy]
+B import of a removed module at load	tests/test_learn_arms_shadow.py	43	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.ArmPick [not lazy]
+B import of a removed module at load	tests/test_learn_arms_shadow.py	43	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.DriveFilter [not lazy]
+B import of a removed module at load	tests/test_learn_arms_shadow.py	43	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.arm_picks [not lazy]
+B import of a removed module at load	tests/test_learn_arms_shadow.py	43	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.select_contract [not lazy]
+B import of a removed module at load	tests/test_learn_rich_shadow.py	38	G9	tbot.compute.contract_selection [not lazy]
+B import of a removed module at load	tests/test_learn_rich_shadow.py	50	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive [not lazy]
+B import of a removed module at load	tests/test_learn_rich_shadow.py	50	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.DriveFilter [not lazy]
+B import of a removed module at load	tests/test_learn_rich_shadow.py	50	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.drive_funnel [not lazy]
+B import of a removed module at load	tests/test_learn_rich_shadow.py	50	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.rank_like_the_drive [not lazy]
+B import of a removed module at load	tests/test_learn_rich_shadow.py	50	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.select_contract [not lazy]
 B import of a removed module at load	tests/test_learning_reads.py	14	G4 to G10 (by module)	tbot.shadow_learning.research.lab [not lazy]
 B import of a removed module at load	tests/test_learning_reads.py	14	G4 to G10 (by module)	tbot.shadow_learning.research.lab._capability [not lazy]
 B import of a removed module at load	tests/test_long_term_arms_preregistration.py	28	G4	tbot.research.od_arms [not lazy]
@@ -535,8 +515,6 @@ B import of a removed module at load	tests/test_macd_rsi_best_outcome.py	22	G4 t
 B import of a removed module at load	tests/test_macd_rsi_best_outcome.py	22	G4 to G10 (by module)	tbot.shadow_learning.storage.macd_rsi.set_outcome [not lazy]
 B import of a removed module at load	tests/test_macd_rsi_config.py	41	G4 to G10 (by module)	tbot.shadow_learning.compute [not lazy]
 B import of a removed module at load	tests/test_macd_rsi_config.py	41	G4 to G10 (by module)	tbot.shadow_learning.compute.macd_rsi [not lazy]
-B import of a removed module at load	tests/test_macd_rsi_dashboard.py	29	G4 to G10 (by module)	tbot.shadow_learning.storage [not lazy]
-B import of a removed module at load	tests/test_macd_rsi_dashboard.py	29	G4 to G10 (by module)	tbot.shadow_learning.storage.macd_rsi [not lazy]
 B import of a removed module at load	tests/test_macd_rsi_log.py	28	G4 to G10 (by module)	tbot.shadow_learning.storage [not lazy]
 B import of a removed module at load	tests/test_macd_rsi_log.py	28	G4 to G10 (by module)	tbot.shadow_learning.storage.macd_rsi_log [not lazy]
 B import of a removed module at load	tests/test_macd_rsi_log.py	29	G4 to G10 (by module)	tbot.shadow_learning.storage.macd_rsi_log [not lazy]
@@ -585,11 +563,6 @@ B import of a removed module at load	tests/test_macd_rsi_watch_logic.py	37	G4 to
 B import of a removed module at load	tests/test_macd_rsi_watch_logic.py	37	G4 to G10 (by module)	tbot.shadow_learning.research.macd_rsi_watcher.watcher_allowed [not lazy]
 B import of a removed module at load	tests/test_macd_rsi_watch_logic.py	38	G8	tbot.storage.watch_log [not lazy]
 B import of a removed module at load	tests/test_macd_rsi_watch_logic.py	38	G8	tbot.storage.watch_log.WatchLog [not lazy]
-B import of a removed module at load	tests/test_macd_rsi_watch_page.py	22	G4 to G10 (by module)	tbot.shadow_learning.compute.macd_rsi_watch [not lazy]
-B import of a removed module at load	tests/test_macd_rsi_watch_page.py	22	G4 to G10 (by module)	tbot.shadow_learning.compute.macd_rsi_watch.EVIDENCE_DOC [not lazy]
-B import of a removed module at load	tests/test_macd_rsi_watch_page.py	22	G4 to G10 (by module)	tbot.shadow_learning.compute.macd_rsi_watch.PAPER_EXPERIMENT_LINE [not lazy]
-B import of a removed module at load	tests/test_macd_rsi_watch_page.py	23	G8	tbot.storage.watch_log [not lazy]
-B import of a removed module at load	tests/test_macd_rsi_watch_page.py	23	G8	tbot.storage.watch_log.WatchLog [not lazy]
 B import of a removed module at load	tests/test_macd_rsi_watch_real_core.py	15	G4 to G10 (by module)	tbot.shadow_learning.compute [not lazy]
 B import of a removed module at load	tests/test_macd_rsi_watch_real_core.py	15	G4 to G10 (by module)	tbot.shadow_learning.compute.macd_rsi [not lazy]
 B import of a removed module at load	tests/test_macd_rsi_watch_real_core.py	16	G4 to G10 (by module)	tbot.shadow_learning.compute [not lazy]
@@ -675,10 +648,6 @@ B import of a removed module at load	tests/test_opening_drive_early_start.py	38	
 B import of a removed module at load	tests/test_opening_drive_early_start.py	38	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.drive_budget [not lazy]
 B import of a removed module at load	tests/test_opening_drive_early_start.py	38	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.read_drive [not lazy]
 B import of a removed module at load	tests/test_opening_drive_early_start.py	38	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.select_contract [not lazy]
-B import of a removed module at load	tests/test_p21w2_macd_rsi_shadow_join.py	17	G4 to G10 (by module)	tbot.shadow_learning.storage [not lazy]
-B import of a removed module at load	tests/test_p21w2_macd_rsi_shadow_join.py	17	G4 to G10 (by module)	tbot.shadow_learning.storage.macd_rsi [not lazy]
-B import of a removed module at load	tests/test_p21w2_macd_watch_symbol_machinery_removed.py	16	G4 to G10 (by module)	tbot.shadow_learning.compute [not lazy]
-B import of a removed module at load	tests/test_p21w2_macd_watch_symbol_machinery_removed.py	16	G4 to G10 (by module)	tbot.shadow_learning.compute.macd_rsi_watch [not lazy]
 B import of a removed module at load	tests/test_parameter_candidates.py	21	G5	tbot.learning.parameter_candidates [not lazy]
 B import of a removed module at load	tests/test_parameter_candidates.py	22	G5	tbot.learning.parameter_tuner [not lazy]
 B import of a removed module at load	tests/test_parameter_candidates.py	25	G6	tbot.research.strategy [not lazy]
@@ -699,9 +668,6 @@ B import of a removed module at load	tests/test_parameter_candidates_macd_rsi.py
 B import of a removed module at load	tests/test_parameter_candidates_macd_rsi.py	29	G4 to G10 (by module)	tbot.shadow_learning.compute [not lazy]
 B import of a removed module at load	tests/test_parameter_candidates_macd_rsi.py	29	G4 to G10 (by module)	tbot.shadow_learning.compute.macd_rsi [not lazy]
 B import of a removed module at load	tests/test_parameter_proposal_history.py	11	G5	tbot.learning.parameter_tuner [not lazy]
-B import of a removed module at load	tests/test_parameter_proposals_endpoint.py	10	G5	tbot.learning.parameter_tuner [not lazy]
-B import of a removed module at load	tests/test_parameter_proposals_endpoint.py	13	G6	tbot.research.strategy [not lazy]
-B import of a removed module at load	tests/test_parameter_proposals_endpoint.py	13	G6	tbot.research.strategy.Verdict [not lazy]
 B import of a removed module at load	tests/test_parameter_tuner.py	16	G5	tbot.learning.parameter_tuner [not lazy]
 B import of a removed module at load	tests/test_parameter_tuner.py	19	G6	tbot.research.strategy [not lazy]
 B import of a removed module at load	tests/test_parameter_tuner.py	19	G6	tbot.research.strategy.Verdict [not lazy]
@@ -720,8 +686,6 @@ B import of a removed module at load	tests/test_premarket_grade.py	27	G9	tbot.co
 B import of a removed module at load	tests/test_premarket_grade.py	29	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive [not lazy]
 B import of a removed module at load	tests/test_premarket_grade.py	29	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.official_open_price [not lazy]
 B import of a removed module at load	tests/test_premarket_grade.py	30	G9	tbot.storage.premarket_call [not lazy]
-B import of a removed module at load	tests/test_premarket_panel.py	30	G9	tbot.compute.premarket [not lazy]
-B import of a removed module at load	tests/test_premarket_panel.py	31	G9	tbot.storage.premarket_call [not lazy]
 B import of a removed module at load	tests/test_premarket_report.py	29	G9	tbot.compute.premarket [not lazy]
 B import of a removed module at load	tests/test_premarket_report.py	30	G9	tbot.learning.premarket [not lazy]
 B import of a removed module at load	tests/test_premarket_report.py	32	G9	tbot.learning.premarket [not lazy]
@@ -762,11 +726,6 @@ B import of a removed module at load	tests/test_profit_turn.py	55	G6	tbot.risk.e
 B import of a removed module at load	tests/test_profit_turn.py	55	G6	tbot.risk.exit_arms.ArmState [not lazy]
 B import of a removed module at load	tests/test_profit_turn.py	55	G6	tbot.risk.exit_arms.evaluate_arm [not lazy]
 B import of a removed module at load	tests/test_profit_turn.py	55	G6	tbot.risk.exit_arms.giveback_step [not lazy]
-B import of a removed module at load	tests/test_promotion.py	14	G1	tbot.learning.promotion [not lazy]
-B import of a removed module at load	tests/test_promotion.py	16	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive [not lazy]
-B import of a removed module at load	tests/test_promotion.py	16	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.STRATEGY [not lazy]
-B import of a removed module at load	tests/test_promotion.py	17	G4 to G10 (by module)	tbot.shadow_learning.compute.signal_desk [not lazy]
-B import of a removed module at load	tests/test_promotion.py	17	G4 to G10 (by module)	tbot.shadow_learning.compute.signal_desk.LIVE_SIGNALS [not lazy]
 B import of a removed module at load	tests/test_quick_profit_entry_filters.py	29	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive [not lazy]
 B import of a removed module at load	tests/test_quick_profit_entry_filters.py	29	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.select_contract [not lazy]
 B import of a removed module at load	tests/test_quick_profit_fix_arms.py	19	G6	tbot.risk.exit_arms [not lazy]
@@ -785,9 +744,7 @@ B import of a removed module at load	tests/test_quick_profit_fix_panels.py	23	G6
 B import of a removed module at load	tests/test_read_drive_permits_a_second_fire_on_a_new_move.py	32	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive [not lazy]
 B import of a removed module at load	tests/test_read_drive_permits_a_second_fire_on_a_new_move.py	32	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.OpeningDriveLog [not lazy]
 B import of a removed module at load	tests/test_read_drive_permits_a_second_fire_on_a_new_move.py	32	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.read_drive [not lazy]
-B import of a removed module at load	tests/test_readiness_n_trials.py	18	G1	tbot.learning.promotion [not lazy]
 B import of a removed module at load	tests/test_reading_prior.py	21	G7	tbot.learning.reading_prior [not lazy]
-B import of a removed module at load	tests/test_real_money_outcomes_were_blended_into_paper_evidence.py	20	G1	tbot.learning.promotion [not lazy]
 B import of a removed module at load	tests/test_registration_pin_step.py	23	G4 to G10 (by module)	tbot.shadow_learning.rules [not lazy]
 B import of a removed module at load	tests/test_registration_pin_step.py	23	G4 to G10 (by module)	tbot.shadow_learning.rules.intake [not lazy]
 B import of a removed module at load	tests/test_registration_pin_step.py	23	G4 to G10 (by module)	tbot.shadow_learning.rules.store [not lazy]
@@ -1165,8 +1122,6 @@ B import of a removed module at load	tests/test_shadow_auto_promotion.py	21	G6	t
 B import of a removed module at load	tests/test_shadow_auto_promotion.py	21	G6	tbot.research.strategy.Verdict [not lazy]
 B import of a removed module at load	tests/test_shadow_auto_promotion.py	22	G4 to G10 (by module)	tbot.shadow_learning.learning [not lazy]
 B import of a removed module at load	tests/test_shadow_auto_promotion.py	22	G4 to G10 (by module)	tbot.shadow_learning.learning.shadow_auto_promotion [not lazy]
-B import of a removed module at load	tests/test_shadow_auto_promotions_endpoint.py	11	G4 to G10 (by module)	tbot.shadow_learning.learning [not lazy]
-B import of a removed module at load	tests/test_shadow_auto_promotions_endpoint.py	11	G4 to G10 (by module)	tbot.shadow_learning.learning.shadow_auto_promotion [not lazy]
 B import of a removed module at load	tests/test_signal_desk.py	28	G4 to G10 (by module)	tbot.shadow_learning.compute.signal_desk [not lazy]
 B import of a removed module at load	tests/test_signal_desk.py	28	G4 to G10 (by module)	tbot.shadow_learning.compute.signal_desk.LIVE_SIGNALS [not lazy]
 B import of a removed module at load	tests/test_signal_desk.py	28	G4 to G10 (by module)	tbot.shadow_learning.compute.signal_desk.propose_signal_desk [not lazy]
@@ -1201,7 +1156,6 @@ B import of a removed module at load	tests/test_signal_desk_tier_is_one_indivisi
 B import of a removed module at load	tests/test_signal_desk_tier_is_one_indivisible_unit.py	23	G4 to G10 (by module)	tbot.shadow_learning.compute.signal_desk.LIVE_SIGNALS [not lazy]
 B import of a removed module at load	tests/test_state_archive_boot.py	24	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive [not lazy]
 B import of a removed module at load	tests/test_state_archive_boot.py	24	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.OPENING_DRIVE_CONFIDENCE [not lazy]
-B import of a removed module at load	tests/test_storage_promotion.py	14	G1	tbot.storage.promotion [not lazy]
 B import of a removed module at load	tests/test_strategy_lab.py	20	G4 to G10 (by module)	tbot.shadow_learning.research.lab [not lazy]
 B import of a removed module at load	tests/test_strategy_lab.py	20	G4 to G10 (by module)	tbot.shadow_learning.research.lab.BOOKS [not lazy]
 B import of a removed module at load	tests/test_strategy_lab.py	20	G4 to G10 (by module)	tbot.shadow_learning.research.lab.BookSpec [not lazy]
@@ -1223,7 +1177,6 @@ B import of a removed module at load	tests/test_the_chart_gate_changed_a_decisio
 B import of a removed module at load	tests/test_the_chart_gate_changed_a_decision_with_the_gate_off.py	30	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.MOVE_CHANGE_AGREES_KEY [not lazy]
 B import of a removed module at load	tests/test_the_chart_gate_changed_a_decision_with_the_gate_off.py	30	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.MOVE_CHANGE_KEY [not lazy]
 B import of a removed module at load	tests/test_the_chart_gate_changed_a_decision_with_the_gate_off.py	30	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.read_drive [not lazy]
-B import of a removed module at load	tests/test_the_cost_alternatives_reader.py	22	G9	tbot.research.cost_alternatives [not lazy]
 B import of a removed module at load	tests/test_the_data_dir_fallback_was_removed.py	27	G5	tbot.learning.parameter_tuner [not lazy]
 B import of a removed module at load	tests/test_the_data_dir_fallback_was_removed.py	30	G4 to G10 (by module)	tbot.shadow_learning.learning [not lazy]
 B import of a removed module at load	tests/test_the_data_dir_fallback_was_removed.py	30	G4 to G10 (by module)	tbot.shadow_learning.learning.drive_earn_back [not lazy]
@@ -1257,19 +1210,11 @@ B import of a removed module at load	tests/test_the_drive_refusal_reason_reached
 B import of a removed module at load	tests/test_the_drive_refusal_reason_reached_the_panel.py	49	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.select_contract [not lazy]
 B import of a removed module at load	tests/test_the_drive_selection_was_unchanged_by_the_funnel.py	20	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive [not lazy]
 B import of a removed module at load	tests/test_the_drive_selection_was_unchanged_by_the_funnel.py	20	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.select_contract [not lazy]
-B import of a removed module at load	tests/test_the_exit_arms_reader.py	24	G6	tbot.risk.exit_arms [not lazy]
-B import of a removed module at load	tests/test_the_exit_arms_reader.py	24	G6	tbot.risk.exit_arms.ARMS [not lazy]
 B import of a removed module at load	tests/test_the_lab_control_claimed_desk_parity_while_its_chart_ran_uncapped.py	26	G4 to G10 (by module)	tbot.shadow_learning.research [not lazy]
 B import of a removed module at load	tests/test_the_lab_control_claimed_desk_parity_while_its_chart_ran_uncapped.py	26	G4 to G10 (by module)	tbot.shadow_learning.research.lab_signals [not lazy]
 B import of a removed module at load	tests/test_the_lab_control_claimed_desk_parity_while_its_chart_ran_uncapped.py	27	G4 to G10 (by module)	tbot.shadow_learning.research.lab [not lazy]
 B import of a removed module at load	tests/test_the_lab_control_claimed_desk_parity_while_its_chart_ran_uncapped.py	27	G4 to G10 (by module)	tbot.shadow_learning.research.lab.BOOKS [not lazy]
 B import of a removed module at load	tests/test_the_lab_control_claimed_desk_parity_while_its_chart_ran_uncapped.py	27	G4 to G10 (by module)	tbot.shadow_learning.research.lab._SIGNAL_RULES [not lazy]
-B import of a removed module at load	tests/test_the_lab_route_hid_the_trades_outside_the_judged_set.py	20	G4 to G10 (by module)	tbot.shadow_learning.research.lab [not lazy]
-B import of a removed module at load	tests/test_the_lab_route_hid_the_trades_outside_the_judged_set.py	20	G4 to G10 (by module)	tbot.shadow_learning.research.lab.BookSpec [not lazy]
-B import of a removed module at load	tests/test_the_lab_route_hid_the_trades_outside_the_judged_set.py	20	G4 to G10 (by module)	tbot.shadow_learning.research.lab.LabBook [not lazy]
-B import of a removed module at load	tests/test_the_lab_route_hid_the_trades_outside_the_judged_set.py	20	G4 to G10 (by module)	tbot.shadow_learning.research.lab.StrategyLab [not lazy]
-B import of a removed module at load	tests/test_the_lab_route_hid_the_trades_outside_the_judged_set.py	21	G4 to G10 (by module)	tbot.shadow_learning.research.lab_journal [not lazy]
-B import of a removed module at load	tests/test_the_lab_route_hid_the_trades_outside_the_judged_set.py	21	G4 to G10 (by module)	tbot.shadow_learning.research.lab_journal.LabJournal [not lazy]
 B import of a removed module at load	tests/test_the_long_term_rollback_text_named_the_capital_row_as_a_stop.py	22	G4 to G10 (by module)	tbot.shadow_learning.compute.macd_rsi_watch [not lazy]
 B import of a removed module at load	tests/test_the_long_term_rollback_text_named_the_capital_row_as_a_stop.py	22	G4 to G10 (by module)	tbot.shadow_learning.compute.macd_rsi_watch.WATCHED_SYMBOLS [not lazy]
 B import of a removed module at load	tests/test_the_loop_replayed_r9_at_1200_seconds.py	23	G4 to G10 (by module)	tbot.shadow_learning.rules [not lazy]
@@ -1312,8 +1257,6 @@ B import of a removed module at load	tests/test_the_side_filter_is_what_keeps_a_
 B import of a removed module at load	tests/test_the_side_filter_is_what_keeps_a_better_wrong_side_contract_out.py	52	G4 to G10 (by module)	tbot.shadow_learning.compute.signal_desk.propose_signal_desk [not lazy]
 B import of a removed module at load	tests/test_the_side_filter_is_what_keeps_a_better_wrong_side_contract_out.py	53	G4 to G10 (by module)	tbot.shadow_learning.research.lab_signals [not lazy]
 B import of a removed module at load	tests/test_the_side_filter_is_what_keeps_a_better_wrong_side_contract_out.py	53	G4 to G10 (by module)	tbot.shadow_learning.research.lab_signals.reading_for [not lazy]
-B import of a removed module at load	tests/test_the_signal_desk_line_was_hidden.py	26	G4 to G10 (by module)	tbot.shadow_learning.compute.signal_desk [not lazy]
-B import of a removed module at load	tests/test_the_signal_desk_line_was_hidden.py	26	G4 to G10 (by module)	tbot.shadow_learning.compute.signal_desk.LIVE_SIGNALS [not lazy]
 B import of a removed module at load	tests/test_the_signal_desk_recorded_what_it_did_not_do.py	27	G4 to G10 (by module)	tbot.shadow_learning.compute.signal_desk [not lazy]
 B import of a removed module at load	tests/test_the_signal_desk_recorded_what_it_did_not_do.py	27	G4 to G10 (by module)	tbot.shadow_learning.compute.signal_desk.LIVE_SIGNALS [not lazy]
 B import of a removed module at load	tests/test_the_signal_desk_recorded_what_it_did_not_do.py	27	G4 to G10 (by module)	tbot.shadow_learning.compute.signal_desk.propose_signal_desk [not lazy]
@@ -1327,7 +1270,6 @@ B import of a removed module at load	tests/test_trend_strength_reading.py	19	G4 
 B import of a removed module at load	tests/test_trend_strength_reading.py	19	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.TrendStrengthReading [not lazy]
 B import of a removed module at load	tests/test_trend_strength_reading.py	19	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.read_drive [not lazy]
 B import of a removed module at load	tests/test_trend_strength_reading.py	19	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.trend_strength_reading [not lazy]
-B import of a removed module at load	tests/test_unpriced_lessons_counted_as_independent_promotion_evidence.py	25	G1	tbot.learning.promotion [not lazy]
 B import of a removed module at load	tests/test_vrp_shadow.py	17	G4 to G10 (by module)	tbot.shadow_learning.research.vrp_shadow [not lazy]
 B import of a removed module at load	tests/test_vrp_shadow.py	17	G4 to G10 (by module)	tbot.shadow_learning.research.vrp_shadow.MAX_SNAPSHOT_AGE_S [not lazy]
 B import of a removed module at load	tests/test_vrp_shadow.py	17	G4 to G10 (by module)	tbot.shadow_learning.research.vrp_shadow.MIN_QUOTABLE_IN_EXPIRY [not lazy]
@@ -1360,8 +1302,6 @@ B import of a removed module inside a function	tests/profit_turn_paths.py	116	G6
 B import of a removed module inside a function	tests/profit_turn_paths.py	116	G6	tbot.risk.exit_arms.ArmLot [not lazy]
 B import of a removed module inside a function	tests/profit_turn_paths.py	116	G6	tbot.risk.exit_arms.ArmObservation [not lazy]
 B import of a removed module inside a function	tests/profit_turn_paths.py	116	G6	tbot.risk.exit_arms.evaluate_arm [not lazy]
-B import of a removed module inside a function	tests/test_a_captured_why_was_stored_and_never_shown.py	163	G7	tbot.storage.signal_desk_features [not lazy]
-B import of a removed module inside a function	tests/test_a_captured_why_was_stored_and_never_shown.py	163	G7	tbot.storage.signal_desk_features.record_signal_desk_decision_features [not lazy]
 B import of a removed module inside a function	tests/test_a_desk_fate_sum_did_not_match_the_readings.py	117	G7	tbot.storage.signal_desk_features [not lazy]
 B import of a removed module inside a function	tests/test_a_lab_row_showed_net_and_equity_over_different_trades.py	276	G4 to G10 (by module)	tbot.shadow_learning.research.lab [not lazy]
 B import of a removed module inside a function	tests/test_a_lab_row_showed_net_and_equity_over_different_trades.py	276	G4 to G10 (by module)	tbot.shadow_learning.research.lab._signed_money [not lazy]
@@ -1373,8 +1313,6 @@ B import of a removed module inside a function	tests/test_a_nan_commission_fell_
 B import of a removed module inside a function	tests/test_a_simulated_trip_counted_against_the_webull_mandate.py	476	G4 to G10 (by module)	tbot.shadow_learning.research.lab [not lazy]
 B import of a removed module inside a function	tests/test_a_simulated_trip_counted_against_the_webull_mandate.py	476	G4 to G10 (by module)	tbot.shadow_learning.research.lab.BookSpec [not lazy]
 B import of a removed module inside a function	tests/test_a_simulated_trip_counted_against_the_webull_mandate.py	476	G4 to G10 (by module)	tbot.shadow_learning.research.lab.LabBook [not lazy]
-B import of a removed module inside a function	tests/test_a_strategy_reads_a_key_its_fingerprint_does_not_hold.py	60	G4 to G10 (by module)	tbot.shadow_learning.compute.signal_desk [not lazy]
-B import of a removed module inside a function	tests/test_a_strategy_reads_a_key_its_fingerprint_does_not_hold.py	60	G4 to G10 (by module)	tbot.shadow_learning.compute.signal_desk.SIGNAL_CONFIG_KEYS [not lazy]
 B import of a removed module inside a function	tests/test_app.py	935	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive [not lazy]
 B import of a removed module inside a function	tests/test_app.py	935	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.STRATEGY [not lazy]
 B import of a removed module inside a function	tests/test_app.py	1277	G5	tbot.learning.parameter_tuner [not lazy]
@@ -1470,9 +1408,9 @@ B import of a removed module inside a function	tests/test_macd_rsi_wiring.py	441
 B import of a removed module inside a function	tests/test_macd_rsi_wiring.py	441	G4 to G10 (by module)	tbot.shadow_learning.compute.signal_desk [not lazy]
 B import of a removed module inside a function	tests/test_open_basis_record.py	395	G4 to G10 (by module)	tbot.shadow_learning.compute [not lazy]
 B import of a removed module inside a function	tests/test_open_basis_record.py	395	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive [not lazy]
-B import of a removed module inside a function	tests/test_opening_drive.py	925	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive [not lazy]
-B import of a removed module inside a function	tests/test_opening_drive.py	925	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.OpeningDriveLog [not lazy]
-B import of a removed module inside a function	tests/test_opening_drive.py	925	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.STRATEGY [not lazy]
+B import of a removed module inside a function	tests/test_opening_drive.py	917	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive [not lazy]
+B import of a removed module inside a function	tests/test_opening_drive.py	917	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.OpeningDriveLog [not lazy]
+B import of a removed module inside a function	tests/test_opening_drive.py	917	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.STRATEGY [not lazy]
 B import of a removed module inside a function	tests/test_opening_drive_early_start.py	425	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive [not lazy]
 B import of a removed module inside a function	tests/test_opening_drive_early_start.py	425	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.latest_print [not lazy]
 B import of a removed module inside a function	tests/test_opening_drive_early_start.py	466	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive [not lazy]
@@ -1482,20 +1420,17 @@ B import of a removed module inside a function	tests/test_opening_drive_early_st
 B import of a removed module inside a function	tests/test_opening_drive_early_start.py	857	G9	tbot.compute.contract_selection [not lazy]
 B import of a removed module inside a function	tests/test_operator_set_rows.py	323	G4 to G10 (by module)	tbot.shadow_learning.rules [not lazy]
 B import of a removed module inside a function	tests/test_operator_set_rows.py	323	G4 to G10 (by module)	tbot.shadow_learning.rules.frozen [not lazy]
-B import of a removed module inside a function	tests/test_p21_page_api_texts.py	339	G8	tbot.data.watch_bars [not lazy]
-B import of a removed module inside a function	tests/test_p21_page_api_texts.py	339	G8	tbot.data.watch_bars.PREMARKET_EVERY_S [not lazy]
-B import of a removed module inside a function	tests/test_p21_page_api_texts.py	340	G4 to G10 (by module)	tbot.shadow_learning.learning.shadow_auto_promotion [not lazy]
-B import of a removed module inside a function	tests/test_p21_page_api_texts.py	340	G4 to G10 (by module)	tbot.shadow_learning.learning.shadow_auto_promotion.MIN_INDEPENDENT_TRADES [not lazy]
-B import of a removed module inside a function	tests/test_p21_page_api_texts.py	341	G4 to G10 (by module)	tbot.shadow_learning.research.macd_rsi_watcher [not lazy]
-B import of a removed module inside a function	tests/test_p21_page_api_texts.py	341	G4 to G10 (by module)	tbot.shadow_learning.research.macd_rsi_watcher.PREMARKET_FROM [not lazy]
-B import of a removed module inside a function	tests/test_p3_readiness_float_text.py	96	G1	tbot.learning.promotion [not lazy]
+B import of a removed module inside a function	tests/test_p21_page_api_texts.py	283	G8	tbot.data.watch_bars [not lazy]
+B import of a removed module inside a function	tests/test_p21_page_api_texts.py	283	G8	tbot.data.watch_bars.PREMARKET_EVERY_S [not lazy]
+B import of a removed module inside a function	tests/test_p21_page_api_texts.py	284	G4 to G10 (by module)	tbot.shadow_learning.learning.shadow_auto_promotion [not lazy]
+B import of a removed module inside a function	tests/test_p21_page_api_texts.py	284	G4 to G10 (by module)	tbot.shadow_learning.learning.shadow_auto_promotion.MIN_INDEPENDENT_TRADES [not lazy]
+B import of a removed module inside a function	tests/test_p21_page_api_texts.py	285	G4 to G10 (by module)	tbot.shadow_learning.research.macd_rsi_watcher [not lazy]
+B import of a removed module inside a function	tests/test_p21_page_api_texts.py	285	G4 to G10 (by module)	tbot.shadow_learning.research.macd_rsi_watcher.PREMARKET_FROM [not lazy]
 B import of a removed module inside a function	tests/test_premarket_call.py	412	G9	tbot.learning.premarket [not lazy]
 B import of a removed module inside a function	tests/test_premarket_call.py	412	G9	tbot.learning.premarket.analyze [not lazy]
 B import of a removed module inside a function	tests/test_premarket_call.py	506	G9	tbot.learning.premarket [not lazy]
 B import of a removed module inside a function	tests/test_premarket_grade.py	221	G9	tbot.learning.premarket [not lazy]
 B import of a removed module inside a function	tests/test_premarket_grade.py	221	G9	tbot.learning.premarket.analyze [not lazy]
-B import of a removed module inside a function	tests/test_premarket_panel.py	219	G9	tbot.learning.premarket [not lazy]
-B import of a removed module inside a function	tests/test_premarket_panel.py	219	G9	tbot.learning.premarket.build_view [not lazy]
 B import of a removed module inside a function	tests/test_premarket_recorder_enabled_config.py	69	G9	tbot.learning.premarket [not lazy]
 B import of a removed module inside a function	tests/test_premarket_recorder_enabled_config.py	69	G9	tbot.learning.premarket.PremarketRecorder [not lazy]
 B import of a removed module inside a function	tests/test_premarket_watch_only.py	111	G7	tbot.learning.reading_prior [not lazy]
@@ -1511,8 +1446,6 @@ B import of a removed module inside a function	tests/test_premarket_wiring.py	53
 B import of a removed module inside a function	tests/test_profit_turn.py	307	G6	tbot.risk.exit_arms [not lazy]
 B import of a removed module inside a function	tests/test_profit_turn.py	307	G6	tbot.risk.exit_arms.ArmSpec [not lazy]
 B import of a removed module inside a function	tests/test_profit_turn.py	307	G6	tbot.risk.exit_arms.KIND_DOWNTICK [not lazy]
-B import of a removed module inside a function	tests/test_promotion.py	113	G4 to G10 (by module)	tbot.shadow_learning.compute.signal_desk [not lazy]
-B import of a removed module inside a function	tests/test_promotion.py	113	G4 to G10 (by module)	tbot.shadow_learning.compute.signal_desk.SIGNAL_CONFIG_KEYS [not lazy]
 B import of a removed module inside a function	tests/test_pyth_is_gone.py	454	G4 to G10 (by module)	tbot.shadow_learning.rules [lazy]
 B import of a removed module inside a function	tests/test_pyth_is_gone.py	454	G4 to G10 (by module)	tbot.shadow_learning.rules.schema [lazy]
 B import of a removed module inside a function	tests/test_pyth_is_gone.py	455	G4 to G10 (by module)	tbot.shadow_learning.rules.frozen [lazy]
@@ -1522,8 +1455,6 @@ B import of a removed module inside a function	tests/test_quick_profit_cost_gate
 B import of a removed module inside a function	tests/test_quick_profit_entry_filters.py	87	G9	tbot.compute.contract_selection [not lazy]
 B import of a removed module inside a function	tests/test_quick_profit_entry_filters.py	88	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive [not lazy]
 B import of a removed module inside a function	tests/test_quick_profit_fix_cost_gate_before_rank.py	311	G4 to G10 (by module)	tbot.shadow_learning.compute.signal_desk [not lazy]
-B import of a removed module inside a function	tests/test_readiness.py	528	G1	tbot.learning.promotion [not lazy]
-B import of a removed module inside a function	tests/test_readiness.py	528	G1	tbot.learning.promotion.ALL_PATHS [not lazy]
 B import of a removed module inside a function	tests/test_research_daily.py	651	G4 to G10 (by module)	tbot.shadow_learning.research [not lazy]
 B import of a removed module inside a function	tests/test_research_daily.py	651	G4 to G10 (by module)	tbot.shadow_learning.research.entry_arms [not lazy]
 B import of a removed module inside a function	tests/test_retired_model_keys_ignore_the_environment.py	148	G4 to G10 (by module)	tbot.shadow_learning.rules.frozen [not lazy]
@@ -1600,12 +1531,6 @@ B import of a removed module inside a function	tests/test_spy_and_qqq_are_gone.p
 B import of a removed module inside a function	tests/test_spy_and_qqq_are_gone.py	410	G4 to G10 (by module)	tbot.shadow_learning.rules.frozen.resolve_config [lazy]
 B import of a removed module inside a function	tests/test_state_archive_fix_round_1.py	45	G4 to G10 (by module)	tbot.shadow_learning.rules [not lazy]
 B import of a removed module inside a function	tests/test_state_archive_fix_round_1.py	45	G4 to G10 (by module)	tbot.shadow_learning.rules.store [not lazy]
-B import of a removed module inside a function	tests/test_strategy_boxes_endpoint.py	191	G4 to G10 (by module)	tbot.shadow_learning.research.lab_journal [not lazy]
-B import of a removed module inside a function	tests/test_strategy_boxes_endpoint.py	191	G4 to G10 (by module)	tbot.shadow_learning.research.lab_journal.LabJournal [not lazy]
-B import of a removed module inside a function	tests/test_strategy_boxes_endpoint.py	284	G4 to G10 (by module)	tbot.shadow_learning.research.lab_journal [not lazy]
-B import of a removed module inside a function	tests/test_strategy_boxes_endpoint.py	284	G4 to G10 (by module)	tbot.shadow_learning.research.lab_journal.LabJournal [not lazy]
-B import of a removed module inside a function	tests/test_strategy_boxes_endpoint.py	486	G7	tbot.storage.signal_desk_features [not lazy]
-B import of a removed module inside a function	tests/test_strategy_boxes_endpoint.py	486	G7	tbot.storage.signal_desk_features.record_signal_desk_decision_features [not lazy]
 B import of a removed module inside a function	tests/test_strategy_lab.py	441	G4 to G10 (by module)	tbot.shadow_learning.research.lab [not lazy]
 B import of a removed module inside a function	tests/test_strategy_lab.py	537	G4 to G10 (by module)	tbot.shadow_learning.research.lab [not lazy]
 B import of a removed module inside a function	tests/test_strategy_lab.py	537	G4 to G10 (by module)	tbot.shadow_learning.research.lab._reorder_by_reachability [not lazy]
@@ -1735,7 +1660,6 @@ B import of a removed module inside a function	tests/test_the_model_layer_is_gon
 B import of a removed module inside a function	tests/test_the_model_layer_is_gone.py	241	G4 to G10 (by module)	tbot.shadow_learning.rules.frozen.FrozenConfig [not lazy]
 B import of a removed module inside a function	tests/test_the_operator_caps.py	155	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive [not lazy]
 B import of a removed module inside a function	tests/test_the_operator_caps.py	155	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.drive_budget [not lazy]
-B import of a removed module inside a function	tests/test_the_other_strategies_picked_their_contract_with_the_opening_drives_own_code.py	268	G1	tbot.learning.promotion [not lazy]
 B import of a removed module inside a function	tests/test_the_proposer_that_actually_trades_had_no_bound_on_any_of_its_numbers.py	299	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive [not lazy]
 B import of a removed module inside a function	tests/test_the_proposer_that_actually_trades_had_no_bound_on_any_of_its_numbers.py	299	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.DriveReading [not lazy]
 B import of a removed module inside a function	tests/test_the_proposer_that_actually_trades_had_no_bound_on_any_of_its_numbers.py	299	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.book_refusal [not lazy]
@@ -1746,13 +1670,8 @@ B import of a removed module inside a function	tests/test_the_watcher_lane_asked
 B import of a removed module inside a function	tests/test_trend_aware_hold.py	223	G4 to G10 (by module)	tbot.shadow_learning.research.lab [not lazy]
 B import of a removed module inside a function	tests/test_trend_aware_hold.py	243	G4 to G10 (by module)	tbot.shadow_learning.research.lab [not lazy]
 B import of a removed module inside a function	tests/test_trend_aware_hold.py	243	G4 to G10 (by module)	tbot.shadow_learning.research.lab.StrategyLab [not lazy]
-B import of a removed module inside a function	tests/test_web.py	275	G4 to G10 (by module)	tbot.shadow_learning.research.lab [not lazy]
-B import of a removed module inside a function	tests/test_web.py	275	G4 to G10 (by module)	tbot.shadow_learning.research.lab.BOOKS [not lazy]
-B import of a removed module inside a function	tests/test_web.py	275	G4 to G10 (by module)	tbot.shadow_learning.research.lab.StrategyLab [not lazy]
-B import of a removed module inside a function	tests/test_web.py	299	G4 to G10 (by module)	tbot.shadow_learning.research.lab [not lazy]
-B import of a removed module inside a function	tests/test_web.py	299	G4 to G10 (by module)	tbot.shadow_learning.research.lab.BOOKS [not lazy]
-B import of a removed module inside a function	tests/test_web.py	466	G4 to G10 (by module)	tbot.shadow_learning.research.lab [not lazy]
-B import of a removed module inside a function	tests/test_web.py	466	G4 to G10 (by module)	tbot.shadow_learning.research.lab.StrategyLab [not lazy]
+B import of a removed module inside a function	tests/test_web.py	263	G4 to G10 (by module)	tbot.shadow_learning.research.lab [not lazy]
+B import of a removed module inside a function	tests/test_web.py	263	G4 to G10 (by module)	tbot.shadow_learning.research.lab.BOOKS [not lazy]
 B import of a test helper that goes at load	tests/_entry_timing_support.py	20	G6	tests._entry_arms_support
 B import of a test helper that goes at load	tests/_learner_support.py	21	G4	tests._rule_loop_support
 B import of a test helper that goes at load	tests/_learner_support.py	22	G4	tests._rule_replay_support
@@ -1775,8 +1694,8 @@ B import of a test helper that goes at load	tests/test_entry_timing_arms.py	24	G
 B import of a test helper that goes at load	tests/test_eod_review_directions.py	25	G8	tests.macd_rsi_support
 B import of a test helper that goes at load	tests/test_flip_shadow.py	33	G6	tests._flip_shadow_support
 B import of a test helper that goes at load	tests/test_flip_shadow.py	34	G6	tests._flip_shadow_support
-B import of a test helper that goes at load	tests/test_learn_arms_shadow.py	59	G9	tests.legacy_chart_gate
-B import of a test helper that goes at load	tests/test_learn_rich_shadow.py	63	G9	tests.legacy_chart_gate
+B import of a test helper that goes at load	tests/test_learn_arms_shadow.py	57	G9	tests.legacy_chart_gate
+B import of a test helper that goes at load	tests/test_learn_rich_shadow.py	61	G9	tests.legacy_chart_gate
 B import of a test helper that goes at load	tests/test_long_term_arms_preregistration.py	33	G4	tests._rule_loop_support
 B import of a test helper that goes at load	tests/test_long_term_gate_first_record.py	25	G10	tests._long_term_gate_first_support
 B import of a test helper that goes at load	tests/test_long_term_same_day_learning_loop.py	24	G4	tests._rule_loop_support
@@ -1840,14 +1759,12 @@ B import of a test helper that goes at load	tests/test_rule_learner_review_fixes
 B import of a test helper that goes at load	tests/test_rule_learner_review_fixes.py	30	G4	tests._rule_replay_support
 B import of a test helper that goes at load	tests/test_rule_loop_cli.py	19	G4	tests._rule_loop_support
 B import of a test helper that goes at load	tests/test_rule_loop_door.py	29	G4	tests.rule_loop_fixture
-B import of a test helper that goes at load	tests/test_rule_loop_endpoint.py	20	G4	tests.rule_loop_support
 B import of a test helper that goes at load	tests/test_rule_loop_exit_record.py	18	G4	tests._rule_replay_support
 B import of a test helper that goes at load	tests/test_rule_loop_nightly.py	22	G4	tests._rule_loop_support
 B import of a test helper that goes at load	tests/test_rule_loop_nightly.py	23	G4	tests._rule_replay_support
 B import of a test helper that goes at load	tests/test_rule_loop_own_day_bars.py	10	G4	tests._rule_replay_support
 B import of a test helper that goes at load	tests/test_rule_loop_replay_cli.py	19	G4	tests._rule_loop_support
 B import of a test helper that goes at load	tests/test_rule_loop_replay_cli.py	20	G4	tests._rule_replay_support
-B import of a test helper that goes at load	tests/test_rule_loop_view.py	16	G4	tests.rule_loop_support
 B import of a test helper that goes at load	tests/test_rule_macd_cross_record.py	23	G4	tests._rule_replay_support
 B import of a test helper that goes at load	tests/test_rule_machine_ancestry.py	15	G4	tests._rule_loop_support
 B import of a test helper that goes at load	tests/test_rule_paper_setting.py	23	G4	tests._rule_loop_support
@@ -1878,8 +1795,6 @@ B import of a test helper that goes at load	tests/test_the_drive_budget_followed
 B import of a test helper that goes at load	tests/test_the_drive_chose_under_its_budget_and_offered_over_it.py	65	G9	tests.legacy_chart_gate
 B import of a test helper that goes at load	tests/test_the_drive_read_its_record_by_a_literal_no_test_could_see.py	18	G9	tests.legacy_chart_gate
 B import of a test helper that goes at load	tests/test_the_drive_refusal_reason_reached_the_panel.py	50	G9	tests.legacy_chart_gate
-B import of a test helper that goes at load	tests/test_the_failure_banner_and_the_loop_panel.py	28	G4	tests.rule_loop_support
-B import of a test helper that goes at load	tests/test_the_failure_banner_in_a_real_browser.py	12	G4	tests.rule_loop_support
 B import of a test helper that goes at load	tests/test_the_no_contract_reason_named_the_rule_that_bound.py	50	G9	tests.legacy_chart_gate
 B import of a test helper that goes at load	tests/test_the_profit_floor_changed_the_replay_of_the_control.py	20	G4	tests._rule_loop_support
 B import of a test helper that goes at load	tests/test_the_profit_floor_changed_the_replay_of_the_control.py	21	G4	tests._rule_replay_support
@@ -1911,24 +1826,24 @@ C path of a removed file in a string	tests/test_daily_review_money_claude_md_ent
 C path of a removed file in a string	tests/test_daily_review_readme_names_real_commands.py	20	G5	scripts/apply_shadow_step.py [not lazy]
 C path of a removed file in a string	tests/test_drive_trigger.py	220	G9	src/tbot/compute/premarket.py [not lazy]
 C path of a removed file in a string	tests/test_evening_18_nov_claude_md_entries.py	183	G4	rules/seed/ [not lazy]
-C path of a removed file in a string	tests/test_evening_20_nov_claude_md_entries.py	614	G8	src/tbot/data/watch_bars.py [not lazy]
+C path of a removed file in a string	tests/test_evening_20_nov_claude_md_entries.py	614	G8	src/tbot/data/watch_bars.py [lazy]
 C path of a removed file in a string	tests/test_evening_arms_claude_md_entry.py	284	G5 (rewritten)	docs/rules-daily/README.md [not lazy]
 C path of a removed file in a string	tests/test_every_table_the_schema_creates_has_a_writer_the_bot_reaches.py	127	G4	scripts/rule_loop.py [not lazy]
-C path of a removed file in a string	tests/test_learn_rich_shadow.py	777	G9	scripts/shadow_report.py [not lazy]
-C path of a removed file in a string	tests/test_learn_rich_shadow.py	814	G5	src/tbot/learning/parameter_tuner.py [not lazy]
-C path of a removed file in a string	tests/test_learn_rich_shadow.py	820	G5	src/tbot/learning/parameter_candidates.py [not lazy]
+C path of a removed file in a string	tests/test_learn_rich_shadow.py	774	G9	scripts/shadow_report.py [not lazy]
+C path of a removed file in a string	tests/test_learn_rich_shadow.py	811	G5	src/tbot/learning/parameter_tuner.py [not lazy]
+C path of a removed file in a string	tests/test_learn_rich_shadow.py	817	G5	src/tbot/learning/parameter_candidates.py [not lazy]
 C path of a removed file in a string	tests/test_learning_loop_claude_md_entry.py	238	G4	scripts/rule_loop.py [lazy]
 C path of a removed file in a string	tests/test_learning_loop_claude_md_entry.py	239	G4	scripts/rule_loop.py [lazy]
 C path of a removed file in a string	tests/test_learning_loop_claude_md_entry.py	247	G4	scripts/rule_loop.py [lazy]
 C path of a removed file in a string	tests/test_long_term_arms_preregistration.py	200	G4	rules/seed/ [not lazy]
 C path of a removed file in a string	tests/test_long_term_prediction_readers.py	214	G5	src/tbot/learning/parameter_tuner.py [not lazy]
-C path of a removed file in a string	tests/test_long_term_prediction_readers.py	252	G5	scripts/review_freeze.py [not lazy]
+C path of a removed file in a string	tests/test_long_term_prediction_readers.py	248	G5	scripts/review_freeze.py [not lazy]
 C path of a removed file in a string	tests/test_long_term_reach_range_wiring.py	263	G10 (X7)	src/tbot/learning/long_term_entry_readings.py [not lazy]
 C path of a removed file in a string	tests/test_long_term_session_end_stale_claude_md_entry.py	141	G4	scripts/registration_pin_step.py [not lazy]
 C path of a removed file in a string	tests/test_monday_rules_claude_md_entry.py	317	G4	scripts/registration_pin_step.py [not lazy]
-C path of a removed file in a string	tests/test_night_21_nov_claude_md_entries.py	2073	G5 (rewritten)	docs/rules-daily/README.md [lazy]
-C path of a removed file in a string	tests/test_night_21_nov_claude_md_entries.py	2091	G5 (rewritten)	docs/rules-daily/README.md [lazy]
-C path of a removed file in a string	tests/test_night_21_nov_claude_md_entries.py	2092	G5 (rewritten)	docs/rules-daily/README.md [lazy]
+C path of a removed file in a string	tests/test_night_21_nov_claude_md_entries.py	2075	G5 (rewritten)	docs/rules-daily/README.md [lazy]
+C path of a removed file in a string	tests/test_night_21_nov_claude_md_entries.py	2093	G5 (rewritten)	docs/rules-daily/README.md [lazy]
+C path of a removed file in a string	tests/test_night_21_nov_claude_md_entries.py	2094	G5 (rewritten)	docs/rules-daily/README.md [lazy]
 C path of a removed file in a string	tests/test_opening_drive_arms_preregistration.py	54	G4	rules/seed/ [not lazy]
 C path of a removed file in a string	tests/test_opening_drive_arms_preregistration.py	55	G4	rules/versions/ [not lazy]
 C path of a removed file in a string	tests/test_operator_set_rows_claude_md_entry.py	121	G4	rules/seed/ [lazy]
@@ -1998,7 +1913,7 @@ D count compared with a text, a list or another file	tests/test_desk_what_if_att
 D count compared with a text, a list or another file	tests/test_evening_arms_claude_md_entry.py	329	ANY group that changes the figure (R-F (1))	assert len(names) >= 30 and not sorted(names - known), f"the fix round names tests that do not exist: {sorted(names - known)}"
 D count compared with a text, a list or another file	tests/test_evening_arms_claude_md_entry.py	352	ANY group that changes the figure (R-F (1))	assert len(names) >= 25 and not sorted(names - known), f"part (b) names tests that do not exist: {sorted(names - known)}"
 D count compared with a text, a list or another file	tests/test_evening_arms_claude_md_entry.py	415	ANY group that changes the figure (R-F (1))	assert len(names) >= 90, f"the entry names {len(names)} tests"
-D count compared with a text, a list or another file	tests/test_event_study_reader.py	680	ANY group that changes the figure (R-F (1))	assert "renderEventStudy" in names and len(names) >= 8, names
+D count compared with a text, a list or another file	tests/test_event_study_reader.py	679	ANY group that changes the figure (R-F (1))	assert "renderEventStudy" in names and len(names) >= 8, names
 D count compared with a text, a list or another file	tests/test_fetch.py	93	ANY group that changes the figure (R-F (1))	assert len(items) == 2
 D count compared with a text, a list or another file	tests/test_fetch.py	117	ANY group that changes the figure (R-F (1))	assert len(items) == 1
 D count compared with a text, a list or another file	tests/test_fetch.py	133	ANY group that changes the figure (R-F (1))	assert len(items) == 1
@@ -2009,7 +1924,7 @@ D count compared with a text, a list or another file	tests/test_half_day_rehears
 D count compared with a text, a list or another file	tests/test_host_clock_alarm_claude_md_entry.py	213	ANY group that changes the figure (R-F (1))	assert len(files) >= 10, files
 D count compared with a text, a list or another file	tests/test_long_term_gate_first_proposer.py	97	ANY group that changes the figure (R-F (1))	assert CALLS[1].occ_symbol not in names and len(names) == 3
 D count compared with a text, a list or another file	tests/test_long_term_stop_10_claude_md_entry.py	415	ANY group that changes the figure (R-F (1))	assert len(names) >= 10, names
-D count compared with a text, a list or another file	tests/test_long_term_stop_claude_md_entry.py	254	ANY group that changes the figure (R-F (1))	assert len(names) >= 25, names
+D count compared with a text, a list or another file	tests/test_long_term_stop_claude_md_entry.py	257	ANY group that changes the figure (R-F (1))	assert len(names) >= 25, names
 D count compared with a text, a list or another file	tests/test_monday_rules_claude_md_entry.py	252	ANY group that changes the figure (R-F (1))	assert len(names) >= 15, len(names)
 D count compared with a text, a list or another file	tests/test_money_figures_claude_md_entry.py	146	ANY group that changes the figure (R-F (1))	assert len(names) >= 20, names
 D count compared with a text, a list or another file	tests/test_news_concurrency.py	177	ANY group that changes the figure (R-F (1))	assert len(items) == 3, "the three feeds that answered still delivered"
@@ -2042,8 +1957,8 @@ D count compared with a text, a list or another file	tests/test_the_model_layer_
 D count compared with a text, a list or another file	tests/test_the_postmortem_legs_did_not_add_to_the_ledger_result.py	278	ANY group that changes the figure (R-F (1))	assert len(names) == 13
 D count compared with a text, a list or another file	tests/test_the_second_price_was_asked_at_night.py	410	ANY group that changes the figure (R-F (1))	assert len(readers) == 1 and owner(readers[0])[-2:] == ["Application", "run_once"], [owner(r) for r in readers]
 D count compared with a text, a list or another file	tests/test_the_suite_never_writes_the_pd2_marker_to_the_real_data_dir.py	79	ANY group that changes the figure (R-F (1))	assert len(found) == 1, f"{name} must be defined once, at module level, in tests/conftest.py"
-D count compared with a text, a list or another file	tests/test_ui_layout_c_group1_claude_md_entry.py	350	ANY group that changes the figure (R-F (1))	assert len(names) >= 59, len(names)
-D count compared with a text, a list or another file	tests/test_ui_steps_1_and_2_claude_md_entry.py	306	ANY group that changes the figure (R-F (1))	assert len(names) >= 30, names
+D count compared with a text, a list or another file	tests/test_ui_layout_c_group1_claude_md_entry.py	365	ANY group that changes the figure (R-F (1))	assert len(names) >= 59, len(names)
+D count compared with a text, a list or another file	tests/test_ui_steps_1_and_2_claude_md_entry.py	314	ANY group that changes the figure (R-F (1))	assert len(names) >= 30, names
 D count compared with a text, a list or another file	tests/test_w3_heldread_hunks.py	151	ANY group that changes the figure (R-F (1))	assert len(files) == 1, (patch.name, files)
 D count compared with a text, a list or another file	tests/test_what_if_ladder_claude_md_entry.py	150	ANY group that changes the figure (R-F (1))	assert len(names) >= 20, names
 D count of collected test items	tests/test_more_tesla_warm_batches_claude_md_entry.py	376	ANY group that edits the counted file (R-F (1))	done = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", str(ROOT / TESTS_FILE)],
@@ -2059,16 +1974,16 @@ E named test function required in a file	tests/test_close_sale_holds_claude_md_e
 E named test function required in a file	tests/test_daily_invariants_claude_md_entry.py	277	ANY group that deletes the test (R-F (3))	missing = [n for n in names if f"def {n}(" not in source]
 E named test function required in a file	tests/test_daily_review_money_claude_md_entry.py	138	ANY group that deletes the test (R-F (3))	absent = sorted(n for n in names if f"def {n}(" not in corpus)
 E named test function required in a file	tests/test_decision_rows_claude_md_entry.py	222	ANY group that deletes the test (R-F (3))	missing = sorted(n for n in names if f"def {n}(" not in haystack and not removed_test(n))
-E named test function required in a file	tests/test_evening_20_nov_claude_md_entries.py	741	ANY group that deletes the test (R-F (3))	missing = sorted(n for n in names if f"def {n}(" not in corpus)
+E named test function required in a file	tests/test_evening_20_nov_claude_md_entries.py	744	ANY group that deletes the test (R-F (3))	missing = sorted(n for n in names if f"def {n}(" not in corpus)
 E named test function required in a file	tests/test_half_day_rehearsal_claude_md_entry.py	172	ANY group that deletes the test (R-F (3))	absent = sorted(n for n in names if f"def {n}(" not in corpus and not removed_test(n))
 E named test function required in a file	tests/test_host_clock_alarm_claude_md_entry.py	222	ANY group that deletes the test (R-F (3))	assert f"def {test}(" in sources, f"the entry names {test}, which no host-clock test file defines"
 E named test function required in a file	tests/test_long_term_stop_10_claude_md_entry.py	417	ANY group that deletes the test (R-F (3))	assert f"def {name}(" in defined, f"the entry names {name}, which no test file defines"
-E named test function required in a file	tests/test_long_term_stop_claude_md_entry.py	260	ANY group that deletes the test (R-F (3))	assert f"def {test}(" in defined, f"the entry names {test}, which no test file defines"
+E named test function required in a file	tests/test_long_term_stop_claude_md_entry.py	266	ANY group that deletes the test (R-F (3))	assert f"def {test}(" in defined or removed_test(test), f"the entry names {test}, which no test file defines"
 E named test function required in a file	tests/test_money_figures_claude_md_entry.py	147	ANY group that deletes the test (R-F (3))	absent = sorted(n for n in names if f"def {n}(" not in corpus)
 E named test function required in a file	tests/test_more_tesla_warm_batches_claude_md_entry.py	269	ANY group that deletes the test (R-F (3))	assert f"def {name}(" in corpus, f"{name} is not a test of this build"
 E named test function required in a file	tests/test_more_tesla_warm_batches_claude_md_entry.py	277	ANY group that deletes the test (R-F (3))	assert f"def {name}(" in corpus or f"def {name}(" in named_files, f"{name} (named somewhere in the entry) is not a test the entry's Files line names"
 E named test function required in a file	tests/test_night_21_nov_claude_md_entries.py	575	ANY group that deletes the test (R-F (3))	missing = sorted(n for n in names if f"def {n}(" not in corpus and not removed_test(n))
-E named test function required in a file	tests/test_night_21_nov_claude_md_entries.py	1868	ANY group that deletes the test (R-F (3))	assert f"def {name}(" in _source("tests/test_bar_regular_session_follows_the_exchange_calendar.py")
+E named test function required in a file	tests/test_night_21_nov_claude_md_entries.py	1870	ANY group that deletes the test (R-F (3))	assert f"def {name}(" in _source("tests/test_bar_regular_session_follows_the_exchange_calendar.py")
 E named test function required in a file	tests/test_night_quote_claude_md_entry.py	248	ANY group that deletes the test (R-F (3))	assert f"def {name}(" in corpus, f"{name} is not a test of this build"
 E named test function required in a file	tests/test_night_quote_claude_md_entry.py	614	ANY group that deletes the test (R-F (3))	assert f"def {name}(" in corpus, f"{name} is not a test of this build"
 E named test function required in a file	tests/test_opening_drive_arms_claude_md_entry.py	103	ANY group that deletes the test (R-F (3))	missing = sorted(n for n in names if f"def {n}(" not in haystack)
@@ -2129,9 +2044,9 @@ F read of a document or rule file of a removed feature	tests/test_long_term_arms
 F read of a document or rule file of a removed feature	tests/test_money_figures_fix_round.py	244	G4, G5	rules-daily [not lazy]
 F read of a document or rule file of a removed feature	tests/test_money_figures_fix_round.py	248	G4, G5	rules-daily [not lazy]
 F read of a document or rule file of a removed feature	tests/test_money_figures_rule_review.py	158	G4, G5	rules-daily [not lazy]
-F read of a document or rule file of a removed feature	tests/test_night_21_nov_claude_md_entries.py	2073	G4, G5	`git checkout 04a39e66 -- docs/rules-daily/README.md` [lazy]
-F read of a document or rule file of a removed feature	tests/test_night_21_nov_claude_md_entries.py	2091	G4, G5	docs/rules-daily/README.md [lazy]
-F read of a document or rule file of a removed feature	tests/test_night_21_nov_claude_md_entries.py	2092	G4, G5	docs/rules-daily/README.md [lazy]
+F read of a document or rule file of a removed feature	tests/test_night_21_nov_claude_md_entries.py	2075	G4, G5	`git checkout 04a39e66 -- docs/rules-daily/README.md` [lazy]
+F read of a document or rule file of a removed feature	tests/test_night_21_nov_claude_md_entries.py	2093	G4, G5	docs/rules-daily/README.md [lazy]
+F read of a document or rule file of a removed feature	tests/test_night_21_nov_claude_md_entries.py	2094	G4, G5	docs/rules-daily/README.md [lazy]
 F read of a document or rule file of a removed feature	tests/test_opening_drive_arms_preregistration.py	54	G4, G5	rules/seed/opening_drive@adx20.json [not lazy]
 F read of a document or rule file of a removed feature	tests/test_opening_drive_arms_preregistration.py	54	G4, G5	rules/seed/opening_drive@base.json [not lazy]
 F read of a document or rule file of a removed feature	tests/test_opening_drive_arms_preregistration.py	55	G4, G5	rules/versions/opening_drive@inverse.json [not lazy]

@@ -50,6 +50,7 @@ tests/test_spy_and_qqq_are_gone.py
 tests/test_stall_tracer_off_claude_md_entry.py
 tests/test_state_archive_claude_md_entry.py
 tests/test_take_profit_shadow_claude_md_entry.py
+tests/test_the_transcript_readers_met_a_record_with_no_timestamp.py
 tests/test_the_two_settings_copies_are_equal.py
 tests/test_ui_layout_c_group1_claude_md_entry.py
 tests/test_ui_steps_1_and_2_claude_md_entry.py

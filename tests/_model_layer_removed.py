@@ -16,9 +16,10 @@ Pyth tests inside three others, since ``b1c52a8e``). The three lists are merged 
 ``folders``, written from git by the group that deletes them; it starts empty), and the helpers ``exists_or_removed``, ``read_unless_removed``, ``import_unless_removed`` and
 ``import_if_present``: a kept test reads a removed file or imports a removed module lazily, and it skips (or leaves the check out) only when the name is on the list and the
 file is absent. These test files import it: the CLAUDE.md entry tests that check the names an old entry cites (``test_capability_level_claude_md_entry.py``,
-``test_decision_rows_claude_md_entry.py``, ``test_half_day_rehearsal_claude_md_entry.py``, ``test_learning_loop_claude_md_entry.py``, ``test_night_21_nov_claude_md_entries.py``,
-``test_operator_set_rows_claude_md_entry.py``, ``test_remove_spy_qqq_claude_md_entry.py``, ``test_replay_r7_claude_md_entry.py``, ``test_review_learns_claude_md_entry.py`` and
-``test_state_archive_claude_md_entry.py``), ``test_pyth_is_gone.py``, ``test_spy_and_qqq_are_gone.py`` and ``test_the_removed_names_list.py``. A test file that starts to import
+``test_decision_rows_claude_md_entry.py``, ``test_evening_20_nov_claude_md_entries.py``, ``test_half_day_rehearsal_claude_md_entry.py``, ``test_learning_loop_claude_md_entry.py``,
+``test_long_term_stop_claude_md_entry.py``, ``test_night_21_nov_claude_md_entries.py``, ``test_operator_set_rows_claude_md_entry.py``, ``test_remove_spy_qqq_claude_md_entry.py``,
+``test_replay_r7_claude_md_entry.py``, ``test_review_learns_claude_md_entry.py``, ``test_state_archive_claude_md_entry.py``, ``test_ui_layout_c_group1_claude_md_entry.py`` and
+``test_ui_steps_1_and_2_claude_md_entry.py``), ``test_pyth_is_gone.py``, ``test_spy_and_qqq_are_gone.py`` and ``test_the_removed_names_list.py``. A test file that starts to import
 it is added to this list (``tests/test_pyth_is_gone.py`` holds the list to the tree).
 """
 from __future__ import annotations

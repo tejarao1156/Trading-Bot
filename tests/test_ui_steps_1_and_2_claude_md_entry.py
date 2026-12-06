@@ -255,9 +255,14 @@ def test_the_entry_stated_a_constant_the_page_does_not_hold():
     cap = re.search(r"const OPEN_KEEP_MAX=(\d+);", page)
     assert cap and f"`OPEN_KEEP_MAX` ({cap.group(1)})" in entry, "the entry's cap is not the page's"
     # 5 Dec 2026 (removal, group G1): the Top picks table, the shadow boxes, the Lab, the shadow stats and the auto-promotions list went
-    # with their strategies; the entry still names them, the page wraps four panels now.
-    assert 'id="top-picks"' not in page and "`id=\"top-picks\"`" in entry
-    for panel in ("trades", "strategy-boxes-paper", "switches", "switch-modes"):
+    # with their strategies; the entry still names them. This test is a kept file (the rollback tree keeps it in this form), so it passes on both
+    # pages: the four panels of long_term must be wrapped; the other four are wrapped on the tree of 26 Nov and absent after the removal, all
+    # together, and the Top picks table (`id="top-picks"`) is on the page exactly when they are.
+    went = ("strategy-boxes-shadow", "lab", "shadow-stats", "shadow-auto-promotions")
+    present = [panel for panel in went if f'keepOpen("{panel}"' in page]
+    assert len(present) in (0, len(went)), f"only some of the panels of the removed strategies are wrapped: {present}"
+    assert ('id="top-picks"' in page) == bool(present) and "`id=\"top-picks\"`" in entry
+    for panel in ("trades", "strategy-boxes-paper", "switches", "switch-modes", *present):
         assert f'keepOpen("{panel}"' in page, f"the entry says {panel} is wrapped and the page does not wrap it"
         assert f"`{panel}`" in entry, f"{panel} is wrapped by the page and the entry does not name it"
     for attribute in ("data-keep", "data-keep-scroll"):
