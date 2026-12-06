@@ -311,7 +311,9 @@ def test_the_switches_panel_replaced_a_panel_the_browser_check_looks_for():
         if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") in (
                 "PANELS", "HOME_AND_GRAPHS"):
             ids |= {elt.elts[1].value for elt in node.value.elts}
-    assert {"features", "switches", "exitarms"} <= ids
+    # 5 Dec 2026 (removal, group G1): the exit-arms panel and its row are gone.
+    assert {"features", "switches"} <= ids
+    assert "exitarms" not in ids
     assert "costalt" not in ids
     html = INDEX.read_text(encoding="utf-8")
     for eid in ids:

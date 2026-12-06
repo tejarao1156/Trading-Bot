@@ -76,19 +76,6 @@ def a_box(tier: str, first: int, *, n_each: int = 25, n_open: int = 3) -> dict:
             "last_trade_at": S._iso(S.TODAY, "11:30"), "tier": tier, "trend": copy.deepcopy(EMPTY_TREND)}
 
 
-BOOKS = ("B0", "B0_inv", "B1", "B2")
-
-
-def lab_books_payload() -> dict:
-    """Two books that traded the SAME contracts at the SAME times (a book and its inverted twin) and two others."""
-    out = {}
-    for k, name in enumerate(BOOKS):
-        base = 500 if name in ("B0", "B0_inv") else 520 + 10 * k
-        out[name] = {"all": {"wins": entries(base, 3, 1.0), "losses": entries(base + 50, 3, -1.0)},
-                     "last_trade_at": S._iso(S.TODAY, "11:30"), "trend": copy.deepcopy(EMPTY_TREND)}
-    return out
-
-
 def trades_with_order_ids(first_strike: int, n: int) -> list[dict]:
     """Newest first, each with the order ids the server serves; the strike tells the trades apart."""
     rows = []
@@ -105,31 +92,10 @@ def step2_routes() -> dict:
     r = routes_for_the_tabs()
     r["/api/trades"] = S.trades_payload(trades_with_order_ids(340, 40))
     boxes = copy.deepcopy(r["/api/strategy_boxes"])
-    # The first box of each tab has a long list of open lots, so that it scrolls; every panel keeps well under
-    # OPEN_KEEP_MAX (200) folds, which the page keeps for one panel.
+    # The long_term box has a long list of open lots, so that it scrolls; every panel keeps well under
+    # OPEN_KEEP_MAX (200) keys, which the page keeps for one panel.
     boxes["paper"] = {"long_term": a_box("paper", 300, n_open=20)}
-    boxes["shadow"] = {"opening_drive": a_box("shadow", 320), "macd_rsi": a_box("shadow", 340, n_open=20),
-                       "signal_desk": a_box("shadow", 360)}
-    boxes["lab_books"] = lab_books_payload()
     r["/api/strategy_boxes"] = boxes
-    lab = copy.deepcopy(r["/api/lab"])
-    template = lab["books"][0]
-    lab["books"] = [{**template, "book": name, "trades": 6, "name": name, "ready": False} for name in BOOKS]
-    r["/api/lab"] = lab
-    r["/api/parameter_proposals"] = {
-        **r["/api/parameter_proposals"],
-        "proposals": [{"strategy": s, "key": f"{s}_key_{i}", "status": "insufficient", "reason": "too few",
-                       "proposed_at": S._iso(S.TODAY, "12:00")}
-                      for s in ("long_term", "opening_drive", "macd_rsi") for i in range(14)]}
-    r["/api/shadow_auto_promotions"] = {"available": True, "promotions": [
-        {"applied_at": S._iso(S.TODAY, "12:30"), "strategy": "macd_rsi", "key": f"macd_rsi_dial_{i}",
-         "old_value": 1, "new_value": 2, "independent_n": 6} for i in range(30)]}
-    learning = copy.deepcopy(r["/api/learning"])
-    learning["path_performance"] = {f"path_{i}": {"n": 12 + i, "wins": 4, "lots": 14 + i} for i in range(14)}
-    r["/api/learning"] = learning
-    spnl = copy.deepcopy(r["/api/shadow_pnl"])
-    spnl["strategy_groups"] = {**spnl["strategy_groups"], **{f"extra_{i}": [f"extra_{i}"] for i in range(10)}}
-    r["/api/shadow_pnl"] = spnl
     rows = [switch_row(f"setting_{i}", "ON" if i % 2 else "OFF", group="g1") for i in range(60)]
     sw = copy.deepcopy(r["/api/switches"])
     sw.update(rows=rows, counts={"ON": 30, "OFF": 30, "UNKNOWN": 0},
@@ -200,9 +166,6 @@ def open_trades(page) -> list[int]:
             .map(r => Number(r.cells[0].textContent.match(/(\\d{3})/)[1]))""")
 
 
-SCRIPT_FOLDS = """(scope) => [...document.querySelectorAll(scope.split(',').map(x => x.trim() + ' details').join(','))].map(d => d.open)"""
-SHADOW = "#sec-strategies, #sec-learning"
-"""The sections that held the Shadow tab's script-built folds (the strategy boxes, the Strategy lab, the stats): after layout C they are in two sections."""
 
 
 # ----------------------------------------------------------------------------- B3: the rows of "Every trade"
@@ -308,73 +271,12 @@ def test_a_reload_kept_rows_open(browser):
     """By design (rule 5 of the note): memory only. After a reload no row and no script-built fold is open."""
     page, errors, _, _ = open_the_page(browser, 1440, 900, "paper")
     click_row(page, 1)
-    page.evaluate("() => document.querySelector('#strategy-boxes-paper details').open = true")
     assert open_trades(page) == [339]
     page.reload()
     page.wait_for_function("() => /ET$/.test((document.getElementById('c-updated')||{}).textContent||'')",
                            timeout=30_000)
     refresh_now(page)
     assert open_trades(page) == []
-    assert page.evaluate(SCRIPT_FOLDS, "#strategy-boxes-paper") == [False] * len(
-        page.evaluate(SCRIPT_FOLDS, "#strategy-boxes-paper"))
-    page.close()
-    assert not errors, errors
-
-
-# ----------------------------------------------------------------------------- B3: the folds the script builds
-@pytest.mark.parametrize("width,height", SIZES)
-def test_an_opened_section_closed_itself_at_the_next_refresh(browser, width, height):
-    """Every fold the script builds on Shadow (the "trades" fold of each Strategy lab book and the "why . params"
-    fold of each strategy box entry) and in the long_term box of Paper closed at the next refresh: 28 of 28 on the
-    live Shadow tab. After the fix each stays open after the next refresh and after a trip to another tab and back;
-    a fold the reader then closes stays closed."""
-    page, errors, _, _ = open_the_page(browser, width, height, "shadow")
-    page.evaluate("() => document.querySelectorAll('#sec-strategies details, #sec-learning details')"
-                  ".forEach(d => { d.open = true; })")
-    before_shadow = page.evaluate(SCRIPT_FOLDS, SHADOW)
-    before_paper = page.evaluate(SCRIPT_FOLDS, "#strategy-boxes-paper")
-    assert len(before_shadow) > 40 and all(before_shadow), "the fixture drew too few folds for this test to fail"
-    assert len(before_paper) > 10 and all(before_paper)
-    refresh_now(page)
-    assert page.evaluate(SCRIPT_FOLDS, SHADOW) == before_shadow, \
-        "a fold the reader opened on Shadow closed itself at the next refresh"
-    assert page.evaluate(SCRIPT_FOLDS, "#strategy-boxes-paper") == before_paper, \
-        "a fold the reader opened in the long_term box closed itself at the next refresh"
-    leave_and_return(page)
-    refresh_now(page)
-    leave_and_return(page)
-    assert page.evaluate(SCRIPT_FOLDS, SHADOW) == before_shadow, \
-        "a fold the reader opened closed itself after a trip to another tab and back"
-    # The reader closes five folds: they stay closed, the others stay open.
-    page.evaluate("() => { [...document.querySelectorAll('#sec-strategies details, #sec-learning details')].slice(0, 5)"
-                  ".forEach(d => { d.open = false; }); }")
-    expected = [False] * 5 + [True] * (len(before_shadow) - 5)
-    refresh_now(page)
-    assert page.evaluate(SCRIPT_FOLDS, SHADOW) == expected, "a fold the reader closed was opened again"
-    page.close()
-    assert not errors, errors
-
-
-@pytest.mark.parametrize("width,height", SIZES)
-def test_a_fold_opened_in_one_book_opened_the_same_fold_of_its_inverted_twin(browser, width, height):
-    """A Strategy lab book and its inverted twin trade the same contract at the same time (62 keys are shared
-    ACROSS books on the live answer). The key of a book's fold and of an entry fold holds the book id, so opening
-    a fold in one book leaves the same fold of the twin, and of every other book, closed."""
-    page, errors, _, _ = open_the_page(browser, width, height, "shadow")
-    page.evaluate("""() => { const rows = [...document.querySelectorAll('#lab tr')];
-        const row = n => rows.find(r => r.cells[0] && r.cells[0].textContent.trim().startsWith(n));
-        for (const name of ['B0', 'B0_inv']) row(name).querySelector('details').open = true;
-        row('B0').querySelectorAll('details')[1].open = true; }""")
-    refresh_now(page)
-    state = page.evaluate("""() => { const rows = [...document.querySelectorAll('#lab tr')];
-        const row = n => rows.find(r => r.cells[0] && r.cells[0].textContent.trim().startsWith(n));
-        return ['B0', 'B0_inv', 'B1'].map(n => [row(n).querySelector('details').open,
-                                                row(n).querySelectorAll('details')[1].open]); }""")
-    # Layout C, group 1 (26 Nov 2026): the Strategy lab sits inside a `<details class="sec">`, so `row.querySelector('details details')`
-    # (a descendant selector is matched against the whole document) now returns the book's own fold and not its first entry fold.
-    # The entry fold is the second `<details>` of the row, and the test says so.
-    assert state == [[True, True], [True, False], [False, False]], \
-        f"a fold opened in one book opened a fold of another: {state}"
     page.close()
     assert not errors, errors
 
@@ -386,52 +288,17 @@ LAB_FOLDS = """() => { const out = {}, order = [];
     return {order, open: out}; }"""
 
 
-@pytest.mark.parametrize("width,height", SIZES)
-def test_a_lab_book_fold_followed_its_row_and_not_its_book(browser, width, height):
-    """The Strategy lab sorts its books by trades and then P&L (``lab.py``), so the order of the rows moves when a book trades.
-    A fold keyed by the row's place (verifier mutant V14) opens the fold of ANOTHER book after such a move: no earlier test changed
-    the order of the books between two refreshes. The books are served in reverse order, and then in a third order: the fold the
-    reader opened stays on the same book each time."""
-    routes = step2_routes()
-    page, errors, _, _ = open_the_page(browser, width, height, "shadow", routes=routes)
-    page.evaluate("""() => { const r = [...document.querySelectorAll('#lab > tr')]
-        .find(r => r.cells[0] && r.cells[0].firstChild && r.cells[0].firstChild.textContent.trim() === 'B1');
-        r.querySelector('details').open = true; }""")
-    first = page.evaluate(LAB_FOLDS)
-    assert first["order"] == list(BOOKS) and first["open"] == {"B0": False, "B0_inv": False, "B1": True, "B2": False}, first
-    lab = routes["/api/lab"]
-    for served in (list(reversed(lab["books"])), [lab["books"][i] for i in (2, 0, 3, 1)]):
-        routes["/api/lab"] = {**lab, "books": served}
-        refresh_now(page)
-        state = page.evaluate(LAB_FOLDS)
-        assert state["order"] == [b["book"] for b in served], f"the rows did not follow the served order: {state['order']}"
-        assert state["open"] == {"B0": False, "B0_inv": False, "B1": True, "B2": False}, \
-            f"the fold the reader opened moved to another book when the order of the books changed: {state}"
-    page.close()
-    assert not errors, errors
-
-
 # ----------------------------------------------------------------------------- B3b: a list scrolled inside a panel
 SCROLL_BOXES = {
     # tab -> [(label, a selector for the boxes, which scrollable one)]. The selectors work on the page before and
-    # after the fix: they name no attribute the fix adds.
+    # after the fix: they name no attribute the fix adds. 5 Dec 2026 (removal, group G1): the Shadow tab's boxes, the
+    # changes column and the shadow stats are gone; the long_term box keeps its open, losing and winning lists.
     "paper": [
         ("the first Switches box", "#switches .swbox", 0),
         ("the string modes box", "#switch-modes .swbox", 0),
         ("the long_term box, own open list", "#strategy-boxes-paper div[style*='overflow-y:auto']", 0),
         ("the long_term box, losing list", "#strategy-boxes-paper div[style*='overflow-y:auto']", 1),
         ("the long_term box, winning list", "#strategy-boxes-paper div[style*='overflow-y:auto']", 2),
-        ("the long_term box, changes column", "#strategy-boxes-paper div[style*='overflow-y:auto']", 3),
-    ],
-    "shadow": [
-        ("the first shadow box, own open list", "#strategy-boxes-shadow div[style*='overflow-y:auto']", 0),
-        ("the first shadow box, losing list", "#strategy-boxes-shadow div[style*='overflow-y:auto']", 1),
-        ("the first shadow box, winning list", "#strategy-boxes-shadow div[style*='overflow-y:auto']", 2),
-        ("the first shadow box, changes column", "#strategy-boxes-shadow div[style*='overflow-y:auto']", 3),
-        ("the second shadow box, losing list", "#strategy-boxes-shadow div[style*='overflow-y:auto']", 4),
-        ("the auto-promotions list", "#shadow-auto-promotions div[style*='overflow-y:auto']", 0),
-        ("the path table of the shadow stats", "#shadow-stats .scroll", 0),
-        ("the strategy table of the shadow stats", "#shadow-stats .scroll", 1),
     ],
 }
 PROBE = """([sel, nth, to]) => { const all = [...document.querySelectorAll(sel)]
@@ -442,7 +309,7 @@ PROBE = """([sel, nth, to]) => { const all = [...document.querySelectorAll(sel)]
 
 
 @pytest.mark.parametrize("width,height", SIZES)
-@pytest.mark.parametrize("tab", ["paper", "shadow"])
+@pytest.mark.parametrize("tab", ["paper"])
 def test_a_scrolled_list_jumped_back_to_its_top_at_the_next_refresh(browser, width, height, tab):
     """A list the reader scrolled inside a panel (the Switches box 300 px, the long_term trade list 60 px) jumped
     back to its top at the next refresh, because the repaint replaced the box. It keeps its place now, and a list
@@ -544,32 +411,6 @@ def test_two_switch_groups_shared_one_scroll_key(browser, width, height):
     assert not errors, errors
 
 
-@pytest.mark.parametrize("width,height", SIZES)
-def test_a_lab_book_list_scrolled_lost_its_place(browser, width, height):
-    """The trade lists inside a Strategy lab book are keyed by the book too, but the fixture's lab lists held three trades
-    each and could not scroll, so no test read them. Here one book has long lists: the list the reader scrolled keeps its
-    place across two refreshes, and the same list of the book's inverted twin, which trades the same contracts at the same
-    times, stays at its top."""
-    routes = step2_routes()
-    books = routes["/api/strategy_boxes"]["lab_books"]
-    for name, first in (("B1", 530), ("B0_inv", 500)):
-        books[name]["all"] = {"wins": entries(first, 30, 1.0), "losses": entries(first + 100, 30, -1.0)}
-    page, errors, _, _ = open_the_page(browser, width, height, "shadow", routes=routes)
-    page.evaluate("""() => { const rows = [...document.querySelectorAll('#lab tr')];
-        for (const n of ['B1', 'B0_inv']) rows.find(r => r.cells[0] && r.cells[0].textContent.trim().startsWith(n))
-            .querySelector('details').open = true; }""")
-    def losing_list(book: str) -> str:
-        return f"#lab [data-keep-scroll='lab:{book}:all:Losing']"
-
-    assert page.evaluate(PROBE, [losing_list("B1"), 0, 70]) == 70, "the Losing list of the book B1 is not scrollable here"
-    for _ in (1, 2):
-        refresh_now(page)
-        assert page.evaluate(PROBE, [losing_list("B1"), 0, None]) == 70, "a Strategy lab book's list jumped back to its top"
-        assert page.evaluate(PROBE, [losing_list("B0_inv"), 0, None]) == 0, "a list took the depth of its inverted twin's list"
-    page.close()
-    assert not errors, errors
-
-
 # ----------------------------------------------------------------------------- a server string in a key
 HOSTILE = "Q\"><img id=pwn src=x onerror=\"window.__pwn=(window.__pwn||0)+1\">]\\'</script><b id=pwnb>Z"
 """A value with a quote, a closing tag, a backslash, a script end and an element whose ``onerror`` counts its own runs."""
@@ -578,7 +419,7 @@ HOSTILE = "Q\"><img id=pwn src=x onerror=\"window.__pwn=(window.__pwn||0)+1\">]\
 def hostile_routes() -> dict:
     """The step 2 answers with the hostile value in EVERY server string that becomes a key: the order ids and a contract of the
     trades, a strategy name, the contracts of its entries (which carry ``features``, so each draws a keyed fold), the book ids of
-    the Strategy lab in both reads (``/api/lab`` and the keys of ``lab_books``), and a Switches group title. The strategy with the hostile name
+    and a Switches group title. The strategy with the hostile name
     also has proposals, so its changes column (a scroll box keyed by the strategy name) is drawn."""
     r = step2_routes()
     trades = r["/api/trades"]["trades"]
@@ -586,19 +427,10 @@ def hostile_routes() -> dict:
         t["entry_order_id"], t["exit_order_id"] = HOSTILE + f"E{i}", HOSTILE + f"X{i}"
     trades[1]["occ_symbol"] = HOSTILE + trades[1]["occ_symbol"]
     boxes = r["/api/strategy_boxes"]
-    sbox = boxes["shadow"].pop("macd_rsi")
-    for lst in (sbox["open"], sbox["all"]["wins"], sbox["all"]["losses"]):
+    lt = boxes["paper"]["long_term"]
+    for lst in (lt["open"], lt["all"]["wins"], lt["all"]["losses"]):
         for e in lst[:4]:
             e["occ_symbol"] = HOSTILE + e["occ_symbol"]
-    boxes["shadow"][HOSTILE + "strat"] = sbox
-    # a strategy with proposals draws its changes column, keyed by the strategy name
-    r["/api/parameter_proposals"]["proposals"] = [
-        *r["/api/parameter_proposals"]["proposals"],
-        *[{"strategy": HOSTILE + "strat", "key": f"hostile_key_{i}", "status": "insufficient", "reason": "too few",
-           "proposed_at": S._iso(S.TODAY, "12:00")} for i in range(14)]]
-    boxes["lab_books"] = {HOSTILE + k: v for k, v in boxes["lab_books"].items()}
-    for b in r["/api/lab"]["books"]:
-        b["book"] = b["name"] = HOSTILE + b["book"]
     r["/api/switches"]["groups"][0]["title"] = HOSTILE + "group"
     return r
 
@@ -613,21 +445,16 @@ def test_a_server_string_in_a_key_reached_the_page_as_markup(browser, width, hei
     page, errors, requests, _ = open_the_page(browser, width, height, "paper", routes=hostile_routes())
     for i in (0, 1, 2):
         click_row(page, i)
-    page.evaluate("() => document.querySelectorAll('#strategy-boxes-paper details').forEach(d => { d.open = true; })")
     page.evaluate("() => { const s = document.querySelector('#switches .swbox'); if (s) s.scrollTop = 90; }")
     leave_and_return(page)
-    page.evaluate("() => document.querySelectorAll('#sec-strategies details, #sec-learning details').forEach(d => { d.open = true; })")
-    folds_before = page.evaluate(SCRIPT_FOLDS, SHADOW)
     keys = page.evaluate("() => [...document.querySelectorAll('[data-keep]')].map(n => n.dataset.keep).filter(k => k.includes('<img'))")
     scroll_keys = page.evaluate(
         "() => [...document.querySelectorAll('[data-keep-scroll]')].map(n => n.dataset.keepScroll).filter(k => k.includes('<img'))")
-    assert len(keys) > 40 and len(scroll_keys) >= 8, \
-        f"the fixture drew too few hostile keys ({len(keys)} folds, {len(scroll_keys)} lists) for this test to see a defect"
+    assert len(keys) >= 6 and len(scroll_keys) >= 1, \
+        f"the fixture drew too few hostile keys ({len(keys)} rows, {len(scroll_keys)} lists) for this test to see a defect"
     assert all(HOSTILE in k for k in keys[:5]), "a hostile key did not read back intact from the page"
     refresh_now(page)
     refresh_now(page)
-    assert page.evaluate(SCRIPT_FOLDS, SHADOW) == folds_before and all(folds_before), \
-        "a fold with a hostile key was not kept open"
     leave_and_return(page)
     refresh_now(page)
     assert open_trades_by_index(page) == [0, 1, 2], "a trade row with a hostile key was not kept open"
@@ -662,7 +489,7 @@ const twins=tradeKeys([{...a},{...a},{...b}]);
 const bare=tradeKeys([{occ_symbol:'TSLA261218P00340000',opened_at:'o1',closed_at:'c1'},
                       {occ_symbol:'TSLA261218P00341000',opened_at:'o2',closed_at:'c2'}]);
 const withNulls=tradeKeys([{entry_order_id:null,exit_order_id:undefined,occ_symbol:'X',opened_at:null,closed_at:null}]);
-__out={old,grown,twins,bare,withNulls,entry:entryKey({occ_symbol:'O',opened_at:'a',closed_at:null},'lab:B0:all')};"""
+__out={old,grown,twins,bare,withNulls};"""
     out = run_page(f"__responses={js({})};\nawait refresh();\n{body}", tmp_path=tmp_path)
     assert out["grown"][1:] == out["old"], "a new trade at the top changed the key of the trades already listed"
     assert len(set(out["grown"])) == 3
@@ -670,7 +497,6 @@ __out={old,grown,twins,bare,withNulls,entry:entryKey({occ_symbol:'O',opened_at:'
     assert out["twins"][2] == out["old"][1], "a repeat before a trade changed that trade's key"
     assert len(set(out["bare"])) == 2 and all("TSLA261218P" in k for k in out["bare"]), out["bare"]
     assert "undefined" not in out["withNulls"][0] and "null" not in out["withNulls"][0]
-    assert out["entry"] == "lab:B0:all:O|a|"
 
 
 def test_the_helper_drew_nothing_without_a_dom_and_called_the_rebuild_once(tmp_path):

@@ -177,8 +177,8 @@ def test_the_page_says_what_it_should_in_a_real_browser(browser):
     # always-visible heading that replaces it as the always-visible phrase to check here.
     for phrase in ("Open positions", "Prices: option chain of",
                    "open positions: 2", "$335 put", "Realised at webull, after fees",
-                   "simulated, not counted", "Top picks, graded after the hold",
-                   "What each signal read", "Is this trustworthy right now",
+                   "simulated, not counted",
+                   "long_term: every paper fill and what-if", "Is this trustworthy right now",
                    "deliveries 2 Oct unconfirmed", "What is stopping a trade right now"):
         assert phrase.lower() in text, f"{phrase!r} is not on the rendered page"
     assert "what it is looking at" not in text, "the cut candidates column is still on the page"

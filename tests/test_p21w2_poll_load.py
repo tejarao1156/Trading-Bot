@@ -35,7 +35,7 @@ PAGE = Path(__file__).resolve().parents[1] / "src" / "tbot" / "web" / "static" /
 # with their panels. The one route still read once a minute while its section is shut is the strategy catalogue.
 SHADOW_ONLY = ("/api/data/strategy_status",)
 ALWAYS = ("/api/data/status", "/api/data/account", "/api/data/positions", "/api/data/market",
-          "/api/data/parameter_proposals", "/api/shadow_learning/strategy_boxes", "/api/data/learning")
+          "/api/shadow_learning/strategy_boxes", "/api/data/learning")
 
 
 SLOW_SECTION = {"/api/data/strategy_status": "sec-switches"}   # the section each slow route is drawn in (the page's `getOn` calls)

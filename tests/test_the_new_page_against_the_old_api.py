@@ -51,7 +51,7 @@ def test_the_new_page_against_the_old_api_did_not_blank_every_panel(tmp_path):
     routes = load_pre_ui7_fixture()
     out = run(tmp_path, routes, "Object.fromEntries("
               "['c-live','c-open','c-cal','c-ext','c-chain','c-pnl-day',"
-              "'pairasof','positions','top-picks','deskline','refusalwriter',"
+              "'pairasof','positions','refusalwriter',"
               "'daysorphans','floatbasis','account',"
               "'trades','t-trades','refusals','blockers'].map("
               "id=>[id,{t:__els[id].textContent,h:__els[id].innerHTML,"
@@ -61,8 +61,7 @@ def test_the_new_page_against_the_old_api_did_not_blank_every_panel(tmp_path):
         "the header did not get drawn")
     # New blocks say "not served" or keep their old behaviour -- never a bare
     # number, never a "0", never hidden.
-    assert "did not answer" in out["top-picks"]["h"]
-    assert "not served by this process yet" in out["deskline"]["h"]
+    # (5 Dec 2026, removal group G1: the Top picks table and the signal desk's line are gone.)
     assert "not classified by this process" in out["daysorphans"]["h"]
     assert out["c-cal"]["t"] == "calendar: not checked by this process"
     assert out["c-cal"]["hidden"] is False
@@ -91,11 +90,13 @@ def test_one_panel_that_threw_blanked_the_header(tmp_path):
     all, so it cannot throw there any more; it is left defined, with its own direct unit tests
     elsewhere, e.g. test_the_potential_box_states_what_it_did_not_list in
     test_dashboard_render.py)."""
+    # 5 Dec 2026 (removal, group G1): the Top picks table (`/api/shadow`) is gone; the malformed panel is the Account
+    # panel (a null entry where an object is read).
     routes = {"/api/status": status(), "/api/market": market(),
-              "/api/shadow": {"available": True, "by_signal": [None], "definition": 1}}
+              "/api/account": account(realised_by_venue=[None])}
     out = run(tmp_path, routes,
               "{live:__els['c-live'].textContent, upd:__els['c-updated'].textContent,"
-              " sh:__els['top-picks'].innerHTML}")
+              " sh:__els['account'].innerHTML}")
     assert out["live"].startswith("running"), "one malformed panel blanked the header"        # step 7: "running · ...", was "live"
     assert out["upd"].endswith(" ET")
     assert "failed to draw" in out["sh"]
@@ -119,10 +120,8 @@ def test_every_ui7_panel_that_threw_left_the_header_and_its_neighbours_drawn(tmp
                       "social_count": 0, "unscheduled": [], "scheduled": [],
                       "unknown": [], "social": [], "upcoming": [],
                       "calendar": [None]},
-        "/api/signals": {"available": True, "signals": [None], "actionable": 0,
-                         "threshold": 0.4},
     }
-    ids = ["c-live", "c-open", "c-cal", "account", "signals", "c-updated"]
+    ids = ["c-live", "c-open", "c-cal", "account", "c-updated"]
     read = ("Object.fromEntries(" + js(ids) + ".map(i=>[i,{t:__els[i].textContent,"
             "h:__els[i].innerHTML,k:__els[i].className}]))")
     out = run(tmp_path, routes, read,
@@ -134,7 +133,7 @@ def test_every_ui7_panel_that_threw_left_the_header_and_its_neighbours_drawn(tmp
             chip_id, out[chip_id])
         assert "dead" in out[chip_id]["k"].split(), (chip_id, out[chip_id])
     assert out["c-open"]["t"].endswith("RangeError")
-    for panel in ("account", "signals"):
+    for panel in ("account",):
         assert "this panel failed to draw: TypeError" in out[panel]["h"], (
             panel, out[panel])
 
@@ -178,11 +177,12 @@ def test_every_id_the_page_writes_exists_in_the_markup():
     # "potential-scroll"/"potlearned" (the candidates column) and "calendar" (the News tab)
     # were cut with their tabs in the same redesign; they are no longer must-exist ids.
     for new in ("pair", "pairasof", "t-pos", "positions-scroll",
-                "c-open", "c-cal", "deskline", "daysorphans", "top-picks",
-                "t-shadow", "shadownote", "shadowstatus", "refusalwriter",
+                "c-open", "c-cal", "daysorphans", "refusalwriter",
                 "floatbasis"):
         assert f'id="{new}"' in html, new
-    for gone in ("closed", "rejections", "potential-scroll", "calendar"):
+    # 5 Dec 2026 (removal, group G1): the Top picks table and the signal desk's line went with the shadow panels.
+    for gone in ("closed", "rejections", "potential-scroll", "calendar", "deskline", "top-picks", "t-shadow",
+                 "shadownote", "shadowstatus"):
         assert f'id="{gone}"' not in html, gone
 
 
@@ -224,10 +224,7 @@ def test_every_key_ui7_adds_has_a_reader_in_the_page():
         "/api/refusals": {("renderRefusals",): [
             "today", "writer", "plain", "unrecorded_checks", "silent", "undated",
             "last_age_s", "by_rule", "today_note"]},
-        "/api/signals": {("renderSignals",): ["desk"],
-                         ("signalDeskBlock",): [
-                             "entries", "line", "age_s", "crash", "cycles_scanned",
-                             "oldest_scanned_at"]},
+        # 5 Dec 2026 (removal, group G1): /api/signals and /api/shadow have no renderer any more.
         # UI-8 step 1 (dashboard-and-shadow-learning redesign, 2026-11-05) cut the News tab's
         # "Known ahead" list, the one reader `confirmed`/`source` had (inline code inside
         # `paint()`, not a separate function the way `calendarBlock`/`renderCalChip` are) --
@@ -242,15 +239,6 @@ def test_every_key_ui7_adds_has_a_reader_in_the_page():
         "/api/contracts": {("ctxCaption", "pairCaption"): [
             "snapshot_ts", "age_at_least_s", "age_is_measured", "stale"]},
         "/api/market": {("chainChip",): ["age_reason"]},
-        "/api/shadow": {("renderShadow",): [
-            "hold_hours", "flatten_at", "provenance", "definition", "floor",
-            "computed_at", "computed_age_s", "last_recorded_at", "last_recorded_age_s",
-            "waiting", "due", "overdue", "undatable", "grace_hours", "refused_by_risk",
-            "excluded_rows", "excluded_windows", "searched_for", "by_signal",
-            ("label", r"\br\.label\b"), "effective_n", "sessions", "verdict",
-            "independent_wins", "interval", "unknown", "excluded_degraded",
-            "last_graded_at", "last_graded_age_s"]},
-        "/api/blockers": {("renderBlockers",): ["verdict", "binding_factor"]},
         "/api/freshness": {("renderPositions",): ["effective_age_s"],
                            ("renderFreshness",): ["basis"]},
         "/api/account.mandate_basis": {("renderAccount",): [
@@ -270,15 +258,16 @@ def test_every_key_ui7_adds_has_a_reader_in_the_page():
     assert not unread, f"served and read by nothing that draws it: {unread}"
 
 
-def test_the_page_makes_forty_two_reads_per_refresh(tmp_path):
-    routes = {**load_pre_ui7_fixture(), "/api/shadow": {"available": True, "by_signal": []},
-              "/api/shadow_pnl": {"available": True, "by_signal": []},
-              "/api/strategy_boxes": {"available": True, "paper": {}, "shadow": {},
-                                     "lab_books": {}},
-              "/api/parameter_proposals": {"available": True, "proposals": {},
-                                           "demotions": {}},
-              "/api/shadow_auto_promotions": {"available": True, "promotions": {}},
-              "/api/drive_earn_back": {"available": True, "eligible": False}}
+def test_the_page_makes_twenty_nine_reads_per_refresh(tmp_path):
+    """One read for each route a panel still draws, and none for a route no panel draws.
+
+    The history of the number: 32 reads in the UI-7 build, 55 by 18 Nov 2026, 50 after the model layer went (D12, 25 Nov),
+    42 after layout C step 8 (26 Nov 2026, his answer 9: "Stop the 8 unused data reads: yes": contracts, regime, forecast,
+    watchlist, precedent, cost_alternatives, event_study, research_daily), and 29 after the removal of every strategy but
+    long_term (5 Dec 2026, group G1): the page no longer reads /api/exit_arms, /api/premarket, /api/macd_rsi,
+    /api/watch_macd_rsi, /api/shadow, /api/shadow_pnl, /api/signals, /api/parameter_proposals, /api/shadow_auto_promotions,
+    /api/drive_earn_back, /api/rule_loop, /api/lab and /api/readiness, because the panels that drew them are gone."""
+    routes = load_pre_ui7_fixture()
     fetches = run_page(f"""
 __responses={js(routes)};
 const before=Object.assign({{}}, __fetches);     // the load-time bootstrap's own reads
@@ -286,64 +275,17 @@ await refresh();
 const made={{}};
 for(const k of Object.keys(__fetches)) made[k]=__fetches[k]-(before[k]||0);
 __out=made;""", tmp_path=tmp_path)
-    # 32 + /api/money_confidence (MC-1) + /api/intraday (UI-3: the Graphs tab's
-    # TSLA chart) + /api/exit_arms, /api/cost_alternatives and /api/switches
-    # (UI-2b) + /api/event_study (EV-2) + /api/premarket (PM-B) + /api/research_daily
-    # (RESEARCH-RUNNER) + /api/macd_rsi (MACD-RSI, the operator's rule on paper) +
-    # /api/watch_macd_rsi (the MACD/RSI pages: ONE read for the three symbols) +
-    # /api/long_term (LONG-TERM, 27 Oct 2026: one more read, drawn on Home beside MACD/RSI) +
-    # /api/strategy_status (the Features tab's strategy/feature catalogue) +
-    # (/api/strategies and its STRATEGY-SPACE read removed 12 Nov 2026 along with the strategy
-    # itself -- see docs/LAYER-CLEANUP-PLAN-2026-11-12.md, hence 53 to 52 below) +
-    # /api/shadow_pnl (SHADOW-PNL, 6 Nov 2026:
-    # the Shadow/Learning tab's own today/week/all-time split, read alongside /api/shadow) +
-    # /api/strategy_boxes (STRATEGY-BOXES, 6 Nov 2026: one box per strategy -- potential, open,
-    # closed, all trades -- drawn on both Paper Trading and Shadow/Learning from this one read) +
-    # /api/parameter_proposals (TRADE-LEARNING-LOOP, 7 Nov 2026: parameter-tuning proposals and
-    # demotion verdicts, drawn on the Shadow/Learning tab from this one read) +
-    # /api/model_proposed_books (audit 2026-11-07 section 3.7: model-proposed Strategy Lab
-    # books, active and rejected alike, drawn on the Shadow/Learning tab beside the lab table) +
-    # /api/shadow_auto_promotions (SHADOW-AUTO-PROMOTE, 9 Nov 2026: every automatic settings
-    # switch-over, drawn on the Shadow/Learning tab beside the parameter proposals it is the
-    # automatic half of) +
-    # /api/llm_council (the new LLM Council tab: the nightly parameter-council review, one
-    # read, drawn only on that tab) + /api/daily_review (DAILY-REVIEW, 9 Nov 2026: the
-    # once-a-day, end-of-session per-strategy read-back, drawn in its own panel on the same
-    # LLM Council tab, one read); the new Data tab adds no fetch of its own -- it reuses the
-    # /api/market read already in the first batch.
-    # /api/drive_earn_back (DRIVE-EARN-BACK, 11 Nov 2026: opening_drive's real-trading
-    # readiness, drawn in its own panel on the Shadow/Learning tab, one read).
-    # /api/llm_console (LLM-CONSOLE, 13 Nov 2026: the per-strategy, per-day merge of the
-    # review/discussion boards and the tuning/promotion data above, drawn in its own panel on
-    # the same LLM Council tab, one read -- hence 52 to 53 below).
-    # /api/rule_loop (LEARNING-LOOP T3.5, 17 Nov 2026: the loop's nightly report and the
-    # automatic-pause state, one read, drawn by the Shadow/Learning panel and by the global
-    # strip's failure banner -- hence 53 to 54 below).
-    # /api/all_trades (ALL-TRADES, item 17, 18 Nov 2026: every trade made or would-have-made,
-    # one read as D.atr, drawn twice: long_term on Paper Trading, every other strategy on
-    # Shadow/Learning -- hence 54 to 55 below).
-    # Navigation adds none: every tab draws from these same reads.
-    # D12 (25 Nov 2026): five reads went with the model layer (/api/model_proposed_books, /api/llm_council,
-    # /api/daily_review, /api/llm_console and /api/router), hence 55 to 50.
-    # Layout C, group 1, step 8 (26 Nov 2026, his answer 9: "Stop the 8 unused data reads: yes"): eight reads went (contracts, regime,
-    # forecast, watchlist, precedent, cost_alternatives, event_study, research_daily), because no panel draws them: 50 to 42.
-    assert sum(fetches.values()) == 42, sorted(fetches.items())
+    assert sum(fetches.values()) == 29, sorted(fetches.items())
+    assert all(v == 1 for v in fetches.values()), sorted(fetches.items())
     for stopped in ("/api/contracts", "/api/regime", "/api/forecast", "/api/watchlist", "/api/precedent", "/api/cost_alternatives",
-                    "/api/event_study", "/api/research_daily"):
+                    "/api/event_study", "/api/research_daily", "/api/exit_arms", "/api/premarket", "/api/macd_rsi",
+                    "/api/watch_macd_rsi", "/api/shadow", "/api/shadow_pnl", "/api/signals", "/api/parameter_proposals",
+                    "/api/shadow_auto_promotions", "/api/drive_earn_back", "/api/rule_loop", "/api/lab", "/api/readiness"):
         assert stopped not in fetches, f"the page reads {stopped} again"
-    for path in ("/api/exit_arms", "/api/switches",
-                 "/api/premarket", "/api/macd_rsi",
-                 "/api/watch_macd_rsi", "/api/long_term", "/api/strategy_status",
-                 "/api/shadow_pnl", "/api/strategy_boxes",
-                 "/api/parameter_proposals",
-                 "/api/shadow_auto_promotions",
-                 "/api/drive_earn_back", "/api/rule_loop"):
+    for path in ("/api/switches", "/api/long_term", "/api/strategy_status", "/api/strategy_boxes", "/api/all_trades",
+                 "/api/intraday", "/api/money_confidence", "/api/freshness", "/api/trades", "/api/potential"):
         assert fetches[path] == 1, path
-    assert fetches["/api/intraday"] == 1
-    assert fetches["/api/money_confidence"] == 1
     assert "/api/closed" not in fetches and "/api/rejections" not in fetches
-    assert fetches["/api/shadow"] == 1 and fetches["/api/potential"] == 1
-    assert fetches["/api/freshness"] == 1 and fetches["/api/trades"] == 1
 
 
 def test_the_potential_fetch_asks_for_the_depth_and_the_trades_fetch_for_two_hundred():

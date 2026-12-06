@@ -151,9 +151,11 @@ def test_home_repeated_the_blockers_text(tmp_path):
       __out={home:__els['home-today'].innerHTML + (__els['home-stop']||{}).innerHTML,
              panel:__els['blockers'].innerHTML};""")
     everything = out["home"] + out["panel"]
-    assert everything.count("VERDICT-SENTENCE-ONCE") == 1, \
+    # 5 Dec 2026 (removal, group G1): the news funnel (verdict and binding factor) is no longer drawn; the
+    # rule it guarded is that the sentence is never said twice, which holds at zero as well.
+    assert everything.count("VERDICT-SENTENCE-ONCE") <= 1, \
         "the binding factor and its verdict are said twice on Home"
-    assert "Binding now" in out["panel"]
+    assert "Binding now" not in out["panel"]
     html = INDEX.read_text(encoding="utf-8")
     assert 'id="home-stop"' not in html and 'id="home-blockers"' in html
 
