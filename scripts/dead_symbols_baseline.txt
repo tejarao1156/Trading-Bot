@@ -114,14 +114,6 @@ tbot.learning.evidence:independent_windows
 tbot.learning.learned_rate:tag_eligibility
 tbot.learning.learned_rate:verdict_for
 tbot.learning.loop:LearningLoop.repair_from_ledger
-tbot.learning.promotion:PathReadiness  # RM-B round 2 (N1, DESIGN-real-money-switch.md sec 3.9): evaluate's per-path return value, carrying the independent-window count alongside the verdict; RM-H wires it into record_promotion_verdict(independent_windows=...) and the /api/promotion panel
-tbot.learning.promotion:PromotionBook  # RM-B (DESIGN-real-money-switch.md section 6.2): the promotion gate's core, built ahead of RM-C/RM-H, which wire evaluate/PromotionBook into the money gate and the composition root
-tbot.learning.promotion:evaluate  # RM-B, as above -- called from app.py's boot/first-cycle-of-the-day path by RM-H (design section 3.5)
-tbot.learning.promotion:fingerprint_of  # RM-B, as above -- called by RM-H to build running_fingerprint_of/frozen_fingerprint_of for PromotionBook.from_verdicts (design section 3.4)
-tbot.learning.promotion:path_of  # RM-B, as above -- called by RM-C at each gate call site (the drive, the desk, the news loop) and by the promoted_only backstop (design section 3.6)
-tbot.learning.promotion:prior_vetoes  # pending RM-H (L7, DESIGN-learning-speedup-2026-09-27.md section 4.3): RM-H calls it beside PromotionBook.from_verdicts and applies the result with PromotionBook.with_prior_veto; veto-only, so it is unwired until the real desk's book is built
-tbot.learning.promotion:PromotionBook.admits  # pending RM-H (DESIGN-real-money-switch.md section 6.2): the money gate's own question "may this path trade", called by RM-C at each gate call site; reachable to the validator only since the Learning page imports promotion.ALL_PATHS for its trial count (P-10), which makes the module's methods count and does not call this one
-tbot.learning.promotion:PromotionBook.with_prior_veto  # pending RM-H (L7, DESIGN-learning-speedup-2026-09-27.md section 4.3): RM-H applies prior_vetoes through it; reachable to the validator only since the Learning page imports promotion.ALL_PATHS (P-10), and the page never builds a book
 tbot.learning.reading_prior:PriorVerdict  # pending L4: wired into shadow_learning/compute/signal_desk.py's `prior=` kwarg and app.py's look-date evaluation -- see docs/audit/DESIGN-learning-speedup-2026-09-27.md section 4.6/section 7 (build group L4)
 tbot.learning.reading_prior:evaluate  # pending L4: called once per LIVE_SIGNALS tag per cycle from app.py's per-cycle stage -- see docs/audit/DESIGN-learning-speedup-2026-09-27.md section 4.6 (build group L4)
 tbot.learning.reading_prior:is_armed  # pending L4: reads the config switch L4 declares in config.DEFAULTS -- see docs/audit/DESIGN-learning-speedup-2026-09-27.md section 5 (build group L4)
@@ -290,11 +282,6 @@ tbot.storage.manual_close:AlreadyPending  # operator CLI `python -m tbot.ops.man
 tbot.storage.manual_close:insert_request  # operator CLI `python -m tbot.ops.manual_close`: the only writer of manual_close_request, deliberately not reachable from tbot.app (the dashboard stays read-only, CLAUDE.md section 7)
 tbot.storage.option_book:book_files
 tbot.storage.option_book:column_coverage
-tbot.storage.promotion:PromotionRecord  # RM-B (DESIGN-real-money-switch.md section 6.2): promotion.py's storage row, built ahead of RM-H, which persists a verdict per (market_date, path, fingerprint) at boot and on the first cycle of each Eastern market date
-tbot.storage.promotion:ensure_schema  # RM-B, as above -- called once by RM-H before the first read/write of promotion_verdict
-tbot.storage.promotion:evidence_cutoffs  # RM-B round 3 (RB1/RB2, DESIGN-real-money-switch.md sec 3.2/3.5): per path, the first market date of the running fingerprint's CURRENT contiguous run, the evaluation date for an unrecorded fingerprint, None when the history is unreadable; RM-H passes it straight to evaluate(evidence_since=...)
-tbot.storage.promotion:load_promotion_verdict  # RM-B, as above -- called by RM-H to read the frozen verdict for today's market date (design section 3.5)
-tbot.storage.promotion:record_promotion_verdict  # RM-B, as above -- called by RM-H's idempotent upsert, which freezes the first verdict recorded per (market_date, path) by insertion order
 tbot.storage.roundtrips:load_round_trips  # REST3-3 (e48321a) moved every dashboard caller to the stricter read_round_trips; research/option_book_replay.py:799 still calls this but not from tbot.app's entry point
 tbot.storage.shadow:DegradedWindow.covers
 tbot.storage.shadow:degraded_windows
@@ -395,3 +382,11 @@ tbot.research.eod_review_entry_rows:lots_from_trips  # pending G-L3: W3-LEARN L3
 tbot.research.eod_review_entry_rows:one_side_lines  # pending G-L3: W3-LEARN L3-6 / L3-7. The review's hook (four small hunks in eod_review.py, written AFTER W3-REVIEW's commit is on the join head) is the one caller; this line goes when that call lands
 tbot.paper_trading.learning.long_term_gate_first:gate_first_rows  # pending LONG-TERM-GATE-FIRST-SHADOW (21 Nov 2026): the reader of record is the end-of-day review (L3-6, W3-REVIEW); record_gate_first (the writer, called every cycle from Application._record_shadow_loop) has a real caller, this reader does not yet -- no endpoint or page by design (record only)
 tbot.research.evening_arms:refused_only_by_the_cutoff  # pending G-RL: W3 (27 Nov 2026). The sibling build RL (r23_long_term_first_entry) records every candidate the first-entry cutoff refused with the refusal code R23; its loader of those rows is the one caller and decides which rows the 09:31 arm adds. Until then the arm prints not computable. This line goes when that call lands.
+tbot.learning.parameter_tuner:demotion_verdict  # G1 of the removal of 5 Dec 2026 removed its last reader (`/api/parameter_proposals`); the module goes in G5 (B11)
+tbot.learning.parameter_tuner:proposal_history_for  # G1 of the removal of 5 Dec 2026 removed its last reader (`/api/parameter_proposals`); the module goes in G5 (B11)
+tbot.shadow_learning.learning.shadow_auto_promotion:auto_promotion_rows  # G1 of the removal of 5 Dec 2026 removed its last reader (`/api/shadow_auto_promotions`); the module goes in G4 (B10)
+tbot.shadow_learning.storage.macd_rsi:read_day  # G1 of the removal of 5 Dec 2026 removed its last reader (`/api/macd_rsi`); the module goes in G8 (B2)
+tbot.storage.shadow:arm_rows_by_market_date  # G1 of the removal of 5 Dec 2026 removed its last reader (`/api/shadow`); the drive's arm rows go with the drive in G9
+tbot.storage.shadow:rows_by_market_date  # G1 of the removal of 5 Dec 2026 removed its last reader (`/api/shadow`); the shared shadow rows go in G9
+tbot.storage.shadow:unresolved_due_times  # G1 of the removal of 5 Dec 2026 removed its last reader (`/api/shadow`); the shared shadow rows go in G9
+tbot.storage.watch_log:WatchLog.read_latest  # G1 of the removal of 5 Dec 2026 removed its last reader (`/api/watch_macd_rsi`); the module goes in G8 (B2)

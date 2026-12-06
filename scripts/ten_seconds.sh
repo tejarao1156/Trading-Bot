@@ -1,11 +1,11 @@
 #!/bin/bash
-# Why did (or did not) the opening drive trade? The ten-second view.
+# Why did (or did not) the bot trade? The ten-second view.
 #
 #   bash scripts/ten_seconds.sh           (about 2 seconds; run it from anywhere)
 #
 # READ-ONLY. Plain GETs to the local dashboard (curl -m 5 each) and one tail of the service log.
 # Nothing is written, nothing is acted on, no credential is read. Hides the CALENDAR_STALE
-# refusal rows, which refuse nothing and fill the newest rows. For the longer, eight-section
+# refusal rows, which refuse nothing and fill the newest rows. For the longer, seven-section
 # view see scripts/why_no_order.sh.
 #
 # Every section prints either an answer or a line saying NO ANSWER, including a section whose
@@ -72,15 +72,7 @@ else:
     print("  heartbeat: STALE (%s s, over the %s s limit; the supervisor acts at 300 s)" % (h, limit))
 ' "$HEARTBEAT_LIMIT_S"
 
-echo "== 2. the drive's own reading this cycle (/api/opening_drive)"
-ask /api/opening_drive '
-import sys, json
-d = json.load(sys.stdin)
-print("  at:", d.get("at"), "| fires:", d.get("fires"), "| move:", d.get("move"))
-print("  why:", d.get("why"))
-'
-
-echo "== 3. the last 4 cycles: level, orders, and the drive-relevant reasons (/api/cycles)"
+echo "== 2. the last 4 cycles: level, orders, and the drive-relevant reasons (/api/cycles)"
 ask "/api/cycles?limit=4" '
 import sys, json, re
 K = re.compile(r"opening drive|forbids|VENUE|no chain snapshot|ingest over|truncat", re.I)
@@ -91,7 +83,7 @@ for c in json.load(sys.stdin):
     print("  ", c["summary"], "| orders", c["orders"], "|", took, "s |", why or "-")
 '
 
-echo "== 4. the venue and the refusal log, without the calendar noise (/api/webull, /api/refusals)"
+echo "== 3. the venue and the refusal log, without the calendar noise (/api/webull, /api/refusals)"
 ask /api/webull '
 import sys, json
 d = json.load(sys.stdin)
@@ -106,7 +98,7 @@ if not rows:
     print("   (no refusal other than CALENDAR_STALE in the newest 80 rows)")
 '
 
-echo "== 5. the data-source lines in the service log (newest 8)"
+echo "== 4. the data-source lines in the service log (newest 8)"
 if [ ! -r "$LOG" ]; then
   echo "  NO ANSWER: cannot read the log $LOG (set TBOT_LOG)"
 else

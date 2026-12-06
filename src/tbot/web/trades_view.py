@@ -142,10 +142,6 @@ cadence is a fact and not a hope; every other source says "cadence not measured"
 
 DESK_RESULT_NOTE = ("Desk readings are readings, not trades: a count line, never rows. 'With an "
                     "intent' is the readings that carried an order intent.")
-LAB_NOTE = ("Strategy Lab trades are not listed here; they are on the Strategy Lab section of "
-            "the Shadow / Learning tab.")
-SHADOW_TOTALS_NOTE = ("These totals differ from the Shadow stats table above: a strategy's own pick "
-                      "that a risk rule refused is listed here as a what-if, not as a shadow trade.")
 REFUSALS_NOTE = "Market-wide: the refusal table records no strategy, so these are not split by one."
 
 
@@ -943,7 +939,6 @@ def assemble(facts: Facts, trips: Sequence[Any] | None, *, now: dt.datetime,
                         for w in windows if lo is not None and w.end >= lo and w.start < hi],
         },
         "sources": _sources(facts, prepared, trips, now, stale_cycles, config),
-        "lab_note": LAB_NOTE, "shadow_totals_note": SHADOW_TOTALS_NOTE,
         "paper_note": ("Paper rows are closed Webull round trips, after fees, and are never "
                        "excluded as degraded. Open lots are on the Current trades panel."),
     }

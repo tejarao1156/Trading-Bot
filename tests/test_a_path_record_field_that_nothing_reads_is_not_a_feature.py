@@ -37,7 +37,7 @@ from tbot.learning.calibration import SET_ASIDE_BUCKETS, grade_paths
 from tbot.learning.loop import LearningLoop
 from tbot.learning.reflection import Outcome, Reflection
 from tbot.storage.db import connect, migrate
-from tests.test_readiness_reads_the_ledger import FEES, OCC, _fill
+from tests._ledger_support import FEES, OCC, _fill
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 INDEX = ROOT / "src/tbot/web/static/index.html"

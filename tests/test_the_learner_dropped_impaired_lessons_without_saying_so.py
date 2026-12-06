@@ -126,7 +126,7 @@ def test_a_row_written_before_the_counters_was_restated_to_itself(tmp_path):
     from tbot.learning.calibration import DROPPED_KEYS
     from tbot.learning.loop import LearningLoop
     from tbot.storage.db import connect, migrate
-    from tests.test_readiness_reads_the_ledger import FEES, OCC, _fill
+    from tests._ledger_support import FEES, OCC, _fill
 
     base = dt.datetime(2026, 9, 18, 14, 16, tzinfo=dt.UTC)
     ledger = connect(tmp_path / "tbot.sqlite3")

@@ -82,7 +82,7 @@ from tbot.storage.roundtrips import (
     is_cross_venue,
     pnl_summary,
 )
-from tests.test_readiness_reads_the_ledger import FEES, OCC, _fill
+from tests._ledger_support import FEES, OCC, _fill
 
 # The live instants, Eastern, kept as the record has them.
 ENTRY_AT = dt.datetime(2026, 9, 21, 13, 49, 10, tzinfo=dt.UTC)

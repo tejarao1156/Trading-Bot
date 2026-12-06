@@ -39,7 +39,7 @@ from tests._capital_support import (
     stored_event,
     tbot_logs,
 )
-from tests.test_readiness_reads_the_ledger import OCC, _fill
+from tests._ledger_support import OCC, _fill
 
 
 @pytest.fixture()

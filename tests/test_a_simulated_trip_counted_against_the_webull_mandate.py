@@ -42,7 +42,7 @@ from tbot.storage.roundtrips import (
     read_round_trips,
 )
 from tbot.storage.trades import load_fills, rebuild_portfolio
-from tests.test_readiness_reads_the_ledger import (  # noqa: F401  (fixture)
+from tests._ledger_support import (  # noqa: F401  (fixture)
     FEES,
     OCC,
     _fill,

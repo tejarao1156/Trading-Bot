@@ -667,56 +667,19 @@
   
 
 
-  <!-- The learning loop (LEARNING-LOOP T3.5): custom rules REPLAYED on recorded data and graded
-       shadow-only, read from /api/rule_loop (the nightly report file). Every figure here is a
-       virtual replay, NOT a paper trade the bot placed -- the label says so in the heading, in
-       the first line and on every row. Unknown is a dash with its reason, never a zero. Nothing
-       here can place or change an order; there is no control on this panel. -->
-  <section class="s12" id="rule-loop-sec">
-    <h2 class="big">Learning loop: rule replays &mdash; virtual replay, not paper <span class="tag" id="t-rule-loop"></span></h2>
-    <div id="rule-loop"></div>
-  </section>
+  
 
 
-  <!-- Parameter-tuning proposals + demotion verdicts (TRADE-LEARNING-LOOP, 7 Nov 2026):
-       read from /api/parameter_proposals. Proposals are empty until a scheduled caller
-       for propose_nudge/record_proposal exists (a later phase, not this one) -- that is
-       the honest, correct state, not a bug. Demotion verdicts are live and real today.
-       Read-only, like every other panel here. -->
-  <section class="s12" id="parameter-proposals-sec">
-    <h2 class="big">Learning loop: parameter proposals &amp; demotion verdicts <span class="tag" id="t-parameter-proposals"></span></h2>
-    <div id="parameter-proposals"></div>
-  </section>
+  
 
 
-  <!-- Shadow auto-promotion audit trail (SHADOW-AUTO-PROMOTE, 9 Nov 2026): every automatic
-       settings switch-over tbot.shadow_learning.learning.shadow_auto_promotion has ever made, read from
-       /api/shadow_auto_promotions. The ONE mechanism in this codebase that may write a live
-       settings row with no human approval step -- shadow-only (opening_drive/macd_rsi,
-       never long_term), at a 5-trade floor, paper only. Empty is the correct,
-       honest state until a candidate first clears that floor with a genuinely positive
-       verdict -- never a bug to chase. Read-only, like every other panel here. -->
-  <section class="s12" id="shadow-auto-promotions-sec">
-    <h2 class="big">Shadow auto-promotion: automatic settings changes <span class="tag" id="t-shadow-auto-promotions"></span></h2>
-    <div id="shadow-auto-promotions"></div>
-  </section>
+  
 
 
-  <!-- opening_drive earn-back readiness (DRIVE-EARN-BACK, 11 Nov 2026): a read-only view of
-       /api/drive_earn_back, computed fresh every read. This panel can never re-enable
-       opening_drive's real trading -- that is one explicit settings flip the operator runs
-       by hand (python -m tbot.storage.config_sync --set opening_drive_earn_back_override
-       true), never a control on this page. -->
-  <section class="s12" id="drive-earn-back-sec">
-    <h2 class="big">opening_drive: earn-back readiness <span class="tag" id="t-drive-earn-back"></span></h2>
-    <div id="drive-earn-back"></div>
-  </section>
+  
 
 
-  <section>
-    <h2>What it has learned</h2>
-    <div id="learning"></div>
-  </section>
+  
 
 
   <section class="s6">
@@ -732,85 +695,22 @@
          branch that changed something, so a figure moved under the operator
          in complete silence. -->
     <div id="learnrestate" class="muted"></div>
-    <!-- P-11 (LEARN-2, 21 Nov 2026): where a window is placed. Static text; the count is not changed by it. -->
-    <div class="muted" style="font-size:10px;margin-top:6px" id="learnwindownote">A window is one independent
-      trial: lots held at the same time are one. Each window is placed at the lesson's resolution time, which is
-      the entry plus up to 60 minutes, not at the sale. A lot sold sooner has its window placed later than it was
-      held, so the number of windows can be wrong. This is not corrected here. A path judged at 30 windows or more
-      and refused stays refused if its count later falls under 30: the gate keeps the record it was judged on.</div>
-    <div id="learnjudged" class="muted" style="font-size:10px;margin-top:4px"></div>
   </section>
 
 
-  <!-- The gate between virtual money, paper money and real money. It was
-       computed on every request, served inside /api/learning, and drawn
-       nowhere: `lr.readiness` had no reader in this page, so the one verdict
-       that decides whether this bot may trade a funded account was invisible.
-       A readiness verdict nobody can see is a readiness verdict nobody acts
-       on. -->
-  <section class="s6">
-    <h2>Has anything earned real money
-      <span class="tag" id="t-readytier"></span></h2>
-    <div id="readysummary" style="font-size:11.5px;margin-bottom:6px"></div>
-    <table><tbody id="readygate"></tbody></table>
-    <div class="muted" style="font-size:10px;margin-top:6px" id="readynotes"></div>
-  </section>
+  
 
 
-  <!-- The bot's own graded counterfactual: what its top picks would have done
-       if held for the hold. Modelled prices, never fills. -->
-  <section class="s6">
-    <h2>Top picks, graded after the hold <span class="tag" id="t-shadow"></span></h2>
-    <div class="muted" style="font-size:10.5px;margin-bottom:6px" id="shadownote"></div>
-    <div class="scroll" style="max-height:260px">
-      <table><thead><tr><th>Strategy</th><th>Rows</th><th>Non-overlapping holds</th>
-        <th>Sessions</th><th>Result</th><th>Unknown</th><th>Set aside</th>
-        <th>Last graded</th></tr></thead>
-        <tbody id="top-picks"></tbody></table>
-    </div>
-    <div id="shadowstatus" style="font-size:10.5px;margin-top:6px;line-height:1.6"></div>
-  </section>
+  
 
 
-  <section>
-    <h2>Strategy lab <span class="tag" id="t-lab"></span></h2>
-    <div class="muted" style="font-size:10.5px;margin-bottom:6px" id="labnote"></div>
-    <div class="scroll" style="max-height:300px">
-      <table><thead><tr><th>Book</th><th>Signal</th><th>Trades</th><th>Net</th>
-        <th>Open</th><th>Equity</th><th>Verdict</th><th>Why</th></tr></thead>
-        <tbody id="lab"></tbody></table>
-    </div>
-    <div class="muted" style="font-size:10px;margin-top:6px" id="labgate"></div>
-  </section>
+  
 
 
-  <!-- UI-2b. The exit arms (EA-4) and the cost alternatives (CA-1): the readers for
-       two shadow records. Each only draws what its endpoint serves; neither has a
-       control, and neither recommends anything. -->
-  <section class="s12" id="exitarms-sec">
-    <h2>Exit arms, graded against the real exits <span class="tag" id="t-exitarms"></span></h2>
-    <div class="cap" id="exitarms-asof">No reading yet</div>
-    <div id="exitarms-state"></div>
-    <div class="scroll" style="max-height:340px">
-      <table><thead><tr><th>Arm</th><th>Lots graded</th><th>Fired before the real exit</th>
-        <th>Mean against the real exit, next bid (S1)</th>
-        <th>Mean against the real exit, firing bid (S0)</th>
-        <th>Independent windows</th><th>Trading days</th><th>Verdict</th>
-        <th>Set aside</th></tr></thead>
-        <tbody id="exitarms"></tbody></table>
-    </div>
-    <div class="muted" style="font-size:10px;margin-top:6px" id="exitarms-note"></div>
-  </section>
+  
 
 
-  <!-- The pre-market call (PM-B): a window onto the premarket_call rows. No control, no
-       recommendation, and nothing here can reach a trade: the call is watch only. -->
-  <section class="s12" id="premarket-sec">
-    <h2>Pre-market call (watch only) <span class="tag" id="t-premarket"></span></h2>
-    <div class="cap" id="premarket-asof">No reading yet</div>
-    <div id="premarket"></div>
-    <div class="muted" style="font-size:10px;margin-top:6px" id="premarket-note"></div>
-  </section>
+  
   </div></details>
   <details class="sec" id="sec-market"><summary class="sech"><h2 class="big">Market data</h2> <span class="ss" id="sum-market"></span></summary>
   <div class="pane-grid secbody">
@@ -1012,14 +912,9 @@
   </section>
 
 
-  <!-- Every trade, what-if and blocked signal (item 17, 18 Nov 2026): read from /api/all_trades,
-       today first and the four sessions before it. Four kinds, never blended. Read-only. -->
-  <section class="s12" id="all-trades-shadow-sec">
-    <h2 class="big">Every shadow trade, what-if and blocked signal <span class="tag" id="t-all-trades-shadow"></span></h2>
-    <div id="all-trades-shadow"></div>
-  </section>
+  
   </div></details>
-  <details class="sec" id="sec-strategies"><summary class="sech"><h2 class="big">Strategies</h2> <span class="ss" id="sum-strategies"></span> <span class="chip" id="c-drive">drive —</span></summary>
+  <details class="sec" id="sec-strategies"><summary class="sech"><h2 class="big">Strategies</h2> <span class="ss" id="sum-strategies"></span></summary>
   <div class="pane-grid secbody">
 <div class="cap warn" id="sec-age-strategies" hidden></div>
 
@@ -1043,79 +938,18 @@
   </section>
 
 
-  <!-- MACD/RSI (paper): the operator's own reversal rule (18 Oct 2026), one row per closed
-       five-minute bar. A window onto /api/macd_rsi: no control, no recommendation, and nothing
-       here can reach a trade. A DECISION to run the rule on paper, not a measured edge. -->
-  <section class="s12" id="macdrsi-sec">
-    <h2>MACD/RSI <span class="tag" id="t-macdrsi"></span></h2>
-    <div class="cap" id="macdrsi-head">An operator decision, not a measured edge. Whether the rule sends orders depends on macd_rsi_mode: this line says which once the block has loaded.</div>
-    <div class="cap" id="macdrsi-asof">No reading yet</div>
-    <dl class="kv" id="macdrsi"></dl>
-    <div class="scroll" style="max-height:340px;margin-top:8px">
-      <table><thead><tr><th>Bar (ET)</th><th>Status</th><th>Side</th><th>RSI</th><th>Histogram</th>
-        <th>ADX</th><th>Move %</th><th>x20 median</th><th>Outcome</th>
-        <th>Underlying 30 min</th><th>Underlying 60 min</th>
-        <th>Contract bid 30 min</th><th>Contract bid 60 min</th></tr></thead>
-        <tbody id="macdrsi-rows"></tbody></table>
-    </div>
-    <div class="muted" style="font-size:10px;margin-top:6px" id="macdrsi-note"></div>
-  </section>
+  
 
-  <!-- UI-8 step 1: the top-of-tab summary for the shadow/learning tier -- trade
-       count per strategy and the trend toward or away from the 80% promotion
-       bar (CLAUDE.md section 5's sample floor, and the plan's section 6 rule,
-       still apply to anything built on top of this later). The automatic
-       promotion gate itself (steps 2-5 of the redesign plan) is NOT built yet,
-       so this reads only what already exists today (`/api/learning`'s
-       `path_performance`) rather than inventing a "what changed" narrative no
-       data yet backs -- CLAUDE.md section 2: unknown is not zero, and is never
-       quietly dressed up as a finding. -->
-  <section class="s12" id="shadow-stats-sec">
-    <h2 class="big">Shadow / learning, at a glance <span class="tag" id="t-shadow-stats"></span></h2>
-    <div id="shadow-stats"></div>
-  </section>
+  
 
 
-  <!-- Per-strategy boxes (6 Nov 2026): potential / open / closed / all trades,
-       read from /api/strategy_boxes. long_term is never here -- its own box
-       is on Paper Trading, never Shadow/Learning (SHADOW-LLM-PAPER-SPLIT,
-       6 Nov 2026). Read-only, like every other panel here. -->
-  <section class="s12" id="strategy-boxes-shadow-sec">
-    <h2 class="big">Per strategy: potential, open, closed, all trades <span class="tag" id="t-strategy-boxes-shadow"></span></h2>
-    <div id="strategy-boxes-shadow"></div>
-  </section>
+  
 
 
-  <section class="s8">
-    <h2>What it ranked this cycle <span class="tag" id="t-signals"></span></h2>
-    <!-- What each signal read. The desk reports once per in-session check and
-         stops when the market closes, so this is the LATEST line and its age. -->
-    <div id="deskline" style="margin-bottom:8px"></div>
-    <div class="muted" style="font-size:10.5px;margin-bottom:6px" id="signalsnote"></div>
-    <div class="scroll" style="max-height:260px">
-      <table><thead><tr><th>Contract</th><th>Dir</th><th>Conf</th><th>News</th>
-        <th>Flow</th><th>Prec</th><th>Chart</th><th>Data</th><th>Carried by</th>
-        <th>Action</th></tr></thead>
-        <tbody id="signals"></tbody></table>
-    </div>
-  </section>
+  
 
 
-  <!-- The record-only MACD/RSI watcher's own learned profile for TSLA. The watcher asks for TSLA
-       only (N13, 20 Nov 2026: SPY and QQQ were removed at the operator's word); the endpoint still
-       serves a dict keyed by symbol and this page draws its TSLA key.
-       A WINDOW, NOT A CONSOLE: nothing here acts on the bot. The rule is a
-       PAPER EXPERIMENT with no measured edge, and the first thing on the page
-       says so, in the markup, before any data has loaded. -->
-  <section class="s12" id="mw-sec-tsla">
-    <h2>TSLA: MACD / RSI <span class="tag" id="t-mw-tsla"></span></h2>
-    <div class="cap warn" id="mw-static-tsla"><b>PAPER EXPERIMENT, NOT A MEASURED EDGE.</b> The operator decided to run this
-      rule on the paper account. On 8 years of TSLA bars none of 12 pre-registered forms of it made money net of costs.
-      No profit is promised.</div>
-    <div class="cap" id="mw-asof-tsla">No reading yet</div>
-    <div id="mw-body-tsla"></div>
-    <div class="muted" style="font-size:10px;margin-top:6px" id="mw-note-tsla"></div>
-  </section>
+  
   </div></details>
 </div>
 
@@ -9150,8 +8984,8 @@ async function refresh(){
   // positions, market, potential, freshness) is read in the FIRST, so the two
   // columns and the caption come from one read. They can still straddle a
   // publish -- which is why the caption also compares the two answers' check
-  // times. 42 GETs per refresh since layout C, group 1, step 8 (26 Nov 2026, his
-  // answer 9: "Stop the 8 unused data reads: yes"): the page no longer reads
+  // times. 29 GETs per refresh since the removal of 5 Dec 2026 (G1; 42 since layout C, group 1,
+  // step 8, 26 Nov 2026, his answer 9: "Stop the 8 unused data reads: yes"): the page no longer reads
   // /api/contracts, /api/regime, /api/forecast, /api/watchlist, /api/precedent,
   // /api/cost_alternatives, /api/event_study and /api/research_daily, because
   // no panel draws them (they stay served, for scripts and their own tests).
@@ -9160,57 +8994,32 @@ async function refresh(){
     get("/api/data/market"),get("/api/data/cycles?limit=30"),
     get("/api/data/news"),get("/api/data/confidence"),get("/api/data/learning"),
     get("/api/data/potential?limit=400"),get("/api/data/freshness")]);
-  const [bl,rs,ft,lb,pl,tr,qt,wb]=await Promise.all([get("/api/data/blockers"),
+  const [bl,rs,ft,pl,tr,qt,wb]=await Promise.all([get("/api/data/blockers"),
     get("/api/data/resilience"),get("/api/data/features"),
-    getOn(["sec-learning"],"lab",()=>get("/api/shadow_learning/lab")),get("/api/data/pnl"),get("/api/data/trades?limit=200"),
+    get("/api/data/pnl"),get("/api/data/trades?limit=200"),
     get("/api/data/quote"),get("/api/data/webull")]);
   // (The daily research run's read, /api/research_daily, is no longer made: layout C, step 8.)
-  // MACD/RSI (paper): the operator's reversal rule, one more read started with the third batch and
-  // awaited after it, drawn from D.mr by its own block on Home.
-  const mrRead=get("/api/shadow_learning/macd_rsi");
   // Every endpoint the API serves is fetched by exactly one panel.
   // tests/test_dashboard_render.py enumerates the routes so a new one cannot
   // quietly join the ones that were served and read by nothing.
-  const [sg,rf,od,dd,pv,n2t,sh,mc,ib,ea,sw,pm,spnl]=await Promise.all([getOn(["sec-strategies"],"signals",()=>get("/api/shadow_learning/signals")),
-    get("/api/data/refusals"),
-    get("/api/shadow_learning/opening_drive"),get("/api/data/drawdown"),
+  const [rf,dd,pv,n2t,mc,ib,sw]=await Promise.all([
+    get("/api/data/refusals"),get("/api/data/drawdown"),
     get("/api/data/protection"),get("/api/data/news_to_trade"),
-    getOn(["sec-learning"],"shadow",()=>get("/api/shadow_learning/shadow")),get("/api/data/money_confidence"),get("/api/data/intraday"),
-    getOn(["sec-learning"],"exit_arms",()=>get("/api/shadow_learning/exit_arms")),get("/api/data/switches"),
-    getOn(["sec-learning"],"premarket",()=>get("/api/data/premarket")),getOn(["sec-strategies"],"shadow_pnl",()=>get("/api/shadow_learning/shadow_pnl"))]);
-  const mr=await mrRead;
+    get("/api/data/money_confidence"),get("/api/data/intraday"),get("/api/data/switches")]);
   // Everything this refresh read, held together with the instant it finished:
   // opening a tab redraws from THIS, and the header's clock and the charts'
   // "read at" are this instant, never the instant of the redraw.
-  const D={st,acct,pos,hp,mk,cy,nw,cf,lr,pt,fr,bl,rs,ft,lb,pl,tr,qt,wb,
-    sg,rf,od,dd,pv,n2t,sh,mc,ib,ea,sw,pm,spnl,at:Date.now()};
-  D.mr=mr;
-  // The learning loop's nightly report and the automatic-pause state (LEARNING-LOOP T3.5): one
-  // more read, drawn by the Shadow/Learning panel AND by the global strip's failure banner.
-  D.rl=await get("/api/shadow_learning/rule_loop");
-  // The MACD/RSI pages tab: ONE read that answers for all three symbols, drawn only on that tab.
-  D.mw=await getOn(["sec-strategies"],"watch_macd_rsi",()=>get("/api/shadow_learning/watch_macd_rsi?symbol=all"));
+  const D={st,acct,pos,hp,mk,cy,nw,cf,lr,pt,fr,bl,rs,ft,pl,tr,qt,wb,
+    rf,dd,pv,n2t,mc,ib,sw,at:Date.now()};
   // Long-term strategy (LONG-TERM, 27 Oct 2026): one more read, drawn on Home beside MACD/RSI.
   D.lt=await get("/api/paper_trading/long_term");
   // The Features tab's strategy/feature catalogue: one more read, drawn only on that tab.
   D.ss=await getOn(["sec-switches"],"strategy_status",()=>get("/api/data/strategy_status"));
-  // Per-strategy boxes (6 Nov 2026): potential/open/closed/all, one box per
-  // strategy, drawn on both Paper Trading (long_term) and Shadow/Learning
-  // (every other strategy plus the lab books) from this one read.
-  D.sbx=await get("/api/shadow_learning/strategy_boxes");
-  // Every trade made or would-have-made (item 17, 18 Nov 2026): ONE read, drawn by two panels
-  // (long_term on Paper Trading, every other strategy on Shadow/Learning). Named `atr`, never
-  // `at`: `D.at` is the refresh clock the header and ~25 stamps read.
+  // The long_term box (6 Nov 2026): potential/open/closed/all, drawn on Paper Trading from this one read.
+  D.sbx=await get("/api/paper_trading/strategy_boxes");
+  // Every trade made or would-have-made (item 17, 18 Nov 2026): ONE read, drawn by the paper trades panel.
+  // Named `atr`, never `at`: `D.at` is the refresh clock the header and ~25 stamps read.
   D.atr=await get("/api/data/all_trades?days=5");
-  // Parameter-tuning proposals + demotion verdicts (TRADE-LEARNING-LOOP, 7 Nov 2026),
-  // drawn only on the Shadow/Learning pane.
-  D.pp=await get("/api/data/parameter_proposals");
-  // Shadow auto-promotion audit trail (SHADOW-AUTO-PROMOTE, 9 Nov 2026), drawn only on the
-  // Shadow/Learning pane, beside the parameter proposals it is the automatic half of.
-  D.sap=await getOn(["sec-learning"],"shadow_auto_promotions",()=>get("/api/shadow_learning/shadow_auto_promotions"));
-  // opening_drive earn-back readiness (DRIVE-EARN-BACK, 11 Nov 2026), drawn only on the
-  // Shadow/Learning pane, beside the shadow auto-promotion audit trail it sits next to.
-  D.deb=await getOn(["sec-learning"],"drive_earn_back",()=>get("/api/shadow_learning/drive_earn_back"));
   D.secAgeMs=secAgesMs(startedMs);
   lastD=D;
   paint(D);
@@ -9385,13 +9194,14 @@ function paint(D){
   draw("sum-switches",()=>drawSecLine("switches",D));
   draw("sum-logs",()=>drawSecLine("logs",D));
   saveOpen();
-  const {st,acct,pos,hp,mk,cy,nw,cf,lr,pt,fr,bl,rs,ft,lb,pl,tr,qt,wb,
-    sg,rf,od,dd,pv,n2t,sh,mc,ib,ea,sw,pm,spnl}=D;
+  const {st,acct,pos,hp,mk,cy,nw,cf,lr,pt,fr,bl,rs,ft,pl,tr,qt,wb,
+    rf,dd,pv,n2t,mc,ib,sw}=D;
   draw("gstrip",()=>renderGlobalStrip(D));
   draw("sec-age-strategies",()=>secAgeLine("sec-strategies",D));
   draw("sec-age-learning",()=>secAgeLine("sec-learning",D));
   draw("sec-age-switches",()=>secAgeLine("sec-switches",D));
-  if(n2t&&n2t.cycle_seconds>0) pageCycleS=Number(n2t.cycle_seconds);
+  // The loop's cadence, from /api/status (G1, 5 Dec 2026: it was read from /api/news_to_trade before). A missing value keeps the 60 s default.
+  if(st&&st.cycle_seconds>0) pageCycleS=Number(st.cycle_seconds);
   const marketOpen = st ? st.market_open : null;
   pageMarketOpen=marketOpen;
   moneyConf=mc;
@@ -9400,7 +9210,6 @@ function paint(D){
   // UI-8 step 1: the two top-of-tab stats panels. Pure reads over data already
   // in hand above -- no new fetch, no new backend.
   draw("paper-stats",()=>renderPaperStats(tr,pl,D.sbx));
-  draw("shadow-stats",()=>keepOpen("shadow-stats",()=>renderShadowStats(lr,spnl,D.sbx,D.atr)));
 
   // Every renderer is drawn through `draw`: a panel that throws says so where
   // it failed and lets the rest of the page, and the header, be drawn.
@@ -9413,45 +9222,21 @@ function paint(D){
   draw("blockers",()=>renderBlockers(bl)); draw("resilience",()=>renderResilience(rs));
   draw("longterm",()=>renderLongTerm(D.lt));
   draw("strategy-boxes-paper",()=>keepOpen("strategy-boxes-paper",()=>{
-    $("strategy-boxes-paper").innerHTML=strategyBoxesHtml(D.sbx,"paper",D.pp);
+    $("strategy-boxes-paper").innerHTML=strategyBoxesHtml(D.sbx,D.atr);
   }));
-  draw("strategy-boxes-shadow",()=>keepOpen("strategy-boxes-shadow",()=>{
-    $("strategy-boxes-shadow").innerHTML=strategyBoxesHtml(D.sbx,"shadow",D.pp,D.atr);
-  }));
-  draw("all-trades-shadow",()=>{
-    $("all-trades-shadow").innerHTML=allTradesHtml(D.atr,"shadow");
-  });
   draw("all-trades-paper",()=>{
-    $("all-trades-paper").innerHTML=allTradesHtml(D.atr,"paper");
+    $("all-trades-paper").innerHTML=allTradesHtml(D.atr);
   });
-  draw("parameter-proposals",()=>{
-    $("parameter-proposals").innerHTML=parameterProposalsHtml(D.pp);
-  });
-  draw("drive-earn-back",()=>{
-    $("drive-earn-back").innerHTML=driveEarnBackHtml(D.deb);
-  });
-  draw("rule-loop",()=>renderRuleLoop(D.rl));
-  draw("shadow-auto-promotions",()=>keepOpen("shadow-auto-promotions",()=>{
-    $("shadow-auto-promotions").innerHTML=shadowAutoPromotionsHtml(D.sap);
-  }));
-  draw("macdrsi",()=>renderMacdRsi(D.mr));
-  draw("macdrsi-rows",()=>renderMacdRsiRows(D.mr),"row");
   draw("features",()=>renderFeatures(ft),"row");
   draw("stratfeatures",()=>renderStrategyStatus(D.ss),"row");
-  draw("lab",()=>keepOpen("lab",()=>renderLab(lb,D.sbx)),"row"); draw("days",()=>renderPnl(pl),"row");
+  draw("days",()=>renderPnl(pl),"row");
   draw("data-gex",()=>renderDataTab(mk));
   draw("trades",()=>keepOpen("trades",()=>renderTrades(tr,pl),tradeRowOpen,openTradeRow),"row");
   draw("positions",()=>renderPositions(pos,acct,mk,fr,st,cy),"row");
   lcWireButtons();     // (re)wire the Sell button(s) renderPositions may have just drawn
   draw("c-ext",()=>renderQuote(qt));
-  draw("signals",()=>renderSignals(sg,marketOpen,pageCycleS),"row");
   draw("refusals",()=>renderRefusals(rf),"row");
-  draw("top-picks",()=>renderShadow(sh),"row");
-  draw("exitarms",()=>renderExitArms(ea),"row");
-  draw("premarket",()=>renderPremarket(pm));
-  draw("mw-body-tsla",()=>renderMacdWatch(D.mw,"TSLA"));
   draw("switches",()=>keepOpen("switches",()=>renderSwitches(sw)),"row");
-  draw("c-drive",()=>renderDrive(od));
   draw("freshness",()=>renderFreshness(fr)); draw("webullpos",()=>renderWebull(wb),"row");
   // Header chips that do not depend on the status read.
   draw("c-open",()=>renderOpenChip(acct));
@@ -9616,7 +9401,7 @@ function paint(D){
   // decision since 2 Nov). `nw` and `n2t` are still fetched above, unconditionally
   // -- renderCalChip(nw) (the header's c-cal chip) and the cycle log's
   // cycleTimingCell(c, n2t.cycle_seconds) below still read them, and
-  // pageCycleS above is set from n2t.cycle_seconds. renderNewsFeed,
+  // pageCycleS above is set from st.cycle_seconds. renderNewsFeed,
   // renderNewsToTrade, newsCard, calendarBlock and reasonsById are left
   // defined (several have their own direct unit tests) but are no longer
   // called from here.
@@ -9707,12 +9492,6 @@ function paint(D){
   // with the rest of the Market detail above; `rg` (/api/regime) keeps being
   // fetched unconditionally. renderBars is left defined (its own direct unit
   // test) but no longer called from here.
-  // ---- learning
-  {
-    $("learning").innerHTML=learningPanelHtml(lr);
-    renderReadiness((lr&&lr.readiness)||null);
-  }
-
   // ---- health, positions, rejections, cycles
   // A failed read is not an empty one. `(hp||[])`, `(cl||[])`,
   // `Object.entries(rj||{})` and `(cy||[])` each turned "did not answer" into
@@ -9736,13 +9515,15 @@ function paint(D){
   // with a `needs` count is the honest state for a path that has not yet
   // reached the sample floor -- it is not "nothing learned", it is "not enough
   // yet", and the two read very differently to someone watching.
-  const pp=(lr&&lr.path_performance)||{};
+  // Only the long_term row (removal of 5 Dec 2026, G1): the paths of the removed strategies stay in lessons.json and are not drawn.
+  const ppAll=(lr&&lr.path_performance)||{};
+  const pp=ppAll.long_term?{long_term:ppAll.long_term}:{};
   const ppKeys=Object.keys(pp);
   if(!ppKeys.length){
     // Cleared, not left drawing the last paths it drew (survivor 17).
     const lb0=$("learnpaths");
     if(lb0)lb0.innerHTML='<tr><td colspan="5" class="empty">'
-      +(lr?"no path graded yet":"/api/learning did not answer — nothing here is current")
+      +(lr?"no long_term path graded yet":"/api/learning did not answer — nothing here is current")
       +'</td></tr>';
   }
   if(ppKeys.length){
@@ -9887,16 +9668,6 @@ function paint(D){
           +`ledger</div>`;
     }
   }
-  // DRIVE-LOCK (21 Nov 2026): the judged record each path is held at (display only; textContent, no markup).
-  const judgedBox=$("learnjudged");
-  if(judgedBox){
-    const judgedMarks=(lr&&lr.judged_at_floor)||{};
-    judgedBox.textContent=Object.keys(judgedMarks).map(k=>{
-      const m=judgedMarks[k]||{};
-      return k+": judged at "+(Number(m.n)||0)+" windows ("+(Number(m.wins)||0)+" right), first seen "
-        +String(m.seen_at||"").slice(0,10);
-    }).join("; ");
-  }
   }
   {
   const cb=$("cycles");cb.innerHTML="";
@@ -9907,7 +9678,7 @@ function paint(D){
     tr.innerHTML=`<td>${esc(c.at.slice(11,19))}</td><td>${esc(c.level)}</td>`
       +`<td class="muted">${esc(c.clusters)}n</td><td>${esc(c.candidates)}c</td>`
       +`<td>${c.orders?'<span style="color:var(--accent)">'+esc(c.orders)+'</span>':'·'}</td>`
-      +`<td style="font-size:10px">${cycleTimingCell(c, n2t&&n2t.cycle_seconds)}</td>`
+      +`<td style="font-size:10px">${cycleTimingCell(c, st&&st.cycle_seconds)}</td>`
       +`<td>${det.html}</td>`;
     cb.appendChild(tr);
   }

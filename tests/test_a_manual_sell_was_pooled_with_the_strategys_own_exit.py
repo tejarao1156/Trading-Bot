@@ -122,7 +122,8 @@ def _write(conn, *, key, occ, qty, price, at, meta=None, venue="webull", sell=Fa
     from tbot.broker.base import Fill, OrderStatus, PlacedOrder
     from tbot.risk.order import Leg, OrderIntent, Side
     from tbot.storage.trades import record_order
-    from tests.test_readiness_reads_the_ledger import FEES, TRADING_TS, quote
+    from tests._ledger_support import FEES
+    from tests.test_risk_rules import TRADING_TS, quote
 
     record_order(conn, PlacedOrder(
         order_id=f"{venue}-{key}", idempotency_key=key, status=OrderStatus.FILLED,
@@ -137,7 +138,7 @@ def _write(conn, *, key, occ, qty, price, at, meta=None, venue="webull", sell=Fa
 
 def test_the_exit_reason_comes_from_the_exit_orders_own_meta(tmp_path):
     from tbot.storage.db import connect, migrate
-    from tests.test_readiness_reads_the_ledger import OCC
+    from tests._ledger_support import OCC
 
     base = dt.datetime(2026, 11, 20, 15, 0, tzinfo=dt.UTC)
     conn = connect(tmp_path / "tbot.sqlite3")
@@ -168,7 +169,7 @@ def test_an_unreadable_ledger_gives_no_reasons_not_an_empty_map():
 # ledger holding a manual Sell and a rule's own exit, and read the row the page reads.
 def _loop_with_a_manual_sell(tmp_path):
     from tbot.storage.db import connect, migrate
-    from tests.test_readiness_reads_the_ledger import OCC
+    from tests._ledger_support import OCC
 
     base = dt.datetime(2026, 11, 20, 15, 0, tzinfo=dt.UTC)
     conn = connect(tmp_path / "tbot.sqlite3")
@@ -231,7 +232,7 @@ def test_an_unknown_exit_reason_was_kept_as_a_reason(tmp_path):
     left OUT of the map (unknown is not a reason), so ``exit_unknown`` counts it. With ``unknown``
     kept as a word the lot would read as a known, non-manual exit and ``exit_unknown`` would fall."""
     from tbot.storage.db import connect, migrate
-    from tests.test_readiness_reads_the_ledger import OCC
+    from tests._ledger_support import OCC
 
     base = dt.datetime(2026, 11, 20, 15, 0, tzinfo=dt.UTC)
     conn = connect(tmp_path / "tbot.sqlite3")
