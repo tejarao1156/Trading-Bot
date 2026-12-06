@@ -43,6 +43,84 @@ IDS_THAT_WENT = frozenset({
     "c-level", "c-pnl-week", "c-pnl-all",
 })
 
+# 5 Dec 2026 (removal of every strategy but long_term, group G1; plan Table 2): these ids went with the panels of the
+# removed strategies (the drive chip and its earn-back panel, the signal desk's line, exit arms, the Strategy lab, MACD/RSI and
+# its watch, the shadow boxes, glance table and trades, the pre-market call, parameter proposals, the rule loop, auto-promotion,
+# Top picks, the readiness gate, the learning summary and the drive-lock notes).
+IDS_REMOVED_5_DEC_2026 = frozenset({
+    "all-trades-shadow",
+    "all-trades-shadow-sec",
+    "c-drive",
+    "deskline",
+    "drive-earn-back",
+    "drive-earn-back-sec",
+    "exitarms",
+    "exitarms-asof",
+    "exitarms-note",
+    "exitarms-sec",
+    "exitarms-state",
+    "lab",
+    "labgate",
+    "labnote",
+    "learning",
+    "learnjudged",
+    "learnwindownote",
+    "macdrsi",
+    "macdrsi-asof",
+    "macdrsi-head",
+    "macdrsi-note",
+    "macdrsi-rows",
+    "macdrsi-sec",
+    "mw-asof-tsla",
+    "mw-body-tsla",
+    "mw-learned",
+    "mw-note-tsla",
+    "mw-sec-tsla",
+    "mw-state",
+    "mw-static-tsla",
+    "parameter-proposals",
+    "parameter-proposals-sec",
+    "pm-look",
+    "pm-never",
+    "pm-outage",
+    "pm-state",
+    "premarket",
+    "premarket-asof",
+    "premarket-note",
+    "premarket-sec",
+    "readygate",
+    "readynotes",
+    "readysummary",
+    "rule-loop",
+    "rule-loop-sec",
+    "shadow-auto-promotions",
+    "shadow-auto-promotions-sec",
+    "shadow-stats",
+    "shadow-stats-sec",
+    "shadownote",
+    "shadowstatus",
+    "signals",
+    "signalsnote",
+    "strategy-boxes-shadow",
+    "strategy-boxes-shadow-sec",
+    "t-all-trades-shadow",
+    "t-drive-earn-back",
+    "t-exitarms",
+    "t-lab",
+    "t-macdrsi",
+    "t-mw-tsla",
+    "t-parameter-proposals",
+    "t-premarket",
+    "t-readytier",
+    "t-rule-loop",
+    "t-shadow",
+    "t-shadow-auto-promotions",
+    "t-shadow-stats",
+    "t-signals",
+    "t-strategy-boxes-shadow",
+    "top-picks",
+})
+
 
 @pytest.fixture(scope="module")
 def browser():
@@ -238,10 +316,11 @@ def test_a_panel_was_lost_when_the_tabs_went():
     decision of his (the tabs, Current trades, the header's level, week and all-time chips, the Shadow tab's age line)."""
     before = set(json.loads(IDS_BEFORE.read_text(encoding="utf-8")))
     now = set(re.findall(r'\bid="([^"]+)"', HTML))
-    lost = sorted(before - now - IDS_THAT_WENT)
+    lost = sorted(before - now - IDS_THAT_WENT - IDS_REMOVED_5_DEC_2026)
     assert not lost, f"element ids that were on the page before layout C and are not now: {lost}"
     assert len(before) > 150, "the list of old ids is too short to prove anything"
     assert "c-level" not in now and "tabs" not in now
+    assert not (IDS_REMOVED_5_DEC_2026 & now), "an id of a removed panel is back on the page"
 
 
 @pytest.mark.parametrize("width,height", SIZES)
@@ -270,38 +349,36 @@ def test_the_standing_sell_alarm_was_hidden_in_a_closed_section(browser):
 
 def test_an_opened_section_showed_old_figures_without_their_age(browser):
     """A route drawn in one section only is read once a minute while that section is closed (the last answer is kept). When it is
-    older than two polls the section says so, closed or open. Once the section is open the next poll reads it and the line goes."""
+    older than two polls the section says so, closed or open. Once the section is open the next poll reads it and the line goes.
+    5 Dec 2026 (removal, group G1): the one such route left is the strategy catalogue of the Switches section."""
     page, errors, _ = open_page(browser)
     page.evaluate("() => { for (const c of SLOW_READS.values()) c.readAt -= 40000; }")
     _refresh(page)
-    for sec in ("learning", "strategies", "switches"):
-        shown = page.evaluate("""(s) => { const e = document.getElementById('sec-age-' + s);
-            return {hidden: e.hidden, text: e.textContent}; }""", sec)
-        assert shown["hidden"] is False and "read 4" in shown["text"] and "ago" in shown["text"], (sec, shown)
-        assert "once a minute" in shown["text"] and "at each poll" in shown["text"], shown
-    _open(page, "sec-learning")
+    shown = page.evaluate("""() => { const e = document.getElementById('sec-age-switches');
+        return {hidden: e.hidden, text: e.textContent}; }""")
+    assert shown["hidden"] is False and "read 4" in shown["text"] and "ago" in shown["text"], shown
+    assert "once a minute" in shown["text"] and "at each poll" in shown["text"], shown
+    _open(page, "sec-switches")
     _refresh(page)
-    after = page.evaluate("() => ({learning: document.getElementById('sec-age-learning').hidden, "
-                          "strategies: document.getElementById('sec-age-strategies').hidden})")
-    assert after["learning"] is True, "the open section was read again and still said its figures were old"
-    assert after["strategies"] is False, "a closed section stopped saying its figures were old"
+    after = page.evaluate("() => document.getElementById('sec-age-switches').hidden")
+    assert after is True, "the open section was read again and still said its figures were old"
     page.close()
     assert not errors, errors
 
 
-def _lab_reads(requests) -> int:
-    return sum(1 for m, u in requests if m == "GET" and "/shadow_learning/lab" in u)
+def _status_reads(requests) -> int:
+    return sum(1 for m, u in requests if m == "GET" and "/data/strategy_status" in u)
 
 
 def test_a_closed_section_was_read_at_every_poll(browser):
-    """The ten slow routes cost 3.7 s of the bot's own process at each poll. With their sections closed they are read once a
+    """The slow routes cost the bot's own process at each poll. With their sections closed they are read once a
     minute and the last answer is kept."""
     page, errors, requests = open_page(browser)
-    base = _lab_reads(requests)
-    assert base >= 1, "the first poll did not read the lab"
+    base = _status_reads(requests)
+    assert base >= 1, "the first poll did not read the strategy catalogue"
     for _ in range(3):
         _refresh(page)
-    assert _lab_reads(requests) == base, "a closed section's route was read at every poll"
+    assert _status_reads(requests) == base, "a closed section's route was read at every poll"
     page.close()
     assert not errors, errors
 
@@ -309,11 +386,11 @@ def test_a_closed_section_was_read_at_every_poll(browser):
 def test_an_open_section_was_read_once_a_minute(browser):
     """With the section that draws a route open, the route is read at every poll: the reader sees current figures."""
     page, errors, requests = open_page(browser)
-    _open(page, "sec-learning")
-    base = _lab_reads(requests)
+    _open(page, "sec-switches")
+    base = _status_reads(requests)
     _refresh(page)
     _refresh(page)
-    assert _lab_reads(requests) >= base + 2, "an open section's route was not read at every poll"
+    assert _status_reads(requests) >= base + 2, "an open section's route was not read at every poll"
     page.close()
     assert not errors, errors
 

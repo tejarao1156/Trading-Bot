@@ -301,7 +301,8 @@ def test_the_entry_stated_a_constant_the_page_does_not_hold():
     assert "margin-left:calc(398px - 100vw + var(--sbw,0px))" not in _paragraph("**What changes, the frame", "**What changes, step 3")
     assert "45vh" in page and "60vh" in page and "45% of the screen high (60% under 1,100 px)" in entry
     reads = set(re.findall(r'get\("(/api/[a-z_/]+)', page))
-    assert len(reads) == 42 and "reads 42 routes at each poll where it read 50" in entry
+    # 5 Dec 2026 (removal, group G1): the page reads 29 routes now; the entry's 42 is the record of 26 Nov.
+    assert len(reads) == 29 and "reads 42 routes at each poll where it read 50" in entry
     for path in EIGHT:
         assert f"`{path}`" in entry, f"the entry does not name the stopped read {path}"
         assert not any(read.endswith(path.split("/api/", 1)[1]) for read in reads), f"the page still reads {path}"
@@ -373,8 +374,10 @@ def test_the_entry_named_a_pinned_test_file_that_is_not_there():
     entry = _entry()
     named = sorted(set(re.findall(r"`(tests/[A-Za-z0-9_/]+\.py)`", entry)))
     assert len(named) >= 40, len(named)
+    from tests._model_layer_removed import exists_or_removed
+
     for rel in named:
-        assert (ROOT / rel).exists(), f"{rel} is named by the entry and is not on the tree"
+        assert exists_or_removed(ROOT, rel), f"{rel} is named by the entry and is not on the tree"
     pinned = _paragraph("**Pinned tests that changed", "**Gates, said plainly.**")
     files = re.findall(r"`(tests/[A-Za-z0-9_/]+\.py)`", pinned)
     assert len(files) == len(set(files)), "a pinned test file is listed twice"

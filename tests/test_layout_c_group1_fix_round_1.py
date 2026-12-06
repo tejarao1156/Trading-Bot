@@ -196,7 +196,8 @@ def test_a_tier_name_or_a_gate_string_reached_a_section_line_as_markup(tmp_path)
     routes_ = hostile(hostile_routes())
     st = dict(routes_["/api/status"])
     tiers = dict(st["strategy_tiers"])
-    tiers["tiers"] = {HOSTILE + "long_term": "paper", HOSTILE + "macd_rsi": "shadow"}
+    # 5 Dec 2026 (removal, group G1): long_term is the only strategy; the Strategies line says only its fixed words.
+    tiers["tiers"] = {"long_term": "paper", HOSTILE + "macd_rsi": "shadow"}
     st["strategy_tiers"] = tiers
     routes_["/api/status"] = st
     # The gate keeps a valid time (the prefix on `as_of` makes it unreadable and the line then names no refusal at all, so `plain` and
@@ -207,10 +208,10 @@ def test_a_tier_name_or_a_gate_string_reached_a_section_line_as_markup(tmp_path)
          "newest": {"as_of": "2026-11-26T15:28:00-05:00", "names_long_term": True}}]}
     routes_["/api/blockers"] = bl
     out = _run_hostile(tmp_path, routes_, ("sum-strategies", "sum-why"))
-    assert "paper orders: " in out["sum-strategies"] and "record only: " in out["sum-strategies"], out["sum-strategies"]
+    assert "long_term: paper orders" in out["sum-strategies"], out["sum-strategies"]
     for id_, html in out.items():
         assert "<img src=x" not in html.lower(), f"#{id_} holds a server string as markup: {html[:200]}"
-    assert "&lt;img src=x" in out["sum-strategies"].lower(), "the canary: the tier name was not drawn at all"
+    assert "img" not in out["sum-strategies"].lower(), "a server string reached the Strategies line"
     assert "&lt;img src=x" in out["sum-why"].lower() and "newest refusal" in out["sum-why"], "the canary: the gate's strings were not drawn at all"
 
 
