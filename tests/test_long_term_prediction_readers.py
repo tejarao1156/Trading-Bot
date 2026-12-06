@@ -223,12 +223,8 @@ REVIEWED_READERS: dict[str, tuple[str, str, dict[str, int]]] = {
             "uses strategy_unfilled_what_if_since_version": 2,
         },
     ),
-    "src/tbot/web/api.py": (
-        CUT,
-        "Shows demotion_verdict and independent_n per strategy, the numbers the tuner reads, so the "
-        "panels follow the cut. Display only. It also calls compute_eligibility for opening_drive. (D12, 25 Nov 2026: the model console's two uses of demotion_verdict went with it.)",
-        {"uses compute_eligibility": 2, "uses demotion_verdict": 2},
-    ),
+    # (5 Dec 2026, removal group G1: src/tbot/web/api.py no longer reads the table or its outcomes: the parameter-proposal
+    # and drive earn-back routes that did are gone.)
     "src/tbot/shadow_learning/learning/drive_earn_back.py": (
         OTHER,
         "Calls compute_eligibility for opening_drive only, so long_term rows are never asked for "

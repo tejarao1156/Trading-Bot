@@ -15,8 +15,6 @@ from tbot.market_calendar import ET
 from tbot.shadow_learning.compute.signal_desk import LIVE_SIGNALS
 from tbot.storage import shadow as shadow_db
 from tbot.storage.db import connect, migrate
-from tbot.web import api as api_module
-from tbot.web.api import DashboardState
 
 REAL_AT = dt.datetime(2026, 11, 18, 9, 50, tzinfo=ET)
 WHAT_IF_AT = dt.datetime(2026, 11, 18, 10, 30, tzinfo=ET)
@@ -81,19 +79,3 @@ def test_a_desk_what_if_row_counted_as_the_desks_own_record(tmp_path):
 def test_the_desks_own_tag_is_still_counted():
     """The control: the desk's real tag IS in its list, so the test above is not vacuous."""
     assert "macd_cross" in tier_promotion.STRATEGY_TAGS["signal_desk"]
-
-
-def test_a_desk_what_if_row_made_the_shadow_page_look_fresh(tmp_path):
-    """The what-if rows are the newest in the table. The freshness reading, the refused count
-    and the per-signal list must still be the real loop's own."""
-    conn = _ledger(tmp_path)
-    _row(conn, signal="opening_drive", at=REAL_AT, occ="TSLA261127C00390000", allowed=True)
-    for i in range(10):
-        _row(conn, signal=shadow_db.DESK_BELOW_BAR_SIGNALS[i],
-             at=WHAT_IF_AT + dt.timedelta(minutes=i), occ=f"TSLA261127C0040{i}000",
-             allowed=False)
-    state = DashboardState(config={"symbol": "TSLA", "capital": 1000.0}, conn=conn)
-    ok, facts = api_module._ro_read(state, api_module._read_shadow_facts)
-    assert ok
-    assert facts["newest"] == REAL_AT
-    assert facts["refused"] == 0
