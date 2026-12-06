@@ -33,9 +33,13 @@ import tbot.app as app_module
 import tbot.engine as engine_module
 from tbot.broker.base import BrokerError, Fill, OrderStatus, PlacedOrder
 from tbot.broker.simulator import SimulatedBroker
+from tbot.compute.greeks import bs_delta, bs_price
+from tbot.compute.timeto import years_to_expiry
 from tbot.config import load_config
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.data.held_read import HeldRead, HeldReadResult
+from tbot.data.news import EventClass, NewsCluster, NewsItem
+from tbot.data.rates import rate_basis
 from tbot.engine import Engine
 from tbot.market_calendar import ET
 from tbot.ops.health import CapabilityLadder, SourceRegistry
@@ -117,27 +121,58 @@ CALLS = ((425.0, 0.40, 9.90), (430.0, 0.37, 9.10), (435.0, 0.34, 8.40), (440.0, 
 PUTS = ((375.0, -0.40, 9.90), (370.0, -0.37, 9.10), (365.0, -0.34, 8.40), (360.0, -0.31, 7.70), (355.0, -0.28, 7.00))
 
 
-def make_quote(expiry: dt.date, strike: float, right: str, delta: float, ask: float, *, bid: float | None = None, now: dt.datetime | None = None) -> OptionQuote:
-    bid = round(ask - 0.10, 2) if bid is None else bid
+def make_quote(expiry: dt.date, strike: float, right: str, delta: float, ask: float, *, bid: float | None = None, now: dt.datetime | None = None,
+               spread: float = 0.10) -> OptionQuote:
+    bid = round(ask - spread, 2) if bid is None else bid
     return OptionQuote(
         occ_symbol=occ_for(expiry, strike, right), root="TSLA", expiry=expiry, right=right, strike=strike, bid=bid, ask=ask,
         bid_size=50, ask_size=50, last=round((bid + ask) / 2.0, 4), volume=1000, open_interest=3000, iv=0.45, delta=delta,
         gamma=0.01, theta=-0.6, vega=0.3, quoted_at=now)
 
 
-def build_chain(day: dt.date, now: dt.datetime, *, bids: dict[str, float] | None = None, drop: tuple[str, ...] = ()) -> list[OptionQuote]:
-    """Every call and put of the 28-day expiry. ``bids`` overrides a contract's bid (its ask follows at +0.10); ``drop`` removes contracts."""
+#: at-the-money contracts (too dear for the $1,000 cap): they give the volatility surface the 28-day reading the drive's rich-expiry skip needs
+ATM_CALLS = ((395.0, 0.55, 17.0), (400.0, 0.50, 14.5), (405.0, 0.46, 12.5))
+
+
+def model_quote(expiry: dt.date, strike: float, right: str, now: dt.datetime, *, spread: float, iv: float = 0.45) -> OptionQuote:
+    """A quote priced AT the surface's own volatility (Black-Scholes at ``iv``, the model the repricer inverts), so the repricer finds it fairly priced."""
+    t = years_to_expiry(now, expiry)
+    rate = rate_basis(t, now=now).rate
+    mid = bs_price(SPOT, strike, t, iv, right, rate)
+    delta = bs_delta(SPOT, strike, t, iv, right, rate)
+    return make_quote(expiry, strike, right, delta, round(mid + spread / 2, 2), bid=round(mid - spread / 2, 2), now=now)
+
+
+def build_chain(day: dt.date, now: dt.datetime, *, bids: dict[str, float] | None = None, drop: tuple[str, ...] = (), atm: bool = False,
+                spread: float = 0.10, model: bool = False) -> list[OptionQuote]:
+    """Every call and put of the 28-day expiry. ``bids`` overrides a contract's bid (its ask follows at +0.10); ``drop`` removes contracts;
+    ``atm`` adds the at-the-money pairs."""
     expiry = expiry_for(day)
     out: list[OptionQuote] = []
+    if model:
+        for strikes, right in ((tuple(c[0] for c in ATM_CALLS) + tuple(c[0] for c in CALLS), "C"), (tuple(c[0] for c in ATM_CALLS) + tuple(c[0] for c in PUTS), "P")):
+            for strike in strikes:
+                occ = occ_for(expiry, strike, right)
+                if occ in drop:
+                    continue
+                if bids and occ in bids:
+                    out.append(make_quote(expiry, strike, right, 0.3 if right == "C" else -0.3, round(bids[occ] + spread, 2), bid=bids[occ], now=now))
+                else:
+                    out.append(model_quote(expiry, strike, right, now, spread=spread))
+        return out
+    if atm:
+        for strike, delta, ask in ATM_CALLS:
+            out.append(make_quote(expiry, strike, "C", delta, ask, now=now, spread=spread))
+            out.append(make_quote(expiry, strike, "P", -delta, ask, now=now, spread=spread))
     for right, table in (("C", CALLS), ("P", PUTS)):
         for strike, delta, ask in table:
             occ = occ_for(expiry, strike, right)
             if occ in drop:
                 continue
             if bids and occ in bids:
-                out.append(make_quote(expiry, strike, right, delta, round(bids[occ] + 0.10, 2), bid=bids[occ], now=now))
+                out.append(make_quote(expiry, strike, right, delta, round(bids[occ] + spread, 2), bid=bids[occ], now=now))
             else:
-                out.append(make_quote(expiry, strike, right, delta, ask, now=now))
+                out.append(make_quote(expiry, strike, right, delta, ask, now=now, spread=spread))
     return out
 
 
@@ -281,12 +316,14 @@ def tape_price(day: dt.date, kind: str):
     def price(d: dt.date, i: int) -> float:
         if kind == "flat" or d != day:
             return SPOT
+        if kind == "early_up":                                              # +0.5% by 09:40 and stays: a direction exists at 09:49 too
+            return round(SPOT * (1.0 + 0.005 * min(1.0, i / 10.0)), 2)
         step = 0.0 if i < 5 else min(1.0, (i - 5) / 25.0)
         return round(SPOT * (1.0 + (0.003 if kind == "up" else -0.003) * step), 2)
     return price
 
 
-def make_bar_stage(tmp: pathlib.Path, days: tuple[dt.date, ...], kind: str):
+def make_bar_stage(tmp: pathlib.Path, days: tuple[dt.date, ...], kind: Any):
     """The real ``_BarStage`` over a fake Webull reader that releases a minute once it has ended (the wiring of ``rehearse_open.py``)."""
     from tbot.data.bars import Bar, BarSeries
 
@@ -300,7 +337,7 @@ def make_bar_stage(tmp: pathlib.Path, days: tuple[dt.date, ...], kind: str):
         def __init__(self):
             self.truth = {}
             for day in days:
-                price = tape_price(day, kind)
+                price = kind if callable(kind) else tape_price(day, kind)
                 for i in range(390):
                     ts = dt.datetime(day.year, day.month, day.day, 9, 30, tzinfo=ET) + dt.timedelta(minutes=i)
                     p = price(day, i)
@@ -363,6 +400,14 @@ class World:
     held: list[str]
     last_seen: dict[str, OptionQuote] = dataclasses.field(default_factory=dict)
     orders_seen: int = 0
+    atm: bool = False
+    spread: float = 0.10
+    others: bool = False
+    news: list = dataclasses.field(default_factory=list)                  # clusters handed to the proposer at the next cycle (the news part's own input)
+    other: list = dataclasses.field(default_factory=list)                 # what the removable proposers put forward, per cycle (never in the golden)
+    lt_refusal_keys: set = dataclasses.field(default_factory=set)         # (rule, detail, contract) of long_term's refusals, to select its rows
+    lt_error_texts: set = dataclasses.field(default_factory=set)
+    lt_decision_ids: set = dataclasses.field(default_factory=set)
 
 
 def _optional(name: str):
@@ -398,10 +443,36 @@ def _note_orders(world_getter, drive_log, macd_runtime, ltlog, conn, config):
     return on_order
 
 
-def build_world(tmp: pathlib.Path, *, day: dt.date = NORMAL_DAY, now: dt.datetime | None = None, tape: str = "up", venue_script=None,
+#: the sessions before NORMAL_DAY that a tape with history carries (Thanksgiving and the half day of 27 Nov are left out)
+HISTORY_DAYS = (dt.date(2026, 11, 24), dt.date(2026, 11, 25), dt.date(2026, 11, 30), dt.date(2026, 12, 1))
+
+
+def history_tape(day: dt.date, *, peak_minute: int = 12, top: float = 0.006, dip: float = 0.002):
+    """A tape for the scenarios in which MACD/RSI and the drive really propose: four sessions rising from 380 to 400, then (``day``) up ``top`` by
+    ``peak_minute`` and back ``dip`` by 10:00. At 10:00 it gives MACD/RSI a PUT signal (RSI over the lenient line, the histogram just turned
+    down), the drive an up move of +0.4% and ``long_term`` an up direction: three proposers, two sides, one tape."""
+    def price(d: dt.date, i: int) -> float:
+        if d in HISTORY_DAYS:
+            n = HISTORY_DAYS.index(d) * 390 + i
+            return round(380 + 20 * n / (len(HISTORY_DAYS) * 390), 2)
+        if d != day:
+            return SPOT
+        if i <= peak_minute:
+            return round(SPOT * (1 + top * i / peak_minute), 2)
+        return round(SPOT * (1 + top - dip * min(1.0, (i - peak_minute) / max(1, 30 - peak_minute))), 2)
+    return price
+
+
+def build_world(tmp: pathlib.Path, *, day: dt.date = NORMAL_DAY, now: dt.datetime | None = None, tape: Any = "up", venue_script=None,
                 extra_rows: dict[str, Any] | None = None, lots: tuple[dict, ...] = (), conn: sqlite3.Connection | None = None,
-                seed_restart: bool = False, with_drive: bool = True, process_started: dt.datetime | None = None, cash: float = 1000.0) -> World:
-    """One real engine and one real proposer over a synthetic day. ``lots``: held lots, each ``{"strike", "right", "paid", "tagged"}``."""
+                seed_restart: bool = False, with_drive: bool = True, process_started: dt.datetime | None = None, cash: float = 1000.0,
+                float_amount: float | None = None, others: bool = False) -> World:
+    """One real engine and one real proposer over a synthetic day. ``lots``: held lots, each ``{"strike", "right", "paid", "tagged"}``.
+
+    ``others``: the world in which the drive and MACD/RSI really propose beside ``long_term`` (they stay shadow, so they send no order): the tape carries
+    four earlier sessions (MACD/RSI needs 35 closed five-minute bars), at-the-money contracts and 40 daily closes give the surface the 28-day reading the
+    drive's rich-expiry skip needs, spreads are 4 cents (R6's friction line), and the book's mandate is $2,000, as on the live book (a drive budget of $800,
+    not $400). Pass ``tape=history_tape(day)``. ``float_amount``: the mandate alone."""
     now = now or at(day, 10, 0)
     tmp.mkdir(parents=True, exist_ok=True)
     config, built_in, table, env = live_config(tmp, extra_rows)
@@ -412,21 +483,25 @@ def build_world(tmp: pathlib.Path, *, day: dt.date = NORMAL_DAY, now: dt.datetim
     clock = HostClock(now + dt.timedelta(seconds=20))
     fake_time = FakeTime()
     exit_rules = exit_rules_from(config)
-    stage = make_bar_stage(tmp, (day,), tape)
+    stage = make_bar_stage(tmp, (*HISTORY_DAYS, day) if others else (day,), tape)
     drive_log = _wire_drive() if with_drive else None
     macd_runtime = _wire_macd(conn)
     ltlog = LongTermLog(path=None)
-    pf = Portfolio(starting_cash=cash)                                    # $1,000 keeps most scenarios to one lot at a time; the scenarios of R21, R22 and a second lot pass more
+    pf = Portfolio(starting_cash=cash, float_amount=float_amount if float_amount is not None else (2000.0 if others else None))                                    # $1,000 keeps most scenarios to one lot at a time; the scenarios of R21, R22 and a second lot pass more
     carrier = object.__new__(app_module.Application)
     carrier.conn, carrier.config, carrier.dashboard = conn, config, state
     world = World(day=day, tmp=tmp, config=config, built_in=built_in, table=table, env=env, conn=conn, state=state, engine=None, venue=None,  # type: ignore[arg-type]
                   portfolio=pf, ltlog=ltlog, clock=clock, reader=None, fake_time=fake_time, bar_stage=stage, carrier=carrier,  # type: ignore[arg-type]
                   quotes=[], chain_bids={}, chain_drop=(), now=now, untagged=set(), outcomes=[], held=[])
+    world.atm = world.others = others
+    if others:
+        world.spread = 0.04
+        state.daily_closes = [round(SPOT * (1 + (0.028 if i % 2 else -0.028)), 2) for i in range(40)]
     world.reader = EntryReader(world)
     world.venue = ScriptedVenue(now, venue_script)
     opened = now - dt.timedelta(minutes=30)
     for lot in lots:
-        occ = occ_for(expiry_for(day), lot["strike"], lot.get("right", "C"))
+        occ = occ_for(lot.get("expiry", expiry_for(day)), lot["strike"], lot.get("right", "C"))
         when = lot.get("opened_at", opened)
         pf.apply_fill(Fill(occ_symbol=occ, quantity=1, price=lot["paid"], fees=0.0, filled_at=when, spread_at_fill=0.04),
                       fill_key=f"buy-{occ}-{when.isoformat()}")
@@ -438,7 +513,7 @@ def build_world(tmp: pathlib.Path, *, day: dt.date = NORMAL_DAY, now: dt.datetim
         world.chain_bids[occ] = lot.get("bid", lot["paid"])
 
     def chain(_now: dt.datetime) -> ChainSnapshot:
-        world.quotes = build_chain(day, world.now, bids=world.chain_bids, drop=world.chain_drop)
+        world.quotes = build_chain(day, world.now, bids=world.chain_bids, drop=world.chain_drop, atm=world.atm, spread=world.spread, model=world.others)
         for q in world.quotes:
             if q.occ_symbol in world.held or q.occ_symbol in {p.occ_symbol for p in pf.open_positions}:
                 world.last_seen[q.occ_symbol] = q
@@ -463,7 +538,15 @@ def build_world(tmp: pathlib.Path, *, day: dt.date = NORMAL_DAY, now: dt.datetim
         from tbot.storage.db import write_lock
         proposer_kwargs["entry_iv"] = EntryIvHistory(conn, write_lock())
     positional = (drive_log,) if drive_log is not None and "drive_log" in inspect.signature(app_module._make_proposer).parameters else ()
-    propose = app_module._make_proposer(config, state, *positional, **_accepts(app_module._make_proposer, proposer_kwargs))
+    real_propose = app_module._make_proposer(config, state, *positional, **_accepts(app_module._make_proposer, proposer_kwargs))
+
+    def propose(snapshot, clusters, result):
+        """The proposer, handed the news cluster a scenario asks for this cycle (the news part is wired as ``test_entry_selection.py`` wires it)."""
+        news, world.news = world.news, []
+        intents = real_propose(snapshot, list(clusters) + news, result)
+        world.other.append({"at": result.at.isoformat(), "strategies": sorted({str((i.meta or {}).get("strategy")) for i in intents}),
+                            "contracts": sorted({str((i.meta or {}).get("strategy")) + ":" + i.legs[0].quote.occ_symbol for i in intents})})
+        return intents
     scratch = tmp / "halts"
     scratch.mkdir(exist_ok=True)
     engine_kwargs: dict[str, Any] = dict(
@@ -502,9 +585,18 @@ def restart_seeds(world: World) -> None:
             fn(world.engine, world.conn, now=stamp)
 
 
+def news_cluster(at: dt.datetime, outlets: int = 4) -> NewsCluster:
+    """Four independent outlets on one bearish story (``tests/test_entry_selection.py``'s ``_cluster``): the news part's own buy, an UNTAGGED order."""
+    return NewsCluster(
+        cluster_id="c1",
+        items=[NewsItem(news_id=f"n{i}", source=src, title="Tesla recalls 200,000 Model Y over a brake defect", published_ts=at, origin_domain=f"{src}.com")
+               for i, src in enumerate(("sec_edgar", "cnbc", "marketwatch", "reuters_business")[:outlets])],
+        event_class=EventClass.RECALL)
+
+
 # ----------------------------------------------------------------------------- one cycle, and what it left
 def cycle(world: World, now: dt.datetime, *, bids: dict[str, float] | None = None, drop: tuple[str, ...] | None = None,
-          reader_mode: str | None = None, script: list[str] | None = None) -> Any:
+          reader_mode: str | None = None, script: list[str] | None = None, news: int | bool = False) -> Any:
     """One real ``Engine.tick`` at ``now``, preceded by the bar stage's cycle (as ``run_once`` does) and followed by the writers the application runs."""
     world.now = now
     world.venue.clock = now
@@ -517,6 +609,8 @@ def cycle(world: World, now: dt.datetime, *, bids: dict[str, float] | None = Non
         world.reader.mode = reader_mode
     if script is not None:
         world.venue.script = list(script)
+    if news:
+        world.news = [news_cluster(now, 4 if news is True else int(news))]
     world.bar_stage.begin_cycle(now)
     world.bar_stage.refresh(now)
     keep_sources_fresh(world.engine.ladder, now)
@@ -524,6 +618,16 @@ def cycle(world: World, now: dt.datetime, *, bids: dict[str, float] | None = Non
     snap = world.engine.last_snapshot
     world.carrier._record_shadow_loop(result, snap, resolve=False)
     world.carrier._record_refusals(now, result)
+    for intent, d in result.priced_candidates:
+        if is_long_term(intent):
+            for v in d.failures:
+                world.lt_refusal_keys.add((v.rule, v.detail[:400], intent.legs[0].quote.occ_symbol))
+    for err in result.errors:
+        if "long_term" in str(err) or "long-term" in str(err):
+            world.lt_error_texts.add(str(err)[:app_module._REFUSAL_DETAIL_CHARS])
+    for order in result.orders:
+        if is_long_term(order.intent):
+            world.lt_decision_ids.add(order.idempotency_key)
     world.outcomes.append(summarise(world, result))
     return result
 
@@ -587,10 +691,7 @@ _DROP_COLUMNS = {"id", "rank", "created_at", "recorded_at", "updated_at"}
 
 
 def _rows(conn: sqlite3.Connection, table: str, where: str = "", params: tuple = ()) -> list[dict]:
-    try:
-        cur = conn.execute(f"SELECT * FROM {table} {where}", params)
-    except sqlite3.Error:
-        return []
+    cur = conn.execute(f"SELECT * FROM {table} {where}", params)       # a failing query FAILS the test: an error is never read as "no rows"
     names = [d[0] for d in cur.description]
     out = []
     for raw in cur.fetchall():
@@ -604,19 +705,46 @@ def _rows(conn: sqlite3.Connection, table: str, where: str = "", params: tuple =
 
 
 def long_term_records(world: World) -> dict:
-    """The ``long_term`` records written after the intents: the prediction row, the decision features, the sizing overlay, the gate-first row, and the
-    decision and refusal rows that name a ``long_term`` contract or note."""
+    """The ``long_term`` records written after the intents: the prediction row, the decision features, the sizing overlay, the gate-first row, the
+    refusal rows (``rejection``) that carry one of ``long_term``'s refusals or notes, and the decision rows (``decision``) of its orders.
+
+    ``rejection`` and ``decision`` name a contract by ``contract_id``, so they are joined to ``option_contract`` for its OCC symbol. A refusal row is
+    ``long_term``'s when its ``(rule, detail, contract)`` is one a ``long_term`` candidate was refused with, or its detail is a ``long_term`` note of
+    the cycle; a decision row is ``long_term``'s when its id is the idempotency key of a ``long_term`` order. Nothing here swallows an error."""
     conn = world.conn
-    lt_contracts = sorted({row["contract"] for out in world.outcomes for row in out["intents"]})
-    marks = ",".join("?" for _ in lt_contracts) or "''"
-    rejection = _rows(conn, "rejection", f"WHERE occ_symbol IN ({marks}) OR detail LIKE '%long%term%' OR rule_code LIKE '%LONG%'", tuple(lt_contracts)) if lt_contracts else \
-        _rows(conn, "rejection", "WHERE detail LIKE '%long%term%' OR rule_code LIKE '%LONG%'")
-    decision = _rows(conn, "decision", f"WHERE occ_symbol IN ({marks})", tuple(lt_contracts)) if lt_contracts else []
+    rejections = conn.execute(
+        "SELECT r.rule_code, r.detail, c.occ_symbol FROM rejection r LEFT JOIN option_contract c ON c.contract_id = r.contract_id").fetchall()
+    refusals = sorted(
+        ({"rule_code": rule, "detail": detail, "occ_symbol": occ} for rule, detail, occ in rejections
+         if (rule, detail, occ) in world.lt_refusal_keys or (occ is None and detail in world.lt_error_texts)),
+        key=lambda r: json.dumps(r, sort_keys=True))
+    ids = sorted(world.lt_decision_ids)
+    marks = ",".join("?" for _ in ids)
+    decisions = [] if not ids else sorted(
+        ({"decision_id": did, "action": action, "qty": qty, "limit_price": _num(limit), "confidence": _num(conf), "capability_level": level,
+          "rationale": rationale, "occ_symbol": occ}
+         for did, action, qty, limit, conf, level, rationale, occ in conn.execute(
+             f"SELECT d.decision_id, d.action, d.qty, d.limit_price, d.confidence, d.capability_level, d.rationale, c.occ_symbol FROM decision d "
+             f"LEFT JOIN option_contract c ON c.contract_id = d.contract_id WHERE d.decision_id IN ({marks})", ids).fetchall()),
+        key=lambda r: json.dumps(r, sort_keys=True))
     return {
         "long_term_prediction": _rows(conn, "long_term_prediction"), "long_term_decision_features": _rows(conn, "long_term_decision_features"),
         "long_term_sizing_overlay": _rows(conn, "long_term_sizing_overlay"), "long_term_gate_first": _rows(conn, "long_term_gate_first"),
-        "rejection_long_term": rejection, "decision_long_term": decision,
+        "rejection_long_term": refusals, "decision_long_term": decisions,
     }
+
+
+def foreign_buys(world: World) -> list[dict]:
+    """EVERY buy the venue saw whose strategy is not ``long_term``: the golden's scenarios send none (a shadow strategy's tier holds its order; the news
+    and desk parts clear no bar). The golden holds ``[]`` here, so a buy of another strategy fails the comparison, and
+    ``test_a_scenario_sent_an_order_for_another_strategy`` runs the scenarios and asserts it again."""
+    out = []
+    for intent, key in world.venue.submitted:
+        if bool((intent.meta or {}).get("exit")) or intent.legs[0].side.value != "buy":
+            continue
+        if not is_long_term(intent):
+            out.append({"contract": intent.legs[0].quote.occ_symbol, "strategy": str((intent.meta or {}).get("strategy")), "key": key})
+    return out
 
 
 def collect(world: World) -> dict:
@@ -627,4 +755,5 @@ def collect(world: World) -> dict:
                           "reason": str((i.meta or {}).get("reason")) if (i.meta or {}).get("exit") else None}
                          for i, _k in world.venue.submitted if is_long_term(i) or bool((i.meta or {}).get("exit"))],
         "open_lots": sorted(p.occ_symbol for p in world.engine.portfolio.open_positions),
+        "not_long_term_buys": foreign_buys(world),
     }
