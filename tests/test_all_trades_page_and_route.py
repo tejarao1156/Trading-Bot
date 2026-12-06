@@ -303,7 +303,7 @@ def test_a_lot_that_is_not_long_terms_was_drawn_like_any_other(ledger):
     for s in quiet["days"][0]["strategies"]:
         if s["name"] == "macd_rsi":
             assert atpaper(s) == 0
-    assert "macd_rsi" not in _render(quiet)
+    assert ">macd_rsi</div>" not in _render(quiet)      # (the sources list below names the tables, not the strategy)
 
 
 def atpaper(strategy: dict) -> int:
