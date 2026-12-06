@@ -18,6 +18,8 @@ tests/macd_rsi_support.py	B	G4	2	no
 tests/premarket_wiring_support.py	B	G9	2	no
 tests/profit_turn_paths.py	B	G6	5	no
 tests/profit_turn_replay.py	B	G6	7	no
+tests/removal_review_gate/compare_reviews.py	F	G4	4	YES
+tests/removal_review_gate/run_reviews.py	F	G4	2	no
 tests/test_a_boundary_test_kept_guarding_a_module_path_after_the_module_moved.py	D	ANY	1	no
 tests/test_a_boundary_test_kept_guarding_a_shadow_module_path_after_it_moved.py	D	ANY	1	no
 tests/test_a_cancelled_entry_was_graded_as_a_trade.py	B	G5	1	no
@@ -278,6 +280,7 @@ tests/test_research.py	B	G6	11	no
 tests/test_research_daily.py	BD	ANY,G4,G6	7	no
 tests/test_rest3_lab_core.py	B	G4	9	no
 tests/test_retired_model_keys_ignore_the_environment.py	BD	ANY,G4	9	no
+tests/test_review_compare_script.py	F	G4	3	YES
 tests/test_review_decide_order.py	BF	G4,G5	6	no
 tests/test_review_learns_claude_md_entry.py	CDEF	ANY,G4,G5	20	YES
 tests/test_review_learns_fix_round1.py	BCF	G4,G5	7	no

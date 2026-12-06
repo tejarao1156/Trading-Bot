@@ -1347,8 +1347,8 @@ B import of a removed module at load	tests/test_vrp_shadow_storage.py	18	G4 to G
 B import of a removed module at load	tests/test_vrp_shadow_storage.py	18	G4 to G10 (by module)	tbot.shadow_learning.storage.vrp_shadow.open_structure [not lazy]
 B import of a removed module at load	tests/test_vrp_shadow_storage.py	18	G4 to G10 (by module)	tbot.shadow_learning.storage.vrp_shadow.resolve_structure [not lazy]
 B import of a removed module at load	tests/test_vrp_shadow_storage.py	18	G4 to G10 (by module)	tbot.shadow_learning.storage.vrp_shadow.update_mark [not lazy]
-B import of a removed module at load	tests/test_webull_bars_wiring.py	38	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive [not lazy]
-B import of a removed module at load	tests/test_webull_bars_wiring.py	38	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.OpeningDriveLog [not lazy]
+B import of a removed module at load	tests/test_webull_bars_wiring.py	37	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive [not lazy]
+B import of a removed module at load	tests/test_webull_bars_wiring.py	37	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive.OpeningDriveLog [not lazy]
 B import of a removed module at load	tests/ui2b_ledger.py	14	G6	tbot.storage.exit_shadow [not lazy]
 B import of a removed module at load	tests/ui2b_ledger.py	14	G6	tbot.storage.exit_shadow.price_exit_shadow_verdict [not lazy]
 B import of a removed module at load	tests/ui2b_ledger.py	14	G6	tbot.storage.exit_shadow.record_exit_shadow_ineligible [not lazy]
@@ -1886,7 +1886,7 @@ B import of a test helper that goes at load	tests/test_the_profit_floor_changed_
 B import of a test helper that goes at load	tests/test_the_replay_refused_a_long_term_buy_by_r7_that_the_live_engine_allows.py	40	G4	tests._rule_loop_support
 B import of a test helper that goes at load	tests/test_the_replay_refused_a_long_term_buy_by_r7_that_the_live_engine_allows.py	41	G4	tests._rule_replay_support
 B import of a test helper that goes at load	tests/test_trend_strength_reading.py	27	G9	tests.legacy_drive_trigger
-B import of a test helper that goes at load	tests/test_webull_bars_wiring.py	40	G9	tests.legacy_chart_gate
+B import of a test helper that goes at load	tests/test_webull_bars_wiring.py	46	G9	tests.legacy_chart_gate
 B import of a test helper that goes at load	tests/ui7_routes.py	15	G4	tests.rule_loop_support
 B import of a test helper that goes inside a function	tests/_entry_arms_support.py	156	G9	tests.legacy_drive_trigger
 B import of a test helper that goes inside a function	tests/test_long_term_event_flatten_same_day_lot.py	209	G4	tests._rule_loop_support
@@ -2084,6 +2084,12 @@ F read of a document or rule file of a removed feature	tests/_rule_loop_support.
 LONG-TERM [not lazy]
 F read of a document or rule file of a removed feature	tests/_rule_loop_support.py	162	G4, G5	``macd_rsi@base`` as it was before 21 Nov 2026 (L3-1), when it equalled the strategy under the
 SHIPP [not lazy]
+F read of a document or rule file of a removed feature	tests/removal_review_gate/compare_reviews.py	61	G4, G5	(?<![\w.])/[^\s'\"`]*?/(eod|rules-daily|console)/ [not lazy]
+F read of a document or rule file of a removed feature	tests/removal_review_gate/compare_reviews.py	160	G4, G5	rules-daily/ [not lazy]
+F read of a document or rule file of a removed feature	tests/removal_review_gate/compare_reviews.py	161	G4, G5	rules-daily/ [not lazy]
+F read of a document or rule file of a removed feature	tests/removal_review_gate/compare_reviews.py	206	G4, G5	a reference run folder (holds eod/, rules-daily/, console/) [not lazy]
+F read of a document or rule file of a removed feature	tests/removal_review_gate/run_reviews.py	47	G4, G5	rules-daily [not lazy]
+F read of a document or rule file of a removed feature	tests/removal_review_gate/run_reviews.py	153	G4, G5	a NEW folder; the runner writes <out>/eod, <out>/rules-daily and <out>/console [not lazy]
 F read of a document or rule file of a removed feature	tests/test_daily_review_fix_round_script.py	108	G4, G5	rules-daily [not lazy]
 F read of a document or rule file of a removed feature	tests/test_daily_review_money_claude_md_entry.py	28	G4, G5	rules-daily [not lazy]
 F read of a document or rule file of a removed feature	tests/test_daily_review_money_claude_md_entry.py	196	G4, G5	docs/rules-daily/README.md [not lazy]
@@ -2141,6 +2147,9 @@ F read of a document or rule file of a removed feature	tests/test_registration_p
 F read of a document or rule file of a removed feature	tests/test_registration_pin_step.py	517	G4, G5	sealed opening-drive-arms-preregistration-2026-11-22.md: rules/seed/opening_drive@adx20.json: change [not lazy]
 F read of a document or rule file of a removed feature	tests/test_registration_pin_step.py	522	G4, G5	rules/seed/macd_rsi@base.json [not lazy]
 F read of a document or rule file of a removed feature	tests/test_registration_pin_step.py	524	G4, G5	rules/seed/macd_rsi@base.json: the sealed file is missing [not lazy]
+F read of a document or rule file of a removed feature	tests/test_review_compare_script.py	79	G4, G5	rules-daily [not lazy]
+F read of a document or rule file of a removed feature	tests/test_review_compare_script.py	82	G4, G5	rules-daily [not lazy]
+F read of a document or rule file of a removed feature	tests/test_review_compare_script.py	83	G4, G5	rules-daily [not lazy]
 F read of a document or rule file of a removed feature	tests/test_review_decide_order.py	156	G4, G5	rules-daily [not lazy]
 F read of a document or rule file of a removed feature	tests/test_review_decide_order.py	337	G4, G5	rules-daily [not lazy]
 F read of a document or rule file of a removed feature	tests/test_review_decide_order.py	345	G4, G5	rules-daily [not lazy]

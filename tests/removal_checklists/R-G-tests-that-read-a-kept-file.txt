@@ -1,5 +1,6 @@
 tests/_model_layer_removed.py
 tests/conftest.py
+tests/removal_review_gate/compare_reviews.py
 tests/test_bad_settings_copy_claude_md_entry.py
 tests/test_cache_boot_warning_claude_md_entry.py
 tests/test_capability_level_claude_md_entry.py
@@ -42,12 +43,14 @@ tests/test_reachable_range_claude_md_entry.py
 tests/test_remove_pyth_claude_md_entry.py
 tests/test_remove_spy_qqq_claude_md_entry.py
 tests/test_replay_r7_claude_md_entry.py
+tests/test_review_compare_script.py
 tests/test_review_learns_claude_md_entry.py
 tests/test_rule_review_cannot_reach_the_live_desk.py
 tests/test_spy_and_qqq_are_gone.py
 tests/test_stall_tracer_off_claude_md_entry.py
 tests/test_state_archive_claude_md_entry.py
 tests/test_take_profit_shadow_claude_md_entry.py
+tests/test_the_two_settings_copies_are_equal.py
 tests/test_ui_layout_c_group1_claude_md_entry.py
 tests/test_ui_steps_1_and_2_claude_md_entry.py
 tests/test_what_if_ladder_claude_md_entry.py

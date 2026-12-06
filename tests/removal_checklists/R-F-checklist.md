@@ -1,6 +1,6 @@
 # R-F: the checklist of kept tests whose pins move from group to group
 
-Built by G0a on 6 Dec 2026 (plan R-F (5)). The search is `build_checklists.py` (a syntax-tree and text search over every test file of the tree, 1,488 files); its
+Built by G0a on 6 Dec 2026 (plan R-F (5)). The search is `build_checklists.py` (a syntax-tree and text search over every test file of the tree; re-run on the merged head `294b32ed`: 2,188 hits in 437 files, 44 of them also read a kept file); its
 output is `R-F-search-results.tsv` (every hit: category, file, line, group, text) and `R-F-files-by-group.tsv` (one row for each file with a hit; the last column says
 whether the file also reads a kept file). The plan says plainly that the lists it names are what review found and are not complete: this is the full search, and R-G
 (the two-tree check) finds what the search misses.
@@ -43,9 +43,27 @@ pass on the rollback tree too. The search cannot tell the two apart for a file t
 | the 5 hits of "collected test items" and the 67 "count compared with a text, a list or another file" in `R-F-search-results.tsv` (category D) | most are `len(names) >= N` floors on names an entry lists, which accept growth but not loss | the group that deletes a test an entry names (it is then on the removed-names list) | the floors read `removed_test`; see the E rows for the named-test checks |
 | the 29 hits of "named test function required" (category E) | `def {name}(` must be in a corpus | a group that deletes a test | each already accepts `removed_test` in the 11 files G0a edited; the rest (`test_bad_settings_copy`, `test_cache_boot_warning`, `test_capability_level`, `test_close_sale_holds`, `test_daily_invariants`, `test_daily_review_money`, `test_evening_20_nov`, `test_host_clock_alarm`, `test_long_term_stop*`, `test_money_figures`, `test_more_tesla`, `test_night_quote`, `test_opening_drive_arms`, `test_remove_pyth`, `test_stall_tracer`, `test_take_profit_shadow`, `test_what_if_ladder`) are edited by the group that deletes a test they name; each names tests of KEPT files today |
 
-Category C (path of a removed file in a string, 77 hits), B (imports of a removed module or a test helper that goes, 1,892 hits in 442 files) and F (a document or rule file of a
-removed feature, 98 hits) are in the `.tsv`. The kept files among them (the `claude_md` tests and the review, rule-loop and state-archive tests that read removed paths) are
+Category C (path of a removed file in a string, 77 hits), B (imports of a removed module or a test helper that goes, 1,892 hits) and F (a document or rule file of a
+removed feature, 107 hits) are in the `.tsv`. The kept files among them (the `claude_md` tests and the review, rule-loop and state-archive tests that read removed paths) are
 R-F (2) work for the group named in column 4 of the `.tsv`; G0a did the ones the plan named and the ones in the table above.
+
+## Note 2: what a lazy read does to the other checks of the same test (said plainly, per file)
+
+`import_unless_removed` and `read_unless_removed` call `pytest.skip`, which stops the WHOLE calling test. So once the module or file is removed, every check of that test
+that comes after the call is not run (it is "skipped", not "passed"). `import_if_present` and `exists_or_removed` do not skip: the caller keeps its other checks. This is the
+plan's wording for R-F (2) ("skips only when the path is on the removed-names list and absent"). Per file, as edited by G0a:
+
+| File | Helper | What is lost once the thing is removed |
+|---|---|---|
+| `tests/test_replay_r7_claude_md_entry.py` (`:101-102`) | `import_unless_removed` (two imports in one test) | the whole test is skipped: its other checks (the replay's R7 predicate against the entry's words) are not run after G4 deletes `shadow_learning.rules`. The entry's other tests stay |
+| `tests/test_learning_loop_claude_md_entry.py` (`:120`) | `read_unless_removed` | the test is skipped at the read of `replay.py`: the checks after it (and the reads of `report.py`, `nightly.py`, `scripts/rule_loop.py`, which are guarded separately) are not run after G4 |
+| `tests/test_review_learns_claude_md_entry.py` (the README, `_readme()`) | `read_unless_removed` | each test that reads `docs/rules-daily/README.md` is skipped if G5 deletes it (it rewrites it, so this is not expected); the `promotion_freeze` import uses `import_if_present`, which keeps the other checks |
+| `tests/test_half_day_rehearsal_claude_md_entry.py` (`:186`) | `import_if_present` | NOT a whole-test skip: only the check of the three Lab books is left out once G6 removes the Lab; the rest of the test runs |
+| `tests/test_night_21_nov_claude_md_entries.py` (`:812`) | `import_if_present` | NOT a whole-test skip: only the `LIVE_ENTRY_MAX_AGE_S` check is left out once G4 removes `frozen` |
+| `tests/test_decision_rows_claude_md_entry.py` | `exists_or_removed` and `removed_test` only | no skip: a listed file may be absent and a listed test may be missing; every check still runs |
+
+Where the plan's wording is too weak for a file (the replay_r7 test, where one module in the middle of the test removes the rest), the group that deletes the module should split that
+test in two (the part that reads the module, and the part that does not) in the same change, so the other checks keep running.
 
 ## Open points for the coordinator
 
