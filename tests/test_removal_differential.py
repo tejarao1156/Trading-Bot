@@ -142,7 +142,7 @@ def test_every_long_term_rule_and_exit_has_a_scenario_that_fails_without_it():
     assert len([o for c in g["untagged_giveback_rebought_contract"]["cycles"] for o in c["orders"] if o["reason"] == "giveback"]) == 2
 
 
-def _buys(scenario) -> list:
+def _golden_buys(scenario) -> list:
     return [o for c in scenario["cycles"] for o in c["orders"] if o["status"] == "filled" and not o["exit"]]
 
 
@@ -157,9 +157,9 @@ def test_the_last_entry_buffer_is_refused_at_its_edge_and_on_the_half_day():
     scenario would fail (mutant K4 of the independent verifier of G0, 6 Dec 2026)."""
     g = _golden()
     for name in ("last_entry_buffer_1529_full_day", "last_entry_buffer_1230_half_day"):
-        assert _buffer_notes(g[name]) and not _buys(g[name]), name
+        assert _buffer_notes(g[name]) and not _golden_buys(g[name]), name
         assert all(not c["orders"] for c in g[name]["cycles"]), name
-    assert len(_buys(g["last_entry_buffer_1528_full_day"])) == 1 and not _buffer_notes(g["last_entry_buffer_1528_full_day"])
+    assert len(_golden_buys(g["last_entry_buffer_1528_full_day"])) == 1 and not _buffer_notes(g["last_entry_buffer_1528_full_day"])
 
 
 def _live_runs(tmp_path):
