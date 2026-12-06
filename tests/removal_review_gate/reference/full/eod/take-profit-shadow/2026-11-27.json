@@ -1,0 +1,178 @@
+{
+ "candidates": {
+  "rows": 163,
+  "rules": {
+   "control_15": {
+    "all_paired": 163,
+    "all_sum": null,
+    "fallbacks": 0,
+    "g": null,
+    "graded": 6,
+    "paired": 6,
+    "target_max": 0.15,
+    "target_median": 0.15,
+    "target_min": 0.15,
+    "unpaired": 0
+   },
+   "fixed_10": {
+    "all_paired": 163,
+    "all_sum": -384.99,
+    "fallbacks": 0,
+    "g": -9.166478,
+    "graded": 6,
+    "paired": 6,
+    "target_max": 0.1,
+    "target_median": 0.1,
+    "target_min": 0.1,
+    "unpaired": 0
+   },
+   "fixed_20": {
+    "all_paired": 163,
+    "all_sum": 324.99,
+    "fallbacks": 0,
+    "g": 0.0,
+    "graded": 6,
+    "paired": 6,
+    "target_max": 0.2,
+    "target_median": 0.2,
+    "target_min": 0.2,
+    "unpaired": 0
+   },
+   "reachable": {
+    "all_paired": 163,
+    "all_sum": -613.99,
+    "fallbacks": 4,
+    "g": 9.166478,
+    "graded": 6,
+    "paired": 6,
+    "target_max": 0.3,
+    "target_median": 0.177499,
+    "target_min": 0.06,
+    "unpaired": 0
+   },
+   "spread_x4": {
+    "all_paired": 163,
+    "all_sum": 205.0,
+    "fallbacks": 0,
+    "g": 0.0,
+    "graded": 6,
+    "paired": 6,
+    "target_max": 0.2,
+    "target_median": 0.160643,
+    "target_min": 0.1,
+    "unpaired": 0
+   },
+   "time_left": {
+    "all_paired": 163,
+    "all_sum": -324.99,
+    "fallbacks": 0,
+    "g": -9.166478,
+    "graded": 6,
+    "paired": 6,
+    "target_max": 0.113437,
+    "target_median": 0.079386,
+    "target_min": 0.06,
+    "unpaired": 0
+   },
+   "trail_after_15": {
+    "all_paired": 163,
+    "all_sum": 61.0,
+    "fallbacks": 0,
+    "g": 9.166478,
+    "graded": 6,
+    "paired": 6,
+    "target_max": 0.3,
+    "target_median": 0.3,
+    "target_min": 0.3,
+    "unpaired": 0
+   }
+  },
+  "thinned": 6
+ },
+ "close": "13:00 close",
+ "control_hash": "42eb32191de7",
+ "control_hashes": [
+  "42eb32191de7"
+ ],
+ "counted": false,
+ "day": "2026-11-27",
+ "day_type": {
+  "bars": 210,
+  "close": 400.0,
+  "expected": 210,
+  "flip_label": "choppy",
+  "flips": 2,
+  "high": 401.18,
+  "label": "trend",
+  "low": 384.66,
+  "open": 391.33,
+  "ratio": 0.524818,
+  "why": null
+ },
+ "degraded": false,
+ "family": "tp-shadow-A1",
+ "in_sample": false,
+ "not_counted": [
+  "STALE: the grader's dials table no longer says the live rules (long_term_first_entry_min: the grader's table says 1.0, the live settings say 20.0; long_term_stop_second_reading: the grader's table says False, the live settings say True): add a dated row and run the session again"
+ ],
+ "notes": [],
+ "real": {
+  "complete": 5,
+  "fidelity": {
+   "lots": 4,
+   "manual": 1,
+   "max_abs": 5.0,
+   "mean_abs": 1.25,
+   "same_reason": 4,
+   "within_15": 4
+  },
+  "left_out": 0,
+  "left_out_why": [],
+  "lots": 5,
+  "manual": 1,
+  "read": true,
+  "rules": {
+   "control_15": {
+    "mean": -22.1344,
+    "n": 5,
+    "sum": -110.67
+   },
+   "fixed_10": {
+    "mean": -6.9999,
+    "n": 5,
+    "sum": -35.0
+   },
+   "fixed_20": {
+    "mean": 13.9997,
+    "n": 5,
+    "sum": 70.0
+   },
+   "reachable": {
+    "mean": -1.0,
+    "n": 5,
+    "sum": -5.0
+   },
+   "spread_x4": {
+    "mean": 0.0,
+    "n": 5,
+    "sum": 0.0
+   },
+   "time_left": {
+    "mean": -6.9999,
+    "n": 5,
+    "sum": -35.0
+   },
+   "trail_after_15": {
+    "mean": -1.0,
+    "n": 5,
+    "sum": -5.0
+   }
+  },
+  "unmatched": 0
+ },
+ "schema": 1,
+ "stale": [
+  "long_term_first_entry_min: the grader's table says 1.0, the live settings say 20.0",
+  "long_term_stop_second_reading: the grader's table says False, the live settings say True"
+ ]
+}

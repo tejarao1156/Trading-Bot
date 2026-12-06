@@ -1,0 +1,181 @@
+{
+ "candidates": {
+  "rows": 260,
+  "rules": {
+   "control_15": {
+    "all_paired": 260,
+    "all_sum": null,
+    "fallbacks": 0,
+    "g": null,
+    "graded": 11,
+    "paired": 11,
+    "target_max": 0.15,
+    "target_median": 0.15,
+    "target_min": 0.15,
+    "unpaired": 0
+   },
+   "fixed_10": {
+    "all_paired": 260,
+    "all_sum": 559.99,
+    "fallbacks": 0,
+    "g": 9.999794,
+    "graded": 11,
+    "paired": 11,
+    "target_max": 0.1,
+    "target_median": 0.1,
+    "target_min": 0.1,
+    "unpaired": 0
+   },
+   "fixed_20": {
+    "all_paired": 260,
+    "all_sum": -929.98,
+    "fallbacks": 0,
+    "g": 0.0,
+    "graded": 11,
+    "paired": 11,
+    "target_max": 0.2,
+    "target_median": 0.2,
+    "target_min": 0.2,
+    "unpaired": 0
+   },
+   "reachable": {
+    "all_paired": 260,
+    "all_sum": -2104.96,
+    "fallbacks": 3,
+    "g": 0.0,
+    "graded": 11,
+    "paired": 11,
+    "target_max": 0.3,
+    "target_median": 0.224891,
+    "target_min": 0.06,
+    "unpaired": 0
+   },
+   "spread_x4": {
+    "all_paired": 260,
+    "all_sum": -284.99,
+    "fallbacks": 0,
+    "g": 0.0,
+    "graded": 11,
+    "paired": 11,
+    "target_max": 0.197531,
+    "target_median": 0.161383,
+    "target_min": 0.1,
+    "unpaired": 0
+   },
+   "time_left": {
+    "all_paired": 260,
+    "all_sum": 175.0,
+    "fallbacks": 0,
+    "g": 0.0,
+    "graded": 11,
+    "paired": 11,
+    "target_max": 0.15,
+    "target_median": 0.125823,
+    "target_min": 0.06,
+    "unpaired": 0
+   },
+   "trail_after_15": {
+    "all_paired": 260,
+    "all_sum": -1494.97,
+    "fallbacks": 0,
+    "g": 0.0,
+    "graded": 11,
+    "paired": 11,
+    "target_max": 0.3,
+    "target_median": 0.3,
+    "target_min": 0.3,
+    "unpaired": 0
+   }
+  },
+  "thinned": 11
+ },
+ "close": "normal close",
+ "control_hash": "cb2f6fa4179a",
+ "control_hashes": [
+  "cb2f6fa4179a"
+ ],
+ "counted": false,
+ "day": "2026-11-24",
+ "day_type": {
+  "bars": 390,
+  "close": 384.68,
+  "expected": 390,
+  "flip_label": "choppy",
+  "flips": 9,
+  "high": 390.09,
+  "label": "choppy",
+  "low": 375.5,
+  "open": 383.89,
+  "ratio": 0.054147,
+  "why": null
+ },
+ "degraded": false,
+ "family": "tp-shadow-A1",
+ "in_sample": true,
+ "not_counted": [
+  "in sample (before Fri 27 Nov 2026): shown, never counted; the family was chosen on these days",
+  "STALE: the grader's dials table no longer says the live rules (long_term_first_entry_min: the grader's table says 1.0, the live settings say 20.0; long_term_profit_floor_level: the grader's table says 0.0, the live settings say 0.05; long_term_stop_fraction: the grader's table says 0.15, the live settings say 0.1; long_term_stop_second_reading: the grader's table says False, the live settings say True): add a dated row and run the session again"
+ ],
+ "notes": [],
+ "real": {
+  "complete": 6,
+  "fidelity": {
+   "lots": 6,
+   "manual": 0,
+   "max_abs": 5.0,
+   "mean_abs": 1.67,
+   "same_reason": 6,
+   "within_15": 6
+  },
+  "left_out": 0,
+  "left_out_why": [],
+  "lots": 6,
+  "manual": 0,
+  "read": true,
+  "rules": {
+   "control_15": {
+    "mean": -69.3014,
+    "n": 6,
+    "sum": -415.81
+   },
+   "fixed_10": {
+    "mean": -8.3332,
+    "n": 6,
+    "sum": -50.0
+   },
+   "fixed_20": {
+    "mean": 6.6665,
+    "n": 6,
+    "sum": 40.0
+   },
+   "reachable": {
+    "mean": -25.8328,
+    "n": 6,
+    "sum": -155.0
+   },
+   "spread_x4": {
+    "mean": -8.3332,
+    "n": 6,
+    "sum": -50.0
+   },
+   "time_left": {
+    "mean": 0.0,
+    "n": 6,
+    "sum": 0.0
+   },
+   "trail_after_15": {
+    "mean": -17.4996,
+    "n": 6,
+    "sum": -105.0
+   }
+  },
+  "unmatched": 0
+ },
+ "schema": 1,
+ "stale": [
+  "long_term_first_entry_min: the grader's table says 1.0, the live settings say 20.0",
+  "long_term_profit_floor_level: the grader's table says 0.0, the live settings say 0.05",
+  "long_term_stop_fraction: the grader's table says 0.15, the live settings say 0.1",
+  "long_term_stop_second_reading: the grader's table says False, the live settings say True"
+ ]
+}

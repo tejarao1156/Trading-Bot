@@ -1,0 +1,173 @@
+{
+ "candidates": {
+  "rows": 190,
+  "rules": {
+   "control_15": {
+    "all_paired": 190,
+    "all_sum": null,
+    "fallbacks": 0,
+    "g": null,
+    "graded": 7,
+    "paired": 7,
+    "target_max": 0.15,
+    "target_median": 0.15,
+    "target_min": 0.15,
+    "unpaired": 0
+   },
+   "fixed_10": {
+    "all_paired": 190,
+    "all_sum": 499.99,
+    "fallbacks": 0,
+    "g": 4.285626,
+    "graded": 7,
+    "paired": 7,
+    "target_max": 0.1,
+    "target_median": 0.1,
+    "target_min": 0.1,
+    "unpaired": 0
+   },
+   "fixed_20": {
+    "all_paired": 190,
+    "all_sum": -267.99,
+    "fallbacks": 0,
+    "g": 0.0,
+    "graded": 7,
+    "paired": 7,
+    "target_max": 0.2,
+    "target_median": 0.2,
+    "target_min": 0.2,
+    "unpaired": 0
+   },
+   "reachable": {
+    "all_paired": 190,
+    "all_sum": 217.0,
+    "fallbacks": 0,
+    "g": 0.0,
+    "graded": 7,
+    "paired": 7,
+    "target_max": 0.175607,
+    "target_median": 0.100933,
+    "target_min": 0.06,
+    "unpaired": 0
+   },
+   "spread_x4": {
+    "all_paired": 190,
+    "all_sum": -103.0,
+    "fallbacks": 0,
+    "g": 0.0,
+    "graded": 7,
+    "paired": 7,
+    "target_max": 0.196185,
+    "target_median": 0.156426,
+    "target_min": 0.1,
+    "unpaired": 0
+   },
+   "time_left": {
+    "all_paired": 190,
+    "all_sum": 784.98,
+    "fallbacks": 0,
+    "g": 5.714168,
+    "graded": 7,
+    "paired": 7,
+    "target_max": 0.117386,
+    "target_median": 0.085549,
+    "target_min": 0.06,
+    "unpaired": 0
+   },
+   "trail_after_15": {
+    "all_paired": 190,
+    "all_sum": -272.99,
+    "fallbacks": 0,
+    "g": 0.0,
+    "graded": 7,
+    "paired": 7,
+    "target_max": 0.3,
+    "target_median": 0.3,
+    "target_min": 0.3,
+    "unpaired": 0
+   }
+  },
+  "thinned": 7
+ },
+ "close": "normal close",
+ "control_hash": "90d37159b115",
+ "control_hashes": [
+  "90d37159b115"
+ ],
+ "counted": true,
+ "day": "2026-12-02",
+ "day_type": {
+  "bars": 390,
+  "close": 424.59,
+  "expected": 390,
+  "flip_label": "choppy",
+  "flips": 2,
+  "high": 427.86,
+  "label": "choppy",
+  "low": 415.48,
+  "open": 419.89,
+  "ratio": 0.379645,
+  "why": null
+ },
+ "degraded": false,
+ "family": "tp-shadow-A1",
+ "in_sample": false,
+ "not_counted": [],
+ "notes": [],
+ "real": {
+  "complete": 1,
+  "fidelity": {
+   "lots": 1,
+   "manual": 0,
+   "max_abs": 0.01,
+   "mean_abs": 0.01,
+   "same_reason": 1,
+   "within_15": 1
+  },
+  "left_out": 0,
+  "left_out_why": [],
+  "lots": 1,
+  "manual": 0,
+  "read": true,
+  "rules": {
+   "control_15": {
+    "mean": 19.8685,
+    "n": 1,
+    "sum": 19.87
+   },
+   "fixed_10": {
+    "mean": 0.0,
+    "n": 1,
+    "sum": 0.0
+   },
+   "fixed_20": {
+    "mean": 0.0,
+    "n": 1,
+    "sum": 0.0
+   },
+   "reachable": {
+    "mean": 0.0,
+    "n": 1,
+    "sum": 0.0
+   },
+   "spread_x4": {
+    "mean": 0.0,
+    "n": 1,
+    "sum": 0.0
+   },
+   "time_left": {
+    "mean": 0.0,
+    "n": 1,
+    "sum": 0.0
+   },
+   "trail_after_15": {
+    "mean": 0.0,
+    "n": 1,
+    "sum": 0.0
+   }
+  },
+  "unmatched": 0
+ },
+ "schema": 1,
+ "stale": []
+}

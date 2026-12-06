@@ -1,0 +1,181 @@
+{
+ "candidates": {
+  "rows": 306,
+  "rules": {
+   "control_15": {
+    "all_paired": 306,
+    "all_sum": null,
+    "fallbacks": 0,
+    "g": null,
+    "graded": 12,
+    "paired": 12,
+    "target_max": 0.15,
+    "target_median": 0.15,
+    "target_min": 0.15,
+    "unpaired": 0
+   },
+   "fixed_10": {
+    "all_paired": 306,
+    "all_sum": 1299.97,
+    "fallbacks": 0,
+    "g": 4.166581,
+    "graded": 12,
+    "paired": 12,
+    "target_max": 0.1,
+    "target_median": 0.1,
+    "target_min": 0.1,
+    "unpaired": 0
+   },
+   "fixed_20": {
+    "all_paired": 306,
+    "all_sum": -439.99,
+    "fallbacks": 0,
+    "g": 12.499742,
+    "graded": 12,
+    "paired": 12,
+    "target_max": 0.2,
+    "target_median": 0.2,
+    "target_min": 0.2,
+    "unpaired": 0
+   },
+   "reachable": {
+    "all_paired": 306,
+    "all_sum": -354.99,
+    "fallbacks": 3,
+    "g": 3.749923,
+    "graded": 12,
+    "paired": 12,
+    "target_max": 0.3,
+    "target_median": 0.207177,
+    "target_min": 0.06,
+    "unpaired": 0
+   },
+   "spread_x4": {
+    "all_paired": 306,
+    "all_sum": 1114.98,
+    "fallbacks": 0,
+    "g": 9.999794,
+    "graded": 12,
+    "paired": 12,
+    "target_max": 0.293578,
+    "target_median": 0.163265,
+    "target_min": 0.1,
+    "unpaired": 0
+   },
+   "time_left": {
+    "all_paired": 306,
+    "all_sum": -254.99,
+    "fallbacks": 0,
+    "g": -7.083187,
+    "graded": 12,
+    "paired": 12,
+    "target_max": 0.15,
+    "target_median": 0.112803,
+    "target_min": 0.06,
+    "unpaired": 0
+   },
+   "trail_after_15": {
+    "all_paired": 306,
+    "all_sum": -769.98,
+    "fallbacks": 0,
+    "g": -5.416555,
+    "graded": 12,
+    "paired": 12,
+    "target_max": 0.3,
+    "target_median": 0.3,
+    "target_min": 0.3,
+    "unpaired": 0
+   }
+  },
+  "thinned": 12
+ },
+ "close": "normal close",
+ "control_hash": "cb2f6fa4179a",
+ "control_hashes": [
+  "cb2f6fa4179a"
+ ],
+ "counted": false,
+ "day": "2026-11-25",
+ "day_type": {
+  "bars": 390,
+  "close": 380.14,
+  "expected": 390,
+  "flip_label": "trend",
+  "flips": 1,
+  "high": 383.7299,
+  "label": "choppy",
+  "low": 357.64,
+  "open": 370.23,
+  "ratio": 0.37984,
+  "why": null
+ },
+ "degraded": false,
+ "family": "tp-shadow-A1",
+ "in_sample": true,
+ "not_counted": [
+  "in sample (before Fri 27 Nov 2026): shown, never counted; the family was chosen on these days",
+  "STALE: the grader's dials table no longer says the live rules (long_term_first_entry_min: the grader's table says 1.0, the live settings say 20.0; long_term_profit_floor_level: the grader's table says 0.0, the live settings say 0.05; long_term_stop_fraction: the grader's table says 0.15, the live settings say 0.1; long_term_stop_second_reading: the grader's table says False, the live settings say True): add a dated row and run the session again"
+ ],
+ "notes": [],
+ "real": {
+  "complete": 6,
+  "fidelity": {
+   "lots": 6,
+   "manual": 0,
+   "max_abs": 0.01,
+   "mean_abs": 0.0,
+   "same_reason": 6,
+   "within_15": 6
+  },
+  "left_out": 0,
+  "left_out_why": [],
+  "lots": 6,
+  "manual": 0,
+  "read": true,
+  "rules": {
+   "control_15": {
+    "mean": 18.1994,
+    "n": 6,
+    "sum": 109.2
+   },
+   "fixed_10": {
+    "mean": 5.8332,
+    "n": 6,
+    "sum": 35.0
+   },
+   "fixed_20": {
+    "mean": 13.3331,
+    "n": 6,
+    "sum": 80.0
+   },
+   "reachable": {
+    "mean": 9.1665,
+    "n": 6,
+    "sum": 55.0
+   },
+   "spread_x4": {
+    "mean": -3.3333,
+    "n": 6,
+    "sum": -20.0
+   },
+   "time_left": {
+    "mean": -5.8332,
+    "n": 6,
+    "sum": -35.0
+   },
+   "trail_after_15": {
+    "mean": 0.8333,
+    "n": 6,
+    "sum": 5.0
+   }
+  },
+  "unmatched": 0
+ },
+ "schema": 1,
+ "stale": [
+  "long_term_first_entry_min: the grader's table says 1.0, the live settings say 20.0",
+  "long_term_profit_floor_level: the grader's table says 0.0, the live settings say 0.05",
+  "long_term_stop_fraction: the grader's table says 0.15, the live settings say 0.1",
+  "long_term_stop_second_reading: the grader's table says False, the live settings say True"
+ ]
+}
