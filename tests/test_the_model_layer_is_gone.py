@@ -310,8 +310,8 @@ def test_no_model_route_is_served(app):
     assert len(paths) > 50, "the route walk found almost nothing"
     bad = [p for p in paths if any(w in p for w in MODEL_WORDS)]
     assert not bad, bad
-    assert "/api/parameter_proposals" in paths, "the tuner's read-only proposals panel stays"
-    assert "/api/shadow_auto_promotions" in paths
+    # G1 of the removal of 5 Dec 2026: the tuner's proposals panel and the auto-promotions route are gone (tests/test_the_unwanted_strategies_api_is_gone.py).
+    assert "/api/parameter_proposals" not in paths and "/api/shadow_auto_promotions" not in paths
     assert "/api/manual_close/{occ_symbol}/request" in paths, "the Sell route stays"
 
 

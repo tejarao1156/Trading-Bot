@@ -86,17 +86,33 @@ def test_the_learning_route_still_served_the_readiness_verdict(client):
     assert "readiness" not in body, sorted(body)
 
 
-def test_the_strategy_boxes_route_still_served_shadow_boxes(client):
-    c, _ = client
-    body = c.get("/api/strategy_boxes").json()
+def test_the_strategy_boxes_route_still_served_shadow_boxes(snapshot, tmp_path):
+    from tbot.storage.db import connect, migrate
+
+    conn = connect(tmp_path / "tbot.sqlite3")
+    migrate(conn)
+    app = create_app(DashboardState(
+        config={**load_config(env={}), "data_dir": str(tmp_path), "dry_run": True},
+        portfolio=Portfolio(starting_cash=5000.0), registry=SourceRegistry(), snapshot=snapshot, conn=conn))
+    body = TestClient(app).get("/api/strategy_boxes").json()
+    assert body["available"] is True, body
     assert "shadow" not in body and "lab_books" not in body, sorted(body)
-    assert "paper" in body
-    assert set(body["paper"]) <= {"long_term"}
+    assert set(body["paper"]) == {"long_term"}
+    box = body["paper"]["long_term"]
+    assert "features" not in box and "features_note" not in box, sorted(box)
+    assert box["tier"] == "paper" and box["potential_note"]
 
 
-def test_all_trades_stopped_answering(client):
-    c, _ = client
-    body = c.get("/api/all_trades?days=5").json()
+def test_all_trades_stopped_answering(snapshot, tmp_path):
+    """With a ledger attached the route still answers `available: true`, and it keeps no Lab or shadow-totals note."""
+    from tbot.storage.db import connect, migrate
+
+    conn = connect(tmp_path / "tbot.sqlite3")
+    migrate(conn)
+    app = create_app(DashboardState(
+        config={**load_config(env={}), "data_dir": str(tmp_path), "dry_run": True},
+        portfolio=Portfolio(starting_cash=5000.0), registry=SourceRegistry(), snapshot=snapshot, conn=conn))
+    body = TestClient(app).get("/api/all_trades?days=5").json()
     assert body.get("available") is True, body
     assert "lab_note" not in body and "shadow_totals_note" not in body
 

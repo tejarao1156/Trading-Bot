@@ -683,9 +683,10 @@ def _node_eval(names, expr):
 
 # ------------------------------------------------------- every endpoint read
 READS_STOPPED_ON_PURPOSE = frozenset({
-    "/api/contracts", "/api/regime", "/api/forecast", "/api/watchlist", "/api/precedent", "/api/cost_alternatives",
+    "/api/contracts", "/api/regime", "/api/forecast", "/api/watchlist", "/api/precedent",
     "/api/event_study", "/api/research_daily"})
-"""The eight routes the page stopped reading on 26 Nov 2026 (layout C, group 1, step 8), by their old spelling (`/api/forecast`). Each is
+"""The seven routes the page stopped reading on 26 Nov 2026 (layout C, group 1, step 8), by their old spelling (`/api/forecast`). They were eight:
+`/api/cost_alternatives` left the list and the API in G1 of the removal of 5 Dec 2026 (the route is gone). Each is
 also served at its namespaced spelling (`/api/data/forecast`), and the guard below walks both. Served, read by nothing on the page."""
 
 

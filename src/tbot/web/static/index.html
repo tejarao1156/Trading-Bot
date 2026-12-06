@@ -4097,75 +4097,7 @@ function renderPositions(pos, acct, mk, fr, st, cy){
       +`${esc(p.target_basis)} · ${floor}</div>`;
   }).join("");
 }
-// ---- Exit arms (UI-2b, EA-4). Display only: every number and every verdict is
-// served by /api/exit_arms, which computes them through tbot.risk.exit_arms; this
-// draws them and decides nothing. An unknown is the word "unknown", never a
-// $0.00, and a failed read is said as a failed read -- not as "no lots graded".
-function eaUsd(v){ return chN(v)==null ? "unknown" : signed(chN(v)); }
 
-// ---- Cost alternatives (UI-2b, CA-1). A reading of the nightly report on disk
-// (/api/cost_alternatives), with its own "as of". Not a recommendation: the report's
-// own verdict is to keep the single option as the control and gather the sample.
-function caCarry(c){
-  if(!c||!c.mean) return '<span class="muted">—</span>';
-  const m=c.mean;
-  return `bid-ask ${eaUsd(m.bid_ask)} + fees ${eaUsd(m.fees)} + time and volatility ${eaUsd(m.time_and_vol)} `
-    +`= carry ${eaUsd(m.carry)}; the direction term ${eaUsd(m.direction)} is removed`
-    +(chN(c.move_to_pay_usd)!=null?`; move to pay ${money(c.move_to_pay_usd)} <span class="muted">(derived, not recorded)</span>`:"");
-}
-function caLabel(v){
-  return v==="AT_FLOOR" ? '<span class="muted">at the floor — described, not decided</span>'
-    : '<b style="color:var(--warn)">INSUFFICIENT</b>';
-}
-function renderCostAlt(d){
-  const el=$("costalt"); if(!el) return;
-  const tag=$("t-costalt"), asof=$("costalt-asof"), note=$("costalt-note");
-  const cap=(text,cls)=>{ asof.textContent=text; asof.className="cap"+(cls?" "+cls:""); };
-  if(d==null){
-    el.innerHTML='<div class="empty" style="color:var(--warn)">/api/cost_alternatives did not answer — nothing here is current</div>';
-    tag.textContent="no reading"; cap("No reading: /api/cost_alternatives did not answer.","dead"); note.textContent=""; return;
-  }
-  if(d.available===false||!Array.isArray(d.structures)){
-    const missing=d.status==="not_produced";
-    el.innerHTML=`<div class="empty">${missing?"Not produced yet":"Could not be read"} — ${esc(d.note||"no reason was given")}</div>`;
-    tag.textContent=missing?"not produced yet":"could not be read";
-    cap(missing?"No report is on disk, so there is nothing to show. That is not a table of zeros."
-                :"A report file is there but could not be used. That is not a table of zeros.",missing?"":"warn");
-    note.textContent=""; return;
-  }
-  const fl=d.floors||{};
-  cap(`Report written ${etStamp(d.generated_at)} (${durText(d.generated_age_s)} ago), covering entries up to ${d.as_of_market_date||"an unknown date"}.`
-      +(d.stale?` NOT CURRENT: ${d.stale_reason||"it is older than the last close"}.`:""),d.stale?"warn":"");
-  tag.textContent=`${d.independent_n==null?"?":d.independent_n} independent windows · floor ${fl.windows} over ${fl.sessions} sessions`;
-  const overall=caLabel(d.label);
-  const head=`<div class="muted" style="font-size:10.5px;margin-bottom:6px">Venue ${esc(d.venue)}, source ${esc(d.source)}; prices are `
-    +`${esc(d.price_basis)} (a recorded bid or ask, never modelled). Spreads are priced ${esc(d.combo_execution)}.</div>`
-    +`<div style="font-size:11.5px;margin-bottom:6px">${overall} ${d.independent_n==null?"?":d.independent_n} independent windows over `
-    +`${d.sessions==null?"?":d.sessions} sessions; the floor is ${fl.windows} over ${fl.sessions}. A description, not a finding.</div>`;
-  const signs=ps=>(ps||[]).map(x=>`${esc(String(x.market_date||"?").slice(5))} ${esc(x.sign)} (${Number(x.n)||0})`).join(" · ")||"none";
-  const blocks=d.structures.map(s=>{
-    const excl=Object.entries(s.excluded||{}).map(([k,v])=>`${esc(k.replace(/_/g," "))} ${Number(v)||0}`).join(", ");
-    const sLbl=caLabel(s.label);
-    const real=`<tr><td>at the real exit</td><td>${s.n==null?"—":s.n}</td><td>${s.independent_n==null?"—":s.independent_n}</td>`
-      +`<td>${s.sessions}</td><td>${eaUsd(s.total_usd)} <span class="muted easet">total, beside its ${s.independent_n==null?"?":s.independent_n} independent windows</span><div class="muted easet">per-session signs: ${signs(s.per_session)}</div></td>`
-      +`<td class="muted">—</td><td>${sLbl}</td></tr>`;
-    const holds=(s.holds||[]).map(h=>{
-      const hLbl=caLabel(h.label);
-      return `<tr><td>${h.minutes}-minute hold</td>`
-      +`<td>${h.n_full_hold==null?"—":h.n_full_hold}<div class="muted easet">${Number(h.excluded_cut_by_flatten)||0} cut by the close, left out</div></td>`
-      +`<td>${h.independent_n==null?"—":h.independent_n}</td><td>${h.sessions}</td>`
-      +`<td>${eaUsd(h.mean_pnl_usd)} <span class="muted easet">mean per entry</span></td>`
-      +`<td style="text-align:left;font-size:10.5px">${caCarry(h.carry)}</td><td>${hLbl}</td></tr>`;
-    }).join("");
-    return `<div class="ca-struct"><h4>${esc(s.name)} <span class="muted" style="text-transform:none;letter-spacing:0">${esc(s.execution)}</span></h4>`
-      +`<div class="muted easet">${s.entries==null?"?":s.entries} entries, ${s.built==null?"?":s.built} built; left out: ${excl||"nothing"}</div>`
-      +`<div class="scroll" style="max-height:260px"><table><thead><tr><th>Exit</th><th>Entries priced</th><th>Independent windows</th><th>Sessions</th>`
-      +`<th>Result</th><th style="text-align:left">Carry (derived)</th><th>Label</th></tr></thead><tbody>${real}${holds}</tbody></table></div></div>`;
-  }).join("");
-  el.innerHTML=head+blocks;
-  const iv=Object.entries(d.iv_ratio_statuses||{}).map(([k,v])=>`${k} ${v}`).join(", ");
-  note.textContent=(iv?`Implied-volatility ratio: ${iv}. `:"")+(Array.isArray(d.notes)&&d.notes.length?d.notes.join(" · "):"");
-}
 
 // ---- Historical event study (EV-2). A reading of the file the study writes
 // (/api/event_study), with its own "as of" and every reason it is not current. Every

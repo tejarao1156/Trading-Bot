@@ -22,7 +22,8 @@ sync_api = pytest.importorskip("playwright.sync_api")
 
 ROOT = Path(__file__).resolve().parents[1]
 HTML = INDEX.read_text(encoding="utf-8")
-EIGHT = ("/api/contracts", "/api/regime", "/api/forecast", "/api/watchlist", "/api/precedent", "/api/cost_alternatives",
+# G1 of the removal of 5 Dec 2026: `/api/cost_alternatives` is gone (route and namespaced entry), so the eight are seven. The name EIGHT is kept.
+EIGHT = ("/api/contracts", "/api/regime", "/api/forecast", "/api/watchlist", "/api/precedent",
          "/api/event_study", "/api/research_daily")
 
 
@@ -38,7 +39,7 @@ def browser():
 
 
 def test_the_page_read_a_route_no_panel_draws(browser):
-    """One refresh asks 42 routes, and none of the eight. Every request is a GET."""
+    """One refresh asks 29 routes (42 before G1 of the removal of 5 Dec 2026), and none of the seven. Every request is a GET."""
     page, errors, requests = open_page(browser)
     page.evaluate("async () => { await refresh(); }")
     asked = [u.split("/api/", 1)[1].split("?")[0] for m, u in requests if "/api/" in u]
@@ -53,9 +54,11 @@ def test_the_page_read_a_route_no_panel_draws(browser):
 
 
 def test_the_page_made_fifty_reads_when_eight_were_unused():
-    """The page's read count is 42: the 50 of before, less the eight."""
+    """The page's read count is 29 since G1 of the removal of 5 Dec 2026: the 42 of before, less the 13 reads of the removed routes
+    (`/api/opening_drive`, `macd_rsi`, `watch_macd_rsi`, `lab`, `drive_earn_back`, `shadow_auto_promotions`, `shadow_pnl`, `shadow`,
+    `signals`, `rule_loop`, `exit_arms`, `parameter_proposals` and `premarket`; `/api/cost_alternatives` was already stopped)."""
     reads = set(re.findall(r'get\("(/api/[a-z_/]+)', HTML))
-    assert len(reads) == 42, (len(reads), sorted(reads))
+    assert len(reads) == 29, (len(reads), sorted(reads))
     for path in EIGHT:
         assert namespaced_path(path) not in reads
 
@@ -65,6 +68,7 @@ def test_a_stopped_read_removed_a_route_other_readers_need():
     page's read is a page change only."""
     for path in EIGHT:
         assert path in API_NAMESPACE, f"{path} is no longer a route the API serves"
+    assert "/api/cost_alternatives" not in API_NAMESPACE
     compare = (ROOT / "scripts" / "compare_webull_chain.py").read_text(encoding="utf-8")
     assert "/api/contracts" in compare, "the script that reads /api/contracts no longer names it"
     validator = (ROOT / "scripts" / "validate_requirements.py").read_text(encoding="utf-8")
@@ -75,7 +79,7 @@ def test_a_stopped_read_removed_a_route_other_readers_need():
 def test_a_renderer_with_no_read_was_called_by_the_page():
     """The eight renderers stay defined (the validator reads one, nine tests call them directly) but nothing on the page calls them:
     no draw, no read."""
-    for name in ("renderCostAlt", "renderEventStudy", "renderForecast", "renderWatchlist", "renderPrecedent", "renderResearchDaily",
+    for name in ("renderEventStudy", "renderForecast", "renderWatchlist", "renderPrecedent", "renderResearchDaily",
                  "renderBars"):
         assert f"function {name}(" in HTML, f"{name} was deleted: the notes keep it"
         assert not re.search(rf"(?<!function )\b{name}\(", HTML), f"{name} has a caller: the page draws a route it no longer reads"

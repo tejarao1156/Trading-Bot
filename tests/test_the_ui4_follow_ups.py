@@ -22,13 +22,12 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from tbot.config import DEFAULTS, ENV_OVERRIDES, env_set_keys, load_config
+from tbot.config import DEFAULTS, load_config
 from tbot.web import api as api_mod
 from tbot.web.api import FEATURES, DashboardState, create_app
 from tests.page_harness import js, run_page
 from tests.test_dashboard_render import INDEX
 from tests.test_the_tabbed_page_in_a_real_browser import open_page, routes_for_the_tabs
-from tests.ui2b_support import exit_arms_off
 
 sync_api = pytest.importorskip("playwright.sync_api")
 
@@ -65,9 +64,7 @@ def row(body, name):
 
 
 # ===================================================================== (1) the wrappers
-WRAPPED = [("/api/exit_arms", "_exit_arms_payload"),
-           ("/api/cost_alternatives", "_cost_alternatives_payload"),
-           ("/api/switches", "_switches_payload")]
+WRAPPED = [("/api/switches", "_switches_payload")]       # the removal of 5 Dec 2026 (G1) took /api/exit_arms and /api/cost_alternatives out
 
 
 @pytest.mark.parametrize("path,payload_fn", WRAPPED)
@@ -99,15 +96,14 @@ def test_a_failed_panel_read_was_drawn_as_an_empty_panel(monkeypatch, tmp_path):
         monkeypatch.setattr(api_mod, fn, boom)
     client = TestClient(create_app(DashboardState(config=load_config({}))),
                         raise_server_exceptions=False)
-    ea, ca, sw = (client.get(p).json() for p, _ in WRAPPED)
+    (sw,) = (client.get(p).json() for p, _ in WRAPPED)
     out = run_page(f"""
-      renderExitArms({js(ea)}); renderCostAlt({js(ca)}); renderSwitches({js(sw)});
-      __out={{ea:__els['exitarms'].innerHTML, ca:__els['costalt'].innerHTML,
-              sw:__els['switches'].innerHTML}};
+      renderSwitches({js(sw)});
+      __out={{sw:__els['switches'].innerHTML}};
     """, tmp_path=tmp_path)
-    for key in ("ea", "ca", "sw"):
+    for key in ("sw",):
         assert "could not be read" in out[key].lower(), (key, out[key])
-    assert "<td>0</td>" not in out["ea"] and "<td>0</td>" not in out["sw"]
+    assert "<td>0</td>" not in out["sw"]
 
 
 # ===================================================================== (1) the switches box
@@ -244,40 +240,8 @@ def test_the_old_exit_arms_key_was_offered_as_a_control_that_does_nothing(tmp_pa
     assert mirrored and "a copy of exit_arms_shadow_enabled" in mirrored.group(0), html[:400]
 
 
-def test_the_exit_arms_panel_told_the_reader_to_set_a_key_that_does_nothing(tmp_path):
-    """The Switched-off box told the reader to put TBOT_EXIT_ARMS_ENABLED=true in .env. Following
-    that line does not turn the shadow on. The variable the panel names is the one whose
-    override reaches ``exit_arms_shadow_enabled``, and the box no longer calls the switch
-    "off by default" -- it ships ON."""
-    out = run_page(f"""
-      renderExitArms({js(exit_arms_off())});
-      __out={{state:__els['exitarms-state'].innerHTML}};
-    """, tmp_path=tmp_path)
-    text = out["state"]
-    named = re.findall(r"<code>(TBOT_[A-Z0-9_]+)=(\w+)</code>", text)
-    assert len(named) == 1, text
-    env_name, value = named[0]
-    assert ENV_OVERRIDES[env_name] == "exit_arms_shadow_enabled", (
-        f"{env_name} does not reach the shadow switch")
-    assert value == "true", "the box is shown only when the shadow is off: the line turns it on"
-    # Following it really does what the box says, and its opposite really rolls it back.
-    assert load_config(env={env_name: "true"})["exit_arms_shadow_enabled"] is True
-    assert load_config(env={env_name: "false"})["exit_arms_shadow_enabled"] is False
-    assert "exit_arms_shadow_enabled" in env_set_keys({env_name: "false"})
-    assert "off by default" not in text and "exit_arms_enabled is false" not in text
 
 
-def test_the_exit_arms_panel_read_the_copy_instead_of_the_switch():
-    """The endpoint decided "switched off" from the mirrored copy. It reads the switch the
-    engine reads, and falls back to the copy only when the switch is absent (an older
-    configuration); with neither, the switch is unknown and never called off."""
-    def enabled(cfg):
-        return api_mod._exit_arms_payload(DashboardState(config=cfg), DashboardState().view,
-                                          NOW)["enabled"]
-    assert enabled({"exit_arms_shadow_enabled": False, "exit_arms_enabled": True}) is False
-    assert enabled({"exit_arms_shadow_enabled": True, "exit_arms_enabled": False}) is True
-    assert enabled({"exit_arms_enabled": True}) is True
-    assert enabled({}) is None
 
 
 # ===================================================================== (3) the drive's start

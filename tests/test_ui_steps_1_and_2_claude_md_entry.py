@@ -269,6 +269,8 @@ def test_the_entry_named_a_renderer_that_has_a_caller():
     (``esTable`` is the table helper of ``renderEventStudy`` and of the helpers only that renderer uses)."""
     page = _page()
     for name in ("renderCostAlt", "renderResearchDaily", "renderEventStudy"):
+        if name == "renderCostAlt" and f"function {name}(" not in page:
+            continue          # G1 of the removal of 5 Dec 2026 deleted it with its route; on the rollback tree it is back and checked
         assert f"function {name}(" in page, f"{name} is not on the page"
         assert not re.search(rf"(?<!function )\b{name}\(", page), f"{name} has a caller: the entry says it is never drawn"
         assert f"`{name}`" in _entry()

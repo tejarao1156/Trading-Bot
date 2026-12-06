@@ -156,7 +156,7 @@ __out={chip:__els['c-open'].textContent, cls:__els['c-open'].className,
 # markup). Excluded by name, not by id, so a renderer that returns to service and still writes
 # to a missing id is caught again immediately.
 ORPHANED_RENDERERS = (
-    "renderBars", "calendarBlock", "renderCostAlt", "renderEventStudy", "renderForecast",
+    "renderBars", "calendarBlock", "renderEventStudy", "renderForecast",
     "renderNewsFeed", "renderNewsToTrade", "renderPotential", "renderPutCall",
     "renderPrecedent", "renderResearchDaily", "renderWatchlist",
 )
