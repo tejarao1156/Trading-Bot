@@ -53,7 +53,6 @@
  "tests/test_the_lab_route_hid_the_trades_outside_the_judged_set.py",
  "tests/test_the_learning_panel_dropped_its_summary_when_nothing_had_adjusted.py",
  "tests/test_the_shadow_box_said_nothing_about_what_ifs.py",
- "tests/test_the_signal_desk_line_was_hidden.py",
  "tests/test_unpriced_lessons_counted_as_independent_promotion_evidence.py"
 ],
 "tests": [

@@ -1,9 +1,9 @@
-"""The routine cycle notes the page hides from the red list, pinned (G1 of the removal of 5 Dec 2026).
+"""The routine cycle notes the page hides from the red list, pinned.
 
-This test was the last test of ``test_the_signal_desk_line_was_hidden.py``. That file tested the signal desk's
-line on the Cycles panel and its route; the removal took both out (G1), and this test stays because the list
-it pins (``NORMAL_CYCLE_NOTES`` in ``tbot.web.api``) is still there. The desk's stems in it go with the desk
-(group G9), and then this pin moves with them.
+G1 of the removal of 5 Dec 2026 trimmed this file to its last test. The file tested the signal desk's line on the
+Cycles panel and its route; the removal took both out. The last test stays, in its old file (CLAUDE.md entries name
+this file and this test), because the list it pins (``NORMAL_CYCLE_NOTES`` in ``tbot.web.api``) is still there. The
+desk's stems in it go with the desk (group G7), and then this pin moves with them.
 """
 from __future__ import annotations
 
