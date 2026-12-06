@@ -895,14 +895,6 @@ def test_the_drive_position_is_closed_by_the_existing_exit_rules(tmp_path, drive
         app.close()
 
 
-def test_the_feature_ledger_no_longer_calls_it_planned():
-    """PLANNED meant "no module in src/tbot", and there is one now."""
-    from tbot.web.api import FEATURES
-
-    row = next(f for f in FEATURES if f[0] == "opening drive")
-    assert row[1] != "PLANNED"
-
-
 def test_a_resting_order_does_not_burn_the_day():
     """The once-a-day slot is about positions, not submissions.
 

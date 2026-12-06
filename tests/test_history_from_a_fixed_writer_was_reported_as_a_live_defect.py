@@ -385,7 +385,7 @@ def test_a_restart_that_restates_says_so_in_the_log(tmp_path, caplog):
 
 
 # --------------------------------------------------------------- the reader
-def test_the_legacy_sentence_reaches_the_api_and_the_page(tmp_path):
+def test_the_legacy_sentence_reaches_the_api(tmp_path):
     """The reader. `legacy_sources` is a persisted field; the operator reads
     it as part of `summary`, which `/api/learning` already serves and
     `learningPanelHtml` already draws. No new served key exists, so the
@@ -406,10 +406,5 @@ def test_the_legacy_sentence_reaches_the_api_and_the_page(tmp_path):
     body = TestClient(create_app(state)).get("/api/learning").json()
     assert SENTENCE in body["summary"], body["summary"]
     assert "reached the source bucket" not in body["summary"]
-
-    from test_dashboard_render import _node_eval, script_source
-
-    assert "lr.summary" in script_source()
-    html = _node_eval(["learningPanelHtml", "esc"],
-                      "learningPanelHtml(" + json.dumps(body) + ")")
-    assert SENTENCE in html, "the page does not draw the legacy sentence"
+    # 5 Dec 2026 (removal, group G1): the page half is gone with the "What it has learned" panel that drew `summary`;
+    # the API still serves the sentence.
