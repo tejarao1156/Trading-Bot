@@ -471,27 +471,79 @@ def test_an_unreadable_list_stopped_the_bare_apply(monkeypatch, capsys, caplog, 
 
 
 # ----------------------------------------------------------------- the words are his
-def test_a_quotation_of_his_in_the_list_is_not_in_the_transcript():
-    """The reason quotes the operator. The words are found in a message of his when the session transcript is on this
-    machine (the repository's pattern: ``tests/test_night_21_nov_claude_md_entries.py``); otherwise skipped. Each entry is
-    checked at ITS OWN time (``STAMPS``): one hard-coded time for every entry failed the second entry."""
-    from tests.test_night_21_nov_claude_md_entries import _found_in_transcript, _transcript
+TRANSCRIPT_NAMES = ("bac5f3c9-f843-4f92-9562-e6d5652e3ae0.jsonl", "55d982db-e68e-4765-b261-c38b7ce86505.jsonl")
+"""The session transcripts that hold his words of the list. The 24 to 26 Nov answers are in the first; his 6 Dec answer (the $700 cap)
+is in the second, which is another session (G-W fix round 1, 6 Dec 2026: the check read ONE file and failed the $700 entry)."""
 
-    path = _transcript()
-    if path is None:
-        pytest.skip("the session transcript is not on this machine")
+
+def _transcripts(home: pathlib.Path | None = None) -> list[pathlib.Path]:
+    """Every transcript of his that is on this machine: ``TBOT_TRANSCRIPT`` (when set and present), then the named session files. No
+    duplicates. Empty when none exists. The home folder comes from the password database, not ``$HOME``: the guarded test runner points
+    ``$HOME`` at a scratch folder."""
+    import os
+    import pwd
+
+    if home is None:
+        home = pathlib.Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+    found: list[pathlib.Path] = []
+    env = os.environ.get("TBOT_TRANSCRIPT")
+    if env and pathlib.Path(env).exists():
+        found.append(pathlib.Path(env))
+    for name in TRANSCRIPT_NAMES:
+        for path in sorted(home.glob(f".claude/projects/*/{name}")):
+            if path not in found and all(not path.samefile(p) for p in found):
+                found.append(path)
+    return found
+
+
+def test_a_quotation_of_his_in_the_list_is_not_in_the_transcript():
+    """The reason quotes the operator. The words are found in a message of his when a session transcript is on this
+    machine (the repository's pattern: ``tests/test_night_21_nov_claude_md_entries.py``); skipped only when NONE is on it. Each entry
+    is checked at ITS OWN time (``STAMPS``), in ANY of the transcripts (``_transcripts``): the entries come from different sessions,
+    and a check of one file failed the entry whose words sit in another."""
+    from tests.test_night_21_nov_claude_md_entries import _found_in_transcript
+
+    paths = _transcripts()
+    if not paths:
+        pytest.skip("no session transcript is on this machine")
     import mmap
 
     quotes = {key: re.findall(r'"([^"]+)"', reason) for key, (_v, reason) in cfg.OPERATOR_SET_ROWS.items()}
-    with open(path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-        for key, found in quotes.items():
-            assert found, f"{key}: no quotation to check"
-            stamp = STAMPS[key]
-            for words in found:
-                if key in DIALOG_KEYS:
-                    assert _found_as_a_dialog_answer(mm, words, stamp), f"{key}: {words!r} is not his dialog answer of {stamp} ET"
-                else:
-                    assert _found_in_transcript(mm, words, stamp), f"{key}: {words!r} is not his message of {stamp} ET"
+
+    def found_in_any(key: str, words: str) -> bool:
+        stamp = STAMPS[key]
+        check = _found_as_a_dialog_answer if key in DIALOG_KEYS else _found_in_transcript
+        for path in paths:
+            with open(path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                if check(mm, words, stamp):
+                    return True
+        return False
+
+    for key, found in quotes.items():
+        assert found, f"{key}: no quotation to check"
+        for words in found:
+            kind = "dialog answer" if key in DIALOG_KEYS else "message"
+            assert found_in_any(key, words), (
+                f"{key}: {words!r} is not his {kind} of {STAMPS[key]} ET in any of {[p.name for p in paths]}")
+
+
+def test_the_transcript_search_lists_every_file_that_exists(monkeypatch, tmp_path):
+    """The search must not stop at ``TBOT_TRANSCRIPT``: it adds the named session files that exist, once each."""
+    home = tmp_path / "home"
+    proj = home / ".claude" / "projects" / "p"
+    proj.mkdir(parents=True)
+    for name in TRANSCRIPT_NAMES:
+        (proj / name).write_text("{}\n")
+    env_file = tmp_path / "other.jsonl"
+    env_file.write_text("{}\n")
+    monkeypatch.setenv("TBOT_TRANSCRIPT", str(env_file))
+    assert [p.name for p in _transcripts(home)] == ["other.jsonl", *TRANSCRIPT_NAMES]
+    monkeypatch.setenv("TBOT_TRANSCRIPT", str(proj / TRANSCRIPT_NAMES[0]))
+    assert [p.name for p in _transcripts(home)] == list(TRANSCRIPT_NAMES)
+    monkeypatch.delenv("TBOT_TRANSCRIPT")
+    (proj / TRANSCRIPT_NAMES[1]).unlink()
+    assert [p.name for p in _transcripts(home)] == [TRANSCRIPT_NAMES[0]]
 
 
 def test_the_transcript_check_held_one_time_for_every_entry():
