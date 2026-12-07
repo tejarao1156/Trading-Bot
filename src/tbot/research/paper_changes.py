@@ -259,6 +259,7 @@ PAPER_CHANGES: tuple[PaperChange, ...] = (
         aim="long_term can buy on the sessions before a Tesla earnings report (about Tue 29 Dec 2026 to Fri 22 Jan 2027), with the same F2 rule and the same-day sale", measure="lots_per_session",
         his_words="Yes, no blocking",
         kill="long_term_r17_span_lift false (config_sync --set, dry run first), then a restart; in session: long_term_mode shadow"),
+    PaperChange(
         id="tsla-chart", kind="build",
         summary="the loop copies its one-minute tape and the F2 gate's prepared inputs for the dashboard (the Tesla chart, Part S); a display and a record, no decision",
         entry="The Tesla chart: bars, MACD and RSI for every bar, with the gate's verdicts and the lots' fills (TSLA-CHART, 7 Dec 2026)", commit=None,
