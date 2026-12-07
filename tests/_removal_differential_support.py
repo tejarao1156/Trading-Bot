@@ -466,13 +466,17 @@ def history_tape(day: dt.date, *, peak_minute: int = 12, top: float = 0.006, dip
 def build_world(tmp: pathlib.Path, *, day: dt.date = NORMAL_DAY, now: dt.datetime | None = None, tape: Any = "up", venue_script=None,
                 extra_rows: dict[str, Any] | None = None, lots: tuple[dict, ...] = (), conn: sqlite3.Connection | None = None,
                 seed_restart: bool = False, with_drive: bool = True, process_started: dt.datetime | None = None, cash: float = 1000.0,
-                float_amount: float | None = None, others: bool = False) -> World:
+                float_amount: float | None = None, others: bool = False, long_term_gate: Any = None, stage_override: Any = None) -> World:
     """One real engine and one real proposer over a synthetic day. ``lots``: held lots, each ``{"strike", "right", "paid", "tagged"}``.
 
     ``others``: the world in which the drive and MACD/RSI really propose beside ``long_term`` (they stay shadow, so they send no order): the tape carries
     four earlier sessions (MACD/RSI needs 35 closed five-minute bars), at-the-money contracts and 40 daily closes give the surface the 28-day reading the
     drive's rich-expiry skip needs, spreads are 4 cents (R6's friction line), and the book's mandate is $2,000, as on the live book (a drive budget of $800,
-    not $400). Pass ``tape=history_tape(day)``. ``float_amount``: the mandate alone."""
+    not $400). Pass ``tape=history_tape(day)``. ``float_amount``: the mandate alone.
+
+    ``long_term_gate`` (7 Dec 2026, G1 fix round, F2): the F2 entry gate's runtime, handed to the proposer as ``build()`` does (``None`` is no gate object, as
+    before the gate existed; the keyword is dropped when the proposer does not take it). ``stage_override``: a prebuilt bar stage (the gate scenarios feed the
+    recorded bars of a real day)."""
     now = now or at(day, 10, 0)
     tmp.mkdir(parents=True, exist_ok=True)
     config, built_in, table, env = live_config(tmp, extra_rows)
@@ -483,7 +487,7 @@ def build_world(tmp: pathlib.Path, *, day: dt.date = NORMAL_DAY, now: dt.datetim
     clock = HostClock(now + dt.timedelta(seconds=20))
     fake_time = FakeTime()
     exit_rules = exit_rules_from(config)
-    stage = make_bar_stage(tmp, (*HISTORY_DAYS, day) if others else (day,), tape)
+    stage = stage_override if stage_override is not None else make_bar_stage(tmp, (*HISTORY_DAYS, day) if others else (day,), tape)
     drive_log = _wire_drive() if with_drive else None
     macd_runtime = _wire_macd(conn)
     ltlog = LongTermLog(path=None)
@@ -532,7 +536,7 @@ def build_world(tmp: pathlib.Path, *, day: dt.date = NORMAL_DAY, now: dt.datetim
         return {occ: world.last_seen[occ] for occ in missing if occ in world.last_seen}
 
     proposer_kwargs: dict[str, Any] = {"desk_fires": {}, "bar_stage": stage, "macd_rsi": macd_runtime, "long_term_log": ltlog,
-                                       "entry_iv": None, "exit_rules": exit_rules}
+                                       "entry_iv": None, "exit_rules": exit_rules, "long_term_gate": long_term_gate}
     with contextlib.suppress(Exception):
         from tbot.storage.chain_iv_history import EntryIvHistory
         from tbot.storage.db import write_lock

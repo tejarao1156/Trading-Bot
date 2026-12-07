@@ -273,3 +273,26 @@ def test_the_blockers_panel_drew_the_news_funnel(tmp_path):
     html = run_page(f"renderBlockers({js(bl)}); __out = __els['blockers'].innerHTML;", tmp_path=tmp_path)
     assert "Binding now" not in html and "Shadow path" not in html and "Best contract" not in html
     assert "Why long_term did not buy" in html and "webull_chain: ok" in html
+
+
+# ------------------------------------------------------------------------------- 7 Dec 2026 (G1 fix round, F6): the surviving mutant M16
+HOSTILE = "<img src=x onerror=alert(1)>"
+
+
+def test_a_hostile_bar_feed_status_reached_the_why_line_as_markup(tmp_path):
+    """The bar-feed words of the Why line come from the health row's own ``status`` string. A status with a tag in it must be drawn as text (mutant M16:
+    ``esc(bw)`` taken out of ``SEC_LINE.why`` passed every older test, because the words were fixed strings)."""
+    sw = _bars_switch("ON", "on: decides on Webull's bars")
+    body = (f"const D = {{st: {js(_tiers('paper'))}, sw: {js(sw)}, hp: {js(_bars_health(HOSTILE))}, "
+            f"bl: {js({'market_open': True, 'long_term_gate': {'available': False}})}}};"
+            "__out = SEC_LINE.why(D)[0];")
+    why = run_page(body, tmp_path=tmp_path)
+    assert "<img" not in why and "&lt;img" in why and "onerror" in why, why
+
+
+def test_a_hostile_bar_feed_status_reached_the_strip_as_markup(tmp_path):
+    sw = _bars_switch("ON", "on: decides on Webull's bars")
+    body = (f"const D = {{st: {js(_tiers('paper'))}, sw: {js(sw)}, hp: {js(_bars_health(HOSTILE))}}};"
+            "renderGlobalStrip(D); __out = __els['gstrip'].innerHTML;")
+    html = run_page(body, tmp_path=tmp_path)
+    assert "<img" not in html and "&lt;img" in html, html

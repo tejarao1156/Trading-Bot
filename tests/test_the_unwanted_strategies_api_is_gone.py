@@ -138,3 +138,14 @@ def test_the_namespace_helper_still_knows_a_removed_route():
     for path in REMOVED_ROUTES:
         with pytest.raises(KeyError):
             namespaced_path(path)
+
+
+def test_the_status_route_served_a_typed_cycle_length_and_not_the_configured_one(snapshot, tmp_path):
+    """7 Dec 2026 (G1 fix round, F6): mutant M15 served a typed ``60.0`` and passed, because every test ran with the default cadence. The page times its
+    staleness bounds by this number: with ``cycle_seconds`` 90 the route must say 90."""
+    for configured in (90, 45.5, 120):
+        app = create_app(DashboardState(
+            config={**load_config(env={}), "data_dir": str(tmp_path), "dry_run": True, "cycle_seconds": configured},
+            portfolio=Portfolio(starting_cash=5000.0), registry=SourceRegistry(), snapshot=snapshot))
+        body = TestClient(app).get("/api/status").json()
+        assert body["cycle_seconds"] == float(configured), (configured, body.get("cycle_seconds"))
