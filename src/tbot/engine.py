@@ -60,6 +60,7 @@ from tbot.data.events import (
     deliveries_coverage,
     macro_schedule_coverage,
     next_scheduled,
+    r17_span_lift_on,
 )
 from tbot.data.held_read import HeldRead, HeldReadResult, fresh_entry_quote, held_read_age_s
 from tbot.data.news import NewsCluster, NewsItem, cluster_items, score_cluster
@@ -2873,8 +2874,10 @@ class Engine:
             # for R7's predicate below and for the submission gate further down, so the two
             # cannot disagree about one candidate (`promoted_strategies` re-reads the settings
             # table). Any other candidate reads it at the gate, as it always did.
+            # R17-SPAN-LIFT (7 Dec 2026): the same single read serves the spanning lift's predicate, so R7's and R17's exemptions cannot disagree about
+            # the tier of one candidate either.
             tier_blocked = (self._tier_blocks_submission(intent)
-                            if self._r7_off_candidate(intent) else None)
+                            if self._r7_off_candidate(intent) or self._r17_span_lift_candidate(intent) else None)
             ctx = self._rule_context(now, marks, snapshot, term=term, intent=intent,
                                      tier_blocked=tier_blocked)
             decision = evaluate(intent, ctx)
@@ -9588,6 +9591,13 @@ class Engine:
             if tier_blocked is None:
                 tier_blocked = self._tier_blocks_submission(intent)
             r7_enforced = tier_blocked is not False
+        # R17-SPAN-LIFT (plan item L1, 7 Dec 2026): the spanning half of R17 is lifted only for a candidate that `_r17_span_lift_candidate` names AND whose tier
+        # is not shadow (read once, as for R7). A tier that cannot be told keeps the block (fail closed).
+        r17_span_lifted = False
+        if self._r17_span_lift_candidate(intent):
+            if tier_blocked is None:
+                tier_blocked = self._tier_blocks_submission(intent)
+            r17_span_lifted = tier_blocked is False
         return RuleContext(
             account=self._account_state(now, marks),
             config=self.config,
@@ -9597,7 +9607,26 @@ class Engine:
             baseline_iv=baseline,
             iv_curve=curve,
             r7_enforced=r7_enforced,
+            r17_span_lifted=r17_span_lifted,
         )
+
+    def _r17_span_lift_candidate(self, intent: OrderIntent | None) -> bool:
+        """The part of the R17 spanning-lift predicate that needs no settings read (R17-SPAN-LIFT, plan item L1, 7 Dec 2026): the switch is on for a paper
+        profile with the same-day sale and the same-day earnings mode (:func:`tbot.data.events.r17_span_lift_on`), the intent's ``meta["strategy"]`` is
+        ``long_term`` (``meta`` may be None), every leg is a BUY, and the F2 gate's record is there: ``meta["long_term"]["rule"]`` is a non-empty dict (a buy
+        under ``legacy_1m`` has none). The tier ("not shadow") is the other half, read by the caller. Another strategy, a sell and an untagged intent
+        are never candidates, so they keep R17 as it is."""
+        if intent is None or not r17_span_lift_on(self.config):
+            return False
+        meta = getattr(intent, "meta", None) or {}
+        if meta.get("strategy") != LONG_TERM:
+            return False
+        legs = getattr(intent, "legs", None) or []
+        if not legs or not all(leg.side is Side.BUY for leg in legs):
+            return False
+        long_term = meta.get("long_term")
+        rule = long_term.get("rule") if isinstance(long_term, dict) else None
+        return isinstance(rule, dict) and bool(rule)
 
     def _r7_off_candidate(self, intent: OrderIntent | None) -> bool:
         """The part of the R7-exemption predicate that needs no settings read: the switch is off

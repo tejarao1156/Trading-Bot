@@ -91,6 +91,12 @@ class RuleContext:
     # context keep the default True, so they keep the old gate: ``tests/test_paper_loss_halts_off.py``.
     # R7 then passes with "not enforced on paper" instead of judging the day's spend.
     r7_enforced: bool = True
+    # R17-SPAN-LIFT (plan item L1, 7 Dec 2026): True only for a BUY-only, real-tier `long_term` intent that passed the F2 gate (it carries
+    # `meta["long_term"]["rule"]`), on a paper profile, while the same-day sale is on and `earnings_blackout_mode` is `same_day` and the switch
+    # `long_term_r17_span_lift` is on. `Engine._rule_context` is the ONE producer (the `r7_enforced` precedent); the Strategy Lab, the older exit
+    # replay, the nightly rule loop's replay (it cannot see the F2 record) and every hand-built context keep the default False. R17 lifts ONLY its
+    # spanning half for it: the report-day 14:00 ET cut-off, the deliveries and FOMC windows and the blind-calendar refusal are untouched.
+    r17_span_lifted: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1516,6 +1522,15 @@ def r17_no_premium_across_earnings(intent: OrderIntent, ctx: RuleContext) -> Ver
             "R17", f"same-day mode: the position is closed today, so the contract's life through "
                    f"{ev.name} on {announced_on} is not the position's")
     if any(leg.quote.expiry >= announced_on for leg in intent.legs):
+        # R17-SPAN-LIFT (plan item L1, 7 Dec 2026; his words of Sun 6 Dec 2026, 19:32:13 ET "there should be no blocking override" and 19:33:01 ET
+        # "Yes, no blocking"): for a real-tier `long_term` buy that passed the F2 gate, on a paper profile, every lot is sold the day it is bought, so the
+        # contract's life through the report is not the position's. Only here, after the report-day cut-off, the deliveries and macro windows and the
+        # blind-calendar refusal above have all said yes. The rule re-checks the mode (a second lock behind the engine's reader). The words must NOT
+        # carry the refusal phrase, so no counter of spanning refusals reads this pass as one.
+        if ctx.r17_span_lifted and mode == "same_day":
+            return Verdict.ok(
+                "R17", f"same-day long_term buy: the contract's life through {ev.name} on {announced_on} is not the position's, because the "
+                       f"lot is sold the day it is bought (long_term_r17_span_lift)")
         unconfirmed = "" if ev.confirmed else " (that date is unconfirmed)"
         return Verdict.fail(
             "R17", f"this contract lives through {ev.name} on {announced_on}; "

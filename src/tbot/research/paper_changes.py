@@ -247,6 +247,16 @@ PAPER_CHANGES: tuple[PaperChange, ...] = (
         aim="fewer, better-agreed buys: one a day, only when the 1-, 5- and 15-minute bars agree with the move from the open", measure="lots_per_session",
         his_words="Fast: inside long_term (Recommended)",
         kill="in session: long_term_mode shadow (the next cycle); otherwise long_term_enabled false, then a restart"),
+    PaperChange(
+        id="long-term-r17-span-lift", kind="setting+build", pending="PENDING: built on 7 Dec 2026 (branch ll/p07-r17), live only after its gates and the go-live record; "
+                                                                     "the instant below is a placeholder, not a go-live",
+        summary="R17's spanning half is lifted for a long_term buy that passed the F2 gate (paper, same-day sale on): the normal 28-day contract is not refused for living through a Tesla report",
+        entry="R17 spanning lift for long_term (R17-SPAN-LIFT, 7 Dec 2026)", commit=None,
+        written_at=PENDING_WRITTEN_AT, written_source="PENDING: no go-live record yet (placeholder: Mon 7 Dec 2026 00:00 ET)",
+        keys={"long_term_r17_span_lift": (False, True)},
+        aim="long_term can buy on the sessions before a Tesla earnings report (about Tue 29 Dec 2026 to Fri 22 Jan 2027), with the same F2 rule and the same-day sale", measure="lots_per_session",
+        his_words="Yes, no blocking",
+        kill="long_term_r17_span_lift false (config_sync --set, dry run first), then a restart; in session: long_term_mode shadow"),
 )
 """The changes of 18 to 27 Nov 2026 and the pending ones, oldest first. Every ``written_at`` of a live row is the instant the change was on disk; the start that
 loaded each is DERIVED. A pending row's ``written_at`` is a placeholder and is read by nothing. It is NOT every paper change (the module says which are missing)."""

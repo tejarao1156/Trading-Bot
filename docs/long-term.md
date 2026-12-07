@@ -339,3 +339,11 @@ a report and on the report day. A lot from an earlier day, or with no known fill
 flattened at the first fresh printed bid. With `earnings_blackout_mode` `full` or
 `long_term_same_day_only` false the flatten is as it was. The sentence above ("WITHOUT the
 same-day-close exemption") describes the 27 Oct 2026 build. See `docs/r17-same-day.md` section 10.
+
+## 11. Amended 7 Dec 2026 (R17-SPAN-LIFT): the normal 28-day pick is no longer refused for living through a report
+
+For a buy that passed the F2 gate, on a paper profile, while the same-day sale is on and
+`earnings_blackout_mode` is `same_day`, R17's spanning half does not refuse a contract whose expiry is on or
+after the next report date (key `long_term_r17_span_lift`, pinned False on prod). Everything else in R17 is as
+before. Rollback: the row `long_term_r17_span_lift` false, then a restart while flat. See the CLAUDE.md entry
+R17-SPAN-LIFT, section 4.

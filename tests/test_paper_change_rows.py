@@ -18,10 +18,11 @@ import datetime as dt
 from tbot.market_calendar import ET
 from tests._paper_change_support import SEED_IDS
 
-EXPECTED_IDS = (*SEED_IDS, "long-term-off", "long-term-f2-gate")      # 7 Dec 2026: the two rows G-W wrote on 6 Dec 2026 (the removal's own rows are appended after them)
+EXPECTED_IDS = (*SEED_IDS, "long-term-off", "long-term-f2-gate",      # 7 Dec 2026: the two rows G-W wrote on 6 Dec 2026 (the removal's own rows are appended after them)
+                "long-term-r17-span-lift")                         # 7 Dec 2026 (night join): the R17 spanning lift's row (R17-SPAN-LIFT)
 """The exact id set of the real table, in order. A group that adds a row appends its id here (the removal's rows come last)."""
 
-EXPECTED_PENDING: frozenset[str] = frozenset()
+EXPECTED_PENDING: frozenset[str] = frozenset({"long-term-r17-span-lift"})   # 7 Dec 2026 (night join): pending until the go-live commit stamps it
 """The ids of the real table that are PENDING (no time, no commit). Today none (the J28 go-live commit of 29 Nov 2026 cleared the three). A group adds
 its row as pending and lists it here; the go-live commit stamps the removal's rows and empties this set again."""
 

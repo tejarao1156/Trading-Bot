@@ -6514,6 +6514,13 @@ _SWITCH_WHAT: dict[str, str] = {
         "the last known bid of today, even if that bid is old. The venue fills at its own bid. It is a must-fill "
         "offer, with twice exit_first_concession_ticks. A prod profile always sets this switch to OFF. To stop it, "
         "set the settings row long_term_session_end_stale_ok to false, and then restart."),
+    "long_term_r17_span_lift": (
+        "Earnings rule for long_term, paper only. On is the paper default. A long_term buy that passed the F2 rule is not refused "
+        "because its contract lives through the next Tesla earnings report, while the same-day sale is on. The lot is sold the day it is bought. "
+        "No new position is allowed after 14:00 ET on the report day. The deliveries and FOMC windows still refuse. "
+        "A calendar that cannot answer still refuses. Another strategy keeps the rule. "
+        "A prod profile always sets this switch to OFF. To bring the block back, "
+        "set the settings row long_term_r17_span_lift to false, and then restart."),
     "long_term_stop_second_reading": (
         "Stop for long_term, paper only. On is the paper default. A lot is sold by the stop at the second fresh printed "
         "bid in a row at or under the stop line (long_term_stop_fraction, 10%), or at once at the hard line "
