@@ -292,7 +292,7 @@ def test_live_d2_is_never_parity_checked_on_recorded_days():
     imported = {n.module if isinstance(n, ast.ImportFrom) else a.name for n in ast.walk(ast.parse(src))
                 if isinstance(n, (ast.Import, ast.ImportFrom)) for a in (n.names if isinstance(n, ast.Import) else [n])}
     assert not {m for m in imported if m and (m.split(".")[0] in {"os", "sys", "json", "pathlib", "sqlite3", "httpx"}
-                                              or m.startswith(("tbot.config", "tbot.storage")))}
+                                              or m.split(".")[:2] in (["tbot", "config"], ["tbot", "storage"]))}
     calls = {n.func.id if isinstance(n.func, ast.Name) else getattr(n.func, "attr", "") for n in ast.walk(ast.parse(src))
              if isinstance(n, ast.Call)}
     assert not calls & {"open", "getenv", "read_text", "write_text", "connect"}
