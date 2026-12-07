@@ -54,7 +54,9 @@ def routes() -> dict:
     bl = dict(r.get("/api/blockers") or {})
     bl.update({"market_open": True, "long_term_gate": {"available": True, "rules": [
         {"rule_code": "R14", "plain": "buying power", "today": 4,
-         "newest": {"as_of": "2026-11-26T15:28:00-05:00", "names_long_term": True}}]}})
+         "newest": {"as_of": "2026-11-26T15:28:00-05:00", "names_long_term": True,
+                    # G1's verifier, note F1 (7 Dec 2026): the gate row had no `detail`, so the panel could draw it without esc() and no test failed (its mutant B2)
+                    "detail": "buying power 0.95 of the float"}}]}})
     r["/api/blockers"] = bl
     return r
 
@@ -92,7 +94,7 @@ def test_the_hostile_run_reached_enough_panels_to_mean_something(tmp_path):
     found = _drawn(tmp_path)
     as_text = [id_ for id_, n in found.items() if n["text"]]
     assert len(as_text) >= CANARY_MIN_ELEMENTS, (len(as_text), sorted(as_text))
-    for id_ in ("trades", "accnotes", "health", "cycles", "days", "features"):
+    for id_ in ("trades", "accnotes", "health", "cycles", "days", "features", "blockers"):
         assert id_ in found, f"the hostile run no longer draws #{id_}, so the guard cannot see it"
 
 
