@@ -137,6 +137,61 @@
     font-size:11px;line-height:1.6}
   .chlegend{display:flex;flex-wrap:wrap;gap:2px 14px;font-size:10px;color:var(--dim);margin-top:5px}
   .chnote{font-size:10px;color:var(--dim);margin-top:5px;line-height:1.55}
+  /* ===== tsla chart (css) ===== */
+  /* The Tesla chart (part P1, 7 Dec 2026). Theme tokens only. Grey is normal, amber is look, red is act; green and red are money, and the
+     only rules here that use them are the round-trip net marks (.tc-mk.pos and .tc-mk.neg). The MACD histogram is two greys. The hover
+     is CSS only: the crosshair and the readout of a bar show on :hover and the page adds no listener. */
+  .chsvg .tc-vg{stroke:var(--grid);stroke-width:1;fill:none}
+  .chsvg .tc-px{stroke:var(--blue);stroke-width:1.4;fill:none;stroke-linejoin:round}
+  .chsvg .tc-vwap{stroke:var(--dim);stroke-width:1.2;stroke-dasharray:5 3;fill:none}
+  .chsvg .tc-open{stroke:var(--dim);stroke-width:1;fill:none}
+  .chsvg .tc-trig{stroke:var(--dim);stroke-width:1;stroke-dasharray:1 3;fill:none}
+  .chsvg .tc-win{stroke:var(--accent2);stroke-width:1;stroke-dasharray:4 3;fill:none}
+  .chsvg .tc-wick{stroke:var(--fg);stroke-width:1;fill:none}
+  .chsvg .tc-cup{fill:var(--bg);stroke:var(--fg);stroke-width:1}
+  .chsvg .tc-cdn{fill:var(--dim);stroke:var(--dim);stroke-width:1}
+  .chsvg .tc-macd{stroke:var(--blue);stroke-width:1.3;fill:none}
+  .chsvg .tc-sig{stroke:var(--dim);stroke-width:1.2;stroke-dasharray:4 3;fill:none}
+  .chsvg .tc-h-up{fill:var(--dim)}
+  .chsvg .tc-h-dn{fill:var(--fg);opacity:.35}
+  .chsvg .tc-rsi{stroke:var(--blue);stroke-width:1.3;fill:none}
+  .chsvg .tc-r50{stroke:var(--dim);stroke-width:1.3;fill:none}
+  .chsvg .tc-pl{fill:var(--dim);font-size:9.5px}
+  .chsvg .tc-g-pass{fill:var(--blue)}
+  .chsvg .tc-g-no{fill:var(--dim)}
+  .chsvg .tc-g-data{fill:var(--warn)}
+  .chsvg .tc-g-fault{fill:var(--alarm)}
+  .chsvg .tc-fill{stroke:var(--warn);stroke-width:2;fill:none}
+  .chsvg .tc-mk{fill:var(--fg);font-size:11px}
+  .chsvg .tc-mk.unk{fill:var(--dim)}
+  .chsvg .tc-mk.pos{fill:var(--good)}
+  .chsvg .tc-mk.neg{fill:var(--bad)}
+  .chsvg .tc-def{fill:var(--fg);font-size:10.5px}
+  .chsvg .tc-col{fill:transparent;pointer-events:all}
+  .chsvg .tc-hx{display:none}
+  .chsvg .tc-hv:hover .tc-hx{display:block}
+  .chsvg .tc-cross{stroke:var(--dim);stroke-width:1;fill:none}
+  .chsvg .tc-hx circle{fill:var(--fg);stroke:var(--panel);stroke-width:1}
+  .chsvg .tc-rbg{fill:var(--panel)}
+  .chsvg .tc-ro{fill:var(--fg);font-size:10.5px}
+  .tc-hd{font-size:11px;color:var(--dim);margin:0 0 3px}
+  .tc-grid{display:grid;grid-template-columns:minmax(0,1fr) 540px;gap:10px;align-items:start;margin-top:6px}
+  .tc-main,.tc-side{min-width:0}
+  @media(max-width:1100px){.tc-grid{grid-template-columns:minmax(0,1fr)}.tc-side{order:-1}}
+  .tc-scroll{overflow-x:auto;max-width:100%}
+  .tc-vals table,.tc-bars table{border-collapse:collapse;font-size:10.5px;width:100%}
+  .tc-vals th,.tc-bars th{color:var(--dim);font-weight:400;text-align:left;padding:2px 6px;border-bottom:1px solid var(--line);white-space:nowrap}
+  .tc-vals td,.tc-bars td{padding:2px 6px;white-space:nowrap;border-bottom:1px solid var(--grid)}
+  .tc-vt{font-size:10.5px;color:var(--fg);margin-bottom:3px}
+  .tc-disp{color:var(--warn);font-size:9.5px}
+  .tc-unk{color:var(--dim)}
+  .tc-bars{margin-top:8px}
+  .tc-bars summary{cursor:pointer;font-size:11px;color:var(--dim)}
+  .tc-bars .tc-scroll{max-height:320px;overflow:auto}
+  .tc-bars tr.tc-filled td{color:var(--warn)}
+  .tc-bars tr.tc-norule td{font-style:italic}
+  .tc-ns{border:1px dashed var(--warn);color:var(--warn);padding:18px 12px;text-align:center;font-size:11px;line-height:1.6}
+  /* ===== end of tsla chart (css) ===== */
   /* News feed. */
   .feed .fi{border-left:3px solid var(--line);padding:5px 0 6px 10px;margin-bottom:6px}
   .feed .fi.placed{border-left-color:var(--accent2)}
@@ -6857,6 +6912,433 @@ function heldBlock(pos,acct){
     +(ageBits.length?`<div class="hrow muted" style="color:var(--warn)"><span>${ageBits.join(" · ")}</span></div>`:"")
     +`<div class="hrow muted"><span>not realised: in no total on this page</span></div></div>`;
 }
+// ===== tsla chart (pure functions) =====
+// The Tesla chart (Mon 7 Dec 2026, part P1 of the chart plan). PURE functions of one served answer, the payload of the
+// route `tsla_chart`: they draw no element, read no address, send no request, add no listener and build no link. The
+// wiring (the section, the address links, the read, the repaint) is part P2 and comes after the joined head.
+// Rules this block keeps, each one pinned by a test named after the mistake:
+//  - ONE x scale for all four panels (price, the F2 strip, MACD, RSI): a bar is at one time, whatever the panel.
+//  - A missing value is a GAP in a line and "—" in a table, never a zero (the page's `chN`, and a path that lifts the pen).
+//  - Every time is Eastern (the page's ET_PARTS); a UTC clock is never drawn.
+//  - 10 and 30 minutes are "display only, not used by the F2 rule" (the rule reads 1, 5 and 15).
+//  - The MACD histogram is two greys. Green and red mean money, and only a served round-trip net gets them.
+//  - A bar narrower than two pixels is drawn as a line, and the caption says so.
+//  - Every served string goes through esc(). The page computes no indicator: it formats what was served.
+//  - No payload (the route is not served yet, a 404) or `available:false` is a sentence in amber, never empty axes.
+const TC_TITLE="TSLA price, MACD and RSI";
+const TC_TFS=["1","5","10","15","30"];
+const TC_DISPLAY_ONLY={"10":true,"30":true};
+const TC_TF_VALUES=["1","10","15","30","1c","5c","10c","15c","30c"];
+const TC_MIN_CANDLE_PX=2;
+const TC_STALE_CYCLES=3;
+const TC_RANK={fault:4,pass:3,data:2,no:1};
+const TC_FOOT="Bars are the newest FINAL 1-minute bars the bot held at its last cycle, about 1 to 2 minutes behind the market. This is not a live tick chart.";
+
+function tcMs(v){
+  if(v==null||typeof v==="boolean"||v==="") return null;
+  if(typeof v==="number") return Number.isFinite(v)?v:null;
+  const t=Date.parse(String(v));
+  return Number.isFinite(t)?t:null;
+}
+// Eastern, always. `ET_PARTS` is the page's one time formatter (it maps hour "24" to "00").
+function tcHM(ms){
+  const g=ET_PARTS(ms,{hour:"2-digit",minute:"2-digit"});
+  return g?g("hour")+":"+g("minute"):null;
+}
+function tcNum(v,d){
+  const x=chN(v);
+  return x==null?"—":x.toFixed(d);
+}
+function tcArrow(c){
+  const x=chN(c);
+  return x==null?"—":x>0?"↑":x<0?"↓":"→";
+}
+// "5c" is five minutes as candles; no pair is five minutes as a line (the default has no address). Anything else is unknown.
+function tcParseTf(v){
+  if(v==null||v==="") return {tf:"5",style:"line",known:true};
+  const s=String(v);
+  if(TC_TF_VALUES.indexOf(s)<0) return {tf:"5",style:"line",known:false};
+  const c=s.slice(-1)==="c";
+  return {tf:c?s.slice(0,-1):s,style:c?"candles":"line",known:true};
+}
+// The links P2 will draw through navLink: a timeframe link keeps the style, a style link keeps the timeframe.
+// `patch` is the value of the address key `tf` (null is the default and has no address).
+function tcChoices(cur){
+  const cp=cur&&typeof cur==="object"?cur:tcParseTf(cur);
+  const val=(tf,style)=>tf==="5"&&style==="line"?null:tf+(style==="candles"?"c":"");
+  const out=[];
+  for(const t of TC_TFS) out.push({group:"timeframe",text:t+"m",patch:val(t,cp.style),on:t===cp.tf});
+  out.push({group:"style",text:"line",patch:val(cp.tf,"line"),on:cp.style==="line"});
+  out.push({group:"style",text:"candles",patch:val(cp.tf,"candles"),on:cp.style==="candles"});
+  return out;
+}
+function tcGeo(narrow){
+  return narrow
+    ?{narrow:true,w:360,l:44,r:8,priceTop:12,priceH:150,gateTop:168,gateH:10,macdTop:184,macdH:70,rsiTop:262,rsiH:60,axisY:330,h:346}
+    :{narrow:false,w:1000,l:62,r:16,priceTop:14,priceH:240,gateTop:262,gateH:12,macdTop:282,macdH:110,rsiTop:404,rsiH:90,axisY:500,h:520};
+}
+// The ONE x scale. A point sits at its bar's END, the moment the close is known; the session is the exchange calendar's
+// (a 13:00 close ends at 13:00). A time outside the session has no x.
+function tcXFn(session,geo){
+  const o=tcMs(session&&session.open), c=tcMs(session&&session.close);
+  if(o==null||c==null||!(c>o)) return null;
+  const W=geo.w-geo.l-geo.r;
+  const f=ms=>(ms==null||ms<o||ms>c)?null:geo.l+(ms-o)/(c-o)*W;
+  f.open=o; f.close=c; f.plotW=W;
+  return f;
+}
+function tcBarPx(xf,k){
+  return xf.plotW/((xf.close-xf.open)/(k*60000));
+}
+function tcDrawStyle(style,barPx){
+  return style==="candles"&&barPx>=TC_MIN_CANDLE_PX?"candles":"line";
+}
+function tcPoints(tfo,field,xf){
+  const e=Array.isArray(tfo.end)?tfo.end:[], v=Array.isArray(tfo[field])?tfo[field]:[], out=[];
+  for(let j=0;j<e.length;j++){
+    const t=tcMs(e[j]);
+    out.push({j,x:t==null?null:xf(t),v:chN(v[j])});
+  }
+  return out;
+}
+// A gap lifts the pen: a missing value is never joined to its neighbours and never read as zero.
+function tcPath(pts,sy){
+  let d="", pen=false;
+  for(const q of pts){
+    if(q.x==null||q.v==null){ pen=false; continue; }
+    d+=(pen?"L":"M")+chR(q.x)+" "+chR(sy.px(q.v));
+    pen=true;
+  }
+  return d;
+}
+function tcDomain(vals,opts){
+  const f=vals.filter(v=>v!=null);
+  return f.length?chDomain(Math.min(...f),Math.max(...f),opts):null;
+}
+const tcDec=step=>step>=1?0:step>=0.1?1:step>=0.01?2:3;
+function tcGateKind(kind){
+  return kind==="pass"?"pass":kind==="fault"?"fault":(kind==="data"||kind==="unknown")?"data":"no";
+}
+// The bar a gate decision judged ends at `t` (HH:MM, Eastern, the session's own clock); with no `t` the decision is placed at its cycle.
+function tcMarkMs(m,session){
+  const o=tcMs(session&&session.open), at=tcMs(m&&m.at);
+  const t=m&&typeof m.t==="string"?/^(\d{2}):(\d{2})$/.exec(m.t):null;
+  const oh=o==null?null:tcHM(o);
+  if(t&&oh){
+    const dm=(Number(t[1])*60+Number(t[2]))-(Number(oh.slice(0,2))*60+Number(oh.slice(3,5)));
+    if(dm>=0) return o+dm*60000;
+  }
+  return at;
+}
+// Decisions grouped by candle: the strongest kind shows (a fault is never hidden), the title lists every decision.
+// A decision after the newest bar (or before the first) is its own group at its own time.
+function tcGateGroups(p,tfo,k){
+  const marks=p&&p.gate&&Array.isArray(p.gate.marks)?p.gate.marks:[];
+  const ends=(Array.isArray(tfo.end)?tfo.end:[]).map(tcMs);
+  const groups=new Map();
+  for(const m of marks){
+    const ms=tcMarkMs(m,p.session);
+    if(ms==null) continue;
+    let at=null;
+    for(let j=0;j<ends.length;j++){
+      if(ends[j]!=null&&ends[j]>=ms&&ends[j]-k*60000<ms){ at=ends[j]; break; }
+    }
+    if(at==null) at=Math.floor(ms/60000)*60000;
+    const kd=tcGateKind(m&&m.kind);
+    const g=groups.get(at)||{ms:at,kind:"no",n:0,lines:[]};
+    if(TC_RANK[kd]>TC_RANK[g.kind]) g.kind=kd;
+    g.n++;
+    g.lines.push((tcHM(ms)||"—")+" "+String(m&&m.code!=null?m.code:"")+": "+String(m&&m.words!=null?m.words:""));
+    groups.set(at,g);
+  }
+  return [...groups.values()].sort((a,b)=>a.ms-b.ms);
+}
+function tcGateWordsAt(groups,endMs){
+  const g=groups.find(x=>x.ms===endMs);
+  return g?g.lines.join(" | "):null;
+}
+function tcRowText(tfo,j,gateWords){
+  const e=tcMs((tfo.end||[])[j]), f=d=>tcNum((tfo[d]||[])[j],d==="rsi"?1:2);
+  const filled=chN((tfo.filled||[])[j]);
+  return (tcHM(e)||"—")+" ET · O "+f("o")+" H "+f("h")+" L "+f("l")+" C "+f("c")
+    +(filled!=null&&filled>0?" · "+filled+" minute(s) flat-filled":"")
+    +" · VWAP "+f("vwap")+" · MACD "+tcNum((tfo.macd||[])[j],3)+" signal "+tcNum((tfo.signal||[])[j],3)
+    +" hist "+tcNum((tfo.hist||[])[j],3)+" · RSI "+f("rsi")
+    +((tfo.rule_had_bar||[])[j]===false?" · the rule had no bar at this instant":"")
+    +(gateWords?" · gate: "+gateWords:"");
+}
+function tcFillMarks(p,tfo,k,xf,sy){
+  const marks=p&&p.fills&&Array.isArray(p.fills.marks)?p.fills.marks:[];
+  const ends=(Array.isArray(tfo.end)?tfo.end:[]).map(tcMs);
+  let out="";
+  for(const m of marks){
+    const at=tcMs(m&&m.at), x=at==null?null:xf(at);
+    if(x==null) continue;
+    let cy=null;
+    for(let j=0;j<ends.length;j++){
+      if(ends[j]!=null&&ends[j]>=at){ cy=chN((tfo.c||[])[j]); break; }
+    }
+    const sell=m&&String(m.side).toLowerCase().indexOf("sell")>=0;
+    const net=m?chN(m.net):null;
+    const cls="tc-mk "+(sell?"sell":"buy")+(sell&&net!=null?(net>0?" pos":net<0?" neg":""):"")+(cy==null?" unk":"");
+    const y=cy==null?sy.px(sy.dom.hi)+8:sy.px(cy)+(sell?12:-4);
+    const tip=(sell?"Sell":"Buy")+" "+(tcHM(at)||"—")+" ET · "+String(m.contract_words!=null?m.contract_words:m.occ!=null?m.occ:"")
+      +" · fill "+(chN(m.price)==null?"price unknown":money(m.price))
+      +(m.reason!=null&&m.reason!==""?" · "+m.reason:"")
+      +(m.rule!=null&&m.rule!==""?" · F2 readings: "+m.rule:"")
+      +(sell?(net==null?" · net unknown":" · net "+money(net)):"")
+      +(cy==null?" · the TSLA price at that time is not known, so the mark is not on the line":"");
+    out+=`<text class="${cls}" x="${chR(x)}" y="${chR(y)}" text-anchor="middle"><title>${esc(tip)}</title>${sell?"▼":"▲"}</text>`;
+  }
+  return out;
+}
+// The four panels on one x scale. Returns {svg,why,mode,barPx}; with nothing to draw, svg is null and `why` says why.
+function tcSvg(p,tfo,k,style,geo){
+  const xf=tcXFn(p&&p.session,geo);
+  if(!xf) return {svg:null,why:"the session's open and close are not served, so no time axis can be drawn"};
+  if(!tfo||tfo.available===false||!Array.isArray(tfo.end)||!tfo.end.length)
+    return {svg:null,why:(tfo&&tfo.why)||"no final "+k+"-minute bars yet"};
+  const barPx=tcBarPx(xf,k), mode=tcDrawStyle(style,barPx), step=k*60000;
+  const px=tcPoints(tfo,"c",xf), vw=tcPoints(tfo,"vwap",xf);
+  const mc=tcPoints(tfo,"macd",xf), sg=tcPoints(tfo,"signal",xf), hs=tcPoints(tfo,"hist",xf), rs=tcPoints(tfo,"rsi",xf);
+  const hi=tcPoints(tfo,"h",xf), lo=tcPoints(tfo,"l",xf), op=tcPoints(tfo,"o",xf);
+  const openPx=chN(p.open_px), up=chN(p.trigger_up), dn=chN(p.trigger_down);
+  const priceVals=[openPx,up,dn].concat(vw.map(q=>q.v));
+  if(mode==="candles") for(let j=0;j<px.length;j++) priceVals.push(hi[j].v,lo[j].v);
+  else for(const q of px) priceVals.push(q.v);
+  const pdom=tcDomain(priceVals,{pad:true,ticks:4});
+  if(!pdom) return {svg:null,why:"no TSLA price is served for this timeframe yet"};
+  const sp=chScaleY(pdom,geo.priceTop,geo.priceTop+geo.priceH);
+  const mdom=tcDomain(mc.map(q=>q.v).concat(sg.map(q=>q.v),hs.map(q=>q.v)),{zero:true,pad:true,ticks:3});
+  const sm=mdom?chScaleY(mdom,geo.macdTop,geo.macdTop+geo.macdH):null;
+  const rdom={lo:0,hi:100,step:10,ticks:[0,30,50,70,100]};
+  const sr=chScaleY(rdom,geo.rsiTop,geo.rsiTop+geo.rsiH);
+  const bottom=geo.rsiTop+geo.rsiH;
+  let g="";
+  // time grid and axis: hour ticks from the session's own open, Eastern
+  const hourStep=geo.narrow?120:60;
+  let ax="", vg="";
+  for(let t=xf.open;t<=xf.close;t+=hourStep*60000){
+    const x=chR(xf(t));
+    vg+=`<line class="tc-vg" x1="${x}" x2="${x}" y1="${geo.priceTop}" y2="${bottom}"/>`;
+    ax+=`<text class="ch-xtick" x="${x}" y="${geo.axisY+14}" text-anchor="middle">${esc(tcHM(t))}</text>`;
+  }
+  if(!geo.narrow&&(xf.close-xf.open)%(hourStep*60000)!==0)
+    ax+=`<text class="ch-xtick" x="${chR(xf(xf.close))}" y="${geo.axisY+14}" text-anchor="end">${esc(tcHM(xf.close))}</text>`;
+  g+=vg;
+  // panel frames and axes
+  g+=chYAxis(geo,sp,v=>Number(v).toFixed(2));
+  if(sm) g+=chYAxis(geo,sm,v=>Number(v).toFixed(tcDec(sm.dom.step)));
+  g+=chYAxis(geo,sr,v=>String(v));
+  g+=`<line class="tc-r50" x1="${geo.l}" x2="${geo.w-geo.r}" y1="${chR(sr.px(50))}" y2="${chR(sr.px(50))}"/>`
+    +`<text class="tc-pl" x="${geo.l+4}" y="${geo.rsiTop+9}">RSI(14, Wilder) · 50: the F2 line</text>`
+    +`<text class="tc-pl" x="${geo.l+4}" y="${geo.macdTop+9}">MACD(12,26,9)</text>`;
+  if(!sm) g+=`<text class="tc-pl" x="${geo.l+4}" y="${chR(geo.macdTop+geo.macdH/2)}">MACD: unknown (warm-up or no inputs)</text>`;
+  // price: open, trigger lines, VWAP, the F2 window
+  const hl=(v,cls,txt)=>{
+    if(v==null) return "";
+    const y=chR(sp.px(v));
+    let s=`<line class="${cls}" x1="${geo.l}" x2="${geo.w-geo.r}" y1="${y}" y2="${y}"/>`;
+    if(txt) s+=`<text class="tc-pl" x="${geo.w-geo.r-4}" y="${chR(sp.px(v)-3)}" text-anchor="end">${esc(txt)}</text>`;
+    return s;
+  };
+  g+=hl(openPx,"tc-open","the 09:30 open")+hl(up,"tc-trig","call side +0.15%")+hl(dn,"tc-trig","put side -0.15%");
+  const w0=p.window?tcMs(p.window.from):null, w1=p.window?tcMs(p.window.to):null;
+  for(const wt of [w0,w1]){
+    const wx=wt==null?null:xf(wt);
+    if(wx!=null) g+=`<line class="tc-win" x1="${chR(wx)}" x2="${chR(wx)}" y1="${geo.priceTop}" y2="${bottom}"/>`;
+  }
+  if(w0!=null&&xf(w0)!=null) g+=`<text class="tc-pl" x="${chR(xf(w0)+4)}" y="${geo.priceTop+9}">F2 buys only between these lines</text>`;
+  g+=`<path class="tc-vwap" d="${tcPath(vw,sp)}"/>`;
+  if(mode==="candles"){
+    const bw=Math.max(1,barPx*0.7);
+    for(let j=0;j<px.length;j++){
+      const e=tcMs(tfo.end[j]), x1=px[j].x;
+      const o=op[j].v, h=hi[j].v, l=lo[j].v, c=px[j].v;
+      if(e==null||x1==null||o==null||h==null||l==null||c==null) continue;
+      const x0=xf(e-step), cx=chR(x0==null?x1-barPx/2:(x0+x1)/2);
+      const top=chR(sp.px(Math.max(o,c))), ht=chR(Math.max(1,Math.abs(sp.px(o)-sp.px(c))));
+      g+=`<line class="tc-wick" x1="${cx}" x2="${cx}" y1="${chR(sp.px(h))}" y2="${chR(sp.px(l))}"/>`
+        +`<rect class="${c>=o?"tc-cup":"tc-cdn"}" x="${chR(cx-bw/2)}" y="${top}" width="${chR(bw)}" height="${ht}"/>`;
+    }
+  } else g+=`<path class="tc-px" d="${tcPath(px,sp)}"/>`;
+  // MACD: the histogram in two greys, never money colours; then the line and the signal
+  if(sm){
+    const z=chR(sm.px(0)), bw=Math.max(1,barPx*0.7);
+    for(const q of hs){
+      if(q.x==null||q.v==null) continue;
+      const y=sm.px(q.v);
+      g+=`<rect class="${q.v>=0?"tc-h-up":"tc-h-dn"}" x="${chR(q.x-bw/2)}" y="${chR(Math.min(y,sm.px(0)))}" width="${chR(bw)}" height="${chR(Math.max(0.5,Math.abs(y-sm.px(0))))}"/>`;
+    }
+    g+=`<path class="tc-macd" d="${tcPath(mc,sm)}"/><path class="tc-sig" d="${tcPath(sg,sm)}"/>`;
+  }
+  g+=`<path class="tc-rsi" d="${tcPath(rs,sr)}"/>`;
+  // the F2 gate strip, one tick per candle with the strongest kind
+  const groups=tcGateGroups(p,tfo,k);
+  g+=`<text class="tc-pl" x="${geo.l-6}" y="${geo.gateTop+geo.gateH-2}" text-anchor="end">F2</text>`;
+  for(const gr of groups){
+    const gx=xf(gr.ms);
+    if(gx==null) continue;
+    const gcls="tc-g tc-g-"+gr.kind;   // one of four fixed words (tcGateKind), never a served string
+    g+=`<rect class="${gcls}" x="${chR(gx-1)}" y="${geo.gateTop}" width="2" height="${geo.gateH}"><title>${esc(gr.lines.join("\n"))}</title></rect>`;
+  }
+  // a minute the rule flat-filled (no bar from Webull) is a small amber tick on the time axis
+  const fl=Array.isArray(tfo.filled)?tfo.filled:[];
+  for(let j=0;j<px.length;j++){
+    const f=chN(fl[j]);
+    if(f!=null&&f>0&&px[j].x!=null) g+=`<line class="tc-fill" x1="${chR(px[j].x)}" x2="${chR(px[j].x)}" y1="${geo.axisY}" y2="${geo.axisY+4}"/>`;
+  }
+  g+=ax+tcFillMarks(p,tfo,k,xf,sp);
+  // the readout (newest bar by default; a hovered bar covers it) and one hover column for each bar. No script listener:
+  // CSS shows the crosshair and the readout on :hover; the <title> carries the whole row.
+  const last=px.length-1, now=tfo.now||{};
+  const mv=p.a_signal?chN(p.a_signal.move):null;
+  const dflt="TSLA "+tcNum(now.close,2)+" · "+(mv==null?"move from the open unknown":(mv>=0?"+":"")+(mv*100).toFixed(2)+(geo.narrow?"%":"% from the 09:30 open"))
+    +" · "+(tcHM(tcMs(now.end))||"—")+" ET";
+  g+=`<text class="tc-def" x="${geo.l+4}" y="${geo.priceTop+geo.priceH-6}">${esc(dflt)}</text>`;
+  for(let j=0;j<px.length;j++){
+    const e=tcMs(tfo.end[j]), x1=px[j].x;
+    if(e==null||x1==null) continue;
+    const x0=xf(e-step), xa=x0==null?x1-barPx:x0;
+    const words=tcGateWordsAt(groups,e);
+    const short=(tcHM(e)||"—")+" ET · C "+tcNum((tfo.c||[])[j],2)+(geo.narrow?"":" · VWAP "+tcNum((tfo.vwap||[])[j],2))+" · hist "+tcNum((tfo.hist||[])[j],3)+" · RSI "+tcNum((tfo.rsi||[])[j],1);
+    let dots="";
+    if(px[j].v!=null) dots+=`<circle cx="${chR(x1)}" cy="${chR(sp.px(px[j].v))}" r="2.5"/>`;
+    if(sm&&mc[j].v!=null) dots+=`<circle cx="${chR(x1)}" cy="${chR(sm.px(mc[j].v))}" r="2.5"/>`;
+    if(rs[j].v!=null) dots+=`<circle cx="${chR(x1)}" cy="${chR(sr.px(rs[j].v))}" r="2.5"/>`;
+    g+=`<g class="tc-hv" data-i="${j}"><rect class="tc-col" x="${chR(xa)}" y="${geo.priceTop}" width="${chR(Math.max(1,x1-xa))}" height="${bottom-geo.priceTop}"/>`
+      +`<g class="tc-hx"><line class="tc-cross" x1="${chR(x1)}" x2="${chR(x1)}" y1="${geo.priceTop}" y2="${bottom}"/>${dots}`
+      +`<rect class="tc-rbg" x="${geo.l+2}" y="${geo.priceTop+geo.priceH-18}" width="${geo.w-geo.l-geo.r-4}" height="16"/>`
+      +`<text class="tc-ro" x="${geo.l+4}" y="${geo.priceTop+geo.priceH-6}">${esc(short)}</text></g>`
+      +`<title>${esc(tcRowText(tfo,j,words))}</title></g>`;
+  }
+  const aria=TC_TITLE+", "+k+"-minute "+mode+", newest bar "+(tcHM(tcMs(now.end))||"unknown")+" ET";
+  return {svg:chSvg(geo,g,aria),mode,barPx};
+}
+function tcCheckText(c){
+  if(c==null||typeof c!=="object") return "—";
+  const f=(v,t)=>(v==null?"? ":v?"✓ ":"✗ ")+t+" ";
+  return (f(c.above_open,"open")+f(c.above_vwap,"vwap")+f(c.macd,"macd")+f(c.rsi_ok,"rsi")).trim();
+}
+// The F2 rule's own readings, by timeframe. Every number, change and check is served; unknown is "—" with the reason.
+function tcValuesBox(p){
+  const tfs=p&&p.timeframes&&typeof p.timeframes==="object"?p.timeframes:{};
+  let rows="";
+  for(const key of TC_TFS){
+    const t=tfs[key]; if(!t) continue;
+    const disp=TC_DISPLAY_ONLY[key]===true||t.in_rule===false;
+    let lab=key+"-minute";
+    if(disp) lab+=' <span class="tc-disp">display only, not used by the F2 rule</span>';
+    if(t.available===false||!t.now){
+      const wu=t.warmup&&chN(t.warmup.have)!=null&&chN(t.warmup.need)!=null
+        ?"warm-up: "+chN(t.warmup.have)+" of "+chN(t.warmup.need)+" bars":"";
+      rows+=`<tr><td>${lab}</td><td colspan="7" class="tc-unk">— ${esc(wu||t.why||"not served")}</td></tr>`;
+      continue;
+    }
+    const nw=t.now, ch=nw.change||{};
+    const vsv=chN(nw.close)!=null&&chN(nw.vwap)!=null?(nw.close>nw.vwap?"above":nw.close<nw.vwap?"below":"at"):"—";
+    rows+=`<tr><td>${lab}</td><td>${esc(tcHM(tcMs(nw.end))||"—")}</td><td>${esc(tcNum(nw.close,2))}</td>`
+      +`<td>${esc(tcNum(nw.vwap,2))} ${esc(vsv)}</td>`
+      +`<td>${esc(tcNum(nw.macd,3))} / ${esc(tcNum(nw.signal,3))}</td>`
+      +`<td>${esc(tcNum(nw.hist,3))} ${esc(tcArrow(ch.hist))} ${esc(ch.hist==null?"":tcNum(ch.hist,3))}</td>`
+      +`<td>${esc(tcNum(nw.rsi,1))} ${esc(tcArrow(ch.rsi))} ${esc(ch.rsi==null?"":tcNum(ch.rsi,1))}</td>`
+      +`<td>${esc(disp?"—":tcCheckText(nw.checks))}</td></tr>`;
+  }
+  return `<div class="tc-vals"><div class="tc-vt">The F2 rule's own readings, by timeframe</div><div class="tc-scroll"><table><thead><tr><th>timeframe</th><th>bar ends</th><th>close</th><th>VWAP</th><th>MACD / signal</th><th>histogram, change</th><th>RSI, change</th><th>checks</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
+}
+function tcHeadLines(p){
+  const a=p&&p.a_signal?p.a_signal:{}, inp=p&&p.inputs?p.inputs:{}, vn=p&&p.verdict_now?p.verdict_now:{};
+  const mv=chN(a.move);
+  const sd=a.side===1||a.side==="call"?"call side":a.side===-1||a.side==="put"?"put side":"no side";
+  let out=`<div class="tc-hd">The move from the 09:30 open: ${mv==null?"unknown":esc((mv>=0?"+":"")+(mv*100).toFixed(2)+"%")} · ${esc(sd)}</div>`;
+  out+=`<div class="tc-hd">${inp.available===false?"The rule's inputs: "+esc(inp.why||"not served"):"D2 "+esc(tcNum(inp.d2,3))+" · D5a "+esc(inp.d5a==null?"—":inp.d5a)}</div>`;
+  if(vn.words!=null) out+=`<div class="tc-hd">The gate's last reading: ${esc(vn.words)}</div>`;
+  return out;
+}
+// Every bar, newest first, for the chosen timeframe: this is "for each and every timestamp" with no hover.
+function tcBarsHtml(p,tfo,k){
+  const ends=Array.isArray(tfo&&tfo.end)?tfo.end:[];
+  const groups=k===1?tcGateGroups(p,tfo,1):[];
+  let rows="";
+  for(let j=ends.length-1;j>=0;j--){
+    const e=tcMs(ends[j]), cell=d=>tcNum((tfo[d]||[])[j],d==="rsi"?1:2);
+    const fl=chN((tfo.filled||[])[j]), norule=(tfo.rule_had_bar||[])[j]===false;
+    const gw=k===1?tcGateWordsAt(groups,e):null;
+    const gcell=k===1?"<td>"+esc(gw==null?"":gw)+"</td>":"";
+    rows+=`<tr class="${fl!=null&&fl>0?"tc-filled":""}${norule?" tc-norule":""}"><td>${esc(tcHM(e)||"—")}</td><td>${esc(cell("o"))}</td><td>${esc(cell("h"))}</td><td>${esc(cell("l"))}</td><td>${esc(cell("c"))}</td>`
+      +`<td>${esc(fl==null?"—":fl)}</td><td>${esc(cell("vwap"))}</td><td>${esc(tcNum((tfo.macd||[])[j],3))}</td><td>${esc(tcNum((tfo.signal||[])[j],3))}</td><td>${esc(tcNum((tfo.hist||[])[j],3))}</td><td>${esc(cell("rsi"))}</td>`
+      +gcell+`</tr>`;
+  }
+  return `<details class="tc-bars" data-keep="tsla:bars"><summary>Every bar, newest first (${ends.length} ${k}-minute bars)</summary>`
+    +`<div class="tc-scroll" data-keep-scroll="tsla:bars"><table><thead><tr><th>ends (ET)</th><th>O</th><th>H</th><th>L</th><th>C</th><th>filled min</th><th>VWAP</th><th>MACD</th><th>signal</th><th>hist</th><th>RSI</th>${k===1?"<th>gate</th>":""}</tr></thead><tbody>${rows}</tbody></table></div></details>`;
+}
+function tcStale(p,nowMs){
+  if(!p||typeof p!=="object") return {stale:true,why:"no reading"};
+  const s=p.session||{};
+  if(s.in_session===false) return {stale:false,why:null};
+  if(p.stale===true) return {stale:true,why:p.stale_why!=null?String(p.stale_why):"the newest bar is not current"};
+  const age=chN(p.cycle_age_s), cyc=chN(p.cycle_seconds);
+  if(age!=null&&cyc!=null&&cyc>0&&age>TC_STALE_CYCLES*cyc)
+    return {stale:true,why:"the bot's last cycle was "+Math.round(age/60)+" min ago"};
+  return {stale:false,why:null};
+}
+function tcNotServed(){
+  return `<div class="tc-ns">the running bot does not serve the chart yet; it appears after the next restart</div>`;
+}
+// The section's text as one line, for the closed section: no dollar figure, no green (layout C), amber when stale. The text is
+// HTML-safe (every served piece is escaped): the page draws a section line with innerHTML (drawSecLine), so do not escape it again.
+function tcSectionLine(p){
+  if(p==null||typeof p!=="object") return {text:"no reading: the running bot does not serve the chart yet",cls:"warn"};
+  const ex=v=>esc(String(v));
+  const s=p.session||{};
+  if(p.available===false)
+    return {text:"no chart: "+(p.why!=null?ex(p.why):"not available"),cls:s.in_session===false?"":"warn"};
+  const mv=p.a_signal?chN(p.a_signal.move):null, t1=p.timeframes&&p.timeframes["1"];
+  const parts=[];
+  if(s.in_session===false) parts.push("market closed: the session of "+(s.date!=null?ex(s.date):"unknown date"));
+  parts.push(mv==null?"TSLA move from the 09:30 open unknown":"TSLA "+(mv>=0?"+":"")+(mv*100).toFixed(2)+"% from the 09:30 open");
+  const be=tcMs(p.newest_bar_end), ag=chN(p.newest_bar_age_s);
+  parts.push(be==null?"newest 1-min bar unknown":"newest 1-min bar "+tcHM(be)+(ag==null?"":" ("+Math.round(ag)+" s old)"));
+  const g=p.gate;
+  if(g&&g.read===false) parts.push("F2 record not read: "+(g.why!=null?ex(g.why):"unknown"));
+  else if(g){
+    const passes=g.counts&&chN(g.counts.pass)!=null?chN(g.counts.pass):0;
+    parts.push("F2 today: "+passes+" pass"+(passes===1?"":"es")+(p.verdict_now&&p.verdict_now.words!=null?"; last: "+ex(p.verdict_now.words):""));
+  }
+  return {text:parts.join(" · "),cls:tcStale(p).stale?"warn":""};
+}
+// The SVG is rebuilt only when this key changes: a poll that brings nothing new does not touch it (no flicker, the hover stays).
+function tcRedrawKey(p,parsed,narrow){
+  const pr=parsed&&typeof parsed==="object"?parsed:tcParseTf(parsed);
+  if(p==null||typeof p!=="object") return [pr.tf,pr.style,narrow?"n":"w","none"].join("|");
+  return [pr.tf,pr.style,narrow?"n":"w",p.cycle_at==null?"":p.cycle_at,p.newest_bar_end==null?"":p.newest_bar_end,
+    p.available===false?"off":"on",tcStale(p).stale?"stale":"fresh"].join("|");
+}
+// The section's body. `o`: {tf (the address key), narrow, readAt (ms), nowMs}. Never throws on a missing or odd payload.
+function tcSectionHtml(p,o){
+  o=o||{};
+  if(p==null||typeof p!=="object") return tcNotServed();
+  const parsed=tcParseTf(o.tf), geo=tcGeo(!!o.narrow), k=Number(parsed.tf);
+  const st=tcStale(p,o.nowMs), sess=p.session||{};
+  const tfo=p.timeframes&&p.timeframes[parsed.tf];
+  const res=p.available===false
+    ?{svg:null,why:p.why!=null?String(p.why):"the chart is not available"}
+    :tcSvg(p,tfo,k,parsed.style,geo);
+  const closed=sess.in_session===false;
+  const asof=res.svg
+    ?"newest final 1-minute bar "+(tcHM(tcMs(p.newest_bar_end))||"unknown")+" ET · bot cycle "+(tcHM(tcMs(p.cycle_at))||"unknown")+" ET · "+k+"-minute "+res.mode
+      +(closed?" · market closed: the session of "+(sess.date!=null?String(sess.date):"unknown date"):"")
+    :"as of: unknown";
+  const foot=esc(TC_FOOT)+(res.svg&&parsed.style==="candles"&&res.mode==="line"
+    ?" "+esc("Drawn as a line: a bar is under 2 px wide at this size.")+"":"")
+    +(parsed.known?"":" "+esc("The address names a timeframe this chart does not have; the default is drawn."))
+    +(p.note!=null&&p.note!==""?" "+esc(p.note):"");
+  const legend=`<span>price</span><span>VWAP (dashed)</span><span>the 09:30 open</span><span>F2 gate: blue passed, grey said no, amber could not judge, red fault</span><span>${esc("▲ buy ▼ sell")}</span>`;
+  const fig=chFrame({id:"ch-tsla-f2",key:"tsla-chart",title:TC_TITLE,svg:res.svg,why:res.why,asof,stale:st.stale,staleWhy:st.why,readAt:o.readAt,legend:res.svg?legend:"",foot:res.svg?foot:""});
+  if(!res.svg) return fig;
+  return tcHeadLines(p)+`<div class="tc-grid"><div class="tc-main">${fig}</div><div class="tc-side">${tcValuesBox(p)}</div></div>`+tcBarsHtml(p,tfo,k);
+}
+// ===== end of tsla chart =====
 function renderGraphs(D){
   const put=(id,html)=>{ const el=$(id); if(el) el.innerHTML=html; };
   put("gr-equity",frameEquity(D,chFull(),false,"ch-equity"));
