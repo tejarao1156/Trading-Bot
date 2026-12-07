@@ -108,10 +108,9 @@ PANELS = [
     # (The Strategies and Learning age lines went in G1 of the removal of 5 Dec 2026: no route of those sections is read slowly now.)
     ("Switches section age",   "sec-age-switches",   True),
     # The Tesla chart (7 Dec 2026): the section's body (the switch row and the chart, or one sentence saying why there is none: it is never blank) and
-    # the chart's own figure, which the fixture serves a payload for. The bars fold sits inside the figure's body; it has no id of its own.
+    # (the figure `ch-tsla-f2` is built by the script, so it has no place in the page's static markup that the panel guards read; the body row stands for it.)
     ("Tesla chart section age", "sec-age-chart", True),
     ("Tesla chart",            "tsla-chart-body",    False),
-    ("Tesla chart figure",     "ch-tsla-f2",         False),
     # PANEL-COVERAGE. Painted by the page and never listed here, so a blank one would have
     # gone unnoticed: the existing guard only ran PANELS -> page (every row here exists on
     # the page), never page -> PANELS. Each of these draws an honest sentence when its
