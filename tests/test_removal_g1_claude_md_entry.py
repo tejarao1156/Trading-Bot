@@ -144,3 +144,13 @@ def test_the_transcript_reader_dropped_a_message_with_a_pdf_attached():
     assert _text_of([{"type": "image"}, {"type": "text", "text": "a"}, {"type": "text", "text": "b"}]) == "a\nb"
     assert _text_of([{"type": "document"}]) is None
     assert _text_of([{"type": "tool_result", "content": "x"}, {"type": "text", "text": "a"}]) is None
+
+
+def test_the_removal_entry_had_no_gates_paragraph_with_its_mutants():
+    """The entry says which gates ran and what each mutant of the fix round was killed by, and says that the F2 red cannot be shown on the merge head."""
+    entry = _entry()
+    assert "**Gates, said plainly (fix round 1, 7 Dec 2026" in entry
+    for mutant in ("M15", "M16", "M18", "M19", "M20", "O1", "O2", "O3", "O4", "O5"):
+        assert mutant in entry, mutant
+    assert "cannot be shown red on the merge head" in entry
+    assert "10 of 10 killed" in entry
