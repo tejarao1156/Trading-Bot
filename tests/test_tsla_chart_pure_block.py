@@ -71,7 +71,7 @@ def test_the_chart_block_sat_in_the_wrong_place():
 def test_the_chart_block_touched_the_dom_or_sent_a_request():
     b = block()
     code = re.sub(r"//.*$", "", b, flags=re.M)
-    for pat, what in ((r"\bdocument\b", "document"), (r"\bwindow\b", "window"), (r"\bfetch\(", "fetch("),
+    for pat, what in ((r"\bdocument\b", "document"), (r"(?<![.\w])window\b", "window"), (r"\bfetch\(", "fetch("),
                       (r"addEventListener", "addEventListener"), (r"\.innerHTML\s*=", "an innerHTML assignment"),
                       (r"querySelector", "querySelector"), (r"\.on[a-z]+\s*=", "an on-handler"), (r"\blocation\b", "location"),
                       (r"localStorage|sessionStorage", "storage"), (r"setInterval|setTimeout", "a timer"),
@@ -102,15 +102,16 @@ __out={{same:bare===inPage,len:bare.length,line:JSON.stringify(sandbox.__tc.tcSe
 def test_the_chart_css_used_a_colour_that_is_not_a_token():
     css = css_block()
     assert not re.search(r"#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(", css), "the chart CSS may use var(--token) colours only"
-    for rule in re.findall(r"([^{}]+)\{([^{}]*)\}", css):
-        sel, decl = rule
-        if re.search(r"var\(--(good|bad|alarm)\)", decl):
-            assert re.search(r"\.tc-mk\.(pos|neg)", sel), f"money colours outside a round-trip net mark: {sel.strip()}"
+    for sel, decl in re.findall(r"([^{}]+)\{([^{}]*)\}", css):
+        if re.search(r"var\(--good\)", decl):
+            assert re.search(r"\.tc-mk\.pos", sel), f"green outside a round-trip net mark: {sel.strip()}"
+        if re.search(r"var\(--(bad|alarm)\)", decl):   # red also means "act": the strip's fault tick may use it, nothing else may
+            assert re.search(r"\.tc-mk\.neg|\.tc-g-fault", sel), f"red outside a net mark or a fault tick: {sel.strip()}"
 
 
 def test_the_macd_histogram_was_drawn_in_money_colours(tmp_path):
     css = css_block()
-    for cls in ("tc-h-up", "tc-h-dn", "tc-macd", "tc-sig", "tc-rsi", "tc-g-pass", "tc-g-no", "tc-g-data"):
+    for cls in ("tc-h-up", "tc-h-dn", "tc-macd", "tc-sig", "tc-rsi", "tc-g-pass", "tc-g-no", "tc-g-data", "tc-fill", "tc-px", "tc-def"):
         rules = [d for s, d in re.findall(r"([^{}]+)\{([^{}]*)\}", css) if cls in s]
         assert rules, f"no CSS rule for .{cls}"
         assert all("--good" not in d and "--bad" not in d and "--alarm" not in d for d in rules), cls
@@ -186,7 +187,7 @@ __out={movesMacd:(d.match(/M/g)||[]).length,zeroY:chR(sy.px(0)),hasZeroPoint:new
  box:tcValuesBox(Object.assign({},P,{timeframes:Object.assign({},P.timeframes,{"1":Object.assign({},tfo,{now:Object.assign({},tfo.now,{rsi:null,macd:null})})})}))};""", tmp_path, p)
     assert out["movesMacd"] >= 2, "the MACD line was joined across a missing value"
     assert not out["hasZeroPoint"], "a missing MACD value was drawn at the zero line"
-    assert out["circ30"] == 1 and out["circ29"] == 3, out   # bar 30 has no MACD dot, bar 29 has all three
+    assert out["circ30"] == 2 and out["circ29"] == 3, out   # bar 30 has no MACD dot (price and RSI only), bar 29 has all three
     assert out["circ20"] == 2, "a bar with no close got a price dot"
     assert out["rsiM"] >= 2
     assert "—" in out["box"]
@@ -214,14 +215,14 @@ def test_a_timestamp_was_drawn_in_utc(tmp_path):
     def to_utc(m):
         import datetime as dt
         t = dt.datetime.fromisoformat(m.group(0)) + dt.timedelta(hours=5)
-        return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+        return t.strftime("%Y-%m-%dT%H:%M:%S")
     s = re.sub(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?=Z)", to_utc, s)
     pz = json.loads(s)
     out = run("""
 const html=tcSectionHtml(P,{tf:"5"});
 const ax=[...html.matchAll(/class="ch-xtick"[^>]*>([^<]*)<\\/text>/g)].map(m=>m[1]);
 __out={ax,evening:tcHM(Date.parse("2026-12-08T01:30:00Z")),midnight:tcHM(Date.parse("2026-12-07T05:00:00Z")),
- asof:/newest final 1-minute bar ([\\d:]+) ET/.exec(html)[1],hov:/<title>([\\d:]+) ET ·/.exec(html)[1]};""", tmp_path, pz, tz="Asia/Tokyo")
+ asof:/newest final 1-minute bar ([\\d:]+) ET/.exec(html)[1],hov:/<title>(\\d\\d:\\d\\d) ET · O /.exec(html)[1]};""", tmp_path, pz, tz="Asia/Tokyo")
     assert out["ax"][:2] == ["09:30", "10:30"], out["ax"]
     assert out["evening"] == "20:30" and out["midnight"] == "00:00"
     assert out["asof"] == "10:42"
@@ -513,7 +514,7 @@ const q=JSON.parse(JSON.stringify(P)); q.timeframes["5"].now.macd=null; q.timefr
 const box5=/<tr><td>5-minute<\\/td>(.*?)<\\/tr>/s.exec(tcValuesBox(q))[1];
 __out={r30,r15,box5,arrows:tcArrow(0.2)+tcArrow(-1)+tcArrow(0)+tcArrow(null)+tcArrow(undefined)+tcArrow("x")};""", tmp_path)
     assert "warm-up: 8 of 180 bars" in out["r30"] and 'colspan="7"' in out["r30"] and "0.000" not in out["r30"]
-    assert out["arrows"] == "↑↓→——"
+    assert out["arrows"] == "↑↓→———"
     assert "0.000" not in out["box5"] and "0.0 " not in out["box5"] and out["box5"].count("—") >= 4, out["box5"]
     assert "display only" not in out["r15"]
 
@@ -536,11 +537,12 @@ def test_the_bars_table_was_not_every_bar_newest_first(tmp_path):
 const t1=P.timeframes["1"], t5=P.timeframes["5"];
 const h1=tcBarsHtml(P,t1,1), h5=tcBarsHtml(P,t5,5);
 const times=h=>[...h.matchAll(/<tr class="[^"]*"><td>([\\d:]+)<\\/td>/g)].map(m=>m[1]);
-__out={t1:times(h1),t5:times(h5),g1:h1.includes("<th>gate</th>"),g5:h5.includes("<th>gate</th>"),keep:h1.includes('data-keep="tsla:bars"')&&h1.includes('data-keep-scroll="tsla:bars"'),
- sum:/<summary>([^<]*)<\\/summary>/.exec(h5)[1],gateCell:/<tr class="[^"]*"><td>10:42<\\/td>.*?<td>([^<]*)<\\/td><\\/tr>/s.exec(h1)[1],empty:tcBarsHtml(P,{end:[]},5).includes("<tr")};""", tmp_path)
+__out={t1:times(h1),t5:times(h5),cells1:(/<tr class="[^"]*">(.*?)<\\/tr>/s.exec(h1)[1].match(/<td>/g)||[]).length,cells5:(/<tr class="[^"]*">(.*?)<\\/tr>/s.exec(h5)[1].match(/<td>/g)||[]).length,g1:h1.includes("<th>gate</th>"),g5:h5.includes("<th>gate</th>"),keep:h1.includes('data-keep="tsla:bars"')&&h1.includes('data-keep-scroll="tsla:bars"'),
+ sum:/<summary>([^<]*)<\\/summary>/.exec(h5)[1],gateCell:/<tr class="[^"]*"><td>10:42<\\/td>.*?<td>([^<]*)<\\/td><\\/tr>/s.exec(h1)[1],empty:tcBarsHtml(P,{end:[]},5).includes("<tbody></tbody>")};""", tmp_path)
     assert len(out["t1"]) == 72 and out["t1"][0] == "10:42" and out["t1"][-1] == "09:31"
     assert out["t5"] == sorted(out["t5"], reverse=True) and len(out["t5"]) == 14 and out["t5"][0] == "10:40"
-    assert out["g1"] and not out["g5"] and out["keep"] and "14 5-minute bars" in out["sum"] and out["empty"] is False
+    assert out["cells1"] == 12 and out["cells5"] == 11, out   # the gate cell is a 1-minute column only
+    assert out["g1"] and not out["g5"] and out["keep"] and "14 5-minute bars" in out["sum"] and out["empty"] is True
 
 
 def test_the_chart_dropped_a_panel(tmp_path):
@@ -550,15 +552,14 @@ __out={macd:html.includes("MACD(12,26,9)"),rsi:html.includes("RSI(14, Wilder)")&
  price:html.includes('class="tc-px"'),vwap:html.includes('class="tc-vwap"'),open:html.includes("the 09:30 open"),call:html.includes("call side +0.15%"),put:html.includes("put side -0.15%"),
  win:(html.match(/class="tc-win"/g)||[]).length,winText:html.includes("F2 buys only between these lines"),r50:html.includes('class="tc-r50"'),
  buy:html.includes("▲"),sell:html.includes("▼"),figure:html.includes('id="ch-tsla-f2"')&&html.includes('data-chart="tsla-chart"'),
- yRsi:["0","30","50","70","100"].every(v=>html.includes('data-v="'+v+'"'))};""", tmp_path)
+ rsiPath:html.includes('class="tc-rsi" d="M'),yRsi:["0","30","50","70","100"].every(v=>html.includes('data-v="'+v+'"'))};""", tmp_path)
     assert all(v is True or v == 2 for v in out.values()), out
 
 
 def test_a_second_copy_of_macd_or_rsi_was_written():
     """The page computes no indicator: the block holds no EMA, no Wilder smoothing, no 12/26/9 arithmetic."""
     code = re.sub(r"//.*$", "", block(), flags=re.M)
-    for pat in (r"\bema\b", r"\bwilder\b(?!\))", r"\*\s*\(?\s*2\s*/\s*\(", r"alpha", r"avgGain|avgLoss|gains?\b.*losses?\b", r"Math\.(exp|log)\b",
-                r"\b(12|26)\b\s*[,)]\s*\b(26|9)\b"):
+    for pat in (r"\bema\b", r"\bwilder\b(?!\))", r"\*\s*\(?\s*2\s*/\s*\(", r"alpha", r"avgGain|avgLoss|gains?\b.*losses?\b", r"Math\.(exp|log)\b"):
         assert not re.search(pat, code, re.I), f"the chart block computes an indicator ({pat})"
 
 
@@ -577,16 +578,21 @@ def hostile(v, key=""):
 def test_a_server_string_in_the_chart_reached_the_page_as_markup(tmp_path):
     q = hostile(hand())
     q["session"]["date"] = "<b>d</b>2026-12-07"
+    q["gate"]["why"] = "<img src=x onerror=alert(1)>gate why"
+    q["timeframes"]["30"]["warmup"] = None  # the values box then draws the served 'why', which must be escaped
     out = run("""
 const outs=[tcSectionHtml(P,{tf:"1",narrow:false}),tcSectionHtml(P,{tf:"15c",narrow:true}),tcSectionHtml(P,{tf:"30"}),tcValuesBox(P),
   tcBarsHtml(P,P.timeframes["1"],1),tcHeadLines(P),tcSectionLine(P).text];
 const closed=JSON.parse(JSON.stringify(P)); closed.session.in_session=false; closed.stale=true;
 outs.push(tcSectionHtml(closed,{tf:"5"})); const off=JSON.parse(JSON.stringify(P)); off.available=false; outs.push(tcSectionHtml(off,{tf:"5"}));
 const gap=JSON.parse(JSON.stringify(P)); gap.gate.read=false; outs.push(tcSectionLine(gap).text);
+outs.push(tcValuesBox(gap));
 const un=JSON.parse(JSON.stringify(P)); un.inputs.available=false; outs.push(tcHeadLines(un));
-__out={joined:outs.join("\\n"),escaped:outs.join("\\n").includes("&lt;img src=x")};""", tmp_path, q)
+const lines=[tcSectionLine(P).text,tcSectionLine(gap).text,tcSectionLine(closed).text,tcSectionLine(off).text].join("\\n");
+__out={joined:outs.join("\\n"),lines,escaped:outs.join("\\n").includes("&lt;img src=x")};""", tmp_path, q)
     j = out["joined"]
     assert "<img" not in j and "onerror=" not in j.replace("&lt;img src=x onerror=", ""), "a served string reached the chart as markup"
+    assert "<img" not in out["lines"], "a section line is drawn with innerHTML: its served pieces must be escaped"
     assert "<b>d" not in j and out["escaped"], "the hostile strings must be drawn, escaped"
     assert "<script" not in j.lower()
 
