@@ -112,6 +112,18 @@ def test_the_spanning_lift_reached_a_sell_or_a_shadow_tier_row(monkeypatch):
     assert _ctx_flag(shadow, base, tier_blocked=None) is False
 
 
+def test_the_spanning_lift_reached_an_order_with_one_buy_leg_and_one_sell_leg(monkeypatch):
+    """Review note 1 (7 Dec 2026): `all` read as `any` on the legs survived every test. A mixed order is not a buy-only order, so R17 keeps its block."""
+    eng, *_ = world(monkeypatch, DEC30)
+    base = candidate(DEC30, spanning_expiry(DEC30))
+    sell_leg = dataclasses.replace(base.legs[0], side=Side.SELL)
+    mixed = dataclasses.replace(base, legs=[base.legs[0], sell_leg])
+    assert _ctx_flag(eng, mixed, tier_blocked=False) is False, "an order with a SELL leg beside a BUY leg was lifted"
+    reversed_ = dataclasses.replace(base, legs=[sell_leg, base.legs[0]])
+    assert _ctx_flag(eng, reversed_, tier_blocked=False) is False
+    assert _ctx_flag(eng, base, tier_blocked=False) is True
+
+
 def test_the_spanning_lift_needed_a_dict_record_and_not_any_value(monkeypatch):
     eng, *_ = world(monkeypatch, DEC30)
     base = candidate(DEC30, spanning_expiry(DEC30))
