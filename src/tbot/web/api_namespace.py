@@ -89,6 +89,8 @@ API_NAMESPACE: dict[str, str] = {
     "/api/switches": DATA,
     "/api/features": DATA,
     "/api/strategy_status": DATA,
+    # -- the Tesla chart (TSLA-CHART, 7 Dec 2026): the F2 gate is long_term's own rule, so the route is paper trading's, and the page reads the namespaced path
+    "/api/tsla_chart": PAPER_TRADING,
 }
 
 

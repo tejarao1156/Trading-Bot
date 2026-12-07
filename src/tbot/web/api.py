@@ -10699,6 +10699,40 @@ def create_app(state: DashboardState) -> FastAPI:
                 "note": "regular-session bars of the market's date, from the "
                         "same series the chart read is built on"}
 
+    @app.get("/api/tsla_chart")
+    def tsla_chart() -> dict[str, Any]:
+        """TSLA's final one-minute bars, the F2 rule's own readings on every timeframe, the gate's verdicts and the lots' fills, for the chart section (TSLA-CHART).
+
+        Display only. The loop publishes the one-minute tape ``long_term``'s direction read used and the history the F2 gate prepared (``view.minute_tape``,
+        ``view.gate_inputs``); this reads them and the ledger's gate notes and fills on the private read-only connection, **once per published view** (a page
+        open on two tabs, or two polls inside one cycle, cost one computation). The age of the newest bar and of the cycle is worked out per request.
+        Unknown is not zero: no tape, no inputs, a ledger that cannot be read: each is ``available: false`` or a ``read: false`` section with its reason, never
+        an empty chart, and a fault is the same answer and never a 500. The module is imported here and not at the top: the web layer stays free of the gate.
+        """
+        try:
+            from tbot.paper_trading.web import tsla_chart_view as chart
+
+            view = state.view
+            now = dt.datetime.now(dt.UTC)
+            cfg = state.config or {}
+            long_term_on = cfg.get("long_term_enabled") is True
+            mode = cfg.get("long_term_entry_gate")
+            mode = mode if isinstance(mode, str) and mode else str(DEFAULTS["long_term_entry_gate"])
+            window = chart.chart_window(view)
+            day = window[0] if window is not None else market_date(now)
+
+            def compute() -> tuple[bool, Any]:
+                reads, ok = None, True
+                if window is not None:
+                    ok, got = _ro_read(state, lambda ro: chart.read_chart_ledger(ro, window[0], window[1], window[2]))
+                    reads = got if ok else chart.ChartLedger(False, str(got), (), False, str(got), ())
+                return ok, chart.chart_core(view, reads, long_term_enabled=long_term_on, gate_mode=mode)
+
+            _ok, core = _ledger_cached(state, "tsla_chart", view, day, compute)
+            return chart.tsla_chart_payload(view, now, None, core=core, cycle_seconds=_cycle_seconds(cfg), long_term_enabled=long_term_on, gate_mode=mode)
+        except Exception as exc:            # a request never raises: the page says why there is no chart
+            return {"available": False, "why": f"the chart could not be built ({type(exc).__name__}: {exc})"}
+
     @app.get("/api/precedent")
     def precedent() -> dict[str, Any]:
         """How each news class has moved the stock before."""
