@@ -463,3 +463,28 @@ def test_the_page_gained_a_control_that_acts_on_the_bot():
     template = PAGE.replace(' <a data-tab="${esc(i.link)}" href="#${esc(i.link)}">',
                             ' <a data-tab="${esc(i.link)}" href="/api/${esc(i.link)}">', 1)
     assert template != PAGE and violations(template), "a script-built tab link to a path"
+
+
+# ---- The Tesla chart's switch (TSLA-CHART, part P2, 7 Dec 2026): one more script-built link template, pinned exactly once ---------------------------------
+def test_the_chart_switch_is_one_link_template_and_the_lock_is_not_widened():
+    """The chart's timeframe and style switch is `<a class="tcl..." data-tab="${esc(h)}" href="#${esc(h)}">`, built by ONE function (`tslaLinkHtml`) and
+    nowhere else. The lock's own navigation rule accepts it (the name equals the target, the target is a hash), so the lock is not widened and not narrowed; this
+    test pins the template exactly once and shows that the lock still catches it going wrong. It rests on his answer of Thu 26 Nov 2026, 13:40:02 ET, "5. Filters
+    as address links (page-lock test change): yes"; that this covers the chart's switch is a reading (the page-lock change of that answer is not made: no rule of the
+    lock changed)."""
+    _markup, script = _split(PAGE)
+    template = r'<a class="tcl\$\{on\?" on":""\}" data-tab="\$\{esc\(h\)\}" href="#\$\{esc\(h\)\}">'
+    assert len(re.findall(template, script)) == 1
+    assert violations(PAGE) == []
+    good = '<a class="tcl${on?" on":""}" data-tab="${esc(h)}" href="#${esc(h)}">'
+    assert good in PAGE
+    for what, bad in {
+        "a path": good.replace('href="#${esc(h)}"', 'href="/api/${esc(h)}"'),
+        "another site": good.replace('href="#${esc(h)}"', 'href="https://x.test/#${esc(h)}"'),
+        "a name that is not the target": good.replace('href="#${esc(h)}"', 'href="#${esc(h)}x"'),
+        "no data-tab": good.replace(' data-tab="${esc(h)}"', ""),
+        "a target attribute": good.replace(">", ' target="_blank">'),
+    }.items():
+        mutated = PAGE.replace(good, bad, 1)
+        assert mutated != PAGE, what
+        assert violations(mutated), f"the lock let this chart link through: {what}"

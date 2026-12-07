@@ -36,7 +36,7 @@ from tests.test_the_tabbed_page_in_a_real_browser import open_page, routes_for_t
 sync_api = pytest.importorskip("playwright.sync_api")
 
 TABS = ("paper", "shadow", "data")           # the names of the old tabs: an old bookmark, and no element may be called that
-SECTIONS = ("sec-trades", "sec-strategies", "sec-why", "sec-money", "sec-learning", "sec-health", "sec-market", "sec-switches",
+SECTIONS = ("sec-chart", "sec-trades", "sec-strategies", "sec-why", "sec-money", "sec-learning", "sec-health", "sec-market", "sec-switches",
             "sec-logs")
 ALL_OPEN = "try{localStorage.setItem('tbot.open'," + json.dumps(json.dumps(list(SECTIONS))) + ");}catch(e){}"
 """An init script: every section is remembered as open, so the page is tall at its first paint (the closed page is 927 px)."""

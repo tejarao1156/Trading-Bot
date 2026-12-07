@@ -45,7 +45,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 INDEX = ROOT / "src" / "tbot" / "web" / "static" / "index.html"
 VERIFY_UI = ROOT / "scripts" / "verify_ui.py"
-TABS = ("sec-trades", "sec-strategies", "sec-why", "sec-money", "sec-learning", "sec-health", "sec-market", "sec-switches",
+TABS = ("sec-chart", "sec-trades", "sec-strategies", "sec-why", "sec-money", "sec-learning", "sec-health", "sec-market", "sec-switches",
         "sec-logs", "attention")
 """The groups the browser check visits besides the header: the nine sections and the always-visible block (the name TABS is kept)."""
 SCRIPT_RE = re.compile(r"<script[^>]*>(.*?)</script>", re.S)

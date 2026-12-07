@@ -29,10 +29,10 @@ sync_api = pytest.importorskip("playwright.sync_api")
 ROOT = Path(__file__).resolve().parents[1]
 HTML = INDEX.read_text(encoding="utf-8")
 SIZES = [(1440, 900), (390, 844)]
-SECTIONS = ("sec-trades", "sec-strategies", "sec-why", "sec-money", "sec-learning", "sec-health", "sec-market", "sec-switches",
+SECTIONS = ("sec-chart", "sec-trades", "sec-strategies", "sec-why", "sec-money", "sec-learning", "sec-health", "sec-market", "sec-switches",
             "sec-logs")
 SIDE = ("sec-health", "sec-money", "sec-why", "sec-learning", "sec-market", "sec-switches", "sec-logs")
-WIDE = ("sec-trades", "sec-strategies")
+WIDE = ("sec-chart", "sec-trades", "sec-strategies")      # 7 Dec 2026: the Tesla chart is first in the wide area (part P2)
 IDS_BEFORE = ROOT / "tests" / "fixtures" / "page_ids_before_layout_c.json"
 IDS_THAT_WENT = frozenset({
     # the tabs and what held them (step 4a)

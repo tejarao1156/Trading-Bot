@@ -24,7 +24,7 @@ from tests.test_the_tabbed_page_in_a_real_browser import open_page, routes_for_t
 sync_api = pytest.importorskip("playwright.sync_api")
 
 HTML = INDEX.read_text(encoding="utf-8")
-KEYS = ("trades", "strategies", "why", "money", "learning", "health", "market", "switches", "logs")
+KEYS = ("chart", "trades", "strategies", "why", "money", "learning", "health", "market", "switches", "logs")
 
 
 @pytest.fixture(scope="module")
@@ -69,7 +69,7 @@ __out=Object.fromEntries(Object.keys(SEC_LINE).map(k=>{{ try{{ return [k, SEC_LI
 
 
 def test_a_closed_section_said_nothing_of_what_it_holds(browser):
-    """After one repaint on the fixture each of the nine section titles carries a line, and the page knows no tenth."""
+    """After one repaint on the fixture each of the ten section titles carries a line (the Tesla chart's since 7 Dec 2026), and the page knows no eleventh."""
     page, errors, _ = open_page(browser)
     sums = page.evaluate("() => [...document.querySelectorAll('summary .ss')].map(s => [s.id, s.textContent.trim()])")
     assert sorted(i for i, _t in sums) == sorted(f"sum-{k}" for k in KEYS), sums
@@ -248,7 +248,7 @@ def test_a_section_line_named_a_local_src():
 
 
 def test_the_section_lines_were_drawn_after_the_status_read_could_stop_them():
-    """The nine lines are the first draws of `paint()`, before the early return of a failed status read."""
+    """The ten lines are the first draws of `paint()`, before the early return of a failed status read."""
     paint = HTML[HTML.index("function paint(D){"):]
     first = paint.index('draw("sum-trades"')
     assert first < paint.index("if(!st){"), "the section lines are drawn after the status early return"

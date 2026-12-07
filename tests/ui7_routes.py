@@ -12,6 +12,7 @@ shape they serve it -- and the file says so, here and in the tests that use it.
 from __future__ import annotations
 
 from tbot.research.pnl_summary import METHOD_SENTENCE
+from tests._tsla_chart_fixture import load_payload as tsla_chart_payload
 from tests import rule_loop_support as RL
 from tests.ev2_support import event_study_missing
 from tests.ui2b_support import cost_alt_missing, exit_arms_off, switches_payload
@@ -302,6 +303,8 @@ def in_session_routes(*, potential_rows: int = 30) -> dict:
     # block and the Features tab's catalogue. Synthetic, in the shape each handler serves.
     r["/api/long_term"] = long_term_payload()
     r["/api/strategy_status"] = strategy_status_payload()
+    # The Tesla chart (7 Dec 2026): the page reads /api/paper_trading/tsla_chart on every poll while its section is open. The server builder's golden payload.
+    r["/api/tsla_chart"] = tsla_chart_payload()
     # LEARNING-LOOP T3.5: a quiet session's loop report (complete, covering the latest session,
     # no pause on record). Without it the page's read of /api/rule_loop is a 404 and the strip
     # (rightly) says the automatic failure check cannot be confirmed.

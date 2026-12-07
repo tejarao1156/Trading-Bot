@@ -39,7 +39,7 @@ def browser():
 
 
 def test_the_page_read_a_route_no_panel_draws(browser):
-    """One refresh asks 29 routes (42 before G1 of the removal of 5 Dec 2026), and none of the seven. Every request is a GET."""
+    """One refresh asks 30 routes (29 after G1 of the removal of 5 Dec 2026, plus the Tesla chart's `/api/paper_trading/tsla_chart` of 7 Dec 2026; 42 before G1), and none of the seven. Every request is a GET."""
     page, errors, requests = open_page(browser)
     page.evaluate("async () => { await refresh(); }")
     asked = [u.split("/api/", 1)[1].split("?")[0] for m, u in requests if "/api/" in u]
@@ -54,11 +54,13 @@ def test_the_page_read_a_route_no_panel_draws(browser):
 
 
 def test_the_page_made_fifty_reads_when_eight_were_unused():
-    """The page's read count is 29 since G1 of the removal of 5 Dec 2026: the 42 of before, less the 13 reads of the removed routes
+    """The page's read count is 30 since the Tesla chart (7 Dec 2026, part P2: one read, `/api/paper_trading/tsla_chart`, each poll while its section is open and once
+    a minute while it is closed); it was 29 since G1 of the removal of 5 Dec 2026: the 42 of before, less the 13 reads of the removed routes
     (`/api/opening_drive`, `macd_rsi`, `watch_macd_rsi`, `lab`, `drive_earn_back`, `shadow_auto_promotions`, `shadow_pnl`, `shadow`,
     `signals`, `rule_loop`, `exit_arms`, `parameter_proposals` and `premarket`; `/api/cost_alternatives` was already stopped)."""
     reads = set(re.findall(r'get\("(/api/[a-z_/]+)', HTML))
-    assert len(reads) == 29, (len(reads), sorted(reads))
+    assert len(reads) == 30, (len(reads), sorted(reads))
+    assert "/api/paper_trading/tsla_chart" in reads, "the chart's one read"
     for path in EIGHT:
         assert namespaced_path(path) not in reads
 
