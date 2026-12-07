@@ -2,7 +2,7 @@
 a paper profile, while the same-day sale is on and ``earnings_blackout_mode`` is ``same_day``.
 
 The mistake it guards: R17's spanning half refused any contract whose expiry is on or after the next Tesla earnings date, and ``long_term``'s normal 28-day
-pick spans the report from Tue 29 Dec 2026 to Fri 22 Jan 2027 (17 sessions). He asked for no blocking (Sun 6 Dec 2026, 19:32:13 ET and 19:33:01 ET). What must
+pick spans the report from Tue 29 Dec 2026 to Fri 22 Jan (17 sessions, from the exchange calendar). He asked for no blocking (Sun 6 Dec 2026, 19:32:13 ET and 19:33:01 ET). What must
 NOT change: the 14:00 ET cut-off of the report day, the deliveries and FOMC windows, the blind-calendar refusal, every other strategy, every prod profile.
 
 The report date is read from the calendar at call time, never typed (the January edit replaces the Tesla guess in place). Every test is named after the mistake

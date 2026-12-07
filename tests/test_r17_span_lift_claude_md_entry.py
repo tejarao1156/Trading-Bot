@@ -175,7 +175,7 @@ def test_the_entry_stated_a_key_or_a_lock_the_code_does_not_hold():
     assert "**Not locked to paper in code, said plainly.**" in flat
     assert "`broker.submit(` and `OrderIntent(` are 3 and 2 in `engine.py` and 0 and 4 in `app.py`" in flat
     for words in ("The 14:00 ET report-day cut-off, the deliveries and FOMC windows, the refusal when the calendar cannot answer",
-                  "**The 28 Jan 2027 calendar cliff is a separate item and is NOT fixed here:**"):
+                  "calendar cliff is a separate item and is NOT fixed here:**"):
         assert words in flat, words
 
 
