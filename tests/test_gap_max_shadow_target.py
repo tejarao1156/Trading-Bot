@@ -158,6 +158,12 @@ def test_the_fill_line_reads_the_touch_and_the_spread_and_never_calls_unknown_ze
     assert buy["concession_usd"] == pytest.approx(0.0)
     sell = m.fill_given_up({"side": "SELL", "price": 8.00, "qty": 2, "spread_at_fill": 0.20, "touch_price": 8.00, "limit_price": 7.90})
     assert sell["given_up_usd"] == pytest.approx(((8.00 + 0.10) - 8.00) * 100 * 2)
+    assert sell["concession_usd"] == pytest.approx(0.0)
+    paid_under = m.fill_given_up({"side": "SELL", "price": 7.90, "qty": 1, "spread_at_fill": 0.20, "touch_price": 8.00, "limit_price": 7.90})
+    assert paid_under["concession_usd"] == pytest.approx(10.0)        # a sell below the touch gave up $0.10 a share
+    assert paid_under["given_up_usd"] == pytest.approx(20.0)
+    paid_over = m.fill_given_up({"side": "BUY", "price": 8.20, "qty": 1, "spread_at_fill": 0.20, "touch_price": 8.10, "limit_price": 8.20})
+    assert paid_over["concession_usd"] == pytest.approx(10.0)
     for missing in ({"touch_price": None}, {"spread_at_fill": None}, {"price": None}):
         rec = {"side": "BUY", "price": 8.1, "qty": 1, "spread_at_fill": 0.2, "touch_price": 8.1, "limit_price": 8.15, **missing}
         out = m.fill_given_up(rec)
@@ -170,3 +176,37 @@ def test_the_fill_line_says_what_it_does_not_claim():
     text = "\n".join(lines)
     assert "fills at the touch" in text and "not measured" in text
     assert "saving" not in text.lower().replace("not a saving", "")
+
+
+def test_the_target_replay_asks_for_the_take_profit_override_and_nothing_else(monkeypatch):
+    """The stop, the floor and the same-day sale stay the live ones: the only override ever handed to the replay is the take-profit key."""
+    import tbot.research.evening_arms as ea
+
+    m = gm()
+    seen = []
+    real = ea.replay
+
+    def spy(lot_, **kw):
+        seen.append(kw.get("overrides"))
+        return real(lot_, **kw)
+
+    monkeypatch.setattr(ea, "replay", spy)
+    x = lot(held=path_from(("10:21", "10:30", 8.0), ("10:31", "10:50", 9.4), ("10:51", "15:45", 8.9)))
+    m.evaluate_target(x, m.target_spec("TG_HG5"), {"HG5": 0.90})
+    overrides = [o for o in seen if o]
+    assert overrides == [{m.TAKE_PROFIT_KEY: 0.20}]
+
+
+def test_the_target_judging_holds_exactly_its_own_two_members_apart_from_the_peak_rungs():
+    import datetime as dt
+
+    import tbot.research.evening_arms as ea
+
+    m = gm()
+    x = lot(held=path_from(("10:21", "15:45", 8.0)))
+    tl = m.TargetLot(x, {n: m.evaluate_target(x, m.target_spec(n), {"HG5": 0.9, "RG5": 0.9}) for n in m.TP_FAMILY}, True, None)
+    rep = m.build_report({dt.date(2026, 12, 7): []}, clean_days={dt.date(2026, 12, 7)}, targets={dt.date(2026, 12, 7): [tl]})
+    assert set(rep.json["tp_judging"]) == set(m.TP_FAMILY)
+    assert not set(rep.json["tp_judging"]) & set(rep.json["judging"])
+    assert set(rep.json["judging"]) == set(m.FAMILY)
+    assert ea is not None

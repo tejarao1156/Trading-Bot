@@ -194,3 +194,14 @@ def test_the_practice_dollars_are_never_added_to_the_real_dollars():
     names = {f.name for f in dataclasses.fields(out.rungs["GM_5"])}
     assert not any("real" in n or "total" in n or "sum" in n for n in names)
     assert out.lot.net == -120.0
+
+
+def test_an_incomplete_live_replay_alone_blocks_the_judging():
+    """The parity record is GOOD here, so only the incomplete live replay (the path ends before the same-day sale) can keep the lot out of the judging."""
+    m = gm()
+    sbk = _sbk()
+    x = lot(held=path_from(("10:21", "11:00", 8.0)))
+    out = m.evaluate_lot(x, sbk, _good(sbk))
+    assert out.parity is not None and out.parity.ok is True
+    assert out.judged is False and "incomplete" in out.left_out_why
+    assert m.paired_lots([out], "GM_5") == []
