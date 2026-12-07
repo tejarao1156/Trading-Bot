@@ -48,6 +48,12 @@ def _file_of(module: str) -> pathlib.Path | None:
     return None
 
 
+LEDGER_READER = "tbot.storage.roundtrips"
+"""The ledger's round-trip reader: the one shared, read-only reader the view calls (lazily, inside a function, on a read-only connection; the page's `/api/pnl` reads
+it too). Its own closure reaches the risk layer for constants, so the walk stops at it; `test_the_chart_view_names_the_ledger_reader_only_inside_a_function` holds
+the view to that one name and to a lazy import."""
+
+
 def closure(start: str) -> set[str]:
     seen: set[str] = set()
     stack = [start]
@@ -56,6 +62,8 @@ def closure(start: str) -> set[str]:
         if cur in seen:
             continue
         seen.add(cur)
+        if cur == LEDGER_READER:
+            continue
         f = _file_of(cur)
         if f is None:
             continue
@@ -134,3 +142,13 @@ def test_the_chart_view_imported_the_shadow_series_or_a_fixture():
     for m, line in _imports(FILE):
         assert "gap_max_shadow" not in m and not m.startswith("tests"), f"{FILE.name}:{line} imports {m}"
     assert not [ln for ln in FILE.read_text(encoding="utf-8").splitlines() if "HistSeries" in ln and "import" in ln]
+
+
+def test_the_chart_view_names_the_ledger_reader_only_inside_a_function():
+    tree = ast.parse(FILE.read_text(encoding="utf-8"))
+    top = [n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))]
+    for n in top:
+        names = [a.name for a in n.names] + ([n.module] if isinstance(n, ast.ImportFrom) and n.module else [])
+        assert not any(x.startswith("tbot.storage") for x in names), "a top-level storage import"
+    storage = {m for m, _ in _imports(FILE) if m.startswith("tbot.storage")}
+    assert storage <= {LEDGER_READER, LEDGER_READER + ".read_round_trips"}, storage

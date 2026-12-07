@@ -56,6 +56,9 @@ BORN_UNDER_PAPER_TRADING = (
     # MULTI-TF-RULE (G-A, 6 Dec 2026): the pure multi-timeframe buy rule F2 for long_term (bars in, a verdict out). It imports no
     # shadow module and no order path (`tests/test_multi_tf_rule_cannot_reach_the_live_desk.py`).
     "tbot.paper_trading.compute.multi_tf_rule",
+    # TSLA CHART (Part S, 7 Dec 2026): the payload of the Tesla chart (a display of what the F2 rule read). Read only; it imports no order path
+    # (`tests/test_tsla_chart_cannot_reach_the_live_desk.py`); the ledger's round-trip reader is its one storage import, called inside a function.
+    "tbot.paper_trading.web.tsla_chart_view",
     # MULTI-TF INPUTS (6 Dec 2026, G-B): the prior sessions and the D2 volatility label of the multi-timeframe rule.
     # Read only: it imports the bar book, the bar type and the calendar, never a shadow module or an order path
     # (`tests/test_multi_tf_inputs.py` pins its imports).

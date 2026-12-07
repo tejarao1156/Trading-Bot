@@ -172,15 +172,24 @@ def test_the_chart_indicators_differ_from_the_rules_readings_in_the_payload():
         assert (now["close"], now["vwap"], now["hist"], now["rsi"]) == (rd.close, rd.vwap, rd.macd_hist, rd.rsi), rd.k
 
 
+def _tape_with_a_hole(day, hhmm, first, last):
+    """The recorded tape with the minutes from ``first`` up to (not including) ``last`` removed (an interior hole: later bars exist)."""
+    tape = minute_tape(day, at(day, hhmm) + dt.timedelta(seconds=20))
+    lo, hi = at(day, first), at(day, last)
+    keep = tuple(b for b in tape.bars if not (lo <= b.ts < hi))
+    assert len(keep) == len(tape.bars) - int((hi - lo).total_seconds() // 60)
+    return view_mod().MinuteTape(at=tape.at, bars=keep, reason=None, mode="on")
+
+
 def test_a_filled_minute_was_drawn_as_a_real_bar():
-    """A recorded day with a hole (44 minutes missing from 15:06): the buckets over the hole say how many minutes were filled, and the series flags them."""
-    fin = at(HOLE_DAY, "15:58") + dt.timedelta(seconds=20)
-    tape = minute_tape(HOLE_DAY, fin)
-    core = core_of(cycle_view(tape, runtime(HOLE_DAY)[1]))
+    """A tape with ten minutes missing in the middle (10:41 to 10:50): the buckets over the hole say how many minutes were filled, and the series flags them."""
+    tape = _tape_with_a_hole(DAY, "11:20", "10:41", "10:51")
+    core = core_of(cycle_view(tape, runtime(DAY)[1]))
     five = core["timeframes"]["5"]
-    assert sum(five["filled"]) > 0 and max(five["filled"]) <= 5
+    assert sum(five["filled"]) == 10 and max(five["filled"]) <= 5
     assert len(five["rule_had_bar"]) == len(five["end"]) == len(five["filled"])
     assert any(f == 5 for f in five["filled"]), "a bucket entirely over the hole must say all five minutes were filled"
+    assert sum(core["timeframes"]["1"]["filled"]) == 10
 
 
 # --------------------------------------------------------------------------------------------------- the day, the clock, the unknowns
@@ -375,7 +384,7 @@ def test_the_chart_series_disagreed_with_the_gap_max_series_on_a_clean_tape():
     from tbot.research import gap_max_shadow as gm
 
     s = session_for(DAY)
-    fin = at(DAY, "10:30") + dt.timedelta(seconds=20)
+    fin = at(DAY, "11:00") + dt.timedelta(seconds=20)
     inp = runtime(DAY)[1]
     bars = gsup.cycle_at(DAY, fin).bars
     finals = [gm.FinalBar(b, b.ts + MIN) for b in bars]            # an idealised cycle: every bar final at its own end
@@ -389,12 +398,11 @@ def test_the_chart_series_disagreed_with_the_gap_max_series_on_a_clean_tape():
             assert (p.hist, p.rsi, p.close) == (sr.hist[j], sr.rsi[j], sr.c[j]), (k, j)
             compared += 1
         assert compared >= 4
-    hole_fin = at(HOLE_DAY, "15:58") + dt.timedelta(seconds=20)
-    hinp = runtime(HOLE_DAY)[1]
-    hbars = gsup.cycle_at(HOLE_DAY, hole_fin).bars
-    hs = session_for(HOLE_DAY)
-    sr = rule.timeframe_series(list(hbars), hinp.prior, hs.open, hs.close, hole_fin, 5)
-    assert sum(sr.filled) > 0 and all(v is not None for v in sr.c)
+    holey = _tape_with_a_hole(DAY, "11:00", "10:21", "10:31")
+    sr = rule.timeframe_series(list(holey.bars), inp.prior, s.open, s.close, fin, 5)
+    assert sum(sr.filled) == 10 and all(v is not None for v in sr.c)
+    p = gm.HistSeries.build([gm.FinalBar(b, b.ts + MIN) for b in holey.bars], inp.prior, s.open, s.close, 5).by_end(at(DAY, "10:30"))
+    assert p is not None and p.hist is None, "the practice copy says unknown over a hole, where the chart says filled"
 
 
 def test_the_golden_payload_moved():

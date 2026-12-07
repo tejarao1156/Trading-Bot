@@ -134,15 +134,15 @@ def test_a_filled_minute_was_drawn_as_a_real_bar():
 
 
 def test_an_unknown_indicator_was_drawn_as_zero():
-    """During the 180-bar warm-up the indicators are None, never 0.0; ``history`` says how many closes they ran over. Three prior sessions and 40 five-minute bars of today
-    are far under 181 bars."""
+    """During the 180-bar warm-up the indicators are None, never 0.0; ``history`` says how many closes they ran over. Three prior sessions and six 30-minute bars of
+    today are 3 x 13 + 6 = 45 closes, far under 181."""
     s = session_for(DAY)
     priors = H.synth_priors(DAY, n=3)
     bars = H.synth_bars(s.open, 201, H.bull_price)
-    sr = _series(5, priors, s, bars, s.open + 201 * MIN + dt.timedelta(seconds=5))
-    assert len(sr.end) == 40
+    sr = _series(30, priors, s, bars, s.open + 201 * MIN + dt.timedelta(seconds=5))
+    assert len(sr.end) == 6
     assert all(x is None for x in (*sr.macd, *sr.signal, *sr.hist, *sr.rsi))
-    assert sr.history == 3 * 78 + 40 < 181
+    assert sr.history == 3 * 13 + 6 < 181
     assert not any(x == 0.0 for x in (*sr.macd, *sr.hist, *sr.rsi) if x is not None)
     assert all(v is not None for v in sr.c)        # the price is still served
 

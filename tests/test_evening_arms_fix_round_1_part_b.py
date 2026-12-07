@@ -373,7 +373,7 @@ def test_a_pending_change_was_called_live_by_a_start_row():
     starts = [dt.datetime(2026, 12, 1, 6, 0, 0, tzinfo=ET)]
     table = _pending_table(pc)
     pending = [c for c in table if c.pending]
-    assert {c.id for c in pending} == set(PENDING_IDS)   # 7 Dec 2026: the F2 gate row is live in the real table (its go-live commit)
+    assert {c.id for c in pending} == {*PENDING_IDS, "tsla-chart"}   # 7 Dec 2026: the F2 gate row is live in the real table (its go-live commit); the Tesla chart row (Part S) is pending
     for change in pending:
         assert pc.derive_live_from(change, starts) is None, change.id
     periods = pc.group_periods(table, starts)
@@ -414,7 +414,7 @@ def test_a_pending_row_was_printed_as_a_period():
     pc = _pc()
     # 7 Dec 2026: the go-live commit of the F2 gate cleared the last pending row of the real table.
     real = pc.pending_lines()
-    assert real == [] or not real, real
+    assert len(real) == 1 and "tsla-chart" in real[0], real      # 7 Dec 2026: the Tesla chart row (Part S) is the one pending row of the real table
     text = "\n".join(pc.pending_lines(_pending_table(pc)))
     assert text.count("PENDING") >= 3 and "stop-2readings" in text and "first-entry-20" in text and "build-id-token" in text
     assert "go-live" in text.lower()
