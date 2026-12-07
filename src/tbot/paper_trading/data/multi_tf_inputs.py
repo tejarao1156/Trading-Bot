@@ -399,6 +399,11 @@ def d2_label(dated_closes, today) -> D2Result:
         return _unknown(f"the label could not be computed ({type(exc).__name__}: {exc})")
 
 
+def _label_of(rv20: float, q33: float, q67: float) -> str:
+    """R-D's cut: strictly below q33 is low, strictly above q67 is high, the rest middle."""
+    return LOW if rv20 < q33 else (HIGH if rv20 > q67 else MIDDLE)
+
+
 def _previous_session(day: dt.date) -> dt.date | None:
     d = day
     for _ in range(20):
@@ -475,7 +480,7 @@ def _d2(dated_closes, today: dt.date) -> D2Result:
     hist, rv20 = windows[:D2_HISTORY], windows[D2_HISTORY]
     ordered = sorted(hist)
     q33, q67 = _quantile(ordered, 1.0 / 3.0), _quantile(ordered, 2.0 / 3.0)
-    label = LOW if rv20 < q33 else (HIGH if rv20 > q67 else MIDDLE)
+    label = _label_of(rv20, q33, q67)
     digest = hashlib.sha256(
         "\n".join(f"{d.isoformat()}:{c!r}" for d, c in zip(expected, closes, strict=True))
         .encode()).hexdigest()

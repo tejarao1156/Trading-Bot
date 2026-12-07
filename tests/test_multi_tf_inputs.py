@@ -239,6 +239,24 @@ def test_an_empty_folder_is_not_enough_and_not_a_crash(tmp_path):
     assert not got.enough_first20 and got.first20 == () and got.first20_reason
 
 
+def test_a_bar_with_an_unreadable_price_was_counted_as_a_minute(data_dir):
+    """A file row with a null high or low (a nan when it was written) is not a minute."""
+    day = _sessions_before(TODAY, 1)[0]
+    s = session_for(day)
+    ts = s.open + dt.timedelta(minutes=60)
+    book = BarBook(data_dir)
+    fa = s.close + dt.timedelta(hours=3)                       # a later version of that minute
+    bad = Bar(ts=ts, open=5.0, high=5.0, low=float("nan"), close=5.0, volume=1.0)
+    book.record_versions(symbol="TSLA", source="webull", endpoint="api.webull.com",
+                         delay_minutes=0.0, bars=[bad], first_seen=fa, at=fa)
+    book.record_final(symbol="TSLA", source="webull", endpoint="api.webull.com",
+                      delay_minutes=0.0, bar=bad, final_at=fa, confirmed_by=fa)
+    got = _loader(data_dir).prior_sessions(fa + dt.timedelta(days=1))
+    sess = next(x for x in got.usable if x.day == day)
+    assert sess.missing_minutes == 1 and len(sess.bars) == 389
+    assert ts not in [b.ts for b in sess.bars]
+
+
 def test_a_bar_outside_the_session_was_kept(data_dir):
     """A pre-market or after-hours bar is not a regular-session bar."""
     day = _sessions_before(TODAY, 1)[0]
@@ -542,6 +560,15 @@ def test_the_label_by_hand(amp, label):
     assert got.rv20 == pytest.approx(amp * c, rel=1e-9)
     assert got.q33 == pytest.approx(0.01 * c, rel=1e-9)
     assert got.q67 == pytest.approx(0.03 * c, rel=1e-9)
+
+
+def test_a_value_exactly_on_a_cut_is_middle():
+    """R-D: low if rv20 < q33, high if rv20 > q67. On the cut it is middle."""
+    assert mi._label_of(0.01, 0.01, 0.03) == "middle"
+    assert mi._label_of(0.03, 0.01, 0.03) == "middle"
+    assert mi._label_of(0.0099999, 0.01, 0.03) == "low"
+    assert mi._label_of(0.0300001, 0.01, 0.03) == "high"
+    assert mi._label_of(0.02, 0.01, 0.03) == "middle"
 
 
 def test_the_quantile_is_numpys_linear_one():
