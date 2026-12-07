@@ -53,6 +53,10 @@ BORN_UNDER_PAPER_TRADING = (
     # LONG-TERM-ENTRY-RECORD (24 Nov 2026): the pure market math of the entry record (the tape, the needed move, the call
     # and put IV of one window). Market data only; it imports no shadow module (`tests/test_the_entry_record_reached_a_decision.py`).
     "tbot.paper_trading.compute.long_term_entry_record",
+    # MULTI-TF INPUTS (6 Dec 2026, G-B): the prior sessions and the D2 volatility label of the multi-timeframe rule.
+    # Read only: it imports the bar book, the bar type and the calendar, never a shadow module or an order path
+    # (`tests/test_multi_tf_inputs.py` pins its imports).
+    "tbot.paper_trading.data.multi_tf_inputs",
 )
 
 # Group A's own test places a SYNTHETIC module at the old name to unit-test its import
