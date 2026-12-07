@@ -296,3 +296,18 @@ def test_a_hostile_bar_feed_status_reached_the_strip_as_markup(tmp_path):
             "renderGlobalStrip(D); __out = __els['gstrip'].innerHTML;")
     html = run_page(body, tmp_path=tmp_path)
     assert "<img" not in html and "&lt;img" in html, html
+
+
+def test_the_browser_check_listed_a_panel_the_page_no_longer_has():
+    """``scripts/verify_ui.py`` asserts, for every row of PANELS and HOME_AND_GRAPHS, that an element with that id is drawn non-blank. A row whose id
+    the page lost (the Strategy lab, ``lab``, after G1) fails the coordinator's browser check on a missing element, with nothing in the repository
+    saying why. Every id of those two lists is an element of the page (page -> PANELS is guarded by ``tests/test_a_dashboard_panel_was_added_...``)."""
+    import ast
+    from pathlib import Path
+
+    tree = ast.parse((Path(__file__).resolve().parents[1] / "scripts" / "verify_ui.py").read_text(encoding="utf-8"))
+    ids = [eid for node in tree.body if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") in ("PANELS", "HOME_AND_GRAPHS")
+           for _label, eid, _empty in ast.literal_eval(node.value)]
+    assert len(ids) > 40, ids
+    missing = [eid for eid in ids if f'id="{eid}"' not in HTML]
+    assert not missing, f"verify_ui.py checks panels the page does not have: {missing}"
