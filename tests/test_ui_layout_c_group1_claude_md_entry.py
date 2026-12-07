@@ -283,12 +283,13 @@ def test_the_entry_stated_a_constant_the_page_does_not_hold(snapshot, tmp_path):
     assert tuple(side_ids) == SIDE, f"the side column holds {side_ids}"
     assert "`sec-health`, `sec-money`, `sec-why`, `sec-learning`, `sec-market`, `sec-switches`, `sec-logs`" in entry
     wide = page[page.index('<div class="cwide" id="cwide">'):]
-    assert tuple(re.findall(r'<details class="sec" id="(sec-[a-z]+)"', wide)[:2]) == WIDE
+    # 7 Dec 2026 (the Tesla chart): `sec-chart` is the first section of the wide area; this entry names the other two, and its dated note says there are ten.
+    assert tuple(i for i in re.findall(r'<details class="sec" id="(sec-[a-z]+)"', wide) if i != "sec-chart")[:2] == WIDE
     assert "`sec-trades` (\"Trades and results\") and `sec-strategies` (\"Strategies\")" in entry
     for sid, title in TITLES.items():
         assert f'<h2 class="big">{title}</h2>' in page, f"{sid} has no heading {title!r} on the page"
     match = re.search(r"const SECTIONS=\[([^\]]*)\];", page)
-    assert match and re.findall(r'"([^"]+)"', match.group(1)) == list(WIDE[:1] + WIDE[1:] + ("sec-why", "sec-money", "sec-learning", "sec-health",
+    assert match and [i for i in re.findall(r'"([^"]+)"', match.group(1)) if i != "sec-chart"] == list(WIDE[:1] + WIDE[1:] + ("sec-why", "sec-money", "sec-learning", "sec-health",
                                                                                                 "sec-market", "sec-switches", "sec-logs"))
     assert ("`sec-trades`, `sec-strategies`, `sec-why`, `sec-money`, `sec-learning`, `sec-health`, `sec-market`, `sec-switches`, `sec-logs`"
             in entry)
