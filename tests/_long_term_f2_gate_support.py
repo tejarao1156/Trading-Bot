@@ -10,9 +10,9 @@ from __future__ import annotations
 
 import datetime as dt
 import math
-from types import SimpleNamespace
 
 from tests import _multi_tf_support as sup
+from tbot.data.bars import BarSeries
 from tbot.market_calendar import ET, session_for
 from tbot.paper_trading.compute import long_term_entry_gate as gate
 from tbot.paper_trading.data import multi_tf_inputs as inputs
@@ -75,8 +75,8 @@ def runtime_for(day: dt.date, *, with_closes: bool = True) -> tuple[gate.EntryGa
     return rt, loader
 
 
-def series_of(bars) -> SimpleNamespace:
-    return SimpleNamespace(bars=list(bars))
+def series_of(bars) -> BarSeries:
+    return BarSeries("TSLA", "1m", list(bars))
 
 
 def cycle_at(day: dt.date, fin: dt.datetime):
@@ -86,7 +86,7 @@ def cycle_at(day: dt.date, fin: dt.datetime):
 
 def run_day(day: dt.date, *, config=CONFIG, rt=None, loader=None, direction_for=None, fires=0):
     """Run the gate over every cycle of ``day`` (one at each bar's own final_at, from 09:50, the bar newest at that time only: the idealised
-    cycle of G-A's pinned fires). Returns [(t_hhmm, GateDecision)] of every buy, first only."""
+    cycle of G-A's pinned fires). Returns ``[(t_hhmm, GateDecision, direction, fin, tape)]`` of the FIRST buy (empty when none)."""
     s = session_for(day)
     if rt is None:
         rt, loader = runtime_for(day)
@@ -103,6 +103,6 @@ def run_day(day: dt.date, *, config=CONFIG, rt=None, loader=None, direction_for=
         for direction in (direction_for or ("up", "down")):
             d = gate.entry_gate_verdict(config, rt, bar_mode="on", series=tape, at=fin, direction=direction, fires_today=lambda: fires)
             if d is not None and d.buy:
-                out.append((t_end.astimezone(ET).strftime("%H:%M"), d, direction))
+                out.append((t_end.astimezone(ET).strftime("%H:%M"), d, direction, fin, tape))
                 return out
     return out
