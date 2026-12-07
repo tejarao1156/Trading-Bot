@@ -226,6 +226,7 @@ from tbot.paper_trading.compute.long_term import profile_from_config as long_ter
 from tbot.paper_trading.compute.long_term import rank_contracts as long_term_rank_contracts
 from tbot.paper_trading.compute.long_term import read_direction as long_term_read_direction
 from tbot.paper_trading.compute.long_term_entry_gate import (
+    EARLY_RETRY_S,
     EntryGateRuntime,
     entry_gate_mode,
     entry_gate_verdict,
@@ -6579,6 +6580,29 @@ def _daily_closes_due(*, last_success: dt.datetime | None,
                 and (now - last_failure).total_seconds() < retry_backoff_s)
 
 
+def _gate_daily_retry_due(gate, config, *, now: dt.datetime, last_success: dt.datetime | None,
+                          last_failure: dt.datetime | None) -> bool:
+    """G-W fix round 1 (F5): True when ``get_regime`` should fetch the daily history EARLY for the F2 gate: the gate is on (``multi_tf``, with
+    ``long_term`` on), D2 is unknown only because the newest daily row is older than the previous session, the clock is in the gate's early
+    window, and the extra fetches of today are under the bound (``EntryGateRuntime.daily_retry_wanted``). The spacing is
+    ``EARLY_RETRY_S`` after the last success and the failure backoff after a failure. It COUNTS the extra fetch when it says True. Nothing
+    else of the cadence changes. Never raises: any fault says False, so the normal hourly cadence stays."""
+    try:
+        if gate is None or not isinstance(config, Mapping) or config.get("long_term_enabled") is not True:
+            return False
+        if entry_gate_mode(config) != "multi_tf":
+            return False
+        if not gate.daily_retry_wanted(now):
+            return False
+        if not _daily_closes_due(last_success=last_success, last_failure=last_failure, now=now, refresh_s=EARLY_RETRY_S):
+            return False
+        gate.note_extra_daily_fetch(now)
+        return True
+    except Exception:
+        log.exception("long_term F2 gate: the early daily-fetch decision failed; the normal hourly cadence stays")
+        return False
+
+
 def _stale_daily_closes(closes: list, at: dt.datetime | None, now: dt.datetime,
                         *, max_age_s: float = DAILY_CLOSES_MAX_AGE_S) -> list:
     """``closes`` unless the cache is older than ``max_age_s``, then ``[]``.
@@ -12496,9 +12520,14 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                             "guess")
         # Daily closes for the realised-volatility baseline. Refreshed far less
         # often than the intraday bars: a daily series changes once a day.
-        if _daily_closes_due(last_success=bar_cache["daily_at"],
-                             last_failure=bar_cache["daily_failed_at"],
-                             now=now_):
+        daily_due = _daily_closes_due(last_success=bar_cache["daily_at"],
+                                      last_failure=bar_cache["daily_failed_at"],
+                                      now=now_)
+        if not daily_due:
+            # G-W fix round 1 (F5): the F2 gate's early retry (its own decision, own try, counted per Eastern date).
+            daily_due = _gate_daily_retry_due(lt_gate, config, now=now_, last_success=bar_cache["daily_at"],
+                                              last_failure=bar_cache["daily_failed_at"])
+        if daily_due:
             # Daily closes come from stockanalysis.com rather than Yahoo: its
             # robots.txt permits the /api/ path, whereas Yahoo's host is a
             # blanket disallow. Ten years of daily bars with volume, keyless.

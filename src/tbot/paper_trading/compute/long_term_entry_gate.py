@@ -21,7 +21,11 @@ Eastern date (``inputs_stale``), any fault (``fault:<Class>``), a verdict that i
 
 **The inputs** (:class:`EntryGateRuntime`) are prepared once per Eastern date, from the session's open, by ``Application``'s own step
 before the tick (never inside ``Engine.tick``), and the daily closes for D2 are taken from the hourly daily-history fetch the bot
-already makes (``get_regime``): this module sends no request and reads no file by itself.
+already makes (``get_regime``): this module sends no request and reads no file by itself. Two bounded retries (G-W fix round 1): while D2 is
+unknown only because the newest daily row is older than the previous session, the next daily-history fetch is due 5 minutes later instead of an
+hour, from 06:00 ET to the end of the buy window, at most 12 extra fetches for an Eastern date (``daily_retry_wanted``, asked by ``get_regime``
+through ``tbot.app._gate_daily_retry_due``); and if the first build of the prior sessions raises, ``prepare`` tries again after 5 minutes, at
+most 6 times for an Eastern date. Both leave the rest unchanged, and the gate refuses (``inputs_stale``) while there are no inputs.
 
 **Not claimed.** Any edge. R-D's own figures for this rule (F2, 1-, 5- and 15-minute bars; ``RD/REPORT.md`` section 5): +8.9 bp gross a
 trade on its training years (388 trades) and +5.7 bp gross on its validation years (306 trades). Both are under the round-trip cost: about
@@ -76,6 +80,18 @@ NOTE_MAX_CHARS = 900
 """A note is at most this long (the refusal row keeps 1,000 characters; a note of exactly 1,000 reads as clipped)."""
 MAX_BUYS_PER_DAY = 1
 """F2's one buy a day. Held here as well as in ``long_term_max_fires_per_day``: it does not depend on a settings row."""
+
+EARLY_RETRY_S = 300.0
+"""While D2 is unknown only because the newest daily row is older than the previous session, the next daily-history fetch is due this many seconds
+after the last one instead of an hour (G-W fix round 1, F5)."""
+EARLY_RETRY_MAX_PER_DAY = 12
+"""At most this many extra daily-history fetches for one Eastern date."""
+EARLY_RETRY_FROM = dt.time(6, 0)
+"""The early retry starts at 06:00 ET (the bot's own restart time)."""
+PRIOR_RETRY_S = 300.0
+"""After a fault in the first build of the prior sessions the next try is due this many seconds later (G-W fix round 1, F6)."""
+PRIOR_RETRY_MAX_PER_DAY = 6
+"""At most this many more tries after the first one, for one Eastern date."""
 
 _BAD_VALUE_SAID: set[str] = set()
 
@@ -135,6 +151,8 @@ class _DayState:
     inputs_line_said: bool = False
     passes: int = 0
     first_pass_t: str | None = None
+    prior_failures: int = 0
+    prior_retry_at: dt.datetime | None = None
 
 
 def _unknown_d2(reason: str) -> inputs.D2Result:
@@ -153,16 +171,72 @@ class EntryGateRuntime:
         self._state: _DayState | None = None
         self._closes: tuple[tuple, dt.datetime] | None = None
         self._closes_version = 0
+        self._extra: dict[dt.date, int] = {}
+        self._hook_key: tuple | None = None
 
     # -- the daily closes (the hourly fetch of get_regime) --
     def note_daily_closes(self, rows: Sequence, *, fetched_at: dt.datetime) -> None:
-        """Keep the dated closes the daily-history fetch just returned, and WHEN it was fetched. Sends nothing."""
+        """Keep the dated closes the daily-history fetch just returned, and WHEN it was fetched. Sends nothing. Writes ONE INFO line for each
+        change of the state (the newest row's date, the row count, the previous session the gate expects, D2's label or its reason): the
+        hourly fetch of an unchanged state writes none. A fault in that line never costs the closes."""
         if fetched_at.tzinfo is None:
             raise ValueError("fetched_at must be timezone-aware")
         kept = tuple(tuple(r) if isinstance(r, (tuple, list)) else r for r in rows)
         with self._lock:
             self._closes = (kept, fetched_at)
             self._closes_version += 1
+        try:
+            self._say_closes_state(kept, fetched_at)
+        except Exception:
+            log.exception("multi_tf gate: the daily-closes line could not be written; the closes are kept")
+
+    def _say_closes_state(self, rows: tuple, fetched_at: dt.datetime) -> None:
+        day = market_date(fetched_at)
+        newest = _newest_row_date(rows, day)
+        prev = _previous_session_date(day)
+        d2 = self._d2_from(day)
+        key = (newest, len(rows), prev, d2.label, d2.reason if not d2.known else None)
+        if key == self._hook_key:
+            return
+        self._hook_key = key
+        log.info("multi_tf gate: daily closes noted at %s ET: newest row %s, %d rows, previous session %s, D2 %s",
+                 f"{fetched_at.astimezone(ET):%Y-%m-%d %H:%M}", newest.isoformat() if newest else "none", len(rows),
+                 prev.isoformat() if prev else "unknown", _d2_text(d2)[:300])
+
+    # -- the early retry of the daily-history fetch (F5) --
+    def daily_retry_wanted(self, now: dt.datetime) -> bool:
+        """True while D2 is unknown only because the newest daily row is older than the previous session AND the clock is inside the early
+        window AND fewer than ``EARLY_RETRY_MAX_PER_DAY`` extra fetches were made for this Eastern date. The window is 06:00 ET to the gate's
+        own last buy minute (the close minus ``CUT_BEFORE_CLOSE_MIN``, from the exchange calendar), on a trading day only. The caller adds the
+        5-minute spacing. Never raises: any fault says False (the normal hourly cadence stays)."""
+        try:
+            if now.tzinfo is None:
+                return False
+            day = market_date(now)
+            session = session_for(day)
+            if session is None:
+                return False
+            local = now.astimezone(ET)
+            if local.time() < EARLY_RETRY_FROM or now >= session.close - dt.timedelta(minutes=rule.CUT_BEFORE_CLOSE_MIN):
+                return False
+            with self._lock:
+                closes = self._closes
+                used = self._extra.get(day, 0)
+            if closes is None or used >= EARLY_RETRY_MAX_PER_DAY:
+                return False
+            newest = _newest_row_date(closes[0], day)
+            prev = _previous_session_date(day)
+            if newest is None or prev is None:
+                return False
+            return newest < prev
+        except Exception:
+            return False
+
+    def note_extra_daily_fetch(self, now: dt.datetime) -> None:
+        """Count one extra daily-history fetch for the Eastern date of ``now``. Only the newest date is kept."""
+        day = market_date(now)
+        with self._lock:
+            self._extra = {day: self._extra.get(day, 0) + 1}
 
     # -- the pre-tick step --
     def prepare(self, at: dt.datetime) -> None:
@@ -178,14 +252,32 @@ class EntryGateRuntime:
                 st = self._state
                 if st is None or st.day != day:
                     st = self._state = _DayState(day)
-            if st.prior is None:
-                self._build_prior(st, at, session)
+            if st.prior is None and self._prior_try_due(st, at):
+                try:
+                    self._build_prior(st, at, session)
+                except Exception:
+                    st.prior_failures += 1
+                    st.prior_retry_at = at + dt.timedelta(seconds=PRIOR_RETRY_S)
+                    left = PRIOR_RETRY_MAX_PER_DAY - (st.prior_failures - 1)
+                    log.exception("multi_tf gate: building the prior sessions failed (try %d of today); %s", st.prior_failures,
+                                  f"the next try is due in {PRIOR_RETRY_S / 60:.0f} minutes ({left} left)" if left > 0
+                                  else "no more tries today: the gate refuses until tomorrow")
             self._update_d2(st, day)
             if st.prior is not None and not st.inputs_line_said and st.d2 is not None:
                 st.inputs_line_said = True
                 log.info("multi_tf gate inputs for %s: %s", day.isoformat(), self._inputs_line(st))
         except Exception:
             log.exception("multi_tf gate: preparing today's inputs failed; the gate refuses until it succeeds")
+
+    @staticmethod
+    def _prior_try_due(st: _DayState, at: dt.datetime) -> bool:
+        """The first build is due at once. After a FAULT the next try is due ``PRIOR_RETRY_S`` later, at most ``PRIOR_RETRY_MAX_PER_DAY``
+        more times; then the date stays without inputs (fail closed). A loader that answers (even with no usable days) is not a fault."""
+        if st.prior_failures == 0:
+            return True
+        if st.prior_failures > PRIOR_RETRY_MAX_PER_DAY:
+            return False
+        return st.prior_retry_at is None or at >= st.prior_retry_at
 
     def _build_prior(self, st: _DayState, at: dt.datetime, session) -> None:
         if self._loader is None:
@@ -279,6 +371,33 @@ class EntryGateRuntime:
             if st.first_pass_t is None:
                 st.first_pass_t = t_text
             return before, st.first_pass_t
+
+
+def _previous_session_date(day: dt.date) -> dt.date | None:
+    d = day
+    for _ in range(20):
+        d -= dt.timedelta(days=1)
+        if session_for(d) is not None:
+            return d
+    return None
+
+
+def _newest_row_date(rows: Sequence, day: dt.date) -> dt.date | None:
+    """The date of the newest daily row BEFORE ``day`` (today's row is a forming bar and is ignored, as D2 ignores it)."""
+    best: dt.date | None = None
+    for row in rows:
+        if not isinstance(row, (tuple, list)) or len(row) != 2:
+            continue
+        d = row[0]
+        if isinstance(d, dt.datetime):
+            if d.tzinfo is None:
+                continue
+            d = d.astimezone(ET).date()
+        if not isinstance(d, dt.date) or d >= day:
+            continue
+        if best is None or d > best:
+            best = d
+    return best
 
 
 def _previous_session_close(day: dt.date) -> dt.datetime | None:

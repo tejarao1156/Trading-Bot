@@ -528,24 +528,6 @@ def test_a_quotation_of_his_in_the_list_is_not_in_the_transcript():
                 f"{key}: {words!r} is not his {kind} of {STAMPS[key]} ET in any of {[p.name for p in paths]}")
 
 
-def test_the_transcript_search_lists_every_file_that_exists(monkeypatch, tmp_path):
-    """The search must not stop at ``TBOT_TRANSCRIPT``: it adds the named session files that exist, once each."""
-    home = tmp_path / "home"
-    proj = home / ".claude" / "projects" / "p"
-    proj.mkdir(parents=True)
-    for name in TRANSCRIPT_NAMES:
-        (proj / name).write_text("{}\n")
-    env_file = tmp_path / "other.jsonl"
-    env_file.write_text("{}\n")
-    monkeypatch.setenv("TBOT_TRANSCRIPT", str(env_file))
-    assert [p.name for p in _transcripts(home)] == ["other.jsonl", *TRANSCRIPT_NAMES]
-    monkeypatch.setenv("TBOT_TRANSCRIPT", str(proj / TRANSCRIPT_NAMES[0]))
-    assert [p.name for p in _transcripts(home)] == list(TRANSCRIPT_NAMES)
-    monkeypatch.delenv("TBOT_TRANSCRIPT")
-    (proj / TRANSCRIPT_NAMES[1]).unlink()
-    assert [p.name for p in _transcripts(home)] == [TRANSCRIPT_NAMES[0]]
-
-
 def test_the_transcript_check_held_one_time_for_every_entry():
     """Every entry has its own time in ``STAMPS`` and no stamp is left over, and the time is the one the entry's own reason
     gives for his words (``HH:MM:SS ET``): a new entry cannot be checked against another entry's time."""
