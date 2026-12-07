@@ -373,3 +373,18 @@ __out={res,open:E.open_px,up:E.trigger_up,dn:E.trigger_down,body:__els["tsla-cha
         assert 'class="chempty"' in html and "no final" in html and "-minute bars yet" in html, (tf, narrow, html[:300])
         assert "tc-grid" not in html
     assert "<svg" not in out["body"] and "ch-ytick" not in out["body"] and "no final" in out["body"], out["body"][:300]
+
+
+def test_the_switch_was_drawn_above_a_chart_that_was_not_available(tmp_path):
+    """Mutant M19 of the first run: `available: false` (the loop has no tape, the rule has not prepared its inputs) must draw the stated reason and NO switch: a row of
+    timeframe links above a sentence that says there is no chart invites a click that changes nothing."""
+    out = run("""
+window.location={hash:"",pathname:"/",search:""};
+const off=JSON.parse(JSON.stringify(P)); off.available=false; off.why="the loop has not published the one-minute tape yet";
+renderTslaChart({tsla:off,at:Date.now()});
+const bad=__els["tsla-chart-body"].innerHTML;
+renderTslaChart({tsla:JSON.parse(JSON.stringify(P)),at:Date.now()});
+__out={bad,good:__els["tsla-chart-body"].innerHTML};""", tmp_path, {"/api/tsla_chart": golden()})
+    assert "the loop has not published the one-minute tape yet" in out["bad"]
+    assert "tc-sw" not in out["bad"] and 'class="tcl' not in out["bad"], "a switch row was drawn above a chart that is not there"
+    assert "tc-sw" in out["good"] and out["good"].count('class="tcl') >= 7, "the control: an available chart draws the switch"
