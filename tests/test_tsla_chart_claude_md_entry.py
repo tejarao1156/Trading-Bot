@@ -6,7 +6,9 @@ says what it protects, and each is named after the mistake it prevents.
 
 His words are compared with the session transcript when it is on this machine (``TBOT_TRANSCRIPT_CHART``, or the file of session ``55d982db`` under the home
 folder taken from the password database, because the guarded runner points ``HOME`` at a scratch folder); otherwise that test skips. The revert order is
-applied at the commit that LAST edited this file, in a throwaway shared clone, never at HEAD.
+applied at the commit that LAST edited this file, in a throwaway shared clone, never at HEAD. Chart fix round 1 (7 Dec 2026): the head that holds the merge of
+``base_tsla`` (``cf55edba``) has its own order (the commits after the merge, one ``git commit``, then the merge with ``-m 2``); the order before the merge is kept as the
+record and applies at ``12cae717``.
 """
 from __future__ import annotations
 
