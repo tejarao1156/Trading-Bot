@@ -10459,8 +10459,8 @@ def _make_proposer(config: dict, state: DashboardState,
                 drive_intents = drive_intents + _long_term_intents(
                     snapshot, result, config=config, state=state, log=long_term_log, asof=asof,
                     bar_stage=bar_stage, view=view, iv_history=entry_iv,
-                    macd_cycle=getattr(macd_rsi, "cycle", None), exit_rules=engine_exit_rules,
-                    long_term_gate=long_term_gate)
+                    long_term_gate=long_term_gate,
+                    macd_cycle=getattr(macd_rsi, "cycle", None), exit_rules=engine_exit_rules)
             except Exception as exc:
                 log.exception("long_term: the proposer raised; no long-term order this cycle")
                 result.errors.append(f"long_term: {type(exc).__name__}: {exc}")
