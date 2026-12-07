@@ -31,20 +31,25 @@ from tbot.config import (
     LONG_TERM_ENTRY_READ_PINNED,
     LONG_TERM_GATE_FIRST_PINNED,
     LONG_TERM_ONE_SIDE_PINNED,
+    LONG_TERM_R17_SPAN_LIFT_PINNED,
 )
+from tbot.data.events import r17_span_lift_on
 from tbot.paper_trading.risk.long_term_exits import max_stops_per_day, pause_after_stop_min
 from tbot.storage.config_sync import value_sources
 
 log = logging.getLogger(__name__)
 
 __all__ = ["report_long_term_entry_gate", "report_long_term_entry_read", "report_long_term_first_entry", "report_long_term_gate_first", "report_long_term_one_side",
-           "report_long_term_stop_hold", "report_long_term_stop_rule"]
+           "report_long_term_r17_span_lift", "report_long_term_stop_hold", "report_long_term_stop_rule"]
 
 ONE_SIDE_KEY = next(iter(LONG_TERM_ONE_SIDE_PINNED))
 """``long_term_one_side_only``, read from the pin so this file does not spell the key a second time."""
 
 ENTRY_READ_KEY = next(iter(LONG_TERM_ENTRY_READ_PINNED))
 """``long_term_entry_read_mode``, read from its pin for the same reason."""
+
+R17_SPAN_LIFT_KEY = next(iter(LONG_TERM_R17_SPAN_LIFT_PINNED))
+"""``long_term_r17_span_lift`` (R17-SPAN-LIFT, 7 Dec 2026), read from its pin for the same reason."""
 
 GATE_FIRST_KEY = next(iter(LONG_TERM_GATE_FIRST_PINNED))
 """``long_term_gate_first_shadow_enabled``, read from its pin for the same reason."""
@@ -393,4 +398,39 @@ def report_long_term_entry_gate(config: Mapping[str, Any], built_in: Mapping[str
         return [line]
     except Exception:
         log.exception("could not report the long_term entry gate; trading is unaffected")
+        return []
+
+
+def report_long_term_r17_span_lift(config: Mapping[str, Any], built_in: Mapping[str, Any],
+                                   rows: Mapping[str, Any],
+                                   env: Mapping[str, str] | None) -> list[str]:
+    """Log, at INFO, one line: the R17 spanning lift's switch, its value, its source and what it lifts and what it does not (R17-SPAN-LIFT, plan item L1).
+
+    Arguments are those of ``report_long_term_same_day``. Returns the lines it logged. Never raises: this runs in ``build``, and a broken report must not stop
+    the bot (it logs the failure and returns an empty list)."""
+    try:
+        source = _source(R17_SPAN_LIFT_KEY, config, built_in, rows, env)
+        values = f"Values and sources: {R17_SPAN_LIFT_KEY}={config.get(R17_SPAN_LIFT_KEY)!r} [{source}]"
+        if config.get(R17_SPAN_LIFT_KEY) is True and not r17_span_lift_on(config):
+            line = (
+                "long_term: R17 spanning lift ON, but it does not run: it needs the paper profile, the same-day sale "
+                f"(long_term_same_day_only, now {config.get('long_term_same_day_only')!r}) and earnings_blackout_mode same_day (now "
+                f"{config.get('earnings_blackout_mode')!r}). R17 refuses a contract that lives through a Tesla earnings report, as before. {values}")
+        elif config.get(R17_SPAN_LIFT_KEY) is True:
+            line = (
+                "long_term: R17 spanning lift ON. A long_term buy that passed the F2 rule (it carries the F2 record), in a real tier, on the paper profile, is "
+                "not refused because its contract lives through the next Tesla earnings report: the lot is sold the day it is bought. This is the part of R17 "
+                "that refused the normal 28-day contract from about Tue 29 Dec 2026 to Fri 22 Jan 2027. What stays: no new position after 14:00 ET on the "
+                "report day, the deliveries and FOMC windows, and the refusal when the earnings calendar cannot answer. Another strategy, a sell and a buy "
+                "without the F2 record keep R17 as it is. Paper only: a prod profile keeps it off. "
+                f"To bring the block back, set {R17_SPAN_LIFT_KEY} to false and restart. {values}")
+        else:
+            line = (
+                "long_term: R17 spanning lift OFF. R17 refuses any long_term contract that lives through the next Tesla earnings report, as before: no "
+                "buy for the normal 28-day contract from about Tue 29 Dec 2026 to Fri 22 Jan 2027. A prod profile keeps it off. To lift it (paper only), "
+                f"set {R17_SPAN_LIFT_KEY} to true and restart. {values}")
+        log.info("%s", line)
+        return [line]
+    except Exception:
+        log.exception("could not report the long_term R17 spanning lift; trading is unaffected")
         return []

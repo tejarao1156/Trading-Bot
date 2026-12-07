@@ -336,3 +336,14 @@ picks (28 days out) lives through the 27 Jan report, so R17 still refuses it.
 The one-report text above (sections 1 to 9) stays as the record of 19 Oct 2026. Tests:
 `tests/test_r17_every_report.py`, `tests/test_r17_texts_follow_the_rule.py`,
 `tests/test_long_term_event_flatten_same_day_lot.py`.
+
+## Amended 7 Dec 2026 (R17-SPAN-LIFT): the spanning half is lifted for a buy that passed the F2 gate
+
+The paragraph above, "Not changed, and waiting for his word", is closed by his answers of 6 Dec 2026
+("there should be no blocking override" at 19:32:13 ET and "Yes, no blocking" at 19:33:01 ET). A `long_term`
+buy that carries the F2 gate's record (`meta["long_term"]["rule"]`), on a paper profile, while
+`long_term_same_day_only` is on and `earnings_blackout_mode` is `same_day`, is no longer refused because its
+contract lives through the next report. One key, `long_term_r17_span_lift` (True on paper, pinned False on
+prod). The 14:00 ET report-day cut-off, the deliveries and FOMC windows and the refusal when the calendar
+cannot answer are as before. The calendar cliff of 28 Jan 2027 is a separate item. Rollback: the row
+`long_term_r17_span_lift` false, then a restart while flat. The CLAUDE.md entry R17-SPAN-LIFT has the rest.

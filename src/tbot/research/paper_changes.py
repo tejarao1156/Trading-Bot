@@ -248,6 +248,17 @@ PAPER_CHANGES: tuple[PaperChange, ...] = (
         his_words="Fast: inside long_term (Recommended)",
         kill="in session: long_term_mode shadow (the next cycle); otherwise long_term_enabled false, then a restart"),
     PaperChange(
+        id="long-term-r17-span-lift", kind="setting+build",
+        summary="R17's spanning half is lifted for a long_term buy that passed the F2 gate (paper, same-day sale on): the normal 28-day contract is not refused for living through a Tesla report",
+        entry="R17 spanning lift for long_term (R17-SPAN-LIFT, 7 Dec 2026)", commit="5c13cfe7",
+        written_at=_t(2026, 12, 7, 16, 10, 0),
+        written_source="the go-live commit on ll/p07-night-join (the removal G1 and the R17 spanning lift): the go-live sitting of Mon 7 Dec 2026 starts at 16:10 ET, "
+                       "after the close and the last start row of the day (06:19:54 ET), and before the fast-forward of base_tsla and the restart that loads it "
+                       "(the key's built-in value is the paper value, so no settings row is set; the go-live record holds the exact instants)",
+        keys={"long_term_r17_span_lift": (False, True)},
+        aim="long_term can buy on the sessions before a Tesla earnings report (about Tue 29 Dec 2026 to Fri 22 Jan 2027), with the same F2 rule and the same-day sale", measure="lots_per_session",
+        his_words="Yes, no blocking",
+        kill="long_term_r17_span_lift false (config_sync --set, dry run first), then a restart; in session: long_term_mode shadow"),
         id="tsla-chart", kind="build",
         summary="the loop copies its one-minute tape and the F2 gate's prepared inputs for the dashboard (the Tesla chart, Part S); a display and a record, no decision",
         entry="The Tesla chart: bars, MACD and RSI for every bar, with the gate's verdicts and the lots' fills (TSLA-CHART, 7 Dec 2026)", commit=None,

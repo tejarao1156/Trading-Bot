@@ -40,6 +40,7 @@ __all__ = [
     "MACRO_FAMILIES",
     "MACRO_NOTE",
     "MACRO_SCHEDULE",
+    "R17_SPAN_LIFT_KEY",
     "SAME_DAY_ENTRY_CUTOFF",
     "SCHEDULED_CLASSES",
     "TSLA_SCHEDULE",
@@ -55,6 +56,7 @@ __all__ = [
     "macro_family",
     "macro_schedule_coverage",
     "next_scheduled",
+    "r17_span_lift_on",
     "same_day_cutoff",
     "upcoming_events",
 ]
@@ -1158,6 +1160,36 @@ def earnings_blackout_mode(config: Mapping[str, Any] | None) -> str:
     except Exception:                                  # a reader of a mapping never raises
         log.exception("could not read earnings_blackout_mode; the full blackout applies")
     return "full"
+
+
+R17_SPAN_LIFT_KEY = "long_term_r17_span_lift"
+"""The settings key of the R17 spanning lift (R17-SPAN-LIFT, plan item L1, 7 Dec 2026). A test holds it equal to the key in ``tbot.config.DEFAULTS`` and in its pin."""
+
+
+def r17_span_lift_on(config: Mapping[str, Any] | None) -> bool:
+    """Is the R17 spanning lift switched on for ``config``? The one reader of ``long_term_r17_span_lift`` (R17-SPAN-LIFT, 7 Dec 2026).
+
+    True only when ALL of: the profile is exactly ``paper``; the key is exactly ``True`` (a ``1``, ``"true"``, ``None`` and a missing key read False: unknown
+    restrains, the lift only removes a refusal); ``long_term_same_day_only`` is exactly ``True`` (the lift rests on every lot being sold the day it is bought,
+    so the overnight rollback brings the block back); and :func:`earnings_blackout_mode` says ``same_day`` (the full-blackout rollback brings it back too).
+    A prod profile and a configuration that names no profile read False. Every key is asked with ``in`` first: a frozen rule-loop configuration RAISES on a
+    missing key. Never raises: a reader that cannot tell answers False.
+    """
+    try:
+        if config is None:
+            return False
+        for needed in ("profile", R17_SPAN_LIFT_KEY, "long_term_same_day_only", "earnings_blackout_mode"):
+            if needed not in config:
+                return False
+        profile = config["profile"]
+        if not (type(profile) is str and profile == PAPER):
+            return False
+        if config[R17_SPAN_LIFT_KEY] is not True or config["long_term_same_day_only"] is not True:
+            return False
+        return earnings_blackout_mode(config) == "same_day"
+    except Exception:                                  # a reader of a mapping never raises
+        log.exception("could not read %s; the spanning half of R17 applies", R17_SPAN_LIFT_KEY)
+        return False
 
 
 def same_day_cutoff(event: ScheduledEvent) -> dt.datetime | None:

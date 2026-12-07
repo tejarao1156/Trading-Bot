@@ -181,6 +181,7 @@ from tbot.learning.long_term_entry_boot import (
     report_long_term_first_entry,
     report_long_term_gate_first,
     report_long_term_one_side,
+    report_long_term_r17_span_lift,
     report_long_term_stop_hold,
     report_long_term_stop_rule,
 )
@@ -13732,6 +13733,8 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     report_long_term_entry_gate(config, _built_in, _settings_rows, _merged_env)
     report_long_term_first_entry(config, _built_in, _settings_rows, _merged_env)
     report_long_term_stop_rule(config, _built_in, _settings_rows, _merged_env)
+    # R17-SPAN-LIFT (plan item L1, 7 Dec 2026): the earnings rule's spanning half for long_term, its switch and source. Never raises, like the reports above.
+    report_long_term_r17_span_lift(config, _built_in, _settings_rows, _merged_env)
     _report_shadow_auto_promotion(config, _built_in, _settings_rows, _merged_env)
     # LEARNING-LOOP (17 Nov 2026): the nightly loop's and the Apply gate's switches, each with its
     # value and its source. Never raises (it logs its own failure), like the reports around it.
