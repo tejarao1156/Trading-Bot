@@ -147,8 +147,9 @@ def test_the_numbers_in_the_entry_were_not_the_constants():
     assert "`long_term_max_stops_per_day` (0 to 10)" in ENTRY and "`long_term_pause_after_stop_min` (0 to 60)" in ENTRY
     assert (lte.STOP_COUNT_TIGHT_VALUE, lte.STOP_PAUSE_TIGHT_VALUE_MIN) == (3, 15.0)
     assert "(3 and 15 minutes)" in ENTRY
-    assert len(ROUTINE_CYCLE_NOTES) == 17 and "the sixteenth and seventeenth, after the floor's" in ENTRY
-    assert ROUTINE_CYCLE_NOTES[15:] == ("long_term: halted for the day, ", "long_term: paused, a lot was stopped out ")
+    # 6 Dec 2026 (G-W): the F2 gate's note is an eighteenth routine note, after the stop gate's two.
+    assert len(ROUTINE_CYCLE_NOTES) == 18 and "the sixteenth and seventeenth, after the floor's" in ENTRY
+    assert ROUTINE_CYCLE_NOTES[15:17] == ("long_term: halted for the day, ", "long_term: paused, a lot was stopped out ")
     assert "`broker.submit(` 3 and `OrderIntent(` 2 in `engine.py`, 0 and 4 in `app.py`" in ENTRY
 
 

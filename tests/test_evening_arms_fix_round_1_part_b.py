@@ -373,7 +373,7 @@ def test_a_pending_change_was_called_live_by_a_start_row():
     starts = [dt.datetime(2026, 12, 1, 6, 0, 0, tzinfo=ET)]
     table = _pending_table(pc)
     pending = [c for c in table if c.pending]
-    assert {c.id for c in pending} == set(PENDING_IDS)
+    assert {c.id for c in pending} == set(PENDING_IDS) | {"long-term-f2-gate"}   # 6 Dec 2026 (G-W): the F2 gate row is pending in the real table
     for change in pending:
         assert pc.derive_live_from(change, starts) is None, change.id
     periods = pc.group_periods(table, starts)
@@ -410,7 +410,9 @@ def test_a_pending_row_took_the_last_listed_commit():
 def test_a_pending_row_was_printed_as_a_period():
     """The log prints the pending rows apart, with the word PENDING and the reason, and prints no start for them."""
     pc = _pc()
-    assert not pc.pending_lines(), "after the go-live commit no row of the real table is pending"
+    # 6 Dec 2026 (G-W): the F2 gate row is the one pending row of the real table; the go-live commit of that build clears it.
+    real = pc.pending_lines()
+    assert len(real) == 1 and "long-term-f2-gate" in real[0], real
     text = "\n".join(pc.pending_lines(_pending_table(pc)))
     assert text.count("PENDING") >= 3 and "stop-2readings" in text and "first-entry-20" in text and "build-id-token" in text
     assert "go-live" in text.lower()

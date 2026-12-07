@@ -52,7 +52,8 @@ def test_the_seeds_instants_were_not_the_bots_own_start_rows():
     W3 fix round 1 (R1 step 1, written 27 Nov 18:59, after the last start row of the copy, and the three pending rows) are loaded by no row of this copy."""
     m = pc()
     got = {c.id: m.derive_live_from(c, starts()) for c in m.PAPER_CHANGES}
-    added = {"more-warm-batches", "stop-2readings", "first-entry-20", "build-id-token"}
+    added = {"more-warm-batches", "stop-2readings", "first-entry-20", "build-id-token",
+             "long-term-off", "long-term-f2-gate"}      # 6 Dec 2026 (G-W): two rows written after the last start row of the copy
     assert set(got) - added == set(LOADED_BY), sorted((set(got) - added) ^ set(LOADED_BY))
     for cid, derived in got.items():
         if cid in added:

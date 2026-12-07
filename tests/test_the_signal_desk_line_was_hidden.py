@@ -239,6 +239,9 @@ def test_the_normal_cycle_notes_are_untouched():
     assert NORMAL_CYCLE_NOTES[14] == "long_term: paused, a lot was sold by the profit floor"
     # 24 Nov 2026 (LONG-TERM-STOP-COUNT): the two notes of the stop gate (the halt after N stops in a day, the pause after a stop) are
     # the sixteenth and seventeenth routine notes, after the floor's. Both keys ship at 0 (off), so the notes appear only once a row is set.
-    assert NORMAL_CYCLE_NOTES[15:] == ("long_term: halted for the day, ", "long_term: paused, a lot was stopped out ")
-    assert len(NORMAL_CYCLE_NOTES) == 17
+    assert NORMAL_CYCLE_NOTES[15:17] == ("long_term: halted for the day, ", "long_term: paused, a lot was stopped out ")
+    # 6 Dec 2026 (G-W, the F2 entry gate): the F2 gate's refusal-and-pass note is an eighteenth routine note, after the stop gate's two. Its fault text
+    # `F2 GATE FAILED` is NOT listed (red on purpose; `tests/test_long_term_f2_gate_wiring.py` pins that).
+    assert NORMAL_CYCLE_NOTES[17:] == ("long_term: F2 gate: ",)
+    assert len(NORMAL_CYCLE_NOTES) == 18
     assert not any(note.startswith("ENTRY READ FAILED") for note in NORMAL_CYCLE_NOTES)

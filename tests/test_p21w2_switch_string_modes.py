@@ -130,7 +130,10 @@ def test_a_mode_rollback_named_a_value_that_is_not_the_safer_one():
         "long_term_mode": None, "opening_drive_mode": "shadow", "macd_rsi_mode": "shadow",
         "signal_desk_mode": "shadow", "held_read_mode": "off", "held_watch_mode": "off",
         "exit_trend_mode": "off", "chart_gate_mode": "veto", "earnings_blackout_mode": "full",
-        "long_term_entry_read_mode": "off"}
+        "long_term_entry_read_mode": "off",
+        # 6 Dec 2026 (G-W): the F2 entry gate key has NO way back through this key either: `legacy_1m` is the rule the operator stopped; the way to
+        # stop buying is `long_term_mode` shadow, or `long_term_enabled` false.
+        "long_term_entry_gate": None}
     assert api_mod._MODE_LEGAL["held_watch_mode"] == config_mod.HELD_WATCH_MODES
     assert "act" not in api_mod._MODE_LEGAL["held_watch_mode"], "act is reserved and refused for the watch"
 

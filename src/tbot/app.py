@@ -9110,8 +9110,8 @@ def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: 
         series=getattr(direction_reading, "tape", None), at=result.at, direction=direction,
         fires_today=lambda: log.fires_on(market_date(result.at)))
     if gate is not None:
-        if gate.note:
-            say(gate.note)
+        if gate.note:                     # the gate's own text, filed like `say` files a note (its stems are on both routine lists)
+            result.errors.append(f"long_term: {gate.note}")
         if not gate.buy:
             return []
 
@@ -9214,7 +9214,7 @@ def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: 
               "factors": {LONG_TERM: 1.0}},
     )
     say(f"proposed {quote.occ_symbol} at ${quote.ask:.2f} (direction {direction}, cost "
-       f"${cost or 0:.0f})" + ("" if gate is None else f"; F2 passed, t {(gate.record or {}).get('t', '?')}"))
+       f"${cost or 0:.0f})")
     # LONG-TERM-GATE-FIRST-SHADOW (wave 3, row 17): hand the engine the alternatives to the live pick, for the
     # record of what a gate-first picker would have picked. After the live intent is complete, in its own guard
     # that never raises, and on the result, never in the returned list: the live intent is returned exactly as it
