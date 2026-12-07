@@ -7,7 +7,7 @@ protects, and each is named after the mistake it prevents.
 His words of 6 Dec 2026 are compared with the session transcript ``55d982db`` and the older words of 22 Nov 2026 with session ``bac5f3c9`` when they are on this
 machine (``TBOT_TRANSCRIPT_R17`` names the first; the home folder is taken from the password database, because the guarded runner points ``HOME`` at a scratch
 folder); otherwise that test skips. The revert order is applied at the commit that LAST edited this file (never at HEAD). A test that edits this file later
-moves the anchor: pin it with a constant then (the ``ORDER_AT`` pattern). This file types no date of the Tesla calendar (the January edit plants an in-place
+moves the anchor: pin it with a constant then (the ``ORDER_AT`` pattern). The last commit of the build edits this file on purpose, so that the commit that last edited it is the head the top paragraph names. This file types no date of the Tesla calendar (the January edit plants an in-place
 confirmation of that row and runs every test module that types one).
 """
 from __future__ import annotations
