@@ -573,7 +573,8 @@ def test_a_value_exactly_on_a_cut_is_middle():
 
 def test_the_quantile_is_numpys_linear_one():
     for n, q in ((250, 1 / 3), (250, 2 / 3), (7, 0.5), (11, 0.25)):
-        vals = sorted(random.Random(n).random() for _ in range(n))
+        rnd = random.Random(n)
+        vals = sorted(rnd.random() for _ in range(n))
         assert mi._quantile(vals, q) == pytest.approx(float(np.quantile(vals, q)),
                                                       rel=1e-12, abs=1e-15)
 
