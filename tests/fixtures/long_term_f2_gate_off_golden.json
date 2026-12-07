@@ -1,0 +1,714 @@
+{
+ "down_1000": {
+  "errors": [
+   "long_term: proposed TSLA261208P00390000 at $4.10 (direction down, cost $410)"
+  ],
+  "intents": [
+   {
+    "horizon": "swing",
+    "legs": [
+     {
+      "quote": {
+       "ask": 4.1,
+       "ask_size": 50,
+       "bid": 4.0,
+       "bid_size": 50,
+       "carried": null,
+       "delta": -0.35,
+       "delta_known": null,
+       "expiry": "2026-12-08",
+       "fetched_at": null,
+       "field_sources": [],
+       "gamma": 0.01,
+       "gamma_known": null,
+       "iv": 0.45,
+       "iv_known": true,
+       "last": 1.4,
+       "last_known": null,
+       "last_trade_at": null,
+       "occ_symbol": "TSLA261208P00390000",
+       "open_interest": 3000,
+       "open_interest_known": true,
+       "quoted_at": null,
+       "right": "P",
+       "root": "TSLA",
+       "strike": 390.0,
+       "theta": -0.6,
+       "theta_known": null,
+       "vega": 0.3,
+       "vega_known": true,
+       "volume": 1000,
+       "volume_known": true
+      },
+      "ratio": 1,
+      "side": "buy"
+     }
+    ],
+    "limit_price": 4.1,
+    "meta": {
+     "carried_by": "long_term",
+     "direction": "down",
+     "event_class": "long_term",
+     "factors": {
+      "long_term": 1.0
+     },
+     "greeks": {
+      "delta": -0.35,
+      "iv": 0.45,
+      "theta": -0.6,
+      "vega": 0.3
+     },
+     "headline": "long-term put: TSLA261208P00390000",
+     "long_term": {
+      "book_tier": "warm",
+      "carried": null,
+      "cost": 409.99999999999994,
+      "delta": -0.35,
+      "direction": "down",
+      "dte": 28,
+      "entry_record": {
+       "at": "2026-11-10T10:00:00-05:00",
+       "basis": "chain_row",
+       "iv": {
+        "atm_iv": null,
+        "atm_iv_prior_n": null,
+        "atm_iv_rank": null,
+        "put_minus_call_pts": null,
+        "source": "webull_chain",
+        "why": "no IV history was given",
+        "window": "dte 20-30, |delta| 0.20-0.45",
+        "window_call_iv": null,
+        "window_n_call": 1,
+        "window_n_put": 1,
+        "window_put_iv": null
+       },
+       "needed": {
+        "ask": 4.1,
+        "bid": 4.0,
+        "delta": -0.35,
+        "gamma": 0.01,
+        "iv": 0.45,
+        "iv_known": true,
+        "method": "delta_gamma",
+        "needed_stop_pct": 0.005304,
+        "needed_stop_usd": 2.1214,
+        "needed_target_pct": -0.004966,
+        "needed_target_usd": -1.9865,
+        "spot": 400.0,
+        "stop_fraction": 0.2,
+        "stop_method": "delta_gamma",
+        "theta": -0.6,
+        "tp_fraction": 0.15,
+        "vega": 0.3
+       },
+       "reach": {
+        "first_bar": "2026-11-10T09:30:00-05:00",
+        "flatten_min": null,
+        "gain_at_reach_pct": null,
+        "gain_at_reach_usd": null,
+        "last_bar": "2026-11-10T09:59:00-05:00",
+        "loss_at_reach_pct": null,
+        "loss_at_reach_usd": null,
+        "minutes_left": null,
+        "model": null,
+        "quantile": 0.6744897501960817,
+        "reach_move_pct": null,
+        "reach_move_usd": null,
+        "sale_at": null,
+        "sigma_1m": 0.0004567,
+        "sigma_bad": 0,
+        "sigma_gaps": 0,
+        "sigma_move_pct": null,
+        "sigma_move_usd": null,
+        "sigma_n": 29,
+        "stop_reach_ratio": null,
+        "target_reach_ratio": null,
+        "why": "the flatten window was not handed to the record"
+       },
+       "readings": {
+        "donchian": {
+         "why": "not computed for an entry (it needs a held position's opened_at)"
+        },
+        "drive": {
+         "why": "no opening-drive reading this cycle"
+        },
+        "macd_rsi": {
+         "why": "macd_rsi did not run this cycle (off, or no runtime)"
+        },
+        "regime": {
+         "why": "no chart regime this cycle"
+        }
+       },
+       "tape": {
+        "from_open": -0.0025,
+        "gap": null,
+        "high_so_far": 400.0,
+        "last_bar_age_s": 60.0,
+        "last_close": 399.0,
+        "low_so_far": 399.0,
+        "minutes_since_open": 30.0,
+        "minutes_to_close": 360.0,
+        "off_high": -0.0025,
+        "off_low": 0.0,
+        "open_px": 400.0,
+        "prev_close": null,
+        "prev_close_date": null,
+        "range_pos": 0.0
+       },
+       "v": 1
+      },
+      "fires_cap": 10,
+      "fires_today": 0,
+      "quote_age_s": 0.0,
+      "quote_stamp": null,
+      "spread_fraction": 0.02469135802469127,
+      "target_dte": 28,
+      "why": "-0.25% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 1.0 minutes old"
+     },
+     "strategy": "long_term"
+    },
+    "order_type": "limit",
+    "profit_target": 61.499999999999986,
+    "quantity": 1,
+    "quote_age_s": 0.0,
+    "submitted_at": "2026-11-10 10:00:00-05:00",
+    "underlying_age_s": 0.0
+   }
+  ]
+ },
+ "down_1500": {
+  "errors": [
+   "long_term: proposed TSLA261208P00390000 at $4.10 (direction down, cost $410)"
+  ],
+  "intents": [
+   {
+    "horizon": "swing",
+    "legs": [
+     {
+      "quote": {
+       "ask": 4.1,
+       "ask_size": 50,
+       "bid": 4.0,
+       "bid_size": 50,
+       "carried": null,
+       "delta": -0.35,
+       "delta_known": null,
+       "expiry": "2026-12-08",
+       "fetched_at": null,
+       "field_sources": [],
+       "gamma": 0.01,
+       "gamma_known": null,
+       "iv": 0.45,
+       "iv_known": true,
+       "last": 1.4,
+       "last_known": null,
+       "last_trade_at": null,
+       "occ_symbol": "TSLA261208P00390000",
+       "open_interest": 3000,
+       "open_interest_known": true,
+       "quoted_at": null,
+       "right": "P",
+       "root": "TSLA",
+       "strike": 390.0,
+       "theta": -0.6,
+       "theta_known": null,
+       "vega": 0.3,
+       "vega_known": true,
+       "volume": 1000,
+       "volume_known": true
+      },
+      "ratio": 1,
+      "side": "buy"
+     }
+    ],
+    "limit_price": 4.1,
+    "meta": {
+     "carried_by": "long_term",
+     "direction": "down",
+     "event_class": "long_term",
+     "factors": {
+      "long_term": 1.0
+     },
+     "greeks": {
+      "delta": -0.35,
+      "iv": 0.45,
+      "theta": -0.6,
+      "vega": 0.3
+     },
+     "headline": "long-term put: TSLA261208P00390000",
+     "long_term": {
+      "book_tier": "warm",
+      "carried": null,
+      "cost": 409.99999999999994,
+      "delta": -0.35,
+      "direction": "down",
+      "dte": 28,
+      "entry_record": {
+       "at": "2026-11-10T15:00:00-05:00",
+       "basis": "chain_row",
+       "iv": {
+        "atm_iv": null,
+        "atm_iv_prior_n": null,
+        "atm_iv_rank": null,
+        "put_minus_call_pts": null,
+        "source": "webull_chain",
+        "why": "no IV history was given",
+        "window": "dte 20-30, |delta| 0.20-0.45",
+        "window_call_iv": null,
+        "window_n_call": 1,
+        "window_n_put": 1,
+        "window_put_iv": null
+       },
+       "needed": {
+        "ask": 4.1,
+        "bid": 4.0,
+        "delta": -0.35,
+        "gamma": 0.01,
+        "iv": 0.45,
+        "iv_known": true,
+        "method": "delta_gamma",
+        "needed_stop_pct": 0.005304,
+        "needed_stop_usd": 2.1214,
+        "needed_target_pct": -0.004966,
+        "needed_target_usd": -1.9865,
+        "spot": 400.0,
+        "stop_fraction": 0.2,
+        "stop_method": "delta_gamma",
+        "theta": -0.6,
+        "tp_fraction": 0.15,
+        "vega": 0.3
+       },
+       "reach": {
+        "first_bar": "2026-11-10T09:30:00-05:00",
+        "flatten_min": null,
+        "gain_at_reach_pct": null,
+        "gain_at_reach_usd": null,
+        "last_bar": "2026-11-10T14:59:00-05:00",
+        "loss_at_reach_pct": null,
+        "loss_at_reach_usd": null,
+        "minutes_left": null,
+        "model": null,
+        "quantile": 0.6744897501960817,
+        "reach_move_pct": null,
+        "reach_move_usd": null,
+        "sale_at": null,
+        "sigma_1m": 0.0001378,
+        "sigma_bad": 0,
+        "sigma_gaps": 0,
+        "sigma_move_pct": null,
+        "sigma_move_usd": null,
+        "sigma_n": 329,
+        "stop_reach_ratio": null,
+        "target_reach_ratio": null,
+        "why": "the flatten window was not handed to the record"
+       },
+       "readings": {
+        "donchian": {
+         "why": "not computed for an entry (it needs a held position's opened_at)"
+        },
+        "drive": {
+         "why": "no opening-drive reading this cycle"
+        },
+        "macd_rsi": {
+         "why": "macd_rsi did not run this cycle (off, or no runtime)"
+        },
+        "regime": {
+         "why": "no chart regime this cycle"
+        }
+       },
+       "tape": {
+        "from_open": -0.0025,
+        "gap": null,
+        "high_so_far": 400.0,
+        "last_bar_age_s": 60.0,
+        "last_close": 399.0,
+        "low_so_far": 399.0,
+        "minutes_since_open": 330.0,
+        "minutes_to_close": 60.0,
+        "off_high": -0.0025,
+        "off_low": 0.0,
+        "open_px": 400.0,
+        "prev_close": null,
+        "prev_close_date": null,
+        "range_pos": 0.0
+       },
+       "v": 1
+      },
+      "fires_cap": 10,
+      "fires_today": 0,
+      "quote_age_s": 0.0,
+      "quote_stamp": null,
+      "spread_fraction": 0.02469135802469127,
+      "target_dte": 28,
+      "why": "-0.25% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 1.0 minutes old"
+     },
+     "strategy": "long_term"
+    },
+    "order_type": "limit",
+    "profit_target": 61.499999999999986,
+    "quantity": 1,
+    "quote_age_s": 0.0,
+    "submitted_at": "2026-11-10 15:00:00-05:00",
+    "underlying_age_s": 0.0
+   }
+  ]
+ },
+ "flat_1000": {
+  "errors": [],
+  "intents": []
+ },
+ "up_0935": {
+  "errors": [
+   "long_term: proposed TSLA261208C00410000 at $4.10 (direction up, cost $410)"
+  ],
+  "intents": [
+   {
+    "horizon": "swing",
+    "legs": [
+     {
+      "quote": {
+       "ask": 4.1,
+       "ask_size": 50,
+       "bid": 4.0,
+       "bid_size": 50,
+       "carried": null,
+       "delta": 0.35,
+       "delta_known": null,
+       "expiry": "2026-12-08",
+       "fetched_at": null,
+       "field_sources": [],
+       "gamma": 0.01,
+       "gamma_known": null,
+       "iv": 0.45,
+       "iv_known": true,
+       "last": 1.4,
+       "last_known": null,
+       "last_trade_at": null,
+       "occ_symbol": "TSLA261208C00410000",
+       "open_interest": 3000,
+       "open_interest_known": true,
+       "quoted_at": null,
+       "right": "C",
+       "root": "TSLA",
+       "strike": 410.0,
+       "theta": -0.6,
+       "theta_known": null,
+       "vega": 0.3,
+       "vega_known": true,
+       "volume": 1000,
+       "volume_known": true
+      },
+      "ratio": 1,
+      "side": "buy"
+     }
+    ],
+    "limit_price": 4.1,
+    "meta": {
+     "carried_by": "long_term",
+     "direction": "up",
+     "event_class": "long_term",
+     "factors": {
+      "long_term": 1.0
+     },
+     "greeks": {
+      "delta": 0.35,
+      "iv": 0.45,
+      "theta": -0.6,
+      "vega": 0.3
+     },
+     "headline": "long-term call: TSLA261208C00410000",
+     "long_term": {
+      "book_tier": "warm",
+      "carried": null,
+      "cost": 409.99999999999994,
+      "delta": 0.35,
+      "direction": "up",
+      "dte": 28,
+      "entry_record": {
+       "at": "2026-11-10T09:35:00-05:00",
+       "basis": "chain_row",
+       "iv": {
+        "atm_iv": null,
+        "atm_iv_prior_n": null,
+        "atm_iv_rank": null,
+        "put_minus_call_pts": null,
+        "source": "webull_chain",
+        "why": "no IV history was given",
+        "window": "dte 20-30, |delta| 0.20-0.45",
+        "window_call_iv": null,
+        "window_n_call": 1,
+        "window_n_put": 1,
+        "window_put_iv": null
+       },
+       "needed": {
+        "ask": 4.1,
+        "bid": 4.0,
+        "delta": 0.35,
+        "gamma": 0.01,
+        "iv": 0.45,
+        "iv_known": true,
+        "method": "delta_gamma",
+        "needed_stop_pct": -0.005304,
+        "needed_stop_usd": -2.1214,
+        "needed_target_pct": 0.004966,
+        "needed_target_usd": 1.9865,
+        "spot": 400.0,
+        "stop_fraction": 0.2,
+        "stop_method": "delta_gamma",
+        "theta": -0.6,
+        "tp_fraction": 0.15,
+        "vega": 0.3
+       },
+       "reach": {
+        "first_bar": "2026-11-10T09:30:00-05:00",
+        "flatten_min": null,
+        "gain_at_reach_pct": null,
+        "gain_at_reach_usd": null,
+        "last_bar": "2026-11-10T09:34:00-05:00",
+        "loss_at_reach_pct": null,
+        "loss_at_reach_usd": null,
+        "minutes_left": null,
+        "model": null,
+        "quantile": 0.6744897501960817,
+        "reach_move_pct": null,
+        "reach_move_usd": null,
+        "sale_at": null,
+        "sigma_1m": null,
+        "sigma_bad": 0,
+        "sigma_gaps": 0,
+        "sigma_move_pct": null,
+        "sigma_move_usd": null,
+        "sigma_n": 4,
+        "stop_reach_ratio": null,
+        "target_reach_ratio": null,
+        "why": "4 returns, under 5; the flatten window was not handed to the record"
+       },
+       "readings": {
+        "donchian": {
+         "why": "not computed for an entry (it needs a held position's opened_at)"
+        },
+        "drive": {
+         "why": "no opening-drive reading this cycle"
+        },
+        "macd_rsi": {
+         "why": "macd_rsi did not run this cycle (off, or no runtime)"
+        },
+        "regime": {
+         "why": "no chart regime this cycle"
+        }
+       },
+       "tape": {
+        "from_open": 0.0025,
+        "gap": null,
+        "high_so_far": 401.0,
+        "last_bar_age_s": 60.0,
+        "last_close": 401.0,
+        "low_so_far": 400.0,
+        "minutes_since_open": 5.0,
+        "minutes_to_close": 385.0,
+        "off_high": 0.0,
+        "off_low": 0.0025,
+        "open_px": 400.0,
+        "prev_close": null,
+        "prev_close_date": null,
+        "range_pos": 1.0
+       },
+       "v": 1
+      },
+      "fires_cap": 10,
+      "fires_today": 0,
+      "quote_age_s": 0.0,
+      "quote_stamp": null,
+      "spread_fraction": 0.02469135802469127,
+      "target_dte": 28,
+      "why": "+0.25% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 1.0 minutes old"
+     },
+     "strategy": "long_term"
+    },
+    "order_type": "limit",
+    "profit_target": 61.499999999999986,
+    "quantity": 1,
+    "quote_age_s": 0.0,
+    "submitted_at": "2026-11-10 09:35:00-05:00",
+    "underlying_age_s": 0.0
+   }
+  ]
+ },
+ "up_1000": {
+  "errors": [
+   "long_term: proposed TSLA261208C00410000 at $4.10 (direction up, cost $410)"
+  ],
+  "intents": [
+   {
+    "horizon": "swing",
+    "legs": [
+     {
+      "quote": {
+       "ask": 4.1,
+       "ask_size": 50,
+       "bid": 4.0,
+       "bid_size": 50,
+       "carried": null,
+       "delta": 0.35,
+       "delta_known": null,
+       "expiry": "2026-12-08",
+       "fetched_at": null,
+       "field_sources": [],
+       "gamma": 0.01,
+       "gamma_known": null,
+       "iv": 0.45,
+       "iv_known": true,
+       "last": 1.4,
+       "last_known": null,
+       "last_trade_at": null,
+       "occ_symbol": "TSLA261208C00410000",
+       "open_interest": 3000,
+       "open_interest_known": true,
+       "quoted_at": null,
+       "right": "C",
+       "root": "TSLA",
+       "strike": 410.0,
+       "theta": -0.6,
+       "theta_known": null,
+       "vega": 0.3,
+       "vega_known": true,
+       "volume": 1000,
+       "volume_known": true
+      },
+      "ratio": 1,
+      "side": "buy"
+     }
+    ],
+    "limit_price": 4.1,
+    "meta": {
+     "carried_by": "long_term",
+     "direction": "up",
+     "event_class": "long_term",
+     "factors": {
+      "long_term": 1.0
+     },
+     "greeks": {
+      "delta": 0.35,
+      "iv": 0.45,
+      "theta": -0.6,
+      "vega": 0.3
+     },
+     "headline": "long-term call: TSLA261208C00410000",
+     "long_term": {
+      "book_tier": "warm",
+      "carried": null,
+      "cost": 409.99999999999994,
+      "delta": 0.35,
+      "direction": "up",
+      "dte": 28,
+      "entry_record": {
+       "at": "2026-11-10T10:00:00-05:00",
+       "basis": "chain_row",
+       "iv": {
+        "atm_iv": null,
+        "atm_iv_prior_n": null,
+        "atm_iv_rank": null,
+        "put_minus_call_pts": null,
+        "source": "webull_chain",
+        "why": "no IV history was given",
+        "window": "dte 20-30, |delta| 0.20-0.45",
+        "window_call_iv": null,
+        "window_n_call": 1,
+        "window_n_put": 1,
+        "window_put_iv": null
+       },
+       "needed": {
+        "ask": 4.1,
+        "bid": 4.0,
+        "delta": 0.35,
+        "gamma": 0.01,
+        "iv": 0.45,
+        "iv_known": true,
+        "method": "delta_gamma",
+        "needed_stop_pct": -0.005304,
+        "needed_stop_usd": -2.1214,
+        "needed_target_pct": 0.004966,
+        "needed_target_usd": 1.9865,
+        "spot": 400.0,
+        "stop_fraction": 0.2,
+        "stop_method": "delta_gamma",
+        "theta": -0.6,
+        "tp_fraction": 0.15,
+        "vega": 0.3
+       },
+       "reach": {
+        "first_bar": "2026-11-10T09:30:00-05:00",
+        "flatten_min": null,
+        "gain_at_reach_pct": null,
+        "gain_at_reach_usd": null,
+        "last_bar": "2026-11-10T09:59:00-05:00",
+        "loss_at_reach_pct": null,
+        "loss_at_reach_usd": null,
+        "minutes_left": null,
+        "model": null,
+        "quantile": 0.6744897501960817,
+        "reach_move_pct": null,
+        "reach_move_usd": null,
+        "sale_at": null,
+        "sigma_1m": 0.0004556,
+        "sigma_bad": 0,
+        "sigma_gaps": 0,
+        "sigma_move_pct": null,
+        "sigma_move_usd": null,
+        "sigma_n": 29,
+        "stop_reach_ratio": null,
+        "target_reach_ratio": null,
+        "why": "the flatten window was not handed to the record"
+       },
+       "readings": {
+        "donchian": {
+         "why": "not computed for an entry (it needs a held position's opened_at)"
+        },
+        "drive": {
+         "why": "no opening-drive reading this cycle"
+        },
+        "macd_rsi": {
+         "why": "macd_rsi did not run this cycle (off, or no runtime)"
+        },
+        "regime": {
+         "why": "no chart regime this cycle"
+        }
+       },
+       "tape": {
+        "from_open": 0.0025,
+        "gap": null,
+        "high_so_far": 401.0,
+        "last_bar_age_s": 60.0,
+        "last_close": 401.0,
+        "low_so_far": 400.0,
+        "minutes_since_open": 30.0,
+        "minutes_to_close": 360.0,
+        "off_high": 0.0,
+        "off_low": 0.0025,
+        "open_px": 400.0,
+        "prev_close": null,
+        "prev_close_date": null,
+        "range_pos": 1.0
+       },
+       "v": 1
+      },
+      "fires_cap": 10,
+      "fires_today": 0,
+      "quote_age_s": 0.0,
+      "quote_stamp": null,
+      "spread_fraction": 0.02469135802469127,
+      "target_dte": 28,
+      "why": "+0.25% from the 400.00 open clears long_term's own +/-0.15% threshold on a closed bar 1.0 minutes old"
+     },
+     "strategy": "long_term"
+    },
+    "order_type": "limit",
+    "profit_target": 61.499999999999986,
+    "quantity": 1,
+    "quote_age_s": 0.0,
+    "submitted_at": "2026-11-10 10:00:00-05:00",
+    "underlying_age_s": 0.0
+   }
+  ]
+ }
+}
