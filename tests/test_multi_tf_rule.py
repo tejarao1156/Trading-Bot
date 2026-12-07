@@ -468,3 +468,48 @@ def test_the_rules_numbers_are_pinned():
     assert (R.PRIOR_SESSIONS, R.MAX_MISSING_MINUTES, R.D5A_NARROW, R.D5A_WIDE, R.D5A_FIRST_MINUTES) == (20, 10, 0.7, 1.3, 20)
     assert R.RULE_TIMEFRAMES == (1, 5, 15) and R.CHECKS == ("above_open", "above_vwap", "macd", "rsi")
     assert ind.MACD_WARMUP == ind.RSI_WARMUP == 180               # R-D's warm-up: a change in the indicators changes the rule
+
+
+# ------------------------------------------------------------------------------------------ edges the mutation run found open
+def test_a_close_exactly_at_the_open_or_at_the_vwap_passed_the_check():
+    """Strict inequalities: a bar that closes exactly at the 09:30 open, or exactly at VWAP, is NOT above it (a call) and NOT below it (a put)."""
+    s = session_for(DAY)
+    flat = [Bar(s.open + i * MIN, 100.0, 100.0, 100.0, 100.0, 10.0) for i in range(3)]   # O=H=L=C=100: VWAP is exactly 100
+    now = s.open + 3 * MIN + dt.timedelta(seconds=5)
+    for side in (1, -1):
+        (r,) = R.timeframe_readings(flat, [], s.open, s.close, now, side, ks=(1,))
+        assert r.close == 100.0 and r.vwap == 100.0
+        assert r.above_open is False, side
+        assert r.above_vwap is False, side
+
+
+def test_the_side_is_read_from_the_close_of_the_newest_bar_and_not_from_its_open():
+    """A bar that opens at +0.10% (no side) and closes at +0.20% (a call): the side is the close's."""
+    s = session_for(DAY)
+
+    def price(i):
+        return 100.0 if i < 40 else 100.10 if i == 40 else 100.20
+
+    o, c, bars, now = H.today_up_to(DAY, 41, price)
+    assert bars[-1].open == 100.10 and bars[-1].close == 100.20
+    sig = R.a_signal(bars, o, now)
+    assert sig.side == 1 and sig.move == pytest.approx(100.20 / 100.0 - 1.0, abs=1e-12)
+    v = R.evaluate(bars, [], o, c, now, "middle")
+    assert v.side == 1 and v.a_move == pytest.approx(100.20 / 100.0 - 1.0, abs=1e-12)
+    assert s.open == o
+
+
+def test_d5a_label_with_more_than_twenty_values_took_the_oldest_twenty():
+    """More than 20 prior values: the LAST 20 (newest) are the set. Fifteen old small values then twenty new ones of 0.01."""
+    vals = [0.001] * 15 + [0.01] * 20
+    assert R.d5a_label(0.008, vals) == "normal"                  # against the newest twenty: ratio 0.8
+    assert R.d5a_label(0.008, vals[:20]) == "wide"               # against the oldest twenty (median 0.001): ratio 8
+
+
+def test_an_indicator_still_in_warm_up_failed_its_check_and_was_not_read_as_true():
+    """No prior sessions: MACD and RSI are still in warm-up (180 bars). Unknown is neither True nor a pass: the first failing check is the MACD."""
+    o, c, bars, now = H.today_up_to(DAY, 40, H.bull_price)
+    (r,) = R.timeframe_readings(bars, [], o, c, now, 1, ks=(1,))
+    assert r.above_open is True and r.above_vwap is True
+    assert r.macd_hist is None and r.macd is None and r.rsi is None and r.rsi_ok is None
+    assert r.passed is False and r.first_failure() == "macd"
