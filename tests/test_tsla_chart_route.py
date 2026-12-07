@@ -184,6 +184,32 @@ def test_a_failed_ledger_read_was_cached_as_a_good_one(tmp_path, monkeypatch):
     assert calls["core"] == 2, "a failed read is not kept"
 
 
+def test_a_read_that_failed_inside_the_ledger_reader_was_cached_for_the_life_of_the_view(tmp_path, monkeypatch):
+    """Chart fix round 1, note 4(b). ``read_chart_ledger`` swallows a failed statement and returns ``gate_ok=False``, so ``_ro_read`` said "ok" and the chart was
+    cached with "the gate's rows could not be read" until the loop published a new view. A read that failed in either half is retried at the next request."""
+    from tbot.paper_trading.web import tsla_chart_view as chart
+
+    calls = {"gate": 0, "core": 0}
+    real_core = chart.chart_core
+
+    def boom(*_a, **_k):
+        calls["gate"] += 1
+        raise RuntimeError("database is locked")
+
+    def core(*a, **k):
+        calls["core"] += 1
+        return real_core(*a, **k)
+
+    monkeypatch.setattr(chart, "_gate_rows", boom)
+    monkeypatch.setattr(chart, "chart_core", core)
+    state, _fin = _state(tmp_path)
+    c = _client(state)
+    got = _get(c).json()
+    assert got["gate"]["read"] is False and "RuntimeError" in got["gate"]["why"], got["gate"]
+    _get(c)
+    assert calls["core"] == 2 and calls["gate"] == 2, ("a failed read inside the ledger reader was kept", calls)
+
+
 # ----------------------------------------------------------------------------------------------------------------------- unknown is said, never an empty chart
 def test_a_cycle_with_no_tape_served_an_empty_chart_or_a_500():
     state = DashboardState()

@@ -337,7 +337,7 @@ __out={lines};""", tmp_path)
         assert ln["cls"] in ("", "warn"), f"no green or red in a section line: {ln}"
     a, stale, closed, unavail, none = out["lines"][:5]
     assert a["text"].startswith("TSLA +") and "from the 09:30 open" in a["text"] and "newest 1-min bar 10:42 (38 s old)" in a["text"]
-    assert "F2 today: 1 pass" in a["text"] and "last: 10:42:" in a["text"] and a["cls"] == ""
+    assert "F2 today: 1 pass" in a["text"] and "last: no bars at the last cycle" in a["text"]   # chart fix round 1, S2: the section line shows the gate's own last record, not the recomputed verdict and a["cls"] == ""
     assert stale["cls"] == "warn" and closed["text"].startswith("market closed: the session of 2026-12-07") and closed["cls"] == ""
     assert "inputs at the open" in unavail["text"] and none["cls"] == "warn" and "does not serve the chart" in none["text"]
 
@@ -494,17 +494,25 @@ __out={n:g.length,kinds:[...new Set(g.map(x=>x.kind))],same:same.map(x=>[x.kind,
                              "window": "no", "bought": "no", "weird": "no", "null": "no"}
     assert out["faultRect"] and out["passRect"] and out["dataRect"] and out["noRect"]
     assert len(out["tail"]) == 1 and out["tail"][0][1] > out["end1005"], "a decision after the newest bar is its own tick"
-    assert out["noT"][0][1] == out["end1005"], "a decision with no judged bar is placed by its cycle (the candle that ends at 10:05)"
+    assert out["noT"][0][1] == out["end1000"], "a decision with no judged bar is placed by its cycle at 10:02: the last candle that was final then ends at 10:00 (chart fix round 1, S1)"
 
 
 def test_a_gate_mark_at_a_candle_edge_went_into_the_wrong_candle(tmp_path):
+    # 7 Dec 2026 (chart fix round 1, S1): a decision belongs to the last candle that was FINAL when it judged its bar, i.e. the last
+    # candle whose end is at or before the judged bar's end `t`. The first build put it in the candle that CONTAINS t (the unfinished one).
     out = run("""
 const q=JSON.parse(JSON.stringify(P));
-q.gate.marks=[{at:"2026-12-07T10:05:00-05:00",t:"10:05",code:"a",kind:"pass",words:"w",side:null},{at:"2026-12-07T10:05:30-05:00",t:"10:06",code:"b",kind:"check",words:"w",side:null}];
-const g=tcGateGroups(q,q.timeframes["5"],5);
-__out=g.map(x=>[x.ms,x.kind,x.n]);""", tmp_path)
+q.gate.marks=[{at:"2026-12-07T10:05:00-05:00",t:"10:05",code:"a",kind:"pass",words:"w",side:null},{at:"2026-12-07T10:07:30-05:00",t:"10:07",code:"b",kind:"check",words:"w",side:null},
+              {at:"2026-12-07T10:10:30-05:00",t:"10:10",code:"c",kind:"fault",words:"w",side:null}];
+const g5=tcGateGroups(q,q.timeframes["5"],5);
+const g1=tcGateGroups(q,q.timeframes["1"],1);
+__out={g5:g5.map(x=>[x.ms,x.kind,x.n]),g1:g1.map(x=>[x.ms,x.kind,x.n])};""", tmp_path)
     e1005 = 1796655900000   # 2026-12-07T10:05:00-05:00
-    assert out[0][0] == e1005 and out[0][1] == "pass" and out[1][0] == e1005 + 5 * 60000 and out[1][1] == "no"
+    min1 = 60000
+    # 10:05 and 10:07 both go to the 10:05 candle (the 10:10 candle was not final at 10:07); 10:10 goes to the 10:10 candle
+    assert out["g5"] == [[e1005, "pass", 2], [e1005 + 5 * 60000, "fault", 1]], out["g5"]
+    # on the 1-minute chart each mark sits on its own bar
+    assert [x[0] for x in out["g1"]] == [e1005, e1005 + 2 * min1, e1005 + 5 * min1], out["g1"]
 
 
 def test_the_values_box_drew_an_unknown_as_zero(tmp_path):
@@ -656,3 +664,51 @@ __out={res,line:tcSectionLine(P)};""", tmp_path, p)
         else:
             assert not r["svg"] and r["sentence"], (k, r)
     assert "$" not in out["line"]["text"] and out["line"]["cls"] in ("", "warn")
+
+
+def test_the_page_said_buy_as_the_gates_last_reading_while_the_gate_refused(tmp_path):
+    """Chart fix round 1, S2. ``verdict_now`` is the rule recomputed on the chart's bars; it knows nothing of ``fires_today`` or ``side_mismatch``.
+    The page called it "The gate's last reading", so a day on which the gate had already bought (or refused for a side mismatch) could read
+    "buy" beside the gate's own refusal. The gate's own last record (``gate.last``) is the only thing the page may call the gate's reading; the
+    recomputed verdict is labelled "the rule on these bars"."""
+    out = run("""
+const q=JSON.parse(JSON.stringify(P));
+q.gate.last={at:"2026-12-07T10:20:30-05:00",code:"already_bought_today",kind:"no",side:"call",t:null,words:"GATE-OWN-WORD one buy a day: the day's buy was made"};
+q.gate.counts={pass:1,no:3};
+q.verdict_now={kind:"pass",reason:"pass",side:"call",words:"RECOMPUTED-WORD every check agrees: the rule says buy"};
+const head=tcHeadLines(q);
+const line=tcSectionLine(q);
+const none=JSON.parse(JSON.stringify(q)); none.gate.last=null;
+const headNone=tcHeadLines(none), lineNone=tcSectionLine(none);
+const unread=JSON.parse(JSON.stringify(q)); unread.gate={read:false,why:"the ledger was not read",marks:[],counts:{},last:null};
+__out={head,line,headNone,lineNone,lineUnread:tcSectionLine(unread)};""", tmp_path)
+    head, line = out["head"], out["line"]
+    assert re.search(r"The gate's last reading:[^<]*GATE-OWN-WORD", head), head
+    assert not re.search(r"The gate's last reading:[^<]*RECOMPUTED-WORD", head), "the recomputed verdict was called the gate's reading"
+    assert re.search(r"The rule on these bars[^<]*RECOMPUTED-WORD", head), "the recomputed verdict must be labelled as such"
+    assert "GATE-OWN-WORD" in line["text"] and "RECOMPUTED-WORD" not in line["text"], line
+    # no gate record: the page says nothing is known of the gate's reading and shows only the labelled recomputation
+    assert "The gate's last reading" not in out["headNone"] and "RECOMPUTED-WORD" in out["headNone"]
+    assert "last:" not in out["lineNone"]["text"] and "RECOMPUTED-WORD" not in out["lineNone"]["text"], out["lineNone"]
+    assert "F2 record not read" in out["lineUnread"]["text"]
+
+
+def test_a_timeframe_with_no_indicators_drew_no_price_at_all(tmp_path):
+    """Chart fix round 1, note 4(a). A warm-up timeframe, or a day on which the gate prepared no inputs (``long_term_enabled`` false, the gate mode not
+    ``multi_tf``, no inputs yet), is served with its bars and with MACD, RSI and VWAP unknown and ``available: false`` plus a reason. The first build drew
+    nothing but the reason: no price either, though the price is known. The price is drawn; the panels that are unknown say so; the reason is a line above
+    the figure. Nothing unknown is drawn as zero."""
+    out = run("""
+const q=JSON.parse(JSON.stringify(P));
+for(const k of ["1","5","15"]){ const t=q.timeframes[k]; t.available=false; t.why="the gate prepares no history: long_term is off, so the indicators are not shown";
+  for(const f of ["macd","signal","hist","rsi","vwap"]) t[f]=t[f].map(()=>null); t.warmup=null; t.now.macd=null; t.now.rsi=null; t.now.checks=null; }
+const res={};
+for(const tf of ["1","5","15c"]) res[tf]=tcSectionHtml(q,{tf,narrow:false});
+const lone=JSON.parse(JSON.stringify(q)); lone.timeframes["5"].end=[];
+__out={res,none:tcSectionHtml(lone,{tf:"5"})};""", tmp_path)
+    for tf, html in out["res"].items():
+        assert "<svg" in html and any(c in html for c in ('class="tc-px"', 'class="tc-cup"', 'class="tc-cdn"')), (tf, "the price was not drawn")
+        assert "Indicators not shown: the gate prepares no history: long_term is off" in html, (tf, "no stated reason")
+        assert "MACD: unknown" in html and "RSI: unknown" in html, (tf, "the unknown panels were not labelled")
+        assert 'class="tc-macd"' not in html and 'class="tc-h-up"' not in html and 'class="tc-h-dn"' not in html, (tf, "an unknown MACD was drawn")
+    assert "<svg" not in out["none"] and "the gate prepares no history" in out["none"], "a timeframe with no bars at all still draws nothing but its reason"

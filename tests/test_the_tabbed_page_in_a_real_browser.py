@@ -220,11 +220,16 @@ def test_the_sections_and_charts_fit_the_screen(browser, width, height):
     assert page.evaluate("() => !document.querySelector('nav.tabs')"), "a tab bar is back"
     m = page.evaluate("""() => ({sw: document.documentElement.scrollWidth,
         cw: document.documentElement.clientWidth,
+        seen: [...document.querySelectorAll('details.sec svg.chsvg')].filter(s => s.offsetParent !== null).length,
         out: [...document.querySelectorAll('details.sec svg.chsvg')].filter(s => s.offsetParent !== null)
           .filter(s => { const r = s.getBoundingClientRect();
-            const sec = s.closest('section').getBoundingClientRect();
+            // 7 Dec 2026 (chart fix round 1, B1): the Tesla chart's body is a div (#tsla-chart-body), not a <section>, so the test names both panels
+            const host = s.closest('section,#tsla-chart-body');
+            if (!host) return true;
+            const sec = host.getBoundingClientRect();
             return r.right > sec.right + 1 || r.left < sec.left - 1; }).length})""")
     assert m["sw"] == m["cw"], f"the page scrolls sideways at {width}: {m}"
+    assert m["seen"] > 0, "no chart was measured at all"
     assert m["out"] == 0, f"a chart overflows its panel at {width}"
     page.close()
     assert not errors, errors
