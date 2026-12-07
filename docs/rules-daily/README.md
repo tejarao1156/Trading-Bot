@@ -212,6 +212,15 @@ His decisions of 21 Nov 2026 (times ET, from the transcript; the record is in `d
    A change that is built and not yet live is PENDING and printed apart: `stop-2readings`, `first-entry-20` and `build-id-token` are pending until the go-live
    record of Mon 30 Nov exists, and `more-warm-batches` (R1 step 1) is live from the first start after 27 Nov 18:59 ET with a before-and-after per change and the market of each session beside it; an UNLISTED PAPER CHANGE is printed and refused. Hindsight on
    recorded rows, one regime: a comparison, not a vote.
+   **Section 5e (7 Dec 2026) is the practice exit "sell at the gap's maximum", watch only** (`tbot/research/gap_max_shadow.py`; research report R-G, design D, and
+   Part E for his custom sell price). Every lot of the same-day era is replayed through the live exit with ONE more exit: the first peak of the MACD histogram (the
+   earlier exit wins; the live exits all stay). Two members are judged, `GM_ALL` (a peak on 1, 5 and 15 minutes: the latest instant) and `GM_5` (a peak on 5), with their own
+   count (K = 2): looks at the first 30 and the first 60 independent windows on 15 clean sessions, one-sided alpha 0.025 with Holm, counted from Mon 7 Dec 2026 (or the first day of
+   the current `gm_version`). `GM_1`, `GM_10`, `GM_15`, `GM_30` and `GM_5P` are descriptive and never ranked. A lot is judged only when the histogram and the RSI recomputed from the
+   bot's own recorded bars equal the numbers the gate wrote on the order (parity); otherwise it is "not judged" with the reason, and an unreadable bar book is never "no change".
+   Part E (family `tp-gap-E1`, its own count, K = 2: `TG_HG5`, `TG_BOTH5`) sets the take-profit target at the buy from the size of the gap (10 / 15 / 20% by the pinned terciles of
+   gap over ATR14); the stop, the floor and the same-day sale stay live; an unknown reading sets 15% and is counted. The fill line says what the spread cost on the real paper fills
+   (they fill at the touch); it is not a saving. A pass is a proposal for his word; the most likely result is no pass. Practice dollars are never added to real dollars.
 10. **Frozen for promotion** (14:13:07 ET, 22 Nov 2026: "yes"). Promotion needs 30 trades over 5 days on ONE parameter version, and every
     step of this review bumps the version. To promote a shadow strategy, it is frozen first: `./.venv/bin/python scripts/review_freeze.py
     freeze <strategy> --words "<his words>"` (dry run first; `--apply` writes `<data_dir>/rules-daily/promotion_freeze.json`). Only that
