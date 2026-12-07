@@ -263,7 +263,7 @@ def test_the_entry_counted_the_change_rows_wrongly():
     # 7 Dec 2026 (R17-SPAN-LIFT): one more row at the end (`long-term-r17-span-lift`, pending); the entry of 27 Nov still counts its own fourteen.
     assert len(pc.PAPER_CHANGES) == 17 and "fourteen rows" in entry, "the table holds 14 rows after part (b): ten of 18 to 27 Nov, R1 step 1 and three pending"
     pending = sorted(c.id for c in pc.PAPER_CHANGES if c.pending)
-    assert pending == [] and "Three are PENDING" in entry, pending   # 7 Dec 2026: the F2 gate's go-live commit cleared its row too   # the J28 go-live commit (29 Nov 2026) cleared the flag; the entry keeps the record and says so below
+    assert [p for p in pending if p != "long-term-r17-span-lift"] == [] and "Three are PENDING" in entry, pending   # 7 Dec 2026 (R17-SPAN-LIFT): that build's own row is pending until ITS go-live commit   # 7 Dec 2026: the F2 gate's go-live commit cleared its row too   # the J28 go-live commit (29 Nov 2026) cleared the flag; the entry keeps the record and says so below
     assert "Amended 29 Nov 2026 (J28 go-live commit" in entry and "no longer PENDING" in entry
     for change in pc.PAPER_CHANGES[:14]:
         assert change.id.split("+")[0] in entry, f"the entry does not name the change {change.id}"

@@ -89,16 +89,19 @@ def _row() -> pc.PaperChange:
 def test_the_change_table_had_no_row_for_the_spanning_lift():
     row = _row()
     assert row.kind == "setting+build" and row.keys == {KEY: (False, True)} and row.measure == "lots_per_session"
-    assert row.pending and row.commit is None and row.written_at == pc.PENDING_WRITTEN_AT, "built, not live: the row is pending until the go-live commit"
-    assert "no blocking" in row.his_words.lower() or "no blocking" in row.his_words
-    assert KEY in row.kill and "restart" in row.kill
-    assert pc.derive_live_from(row, [dt.datetime(2026, 12, 20, 6, 0, tzinfo=dt.UTC)]) is None, "a pending row was called live by a start row"
+    assert "Yes, no blocking" in row.his_words and KEY in row.kill and "restart" in row.kill
+    if row.pending:
+        assert row.commit is None and row.written_at == pc.PENDING_WRITTEN_AT, "built, not live: a pending row carries the placeholder instant and no commit"
+        assert pc.derive_live_from(row, [dt.datetime(2026, 12, 20, 6, 0, tzinfo=dt.UTC)]) is None, "a pending row was called live by a start row"
+    else:       # the go-live commit sets the real instant and the commit and clears the flag (the F2 gate's row did the same)
+        assert row.commit and row.written_at != pc.PENDING_WRITTEN_AT, "a row that is not pending carries the placeholder instant or no commit"
 
 
 def test_a_pending_spanning_lift_row_was_called_listed_by_the_unlisted_check():
     """While the row is pending its setting value is read by nothing: the check for an unlisted paper change must not take its key as the last listed value."""
-    listed = pc._last_listed_values(pc.PAPER_CHANGES)
-    assert KEY not in listed, listed
+    if not _row().pending:
+        pytest.skip("the row is live: its value is a listed value now")
+    assert KEY not in pc._last_listed_values(pc.PAPER_CHANGES)
 
 
 def test_the_spanning_lift_row_changed_another_rows_period():

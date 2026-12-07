@@ -34,7 +34,14 @@ from tbot.risk.order import Side
 from tbot.risk.rules import RuleContext, r17_no_premium_across_earnings
 from tbot.shadow_learning.rules.frozen import FrozenConfig
 from tbot.storage.config_table import BOUNDS, FORMATS, NEVER_SHARED, validate_overlay
-from tests._r17_span_lift_support import KEY, at, report_after, report_day, short_expiry, spanning_expiry
+from tests._r17_span_lift_support import (
+    KEY,
+    at,
+    report_after,
+    report_day,
+    short_expiry,
+    spanning_expiry,
+)
 from tests.test_risk_rules import account, quote, single_leg
 
 SRC = pathlib.Path(__file__).resolve().parents[1] / "src" / "tbot"

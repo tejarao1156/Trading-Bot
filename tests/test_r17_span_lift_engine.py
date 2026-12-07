@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import pathlib
 
 import pytest
 
@@ -44,7 +45,7 @@ def _r17_reasons(result) -> list[str]:
 # ------------------------------------------------------------------------------------------------------ the buy
 def test_his_rule_could_not_buy_its_28_day_contract_before_a_report(monkeypatch):
     """A call whose expiry is after the report, with the F2 gate's record, on a paper profile: R17 passes with the lift's words and one order goes out."""
-    eng, venue, pf, intent, result = _tick(monkeypatch)
+    _eng, venue, pf, intent, result = _tick(monkeypatch)
     assert intent.legs[0].quote.expiry > report_day(DEC30)
     assert not _r17_reasons(result), _r17_reasons(result)
     (passed,) = r17_verdicts(result)
@@ -84,7 +85,7 @@ def test_the_spanning_lift_reached_a_prod_profile_through_the_engine(monkeypatch
 
 # ------------------------------------------------------------------------------------------------------ the predicate
 def _ctx_flag(eng: Engine, intent, now=DEC30, **kw) -> bool:
-    return eng._rule_context(now, {}, snapshot(now, intent), intent=intent, **kw).r17_span_lifted
+    return eng._rule_context(now, {}, snapshot(now, candidate(now, spanning_expiry(now))), intent=intent, **kw).r17_span_lifted
 
 
 def test_the_spanning_lift_reached_another_strategy(monkeypatch):
@@ -157,7 +158,7 @@ def test_the_fresh_entry_read_judged_the_spanning_half_differently(monkeypatch):
         return ctx
 
     monkeypatch.setattr(Engine, "_rule_context", spy)
-    _e, venue, _pf, _i, result = _tick(monkeypatch, reads=reads)
+    _e, _venue, _pf, _i, result = _tick(monkeypatch, reads=reads)
     assert flags[:2] == [True, True], flags
     (order,) = sup.entries(result)
     assert order.intent.limit_price == pytest.approx(5.20) and sup.entry_read_meta(order.intent)["used"] is True, (result.errors, flags)
@@ -189,23 +190,29 @@ def test_the_deliveries_lead_flattened_a_lot_bought_today_after_the_lift():
     """30 Dec is inside the three-day lead of the Jan 2 deliveries row: a lot opened TODAY is not event-flattened (the same-day sale sells it), an earlier-day
     lot is. The lift makes this the first time it matters; it changes neither."""
     from tbot.config import load_config
+    from tbot.paper_trading.compute.long_term import profile_from_config
     from tbot.paper_trading.risk import long_term_exits as lte
-    from tests.test_long_term_event_flatten_same_day_lot import _decide
-    from tests.test_long_term_same_day import CFG_ON
+    from tests.test_long_term_same_day import CFG_ON, PAID
 
     config = {**load_config(env={}), **CFG_ON}
     assert event_flatten_skips_same_day_lots_from_config(config) is True
     event = (DEC30 + dt.timedelta(days=2)).date()
-    today = _decide(config, now=DEC30 + dt.timedelta(minutes=5), opened_at=DEC30, event=event)
+    expiry = (DEC30 + dt.timedelta(days=30)).date()
+
+    def decide(opened_at):
+        return lte.decide(now=DEC30 + dt.timedelta(minutes=5), entry_price=PAID, mark=PAID, sellable=PAID, opened_at=opened_at, expiry=expiry, config=config,
+                          next_event_date=event, printed_bid=PAID, quote_age_s=5.0, profile=profile_from_config(config), close_before_end_min=20.0)
+
+    today = decide(DEC30)
     assert today.reason is not lte.LongTermExitReason.EVENT_FLATTEN, (today.reason, today.detail)
-    earlier = _decide(config, now=DEC30 + dt.timedelta(minutes=5), opened_at=DEC30 - dt.timedelta(days=1), event=event)
+    earlier = decide(DEC30 - dt.timedelta(days=1))
     assert earlier.reason is lte.LongTermExitReason.EVENT_FLATTEN, (earlier.reason, earlier.detail)
 
 
 def test_the_lift_added_an_order_site():
     """`broker.submit(` and `OrderIntent(` are 3 and 2 in engine.py and 0 and 4 in app.py, as before the lift."""
-    src = engine_module.__file__
-    engine_text = open(src).read()
-    app_text = open(src.replace("engine.py", "app.py")).read()
+    engine_path = pathlib.Path(engine_module.__file__)
+    engine_text = engine_path.read_text()
+    app_text = engine_path.with_name("app.py").read_text()
     assert (engine_text.count("broker.submit("), engine_text.count("OrderIntent(")) == (3, 2)
     assert (app_text.count("broker.submit("), app_text.count("OrderIntent(")) == (0, 4)
