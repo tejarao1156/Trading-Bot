@@ -583,6 +583,10 @@ class CycleView:
     cycle's ``None`` quote with the next cycle's flag."""
     regime: object | None = None
     intraday: object | None = None
+    minute_tape: object | None = None
+    """The one-minute tape of this cycle (``tsla_chart_view.MinuteTape``), for the Tesla chart. Written by ``Application._publish_minute_tape``."""
+    gate_inputs: object | None = None
+    """The F2 gate's prepared inputs for the session (``GateInputs``), for the Tesla chart. Written by ``Application._publish_gate_inputs``."""
 
     captured_at: dt.datetime | None = None
     reads: int = 1
@@ -821,6 +825,8 @@ def _capture_view(state: DashboardState, *, reads: int = 2) -> CycleView:
             quote_not_asked=getattr(state, "quote_not_asked", None),
             regime=getattr(state, "regime", None),
             intraday=getattr(state, "intraday", None),
+            minute_tape=getattr(state, "minute_tape", None),
+            gate_inputs=getattr(state, "gate_inputs", None),
             captured_at=dt.datetime.now(dt.UTC),
             reads=attempt,
             parts_agree=why is None,
@@ -1288,6 +1294,14 @@ class DashboardState:
     staleness bound, because the drive must read that as "unknown" and refuse,
     never as "no move".
     """
+
+    minute_tape: object | None = None
+    """The one-minute tape of the newest cycle (``tbot.paper_trading.web.tsla_chart_view.MinuteTape``): the bars ``long_term``'s own direction read was made from, at the
+    cycle clock. Written once a cycle by ``Application._publish_minute_tape`` (record only); reader: the Tesla chart (a later group's route). ``None`` until the first cycle."""
+
+    gate_inputs: object | None = None
+    """The F2 entry gate's prepared inputs (``GateInputs``: the prior sessions as the very tuple the rule is given, and D2), for the Tesla chart. Written once a cycle by
+    ``Application._publish_gate_inputs``; the last good value stays when a cycle has none. ``None`` until the gate has prepared them."""
     # ``trigger_outcomes`` used to be declared here, read by ``/api/watchlist``
     # on every request, and assigned by nothing anywhere in src
     # (BLIND-RUN-BCD-W5, survivor 5). A declared input with no writer is the

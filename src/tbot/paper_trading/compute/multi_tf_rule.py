@@ -71,6 +71,7 @@ __all__ = [
     "ASignal",
     "SessionBars",
     "TfReading",
+    "TfSeries",
     "Verdict",
     "a_signal",
     "d5a_label",
@@ -79,6 +80,7 @@ __all__ = [
     "session_complete",
     "tf_bars",
     "timeframe_readings",
+    "timeframe_series",
 ]
 
 RULE_VERSION = "F2-v1"
@@ -465,6 +467,81 @@ def timeframe_readings(today_minute_bars: Sequence[Bar], prior_sessions: Sequenc
         return tuple(TfReading(k, None, None, None, None, None, None, None, None, None) for k in ks)
     vw = _today_vwap(m)
     return tuple(_reading(k, m, vw, prior.closes[k], side, session_open) for k in ks)
+
+
+# ----------------------------------------------------------------------------------------------- the chart's series
+@dataclass(frozen=True, slots=True)
+class TfSeries:
+    """Every closed bar of ONE timeframe for the Tesla chart (display only), with the rule's own VWAP, MACD and RSI at each bar's end.
+
+    The lists are parallel, oldest first. ``end`` is the bar's end (``tf_bars``'s ``ts`` is its open). ``filled`` is how many of the bar's minutes were
+    flat-filled. ``rule_had_bar`` is False where the live rule, run at that bar's own end, would have read another bar (the bar's last minute was a hole: the
+    rule fills today only up to its newest real bar). ``history`` is how many closes the indicators ran over at the newest bar (prior sessions plus today;
+    the indicators are None below 181). ``indicators`` is False when they were not asked for."""
+
+    k: int
+    end: tuple[dt.datetime, ...]
+    o: tuple[float, ...]
+    h: tuple[float, ...]
+    l: tuple[float, ...]   # noqa: E741
+    c: tuple[float, ...]
+    filled: tuple[int, ...]
+    vwap: tuple[float | None, ...]
+    macd: tuple[float | None, ...]
+    signal: tuple[float | None, ...]
+    hist: tuple[float | None, ...]
+    rsi: tuple[float | None, ...]
+    rule_had_bar: tuple[bool, ...]
+    history: int
+    indicators: bool
+
+
+def timeframe_series(today_minute_bars: Sequence[Bar], prior_sessions: Sequence[SessionBars], session_open: dt.datetime,
+                     session_close: dt.datetime, now: dt.datetime, k: int, *, indicators: bool = True) -> TfSeries:
+    """The k-minute bars of today with the rule's indicators at EVERY bar, in one pass (display only; nothing decides from it).
+
+    The minute series, its fill, the bucketing, the VWAP, the prior closes and the MACD and RSI are the rule's own helpers and the rule's own indicator
+    functions, over the same input as ``timeframe_readings``. Both indicators are forward recursions, so the value at bar j depends only on the closes up to j:
+    at each bar whose ``rule_had_bar`` is True the row equals ``timeframe_readings`` run at that bar's end, field for field. ``k`` is a timeframe the page
+    shows (``DISPLAY_TIMEFRAMES``). With ``indicators`` False the prior sessions are not read and MACD, signal and RSI are None."""
+    _require_aware(now, "now")
+    if k not in DISPLAY_TIMEFRAMES:
+        raise ValueError(f"unsupported timeframe {k}")
+    m = _mins(today_minute_bars, session_open, session_close, now)
+    if m is None or m.through // k < 1:
+        return TfSeries(k, (), (), (), (), (), (), (), (), (), (), (), (), 0, indicators)
+    n_slots = _n_slots(session_open, session_close)
+    real = _slots(today_minute_bars, session_open, n_slots, now)
+    past = now >= session_close
+    nb = m.through // k
+    vw = _today_vwap(m)
+    closes = _tf_closes(m, k)
+    prior: tuple[float, ...] = ()
+    if indicators:
+        prior = _prior_data(prior_sessions, session_open.astimezone(ET).date()).closes[k]
+    series = list(prior) + closes
+    if indicators:
+        mac = ind.macd(series)
+        macd_line, sig_line, hist_line = mac.macd[len(prior):], mac.signal[len(prior):], mac.histogram[len(prior):]
+        rs = ind.rsi(series)[len(prior):]
+    else:
+        macd_line = sig_line = hist_line = rs = [None] * nb
+    end: list[dt.datetime] = []
+    o: list[float] = []
+    h: list[float] = []
+    low: list[float] = []
+    filled: list[int] = []
+    had: list[bool] = []
+    for j in range(nb):
+        a, b = j * k, (j + 1) * k
+        end.append(session_open + dt.timedelta(minutes=b))
+        o.append(m.o[a])
+        h.append(max(m.h[a:b]))
+        low.append(min(m.low[a:b]))
+        filled.append(sum(1 for i in range(a, b) if i not in real))
+        had.append((b - 1) in real or (past and j == nb - 1))
+    return TfSeries(k, tuple(end), tuple(o), tuple(h), tuple(low), tuple(closes), tuple(filled), tuple(vw[(j + 1) * k - 1] for j in range(nb)),
+                    tuple(macd_line), tuple(sig_line), tuple(hist_line), tuple(rs), tuple(had), len(series), indicators)
 
 
 # ----------------------------------------------------------------------------------------------- the rule
