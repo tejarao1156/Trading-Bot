@@ -186,6 +186,17 @@ def test_the_reader_needs_every_condition():
     assert r17_span_lift_on(None) is False and r17_span_lift_on({}) is False
 
 
+def test_the_reader_leaned_on_the_mode_readers_profile_check(monkeypatch):
+    """The reader has its own profile lock: with the mode reader patched to say ``same_day`` (as if it had lost its own profile check), a prod profile, a missing
+    profile and a mistyped one still read no lift."""
+    from tbot.data import events
+
+    monkeypatch.setattr(events, "earnings_blackout_mode", lambda config: "same_day")
+    assert r17_span_lift_on(_paper()) is True
+    for profile in ("prod", "live", "PAPER", " paper", None, 1):
+        assert r17_span_lift_on(_paper(profile=profile)) is False, profile
+
+
 def test_the_spanning_lift_reached_a_prod_profile():
     """Every door: the key is False on a prod profile and on real-money credentials, whatever a row, a line or the pin dictionary of another switch says."""
     assert enforce_profile({**_paper(), KEY: True}, dict(PROD))[KEY] is False
