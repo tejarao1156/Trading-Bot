@@ -48,6 +48,16 @@ SEEDS = ("_seed_todays_spend", "_seed_r7_exempt_friction", "_seed_profit_cooloff
 """The four restart seeds (``app.py:13736-13741``), in the order ``build()`` calls them."""
 PORTFOLIO_LINE = "dashboard.portfolio = engine.portfolio"
 
+# ------------------------------------------------------------------------------- the F2 entry gate (G-W, 6 Dec 2026; added to the pin on 7 Dec 2026)
+F2_GATE_KEYWORD = "long_term_gate"
+"""The one new keyword of ``_make_proposer(...)`` since ``34d2eecf`` (G-W). It is NOT in ``PROPOSER_BASE`` (that list is the 34d2eecf one and a group may
+not change it); it is required exactly when the tree holds the gate (``app.py`` imports ``long_term_entry_gate``), so the pin still passes on a tree
+without the gate (the rollback of G-W). Why it must stay: with the shipped switch ``multi_tf`` and no gate object the proposer refuses EVERY ``long_term``
+buy (``inputs_not_wired``), with no error and with the old suite (held at ``legacy_1m``) green."""
+F2_GATE_MODULE = "long_term_entry_gate"
+F2_LT_GATE_ASSIGNMENT_NEEDLES = ("EntryGateRuntime(", "PriorSessionLoader(bar_stage.recorder", 'config.get("long_term_enabled") is True', "not read_only")
+"""The pieces of ``lt_gate = (EntryGateRuntime(PriorSessionLoader(bar_stage.recorder, ...)) if long_term is on and not read-only else None)`` of ``build()``."""
+
 
 def _function(tree: ast.AST, name: str, *, inside: str | None = None) -> ast.FunctionDef | None:
     scope = tree
@@ -78,6 +88,50 @@ def _fit(label: str, got: set[str], base: frozenset[str], cuts: frozenset[str]) 
     return out
 
 
+def f2_gate_problems(source: str, tree: ast.AST, build: ast.FunctionDef, pkw: dict[str, ast.expr], apps: list[ast.Call]) -> list[str]:
+    """The F2 gate's links, checked only on a tree that holds the gate (``app.py`` imports its module): the object is built in ``build()``, the proposer and
+    ``Application(...)`` both get it, ``run_once`` prepares it once a cycle, and ``_long_term_intents`` asks it once. A lost link refuses every buy silently."""
+    if F2_GATE_MODULE not in source:
+        return []
+    problems: list[str] = []
+    gate_assigns = [n for n in build.body if isinstance(n, ast.Assign) and [ast.unparse(t) for t in n.targets] == ["lt_gate"]]
+    if len(gate_assigns) != 1:
+        problems.append("build() must assign lt_gate (the F2 gate's object) as one top-level statement, exactly once")
+    else:
+        text = ast.unparse(gate_assigns[0].value)
+        for needle in F2_LT_GATE_ASSIGNMENT_NEEDLES:
+            if needle not in text:
+                problems.append(f"build()'s lt_gate assignment lost {needle!r}: {text!r}")
+    if F2_GATE_KEYWORD not in pkw:
+        problems.append(f"_make_proposer(...) lost {F2_GATE_KEYWORD}=lt_gate: with the shipped switch multi_tf every long_term buy is refused (inputs_not_wired)")
+    elif ast.unparse(pkw[F2_GATE_KEYWORD]) != "lt_gate":
+        problems.append(f"_make_proposer(..., {F2_GATE_KEYWORD}=) is {ast.unparse(pkw[F2_GATE_KEYWORD])!r}, it must be 'lt_gate'")
+    if len(apps) == 1:
+        kw = _keywords(apps[0])
+        if F2_GATE_KEYWORD not in kw or ast.unparse(kw[F2_GATE_KEYWORD]) != "lt_gate":
+            problems.append("Application(...) does not get long_term_gate=lt_gate: the pre-tick step prepares nothing, so the gate refuses every buy (inputs_stale)")
+    run_once = _function(tree, "run_once", inside="Application")
+    prepares = [c for c in ast.walk(run_once)
+                if isinstance(c, ast.Call) and ast.unparse(c.func) == "self._prepare_long_term_gate"] if run_once is not None else []
+    if len(prepares) != 1:
+        problems.append("Application.run_once must call self._prepare_long_term_gate(...) exactly once (before the tick)")
+    prepare = _function(tree, "_prepare_long_term_gate", inside="Application")
+    if prepare is None or not [c for c in ast.walk(prepare) if isinstance(c, ast.Call) and ast.unparse(c.func) == "gate.prepare"]:
+        problems.append("Application._prepare_long_term_gate does not call gate.prepare(at): the gate's inputs are never prepared")
+    intents = _function(tree, "_long_term_intents")
+    verdicts = [c for c in ast.walk(intents) if isinstance(c, ast.Call) and ast.unparse(c.func) == "entry_gate_verdict"] if intents is not None else []
+    if len(verdicts) != 1:
+        problems.append("_long_term_intents must call entry_gate_verdict(...) exactly once")
+    elif len(verdicts[0].args) < 2 or ast.unparse(verdicts[0].args[1]) != "long_term_gate":
+        problems.append("_long_term_intents' entry_gate_verdict(...) is not handed long_term_gate as its runtime")
+    proposer_fn = _function(tree, "_make_proposer")
+    handed = [c for c in ast.walk(proposer_fn) if isinstance(c, ast.Call) and ast.unparse(c.func) == "_long_term_intents"
+              and F2_GATE_KEYWORD in {k.arg for k in c.keywords}] if proposer_fn is not None else []
+    if not handed:
+        problems.append("_make_proposer does not hand long_term_gate on to _long_term_intents")
+    return problems
+
+
 def source_problems(source: str) -> list[str]:
     """Every way ``build()`` in this ``app.py`` source differs from the wiring that ``long_term`` needs. ``[]`` is a pass."""
     tree = ast.parse(source)
@@ -98,7 +152,7 @@ def source_problems(source: str) -> list[str]:
         return [*problems, f"build() must hold exactly one _make_proposer(...) call, it holds {len(proposers)}"]
     proposer = proposers[0]
     pkw = _keywords(proposer)
-    problems += _fit("_make_proposer(...)", set(pkw), PROPOSER_BASE, PROPOSER_CUTS)
+    problems += _fit("_make_proposer(...)", set(pkw) - {F2_GATE_KEYWORD}, PROPOSER_BASE, PROPOSER_CUTS)       # the F2 gate keyword is checked by f2_gate_problems
 
     # ---- the proposer's long_term links
     for key, text in (("long_term_log", "long_term_log_obj"), ("bar_stage", "bar_stage"), ("exit_rules", "exit_rules")):
@@ -114,6 +168,9 @@ def source_problems(source: str) -> list[str]:
         problems.append(f"build() must hold exactly one Application(...) call, it holds {len(apps)}")
     elif "bar_stage" not in _keywords(apps[0]) or ast.unparse(_keywords(apps[0])["bar_stage"]) != "bar_stage":
         problems.append("Application(...) does not get bar_stage=bar_stage: no direction, so no long_term buy ever again")
+
+    # ---- the F2 entry gate (G-W): only when this tree holds it
+    problems += f2_gate_problems(source, tree, build, pkw, apps)
 
     # ---- the seed of the long_term file from the ledger
     seeds = [c for c in _calls(build, "long_term_log_obj.seed_from_ledger")
@@ -212,6 +269,13 @@ def built_app_problems(app, *, builder_present: bool = False) -> list[str]:
     stage = _closure(engine.propose, "bar_stage")
     if stage is _MISSING or stage is not app.bar_stage:
         problems.append("the proposer's bar_stage cell is not app.bar_stage")
+    if hasattr(app, "long_term_gate"):                                 # the tree holds the F2 gate (G-W): the object exists, and the proposer and the app share it
+        gate_cell = _closure(engine.propose, "long_term_gate")
+        if getattr(app, "read_only", False) is not True:
+            if app.long_term_gate is None:
+                problems.append("app.long_term_gate is None with long_term on: the F2 gate refuses every buy (inputs_not_wired)")
+            if gate_cell is _MISSING or gate_cell is not app.long_term_gate:
+                problems.append("the proposer's long_term_gate cell is not app.long_term_gate: the gate the pre-tick step prepares is not the one the proposer asks")
     proposer_log = _closure(engine.propose, "long_term_log")
     hook_log = _closure(engine.long_term_lot, "long_term_log_obj")
     order_log = _closure(engine.on_order, "long_term_log_obj")

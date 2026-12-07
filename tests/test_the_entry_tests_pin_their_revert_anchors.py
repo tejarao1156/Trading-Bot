@@ -35,8 +35,11 @@ PINS = {
     "tests/test_night_quote_claude_md_entry.py": "d6f31c75",
     "tests/test_ui_layout_c_group1_claude_md_entry.py": "0fef1a6d",
     "tests/test_replay_r7_claude_md_entry.py": "a2c4e104",
+    # 7 Dec 2026 (G1 fix round, F1): the two entry tests of the F2 go-live head; each pins its own last edit at d8fd691d.
+    "tests/test_long_term_f2_gate_claude_md_entry.py": "d83b5766",
+    "tests/test_gap_max_shadow_claude_md_entry.py": "d8fd691d",
 }
-"""The 14 tests with one anchor each; the value is the commit that last edited the test at ``34d2eecf``."""
+"""The 14 tests with one anchor each; the value is the commit that last edited the test at ``34d2eecf``. Two more (F2 gate, practice copy) since 7 Dec 2026: their value is the commit that last edited them at ``d8fd691d``."""
 
 INVARIANTS_TEST = "tests/test_daily_invariants_claude_md_entry.py"
 INVARIANTS_COMMITS = ("acc15250", "c6aab11e", "39ec1905", "f830b35f", "f9581f57")

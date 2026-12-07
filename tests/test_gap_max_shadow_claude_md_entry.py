@@ -26,6 +26,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
 BASE = "d83b5766"
 """The go-live head of the F2 gate, which the practice copy was joined onto. The revert order leaves exactly this tree."""
+ORDER_AT = "d8fd691d"
+"""The commit the stated revert order is applied at: this test's own last edit at the F2 go-live head (7 Dec 2026, G1 of the removal, plan X13). Pinned and not found with ``git log -1``: a later edit of this file would move a found anchor."""
 THIS = "tests/test_gap_max_shadow_claude_md_entry.py"
 TRANSCRIPT_NAME = "55d982db-e68e-4765-b261-c38b7ce86505.jsonl"
 PROJECT = "-Users-tejaraognadra-Documents-GitHub-https--github-com-tejarao1156-Trading-Bot-git"
@@ -215,8 +217,8 @@ def test_the_stated_revert_order_did_not_apply():
     if not (ROOT / ".git").exists():
         pytest.skip("not a git checkout (no .git)")
     assert _git(ROOT, "rev-parse", "--verify", BASE + "^{commit}").returncode == 0, f"{BASE} is not a commit here"
-    last = _git(ROOT, "log", "-1", "--format=%H", "--", THIS).stdout.strip()
-    assert last, "this test has no commit yet"
+    last = _git(ROOT, "log", "-1", "--format=%H", ORDER_AT, "--", THIS).stdout.strip()
+    assert last.startswith(ORDER_AT), f"{ORDER_AT} is not a commit that edited this test"
     order = _git(ROOT, "rev-list", "--first-parent", f"{BASE}..{last}").stdout.split()
     assert len(order) >= 2, order
     with tempfile.TemporaryDirectory(prefix="gm-order-") as tmp:

@@ -186,6 +186,112 @@ def test_the_shadow_loop_lost_its_record_call(source):
     assert any("record_forward_cycle" in p for p in w.source_problems(mutated))
 
 
+# ------------------------------------------------------------------------------------------------ the F2 entry gate (added 7 Dec 2026)
+# G-W's gate (6 Dec 2026) is a new link in long_term's buy path: with the shipped switch ``multi_tf`` and no gate object, EVERY buy is refused
+# (``inputs_not_wired``), with no error; the suite runs at ``legacy_1m`` (tests/conftest.py), so no older test would see it. The review of G1
+# (7 Dec 2026, F2) found the pin did not know the gate's keyword.
+def test_the_real_source_holds_the_f2_gate_links(source):
+    assert "long_term_entry_gate" in source and w.source_problems(source) == []
+
+
+def test_the_proposer_lost_its_f2_gate_keyword(source):
+    problems = w.source_problems(_without_keyword(source, "_make_proposer", "long_term_gate"))
+    assert any("lost long_term_gate=lt_gate" in p for p in problems), problems
+
+
+def test_the_proposer_was_given_another_f2_gate_object(source):
+    assert any("must be 'lt_gate'" in p for p in w.source_problems(_with_value(source, "_make_proposer", "long_term_gate", "None")))
+
+
+def test_application_lost_its_f2_gate(source):
+    import ast
+
+    tree = ast.parse(source)
+    app = w._calls(w._function(tree, "build"), "Application")[0]
+    app.keywords = [k for k in app.keywords if k.arg != "long_term_gate"]
+    assert any("Application(...) does not get long_term_gate=lt_gate" in p for p in w.source_problems(ast.unparse(tree)))
+
+
+def test_the_f2_gate_object_was_never_built(source):
+    import ast
+
+    tree = ast.parse(source)
+    build = w._function(tree, "build")
+    build.body = [n for n in build.body if not (isinstance(n, ast.Assign) and [ast.unparse(t) for t in n.targets] == ["lt_gate"])]
+    assert any("must assign lt_gate" in p for p in w.source_problems(ast.unparse(tree)))
+
+
+@pytest.mark.parametrize("needle", ["PriorSessionLoader(bar_stage.recorder", "not read_only", 'config.get("long_term_enabled") is True'])
+def test_the_f2_gate_object_lost_a_piece_of_its_assignment(source, needle):
+    import ast
+
+    tree = ast.parse(source)
+    build = w._function(tree, "build")
+    node = next(n for n in build.body if isinstance(n, ast.Assign) and [ast.unparse(t) for t in n.targets] == ["lt_gate"])
+    node.value = ast.parse(ast.unparse(node.value).replace(needle, "None"), mode="eval").body
+    assert any(needle in p for p in w.source_problems(ast.unparse(tree))), needle
+
+
+def test_the_pre_tick_step_never_prepared_the_f2_gate(source):
+    mutated = _edited(source, "        self._prepare_long_term_gate(at)\n", "")
+    assert any("_prepare_long_term_gate(...) exactly once" in p for p in w.source_problems(mutated))
+
+
+def test_the_prepare_step_never_called_the_gate(source):
+    mutated = _edited(source, "                gate.prepare(at)\n", "                pass\n")
+    assert any("does not call gate.prepare" in p for p in w.source_problems(mutated))
+
+
+def test_the_intent_builder_never_asked_the_f2_gate(source):
+    import ast
+
+    tree = ast.parse(source)
+    fn = w._function(tree, "_long_term_intents")
+    call = next(c for c in ast.walk(fn) if isinstance(c, ast.Call) and ast.unparse(c.func) == "entry_gate_verdict")
+    call.args[1] = ast.Constant(None)
+    assert any("not handed long_term_gate" in p for p in w.source_problems(ast.unparse(tree)))
+
+
+def test_the_proposer_did_not_hand_the_f2_gate_on(source):
+    import ast
+
+    tree = ast.parse(source)
+    fn = w._function(tree, "_make_proposer")
+    for c in ast.walk(fn):
+        if isinstance(c, ast.Call) and ast.unparse(c.func) == "_long_term_intents":
+            c.keywords = [k for k in c.keywords if k.arg != "long_term_gate"]
+    assert any("does not hand long_term_gate on" in p for p in w.source_problems(ast.unparse(tree)))
+
+
+def test_a_tree_without_the_f2_gate_still_passes_the_pin():
+    """The rollback of G-W: the source never names the gate module, so the pin asks for none of its links (and a source that names it is asked for all)."""
+    assert w.f2_gate_problems("x = 1\n", None, None, {}, []) == []
+    import ast
+
+    assert w.f2_gate_problems("from x import long_term_entry_gate\n", ast.parse("def build(): pass"), ast.parse("def build(): pass").body[0], {}, [])
+
+
+def test_a_new_proposer_keyword_besides_the_gate_still_failed_the_pin(source):
+    assert any("gained keyword(s) ['drive_log']" in p for p in w.source_problems(_with_keyword(source, "_make_proposer", "drive_log")))
+
+
+def test_the_proposers_gate_cell_was_another_object(tmp_path):
+    from tbot.app import build
+
+    app = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true", "TBOT_LONG_TERM_ENABLED": "true"})
+    try:
+        assert app.long_term_gate is not None, "long_term is on and the build is not read-only: the F2 gate object must exist"
+        assert w.built_app_problems(app) == []
+        kept = app.long_term_gate
+        app.long_term_gate = None
+        assert any("app.long_term_gate is None" in p for p in w.built_app_problems(app))
+        app.long_term_gate = object()
+        assert any("long_term_gate cell is not app.long_term_gate" in p for p in w.built_app_problems(app))
+        app.long_term_gate = kept
+    finally:
+        app.close()
+
+
 def test_a_source_with_no_build_failed_the_pin():
     assert w.source_problems("x = 1\n") == ["app.py holds no function build()"]
 
