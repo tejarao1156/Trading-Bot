@@ -127,7 +127,9 @@ def test_a_quotation_of_his_is_not_in_the_transcript():
     from tests.test_long_term_stop_10_claude_md_entry import _dialog_in_transcript
     from tests.test_night_21_nov_claude_md_entries import _found_in_transcript
 
-    pairs = _timed_quotes(_paragraph("**His words"))
+    words_paragraph = _paragraph("**His words")
+    assert "**Readings, said plainly" not in words_paragraph, "the readings run on in the paragraph of his words (a bot quotation would be read as his)"
+    pairs = _timed_quotes(words_paragraph)
     assert [t for _, t in pairs] == ["19:32:13", "19:33:01", "13:42:54"], pairs
     days = ["2026-12-06", "2026-12-06", "2026-11-22"]
     names = [SESSION_NOW, SESSION_NOW, SESSION_22_NOV]
