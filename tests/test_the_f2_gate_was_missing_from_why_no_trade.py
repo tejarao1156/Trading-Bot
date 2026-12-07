@@ -193,3 +193,15 @@ def test_the_f2_code_the_app_writes_was_not_the_code_the_page_reads():
 
     assert _refusal_code(_refusal()) == api.F2_GATE_CODE
     assert _refusal_code(_pass()) == api.F2_GATE_CODE        # the pass is a row of the same code: the reason the page filters it
+
+
+def test_a_hostile_rule_code_or_plain_name_reached_the_section_line_as_markup(tmp_path):
+    """The one survived mutant of U2 (m11): the section's summary line draws the newest refusal's rule code and its plain name. Both come from the server
+    (the code is a ledger column, the plain name a text of the route); a tag in either must be drawn as text. The detail test above only reaches the
+    panel and the first half of the line."""
+    hostile = "<img src=x onerror=alert(1)>"
+    body = {"market_open": True, "long_term_gate": {"available": True, "market_date": "2026-12-07", "note": None, "rules": [
+        {"rule_code": hostile, "plain": hostile, "today": 1, "today_naming_long_term": 1,
+         "newest": {"as_of": "2026-12-07T15:16:37+00:00", "age_s": 5.0, "detail": "long_term: F2 gate: tf1_fail:macd", "names_long_term": True}}]}}
+    text, _cls = _line(tmp_path, body)
+    assert "<img" not in text and text.count("&lt;img") == 2, text
