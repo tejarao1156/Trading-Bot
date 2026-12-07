@@ -52,7 +52,7 @@ def test_a_lot_before_the_first_counted_day_was_counted():
 
 def test_the_rule_judged_under_30_windows_or_under_15_clean_sessions():
     """29 windows (15 sessions) and 30 windows (14 sessions) are both 'not read yet'; 30 windows on 15 sessions is read."""
-    assert _judge({"GM_5": _series(15, 1)[:29], "GM_ALL": []})["GM_5"].verdict == "not read yet"
+    assert _judge({"GM_5": _series(15, 2)[:29], "GM_ALL": []})["GM_5"].verdict == "not read yet"          # 29 windows on 15 sessions
     short = _series(14, 3)           # 42 windows on 14 sessions
     assert _judge({"GM_5": short, "GM_ALL": []})["GM_5"].verdict == "not read yet"
     ok = _judge({"GM_5": _series(15, 2), "GM_ALL": []})["GM_5"]            # 30 windows on 15 sessions
