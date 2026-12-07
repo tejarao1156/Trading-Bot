@@ -755,6 +755,9 @@ ROUTINE_CYCLE_NOTES = (
     # by `tests/test_long_term_stop_count.py`.
     "long_term: halted for the day, ",
     "long_term: paused, a lot was stopped out ",
+    # G-W (6 Dec 2026): a refusal or a pass of the F2 entry gate (`tbot.paper_trading.compute.long_term_entry_gate.NOTE_PREFIX` after `long_term: `),
+    # in the same order as the other list. The gate's fault text `F2 GATE FAILED` is NOT listed: red on purpose.
+    "long_term: F2 gate: ",
 )
 """Entries this engine puts on ``CycleResult.errors`` that are not failures.
 

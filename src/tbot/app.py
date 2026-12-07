@@ -177,6 +177,7 @@ from tbot.learning.drive_lock_boot import report_drive_lock
 from tbot.learning.earned import earned_confidence
 from tbot.learning.long_term_entry_boot import (
     report_long_term_entry_read,
+    report_long_term_entry_gate,
     report_long_term_first_entry,
     report_long_term_gate_first,
     report_long_term_one_side,
@@ -224,6 +225,12 @@ from tbot.paper_trading.compute.long_term import pick_contract as long_term_pick
 from tbot.paper_trading.compute.long_term import profile_from_config as long_term_profile
 from tbot.paper_trading.compute.long_term import rank_contracts as long_term_rank_contracts
 from tbot.paper_trading.compute.long_term import read_direction as long_term_read_direction
+from tbot.paper_trading.compute.long_term_entry_gate import (
+    EntryGateRuntime,
+    entry_gate_mode,
+    entry_gate_verdict,
+)
+from tbot.paper_trading.data.multi_tf_inputs import PriorSessionLoader
 from tbot.paper_trading.learning.long_term_gate_first import record_gate_first
 from tbot.paper_trading.learning.long_term_giveback_shadow import record_giveback_shadow_reading
 from tbot.paper_trading.learning.long_term_trend_shadow import record_trend_shadow_reading
@@ -1668,6 +1675,9 @@ class Application:
     """
     learning: LearningLoop | None = None
     quote_reader: object | None = None
+    long_term_gate: object | None = None
+    """The F2 gate's memory (:class:`EntryGateRuntime`, G-W, 6 Dec 2026): ONE object, shared with the proposer and with ``get_regime``'s hook.
+    ``None`` with ``long_term`` off, in a reporting build, or in the many tests that build an ``Application`` with no gate."""
     bar_stage: object | None = None
     """The Webull bar book's loop-side owner (:class:`_BarStage`, WB-D).
 
@@ -2119,6 +2129,22 @@ class Application:
             self._cycle_timer = None
             return None
 
+    def _prepare_long_term_gate(self, at: dt.datetime) -> None:
+        """Prepare the F2 gate's inputs for today (G-W). Silent and a no-op with the old rule (``legacy_1m``), with ``long_term`` off, with
+        no gate object and outside the session. Own step in the cycle timer. **Never raises**: a fault is one log line and the gate then
+        refuses (``inputs_stale``) until a later cycle prepares the inputs."""
+        try:
+            gate = getattr(self, "long_term_gate", None)
+            config = getattr(self, "config", None)
+            if gate is None or not isinstance(config, Mapping) or config.get("long_term_enabled") is not True:
+                return
+            if entry_gate_mode(config) != "multi_tf":
+                return
+            with self._step("long_term_gate"):
+                gate.prepare(at)
+        except Exception:
+            log.exception("long_term F2 gate: the pre-tick step raised; the gate refuses until it succeeds")
+
     def _step(self, name: str):
         """``with self._step("watcher"):`` times a stage of the cycle (N2). Outside a cycle, or
         with no timer (many tests build an ``Application`` with ``__new__``), it is a no-op.
@@ -2442,6 +2468,8 @@ class Application:
                 at, lock_wait_s=LANE_LOCK_WAIT_S if self._fast_lane_wired() else None)
         held_before = {p.occ_symbol for p in self.engine.portfolio.open_positions}
 
+        # G-W (6 Dec 2026): the F2 gate's inputs are prepared HERE, once per Eastern date from the session's open, and never inside the tick.
+        self._prepare_long_term_gate(at)
         with self._step("tick"):
             result = self.engine.tick(at)
         # N2b: the tail begins here. If it is still running TAIL_TRACE_AFTER_S from now the log gets
@@ -9040,7 +9068,7 @@ def _long_term_gate_first_carrier(intent: OrderIntent, snapshot: ChainSnapshot, 
 def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: dict,
                        state: DashboardState, log: LongTermLog, asof: dt.date,
                        bar_stage=None, view=None, macd_cycle=None,
-                       iv_history=None, exit_rules=None) -> list[OrderIntent]:
+                       iv_history=None, exit_rules=None, long_term_gate=None) -> list[OrderIntent]:
     """The long-term strategy's proposal for this cycle (LONG-TERM, 27 Oct 2026): one intent
     at most, or none.
 
@@ -9073,6 +9101,19 @@ def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: 
 
     def say(text: str) -> None:
         result.errors.append(f"long_term: {text}")
+
+    # G-W (6 Dec 2026): the F2 entry gate. ONE call, here, before the picker; it builds no order. `None` for `legacy_1m` (today's exact path).
+    # Fail closed: every case but a full pass returns no intent, with a reason. It runs BEFORE the direction check on purpose: its own refusal
+    # reason (a window, a stale bar, a failed check) is the note, and a pass whose side is not this strategy's own direction read is refused.
+    gate = entry_gate_verdict(
+        config, long_term_gate, bar_mode=(getattr(bar_stage, "mode", None) if bar_stage is not None else None),
+        series=getattr(direction_reading, "tape", None), at=result.at, direction=direction,
+        fires_today=lambda: log.fires_on(market_date(result.at)))
+    if gate is not None:
+        if gate.note:
+            say(gate.note)
+        if not gate.buy:
+            return []
 
     if direction is None:
         return []
@@ -9168,11 +9209,12 @@ def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: 
                                             if quote.fetched_at is not None else None),
                             "carried": quote.carried,
                             "book_tier": _chain_book_tier(snapshot.source, quote.dte(asof), config),
-                            **({} if entry_record is None else {"entry_record": entry_record})},
+                            **({} if entry_record is None else {"entry_record": entry_record}),
+                            **({} if gate is None or gate.record is None else {"rule": gate.record})},
               "factors": {LONG_TERM: 1.0}},
     )
     say(f"proposed {quote.occ_symbol} at ${quote.ask:.2f} (direction {direction}, cost "
-       f"${cost or 0:.0f})")
+       f"${cost or 0:.0f})" + ("" if gate is None else f"; F2 passed, t {(gate.record or {}).get('t', '?')}"))
     # LONG-TERM-GATE-FIRST-SHADOW (wave 3, row 17): hand the engine the alternatives to the live pick, for the
     # record of what a gate-first picker would have picked. After the live intent is complete, in its own guard
     # that never raises, and on the result, never in the returned list: the live intent is returned exactly as it
@@ -9722,6 +9764,13 @@ def _refusal_code(err: str) -> str:
         # their own codes to avoid). Plain name: `web.api._SYNTHETIC_REFUSALS["LONG_TERM_STOP_HOLD"]`. The floor's pause keeps the
         # code it has (out of scope here).
         return "LONG_TERM_STOP_HOLD"
+    if err.startswith("long_term: F2 gate: "):
+        # G-W (6 Dec 2026): a refusal or a pass of the F2 entry gate. Its own code, so a refused day does not read as "nothing worth
+        # buying". Plain name: `web.api._SYNTHETIC_REFUSALS["LONG_TERM_F2_GATE"]`.
+        return "LONG_TERM_F2_GATE"
+    if err.startswith("long_term: F2 GATE FAILED"):
+        # A fault in the gate's OWN code: a step that failed, never a routine note.
+        return "STAGE_ERROR"
     if err.startswith("ENTRY READ FAILED"):
         # LONG-TERM-ENTRY-READ (wave 3): a fault in OUR code on the entry read's path (the read stage, or the
         # rules on the fresh quote). Not an exit finding: it must never start with a stuck-exit stem of the page
@@ -10293,7 +10342,8 @@ def _make_proposer(config: dict, state: DashboardState,
                    macd_rsi: MacdRsiRuntime | None = None,
                    long_term_log: LongTermLog | None = None,
                    entry_iv: EntryIvHistory | None = None,
-                   exit_rules: ExitRules | None = None):
+                   exit_rules: ExitRules | None = None,
+                   long_term_gate: EntryGateRuntime | None = None):
     """Turn the whole signal set into order intents.
 
     The score is::
@@ -10409,7 +10459,8 @@ def _make_proposer(config: dict, state: DashboardState,
                 drive_intents = drive_intents + _long_term_intents(
                     snapshot, result, config=config, state=state, log=long_term_log, asof=asof,
                     bar_stage=bar_stage, view=view, iv_history=entry_iv,
-                    macd_cycle=getattr(macd_rsi, "cycle", None), exit_rules=engine_exit_rules)
+                    macd_cycle=getattr(macd_rsi, "cycle", None), exit_rules=engine_exit_rules,
+                    long_term_gate=long_term_gate)
             except Exception as exc:
                 log.exception("long_term: the proposer raised; no long-term order this cycle")
                 result.errors.append(f"long_term: {type(exc).__name__}: {exc}")
@@ -12344,6 +12395,11 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     bar_stage = _BarStage(bars_mode(_merged_env), symbol=config["symbol"],
                           data_dir=config["data_dir"], registry=registry,
                           read_only=read_only)
+    # G-W (6 Dec 2026): the F2 gate's ONE memory, shared by three users (the hourly daily-history fetch below, the pre-tick step of
+    # `Application` and the proposer). Built only with `long_term` on; the loader reads the SAME bar book the stage records into.
+    lt_gate = (EntryGateRuntime(PriorSessionLoader(bar_stage.recorder, symbol=config["symbol"])
+                                if bar_stage.recorder is not None else None)
+               if config.get("long_term_enabled") is True and not read_only else None)
     intraday_client = StockAnalysisIntradayClient()
     quote_client = StockAnalysisQuoteClient()
     log.info("%s", quote_hours_boot_line(dt.datetime.now(dt.UTC)))
@@ -12451,6 +12507,12 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                 bar_cache["daily"] = closes
                 bar_cache["daily_at"] = now_
                 bar_cache["daily_failed_at"] = None
+                # G-W: D2's dated closes, from THIS fetch (no request of their own), with the instant they were fetched.
+                if lt_gate is not None:
+                    try:
+                        lt_gate.note_daily_closes(daily_client.dated_closes(), fetched_at=now_)
+                    except Exception:
+                        log.exception("long_term F2 gate: keeping the daily closes failed; D2 stays unknown")
             else:
                 # Retried on `DAILY_CLOSES_RETRY_BACKOFF_S`, not every cycle:
                 # a hung host must not cost this cycle's budget every single
@@ -13584,6 +13646,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     report_long_term_stop_hold(config, _built_in, _settings_rows, _merged_env)
     # LONG-TERM-FIRST-ENTRY and LONG-TERM-STOP-2READINGS (27 Nov 2026): the two Monday rules, one line each, the value and where it came
     # from. Never raise (each logs its own failure), like the reports around them.
+    report_long_term_entry_gate(config, _built_in, _settings_rows, _merged_env)
     report_long_term_first_entry(config, _built_in, _settings_rows, _merged_env)
     report_long_term_stop_rule(config, _built_in, _settings_rows, _merged_env)
     _report_shadow_auto_promotion(config, _built_in, _settings_rows, _merged_env)
@@ -13674,7 +13737,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                                desk_fires=desk_fires, bar_stage=bar_stage,
                                macd_rsi=macd_runtime, long_term_log=long_term_log_obj,
                                entry_iv=EntryIvHistory(conn, write_lock()),
-                               exit_rules=exit_rules),
+                               exit_rules=exit_rules, long_term_gate=lt_gate),
         on_order=_on_order,
         known_order_key=_known_order_key,
         marks=get_marks,
@@ -13854,6 +13917,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     build_token = report_build(config, log=log)
 
     app = Application(
+        long_term_gate=lt_gate,
         build_token=build_token,
         held_watch=held_watch,
         macd_rsi_watcher=macd_rsi_watcher,

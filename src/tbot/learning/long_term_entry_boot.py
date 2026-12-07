@@ -37,7 +37,7 @@ from tbot.storage.config_sync import value_sources
 
 log = logging.getLogger(__name__)
 
-__all__ = ["report_long_term_entry_read", "report_long_term_first_entry", "report_long_term_gate_first", "report_long_term_one_side",
+__all__ = ["report_long_term_entry_gate", "report_long_term_entry_read", "report_long_term_first_entry", "report_long_term_gate_first", "report_long_term_one_side",
            "report_long_term_stop_hold", "report_long_term_stop_rule"]
 
 ONE_SIDE_KEY = next(iter(LONG_TERM_ONE_SIDE_PINNED))
@@ -358,4 +358,35 @@ def report_long_term_stop_rule(config: Mapping[str, Any], built_in: Mapping[str,
         return [line]
     except Exception:
         log.exception("could not report the long_term stop rule; trading is unaffected")
+        return []
+
+
+def report_long_term_entry_gate(config: Mapping[str, Any], built_in: Mapping[str, Any],
+                                rows: Mapping[str, Any],
+                                env: Mapping[str, str] | None) -> list[str]:
+    """Log, at INFO, one line: which rule decides when ``long_term`` may BUY (G-W, 6 Dec 2026): the multi-timeframe F2 rule (``multi_tf``) or
+    the old one-minute rule (``legacy_1m``, which the operator stopped on 6 Dec 2026). The value, its source, that the gate only refuses,
+    that the D2 label and the prior sessions are prepared in memory once a day (a restart prepares them again from the same sets), and the
+    way to stop buying. Arguments are those of ``report_long_term_same_day``. Returns the lines it logged. Never raises."""
+    try:
+        from tbot.paper_trading.compute.long_term_entry_gate import ENTRY_GATE_KEY, GATE_LEGACY_1M, entry_gate_mode
+
+        mode = entry_gate_mode(config)
+        source = _source(ENTRY_GATE_KEY, config, built_in, rows, env)
+        if mode == GATE_LEGACY_1M:
+            line = (f"long_term entry gate: OFF (legacy_1m, the old one-minute rule that the operator stopped on 6 Dec 2026). "
+                    f"{ENTRY_GATE_KEY}={config.get(ENTRY_GATE_KEY)!r} [{source}]. This is today's exact path; nothing of the F2 rule "
+                    "runs. To stop buying, set long_term_mode to shadow (the next cycle, no restart).")
+        else:
+            line = (f"long_term entry gate: ON (multi_tf, the F2 rule: the 1-, 5- and 15-minute bars must agree with the move from the "
+                    f"open, and D2 and D5a must pass; window 09:50 to 30 minutes before the close; one buy a day). "
+                    f"{ENTRY_GATE_KEY}={config.get(ENTRY_GATE_KEY)!r} [{source}]. The gate only REFUSES: every other cause of no buy "
+                    "(no bar, a stale bar, an input it cannot read, a fault) is a refusal with its reason in the cycle note. The prior "
+                    "sessions and the D2 label are prepared once a day from the open and kept in memory only: a restart in session "
+                    "prepares them again from the same sets. long_term keeps its name, tables, picker, exits and money limits. "
+                    "To stop buying: set long_term_mode to shadow (the next cycle, no restart).")
+        log.info("%s", line)
+        return [line]
+    except Exception:
+        log.exception("could not report the long_term entry gate; trading is unaffected")
         return []

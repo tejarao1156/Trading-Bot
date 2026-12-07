@@ -371,6 +371,9 @@ NORMAL_CYCLE_NOTES = (
     # LONG-TERM-STOP-COUNT (24 Nov 2026): the halt after N stops in a day and the pause after a stop, in the same order as the engine's list.
     "long_term: halted for the day, ",
     "long_term: paused, a lot was stopped out ",
+    # G-W (6 Dec 2026): a refusal or a pass of the F2 entry gate (`tbot.paper_trading.compute.long_term_entry_gate.NOTE_PREFIX` after `long_term: `),
+    # in the same order as the other list. The gate's fault text `F2 GATE FAILED` is NOT listed: red on purpose.
+    "long_term: F2 gate: ",
 )
 """Entries the engine records on ``CycleResult.errors`` that are not failures.
 
@@ -6250,6 +6253,9 @@ _SYNTHETIC_REFUSALS: dict[str, str] = {
     # LONG-TERM-STOP-COUNT (24 Nov 2026): written by `app._refusal_code` for the two notes of the stop gate.
     "LONG_TERM_STOP_HOLD": ("a long_term entry was held back on purpose: the day's stop limit was reached, or a lot was "
                             "stopped out a short while ago"),
+    # G-W (6 Dec 2026): written by `app._refusal_code` for a refusal or a pass of the F2 entry gate.
+    "LONG_TERM_F2_GATE": ("the long_term entry gate (the multi-timeframe rule) did not say buy, on purpose: a window, a stale bar, "
+                          "or one of its checks failed; the reason is in the note"),
     "STALE_BOOK": "a position was held on an old option chain",
     "CALENDAR_STALE": ("the event calendar ran out of dates; it refused nothing, "
                        "but the list needs refreshing"),

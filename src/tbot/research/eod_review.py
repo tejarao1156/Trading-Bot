@@ -603,6 +603,14 @@ def classify_long_term(detail: str) -> str:
         return "proposed"
     if detail.startswith("long_term: no contract"):
         return "no_contract"
+    # G-W (6 Dec 2026): the F2 entry gate. A refusal stops the cycle at the gate (stage `f2_gate`), a pass is not a stop (`f2_passed`),
+    # a fault in the gate's own code is `f2_fault`. The reason after the stem is the rule's own word (see `long_term_entry_gate`).
+    if detail.startswith("long_term: F2 gate: passed"):
+        return "f2_passed"
+    if detail.startswith("long_term: F2 gate: "):
+        return "f2_gate"
+    if detail.startswith("long_term: F2 GATE FAILED"):
+        return "f2_fault"
     return "other"
 
 

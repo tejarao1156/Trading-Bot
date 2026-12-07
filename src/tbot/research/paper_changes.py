@@ -138,6 +138,11 @@ def _t(year: int, month: int, day: int, hour: int, minute: int, second: int = 0)
     return dt.datetime(year, month, day, hour, minute, second, tzinfo=ET)
 
 
+PENDING_WRITTEN_AT = _t(2026, 12, 7, 0, 0, 0)
+"""The placeholder ``written_at`` of a pending row (Mon 7 Dec 2026 00:00 ET). Read by nothing while the row is pending; a row that is NOT pending must not carry it
+(``tests/test_the_f2_gate_change_row.py`` fails the build if one does: the go-live commit must set the real instant)."""
+
+
 PAPER_CHANGES: tuple[PaperChange, ...] = (
     PaperChange(
         id="held-watch-act", kind="build", summary="stop and target act on an in-cycle read of the held contract (HELD-WATCH-ACT)",
@@ -223,6 +228,25 @@ PAPER_CHANGES: tuple[PaperChange, ...] = (
         written_at=_t(2026, 11, 29, 21, 30, 0), written_source="the J28 go-live commit on ll/p28-join (the lean join: the two Monday rules and the evening comparison, no new dashboard); set before the fast-forward of base_tsla and the restart that loads it",
         aim="a record, not a rule: no paper decision changes (the row exists because app.py is on the paper path)", measure="net_per_lot",
         kill="BUILD_LINE_ENABLED False, then a restart"),
+    PaperChange(
+        id="long-term-off", kind="setting",
+        summary="long_term is switched fully off (long_term_enabled false) until the F2 gate goes live: the one-minute rule was stopped on 6 Dec 2026",
+        entry="The F2 entry gate of `long_term` (G-W, 6 Dec 2026): the entry is written by the coordinator", commit=None,
+        written_at=_t(2026, 12, 6, 18, 50, 0),
+        written_source="the coordinator's `config_sync --set long_term_enabled=false` of Sun 6 Dec 2026, about 18:50 ET (the plan's time: the go-live record holds the exact instant); a row read once at boot, so the next real start loaded it",
+        keys={"long_term_enabled": (True, False)}, aim="no long_term order while the old one-minute rule is the only rule there is", measure="lots_per_session",
+        his_words="Fully off from Monday", kill="one row back: long_term_enabled true, then a restart"),
+    PaperChange(
+        id="long-term-f2-gate", kind="setting+build", pending="PENDING: built on 6 Dec 2026 (branch ll/p06-gw), live only after its gates and the go-live record; "
+                                                              "the instant below is a placeholder, not a go-live",
+        summary="long_term buys only when the F2 rule says so (the multi-timeframe gate), at most once a day, a contract at most $700",
+        entry="The F2 entry gate of `long_term` (G-W, 6 Dec 2026): the entry is written by the coordinator", commit=None,
+        written_at=PENDING_WRITTEN_AT, written_source="PENDING: no go-live record yet (placeholder: Mon 7 Dec 2026 00:00 ET)",
+        keys={"long_term_enabled": (False, True), "long_term_max_fires_per_day": (10, 1), "long_term_entry_gate": ("legacy_1m", "multi_tf"),
+              "long_term_max_cost_per_contract": (1000, 700)},
+        aim="fewer, better-agreed buys: one a day, only when the 1-, 5- and 15-minute bars agree with the move from the open", measure="lots_per_session",
+        his_words="Fast: inside long_term (Recommended)",
+        kill="in session: long_term_mode shadow (the next cycle); otherwise long_term_enabled false, then a restart"),
 )
 """The changes of 18 to 27 Nov 2026 and the pending ones, oldest first. Every ``written_at`` of a live row is the instant the change was on disk; the start that
 loaded each is DERIVED. A pending row's ``written_at`` is a placeholder and is read by nothing. It is NOT every paper change (the module says which are missing)."""
