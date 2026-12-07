@@ -133,3 +133,14 @@ def test_the_stated_removal_g1_revert_order_did_not_apply():
             assert done.returncode == 0, f"{commit[:8]}: {done.stdout[-300:]}{done.stderr[-300:]}"
         assert _git(clone, "diff", "--stat", BASE).stdout.strip() == "", "the tree is not the tree of the base"
         assert _git(clone, "diff", "--cached", "--stat", BASE).stdout.strip() == ""
+
+
+def test_the_transcript_reader_dropped_a_message_with_a_pdf_attached():
+    """His 5 Dec 19:29:14 ET message carries a PDF beside its text (a ``document`` item). The reader of the quotation tests returned None for any list with
+    an item that is not text, so the quotation was "not found". Only ``document`` and ``image`` items are skipped; a tool result is still no message."""
+    from tests.test_night_21_nov_claude_md_entries import _text_of
+
+    assert _text_of([{"type": "document", "source": {}}, {"type": "text", "text": "Right now we have"}]) == "Right now we have"
+    assert _text_of([{"type": "image"}, {"type": "text", "text": "a"}, {"type": "text", "text": "b"}]) == "a\nb"
+    assert _text_of([{"type": "document"}]) is None
+    assert _text_of([{"type": "tool_result", "content": "x"}, {"type": "text", "text": "a"}]) is None

@@ -28,7 +28,7 @@ its row as pending and lists it here; the go-live commit stamps the removal's ro
 LAST_LISTED_COMMIT = "0b1c048f"      # 7 Dec 2026: the F2 gate row (G-W) is the last listed build; ``long-term-off`` carries no commit
 """The commit of the last row of the real table that carries one. The go-live commit stamps the removal's rows with the pre-go-live commit and edits this."""
 
-LAST_COMMIT_WITH_THREE_SEEDS_PENDING = "9c22ab19"
+LAST_COMMIT_WITH_THREE_SEEDS_PENDING = "0b1c048f"      # 7 Dec 2026: the F2 gate row (after the three seeds) carries a commit, so it is the last one
 """The last commit among the rows when the three seed rows ``PENDING_SEEDS`` are turned back into pending rows (the table before the J28 go-live commit)."""
 PENDING_SEEDS = ("stop-2readings", "first-entry-20", "build-id-token")
 

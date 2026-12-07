@@ -133,7 +133,7 @@ def test_the_panel_drew_the_gate_refusal_text(tmp_path):
     body = _served(tmp_path, [(1, F2, _refusal("tf1_fail:macd"))])
     html = _drawn(tmp_path, body)
     assert _refusal("tf1_fail:macd").replace("'", "&#39;") in html or _refusal("tf1_fail:macd") in html, html
-    assert html.index("tf1_fail:macd") < html.index("Binding now"), "the gate must come before the news funnel"
+    assert "Binding now" not in html, "the news funnel is gone from the page (removal G1): the gate is the only thing the panel lists"
     head = html[:html.index("</div>")]
     assert F2 in head, f"the heading must name the gate it lists: {head}"
 
