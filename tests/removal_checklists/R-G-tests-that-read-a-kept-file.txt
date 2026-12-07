@@ -16,11 +16,14 @@ tests/test_evening_arms_fix_round_1.py
 tests/test_evening_arms_fix_round_1_part_b.py
 tests/test_evening_arms_script.py
 tests/test_evening_before_after.py
+tests/test_gap_max_shadow_claude_md_entry.py
 tests/test_half_day_rehearsal_claude_md_entry.py
 tests/test_held_keep_trying_claude_md_entry.py
 tests/test_held_read_config.py
 tests/test_host_clock_alarm_claude_md_entry.py
 tests/test_learning_loop_claude_md_entry.py
+tests/test_long_term_f2_gate_claude_md_entry.py
+tests/test_long_term_f2_gate_wiring.py
 tests/test_long_term_session_end_stale_claude_md_entry.py
 tests/test_long_term_stop_10_claude_md_entry.py
 tests/test_long_term_stop_claude_md_entry.py
@@ -40,6 +43,7 @@ tests/test_quick_profit_config.py
 tests/test_quick_profit_fix_config.py
 tests/test_r4_claude_md_entry.py
 tests/test_reachable_range_claude_md_entry.py
+tests/test_removal_g1_claude_md_entry.py
 tests/test_remove_pyth_claude_md_entry.py
 tests/test_remove_spy_qqq_claude_md_entry.py
 tests/test_replay_r7_claude_md_entry.py

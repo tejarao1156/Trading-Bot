@@ -46,6 +46,8 @@ tests/test_evening_arms_fix_round_1_part_b.py	src/tbot/research/paper_changes.py
 tests/test_evening_arms_fix_round_1_part_b.py	tests/_paper_change_support.py
 tests/test_evening_arms_script.py	src/tbot/research/paper_changes.py
 tests/test_evening_before_after.py	src/tbot/research/paper_changes.py
+tests/test_gap_max_shadow_claude_md_entry.py	CLAUDE.md
+tests/test_gap_max_shadow_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
 tests/test_half_day_rehearsal_claude_md_entry.py	CLAUDE.md
 tests/test_half_day_rehearsal_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
 tests/test_half_day_rehearsal_claude_md_entry.py	tests/_model_layer_removed.py (the removed-names helper)
@@ -57,6 +59,10 @@ tests/test_host_clock_alarm_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.m
 tests/test_learning_loop_claude_md_entry.py	CLAUDE.md
 tests/test_learning_loop_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
 tests/test_learning_loop_claude_md_entry.py	tests/_model_layer_removed.py (the removed-names helper)
+tests/test_long_term_f2_gate_claude_md_entry.py	CLAUDE.md
+tests/test_long_term_f2_gate_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_long_term_f2_gate_claude_md_entry.py	tests/test_evening_arms_claude_md_entry.py (a pinned test)
+tests/test_long_term_f2_gate_wiring.py	src/tbot/research/paper_changes.py
 tests/test_long_term_session_end_stale_claude_md_entry.py	CLAUDE.md
 tests/test_long_term_session_end_stale_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
 tests/test_long_term_stop_10_claude_md_entry.py	CLAUDE.md
@@ -108,6 +114,8 @@ tests/test_reachable_range_claude_md_entry.py	CLAUDE.md
 tests/test_reachable_range_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
 tests/test_reachable_range_claude_md_entry.py	tests/test_reachable_range_claude_md_entry.py (a pinned test)
 tests/test_reachable_range_claude_md_entry.py	tests/test_the_entry_tests_pin_their_revert_anchors.py
+tests/test_removal_g1_claude_md_entry.py	CLAUDE.md
+tests/test_removal_g1_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
 tests/test_remove_pyth_claude_md_entry.py	CLAUDE.md
 tests/test_remove_pyth_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
 tests/test_remove_pyth_claude_md_entry.py	tests/fixtures/removed_with_*.json (the removed-names lists)

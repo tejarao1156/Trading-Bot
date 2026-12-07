@@ -3,6 +3,7 @@ A order-site count (hits left are test code, or the drive's own test, G9)	tests/
 A order-site count (hits left are test code, or the drive's own test, G9)	tests/test_boot_venue_guard.py	335	G9 or none (the app.py pins are done in G0a)	app.engine.broker.submit(sell_intent(THE_SIX[0][0], 1), "phantom")
 A order-site count (hits left are test code, or the drive's own test, G9)	tests/test_boot_venue_guard.py	967	G9 or none (the app.py pins are done in G0a)	broker.submit(sell_intent(HELD, 1), "an-order")
 A order-site count (hits left are test code, or the drive's own test, G9)	tests/test_held_keep_trying_hunks.py	119	G9 or none (the app.py pins are done in G0a)	assert side.count("broker.submit(") == 0
+A order-site count (hits left are test code, or the drive's own test, G9)	tests/test_long_term_f2_gate_claude_md_entry.py	157	G9 or none (the app.py pins are done in G0a)	assert (engine.count("broker.submit("), engine.count("OrderIntent("), app.count("broker.submit("), app.count("OrderIntent(")) == (3, 2, 0, 4)
 A order-site count (hits left are test code, or the drive's own test, G9)	tests/test_long_term_first_entry.py	55	G9 or none (the app.py pins are done in G0a)	return OrderIntent(legs=[Leg(quote=q, side=side)], quantity=1, limit_price=5.00, submitted_at=now or at(11, 0),
 A order-site count (hits left are test code, or the drive's own test, G9)	tests/test_long_term_profit_floor_rebuy.py	221	G9 or none (the app.py pins are done in G0a)	intent = OrderIntent(legs=[Leg(quote=cand, side=Side.BUY)], quantity=1, limit_price=1.42, submitted_at=at(10, 4),
 A order-site count (hits left are test code, or the drive's own test, G9)	tests/test_long_term_stop_count.py	136	G9 or none (the app.py pins are done in G0a)	intent = OrderIntent(legs=[Leg(quote=cand, side=Side.BUY)], quantity=1, limit_price=1.42, submitted_at=at(10, 6),
@@ -1296,7 +1297,7 @@ B import of a removed module at load	tests/ui2b_ledger.py	14	G6	tbot.storage.exi
 B import of a removed module at load	tests/ui2b_ledger.py	14	G6	tbot.storage.exit_shadow.record_exit_shadow_ineligible [not lazy]
 B import of a removed module at load	tests/ui2b_ledger.py	14	G6	tbot.storage.exit_shadow.record_exit_shadow_verdict [not lazy]
 B import of a removed module at load	tests/ui2b_ledger.py	14	G6	tbot.storage.exit_shadow.resolve_exit_shadow_verdict [not lazy]
-B import of a removed module inside a function	tests/conftest.py	1362	G5	tbot.learning.change_ledger_door [not lazy]
+B import of a removed module inside a function	tests/conftest.py	1417	G5	tbot.learning.change_ledger_door [not lazy]
 B import of a removed module inside a function	tests/profit_turn_paths.py	116	G6	tbot.risk.exit_arms [not lazy]
 B import of a removed module inside a function	tests/profit_turn_paths.py	116	G6	tbot.risk.exit_arms.ALL_ARMS [not lazy]
 B import of a removed module inside a function	tests/profit_turn_paths.py	116	G6	tbot.risk.exit_arms.ArmLot [not lazy]
@@ -1418,8 +1419,8 @@ B import of a removed module inside a function	tests/test_opening_drive_early_st
 B import of a removed module inside a function	tests/test_opening_drive_early_start.py	710	G4 to G10 (by module)	tbot.shadow_learning.compute [not lazy]
 B import of a removed module inside a function	tests/test_opening_drive_early_start.py	710	G4 to G10 (by module)	tbot.shadow_learning.compute.opening_drive [not lazy]
 B import of a removed module inside a function	tests/test_opening_drive_early_start.py	857	G9	tbot.compute.contract_selection [not lazy]
-B import of a removed module inside a function	tests/test_operator_set_rows.py	323	G4 to G10 (by module)	tbot.shadow_learning.rules [not lazy]
-B import of a removed module inside a function	tests/test_operator_set_rows.py	323	G4 to G10 (by module)	tbot.shadow_learning.rules.frozen [not lazy]
+B import of a removed module inside a function	tests/test_operator_set_rows.py	357	G4 to G10 (by module)	tbot.shadow_learning.rules [not lazy]
+B import of a removed module inside a function	tests/test_operator_set_rows.py	357	G4 to G10 (by module)	tbot.shadow_learning.rules.frozen [not lazy]
 B import of a removed module inside a function	tests/test_p21_page_api_texts.py	283	G8	tbot.data.watch_bars [not lazy]
 B import of a removed module inside a function	tests/test_p21_page_api_texts.py	283	G8	tbot.data.watch_bars.PREMARKET_EVERY_S [not lazy]
 B import of a removed module inside a function	tests/test_p21_page_api_texts.py	284	G4 to G10 (by module)	tbot.shadow_learning.learning.shadow_auto_promotion [not lazy]
@@ -1807,8 +1808,9 @@ B import of a test helper that goes inside a function	tests/_entry_arms_support.
 B import of a test helper that goes inside a function	tests/test_long_term_event_flatten_same_day_lot.py	209	G4	tests._rule_loop_support
 B import of a test helper that goes inside a function	tests/test_od_arms_looks.py	163	G4	tests._od_arms_support
 B import of a test helper that goes inside a function	tests/test_od_arms_registry.py	292	G4	tests._od_arms_support
-B import of a test helper that goes inside a function	tests/test_operator_set_rows.py	398	G4	tests._rule_loop_support
-B import of a test helper that goes inside a function	tests/test_operator_set_rows.py	618	G4	tests._rule_loop_support
+B import of a test helper that goes inside a function	tests/test_operator_set_rows.py	442	G4	tests._rule_loop_support
+B import of a test helper that goes inside a function	tests/test_operator_set_rows.py	701	G4	tests._rule_loop_support
+B import of a test helper that goes inside a function	tests/test_operator_set_rows.py	755	G4	tests._rule_loop_support
 B import of a test helper that goes inside a function	tests/test_profit_turn.py	1269	G6	tests.profit_turn_replay
 B import of a test helper that goes inside a function	tests/test_research_daily.py	613	G6	tests._entry_arms_support
 B import of a test helper that goes inside a function	tests/test_research_daily.py	614	G6	tests._entry_arms_support
@@ -1894,7 +1896,7 @@ C path of a removed file in a string	tests/test_state_archive_core.py	251	G4	rul
 C path of a removed file in a string	tests/test_state_archive_fix_round_1.py	62	G4	rules/registered/ [not lazy]
 C path of a removed file in a string	tests/test_the_data_dir_fallback_was_removed.py	152	G4	scripts/rule_loop.py [not lazy]
 C path of a removed file in a string	tests/test_vrp_shadow_storage.py	270	G9	src/tbot/compute/contract_selection.py [not lazy]
-D count compared with a text, a list or another file	tests/test_a_boundary_test_kept_guarding_a_module_path_after_the_module_moved.py	208	ANY group that changes the figure (R-F (1))	assert len(files) >= 14, [p.name for p in files]  # the 13 the prep pass named, plus A's
+D count compared with a text, a list or another file	tests/test_a_boundary_test_kept_guarding_a_module_path_after_the_module_moved.py	218	ANY group that changes the figure (R-F (1))	assert len(files) >= 14, [p.name for p in files]  # the 13 the prep pass named, plus A's
 D count compared with a text, a list or another file	tests/test_a_boundary_test_kept_guarding_a_shadow_module_path_after_it_moved.py	417	ANY group that changes the figure (R-F (1))	assert len(files) >= 15, [p.name for p in files]
 D count compared with a text, a list or another file	tests/test_a_halt_in_another_company_is_never_a_tesla_signal.py	98	ANY group that changes the figure (R-F (1))	assert len(items) == 1
 D count compared with a text, a list or another file	tests/test_a_ported_parser_changed_the_natural_key_of_every_row.py	82	ANY group that changes the figure (R-F (1))	assert len(items) == 1
@@ -1918,13 +1920,15 @@ D count compared with a text, a list or another file	tests/test_fetch.py	93	ANY 
 D count compared with a text, a list or another file	tests/test_fetch.py	117	ANY group that changes the figure (R-F (1))	assert len(items) == 1
 D count compared with a text, a list or another file	tests/test_fetch.py	133	ANY group that changes the figure (R-F (1))	assert len(items) == 1
 D count compared with a text, a list or another file	tests/test_fetch.py	263	ANY group that changes the figure (R-F (1))	assert len(items) == 2, "the healthy feed still delivered"
+D count compared with a text, a list or another file	tests/test_gap_max_shadow_claude_md_entry.py	131	ANY group that changes the figure (R-F (1))	assert len(names) >= 40
 D count compared with a text, a list or another file	tests/test_half_day_rehearsal_claude_md_entry.py	153	ANY group that changes the figure (R-F (1))	assert len(w.STAGES) == 14 and len(rh.readers()) == 13 and len(rh.THURSDAY_TIMES) == 5
 D count compared with a text, a list or another file	tests/test_half_day_rehearsal_claude_md_entry.py	156	ANY group that changes the figure (R-F (1))	assert len(rh.readers()) * len(CLOCKS) == 169 and "169 reader cells" in entry, "the dated S1 note does not say the new count"
 D count compared with a text, a list or another file	tests/test_half_day_rehearsal_claude_md_entry.py	171	ANY group that changes the figure (R-F (1))	assert len(names) >= 20, names
 D count compared with a text, a list or another file	tests/test_host_clock_alarm_claude_md_entry.py	213	ANY group that changes the figure (R-F (1))	assert len(files) >= 10, files
+D count compared with a text, a list or another file	tests/test_long_term_f2_gate_claude_md_entry.py	119	ANY group that changes the figure (R-F (1))	assert len(names) >= 40
 D count compared with a text, a list or another file	tests/test_long_term_gate_first_proposer.py	97	ANY group that changes the figure (R-F (1))	assert CALLS[1].occ_symbol not in names and len(names) == 3
 D count compared with a text, a list or another file	tests/test_long_term_stop_10_claude_md_entry.py	415	ANY group that changes the figure (R-F (1))	assert len(names) >= 10, names
-D count compared with a text, a list or another file	tests/test_long_term_stop_claude_md_entry.py	257	ANY group that changes the figure (R-F (1))	assert len(names) >= 25, names
+D count compared with a text, a list or another file	tests/test_long_term_stop_claude_md_entry.py	258	ANY group that changes the figure (R-F (1))	assert len(names) >= 25, names
 D count compared with a text, a list or another file	tests/test_monday_rules_claude_md_entry.py	252	ANY group that changes the figure (R-F (1))	assert len(names) >= 15, len(names)
 D count compared with a text, a list or another file	tests/test_money_figures_claude_md_entry.py	146	ANY group that changes the figure (R-F (1))	assert len(names) >= 20, names
 D count compared with a text, a list or another file	tests/test_news_concurrency.py	177	ANY group that changes the figure (R-F (1))	assert len(items) == 3, "the three feeds that answered still delivered"
@@ -1937,6 +1941,7 @@ D count compared with a text, a list or another file	tests/test_p21w2_refused_ch
 D count compared with a text, a list or another file	tests/test_paper_changes.py	161	ANY group that changes the figure (R-F (1))	assert len(files) == 1 and "engine.py" in files[0] and "long_term_exits.py" in files[0] and "api.py" not in files[0]
 D count compared with a text, a list or another file	tests/test_pyth_is_gone.py	395	ANY group that changes the figure (R-F (1))	assert data["base"] == "b1c52a8e" and len(data["tests"]) >= 36, (data["base"], len(data["tests"]))
 D count compared with a text, a list or another file	tests/test_pyth_is_gone.py	459	ANY group that changes the figure (R-F (1))	assert len(files) == 8, [f.name for f in files]
+D count compared with a text, a list or another file	tests/test_removal_g1_claude_md_entry.py	106	ANY group that changes the figure (R-F (1))	assert len(names) >= 25
 D count compared with a text, a list or another file	tests/test_remove_pyth_claude_md_entry.py	276	ANY group that changes the figure (R-F (1))	assert len(names) >= 24, names
 D count compared with a text, a list or another file	tests/test_remove_spy_qqq_claude_md_entry.py	303	ANY group that changes the figure (R-F (1))	assert len(names) >= 17, names
 D count compared with a text, a list or another file	tests/test_replay_r7_claude_md_entry.py	110	ANY group that changes the figure (R-F (1))	assert len(names) >= 15, names
@@ -1978,7 +1983,7 @@ E named test function required in a file	tests/test_evening_20_nov_claude_md_ent
 E named test function required in a file	tests/test_half_day_rehearsal_claude_md_entry.py	172	ANY group that deletes the test (R-F (3))	absent = sorted(n for n in names if f"def {n}(" not in corpus and not removed_test(n))
 E named test function required in a file	tests/test_host_clock_alarm_claude_md_entry.py	222	ANY group that deletes the test (R-F (3))	assert f"def {test}(" in sources, f"the entry names {test}, which no host-clock test file defines"
 E named test function required in a file	tests/test_long_term_stop_10_claude_md_entry.py	417	ANY group that deletes the test (R-F (3))	assert f"def {name}(" in defined, f"the entry names {name}, which no test file defines"
-E named test function required in a file	tests/test_long_term_stop_claude_md_entry.py	266	ANY group that deletes the test (R-F (3))	assert f"def {test}(" in defined or removed_test(test), f"the entry names {test}, which no test file defines"
+E named test function required in a file	tests/test_long_term_stop_claude_md_entry.py	267	ANY group that deletes the test (R-F (3))	assert f"def {test}(" in defined or removed_test(test), f"the entry names {test}, which no test file defines"
 E named test function required in a file	tests/test_money_figures_claude_md_entry.py	147	ANY group that deletes the test (R-F (3))	absent = sorted(n for n in names if f"def {n}(" not in corpus)
 E named test function required in a file	tests/test_more_tesla_warm_batches_claude_md_entry.py	269	ANY group that deletes the test (R-F (3))	assert f"def {name}(" in corpus, f"{name} is not a test of this build"
 E named test function required in a file	tests/test_more_tesla_warm_batches_claude_md_entry.py	277	ANY group that deletes the test (R-F (3))	assert f"def {name}(" in corpus or f"def {name}(" in named_files, f"{name} (named somewhere in the entry) is not a test the entry's Files line names"
@@ -2033,6 +2038,7 @@ F read of a document or rule file of a removed feature	tests/test_evening_arms_s
 F read of a document or rule file of a removed feature	tests/test_evening_arms_script.py	201	G4, G5	rules-daily [not lazy]
 F read of a document or rule file of a removed feature	tests/test_fair_price_null.py	510	G4, G5	rules-daily [not lazy]
 F read of a document or rule file of a removed feature	tests/test_fair_price_null.py	512	G4, G5	rules-daily [not lazy]
+F read of a document or rule file of a removed feature	tests/test_gap_max_shadow_claude_md_entry.py	140	G4, G5	`((?:src|tests|scripts|docs/rules-daily)/[^`\s]+)` [not lazy]
 F read of a document or rule file of a removed feature	tests/test_held_keep_trying_claude_md_entry.py	86	G4, G5	hunks/app-py-2.patch [not lazy]
 F read of a document or rule file of a removed feature	tests/test_held_keep_trying_claude_md_entry.py	86	G4, G5	hunks/app-py.patch [not lazy]
 F read of a document or rule file of a removed feature	tests/test_held_keep_trying_hunks.py	58	G4, G5	hunks/ [not lazy]

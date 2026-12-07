@@ -126,6 +126,7 @@ tests/test_flip_shadow.py	B	G4,G6,G7,G9	7	no
 tests/test_friday_mode_blind_spot.py	B	G4	3	no
 tests/test_friday_mode_capital.py	B	G4	6	no
 tests/test_friday_mode_float_live.py	B	G4	4	no
+tests/test_gap_max_shadow_claude_md_entry.py	DF	ANY,G4	2	YES
 tests/test_half_day_rehearsal_claude_md_entry.py	DE	ANY	4	YES
 tests/test_halts_and_budget.py	B	G4	2	no
 tests/test_heartbeat_codes_counted_buckets_not_cycles.py	B	G4	4	no
@@ -149,6 +150,7 @@ tests/test_learning_reads.py	B	G4	2	no
 tests/test_long_term_arms_preregistration.py	BCF	G4	17	no
 tests/test_long_term_entry_record_wiring.py	B	G10	1	no
 tests/test_long_term_event_flatten_same_day_lot.py	B	G4	5	no
+tests/test_long_term_f2_gate_claude_md_entry.py	AD	ANY,G9	2	YES
 tests/test_long_term_first_entry.py	AB	G4,G9	3	no
 tests/test_long_term_gate_first_proposer.py	D	ANY	1	no
 tests/test_long_term_gate_first_record.py	B	G10	5	no
@@ -210,7 +212,7 @@ tests/test_opening_drive_arms_claude_md_entry.py	DE	ANY	2	YES
 tests/test_opening_drive_arms_preregistration.py	BCDF	ANY,G4	17	no
 tests/test_opening_drive_bar_source.py	B	G4,G9	6	no
 tests/test_opening_drive_early_start.py	B	G4,G9	15	no
-tests/test_operator_set_rows.py	B	G4	4	no
+tests/test_operator_set_rows.py	B	G4	5	no
 tests/test_operator_set_rows_claude_md_entry.py	CF	G4	2	YES
 tests/test_option_book.py	D	ANY	1	no
 tests/test_p21_page_api_texts.py	B	G4,G8	6	no
@@ -243,6 +245,7 @@ tests/test_read_drive_permits_a_second_fire_on_a_new_move.py	B	G4,G9	6	no
 tests/test_reading_prior.py	B	G7	2	no
 tests/test_registration_pin_step.py	BCF	G4	29	no
 tests/test_rehearse_open_script.py	C	G3	2	no
+tests/test_removal_g1_claude_md_entry.py	D	ANY	1	YES
 tests/test_remove_pyth_claude_md_entry.py	DE	ANY	6	YES
 tests/test_remove_spy_qqq_claude_md_entry.py	DE	ANY	2	YES
 tests/test_replay_entry_arms.py	B	G4,G6	4	no
