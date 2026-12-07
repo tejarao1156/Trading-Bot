@@ -129,20 +129,23 @@ def test_a_context_built_for_no_candidate_carried_the_lift(monkeypatch):
 
 
 # ------------------------------------------------------------------------------------------------------ the tier and the fresh read
-def test_the_tier_was_read_twice_for_one_candidate(monkeypatch):
-    """Both exemptions (R7 off, the spanning lift) hold for this candidate: the tier is still read ONCE (a second read can disagree with the first when the
-    settings table moves between them)."""
-    reads: list[object] = []
+@pytest.mark.parametrize("friction_switch", [False, True])
+def test_the_tier_was_read_twice_for_one_candidate(monkeypatch, friction_switch):
+    """The tier is read ONCE per candidate and handed to the fresh-read judge, whether R7's exemption holds too (the paper default) or only the spanning lift
+    does (`paper_friction_budget_enabled` true): a second read can disagree with the first when the settings table moves between them."""
+    wall = DEC30.astimezone(dt.UTC) + dt.timedelta(seconds=20)
+    entry_reads = sup.Reads([sup.result_of(sup.read_of(bid=5.10, ask=5.20, received=wall))])
+    tier_reads: list[object] = []
     real = Engine._tier_blocks_submission
 
     def counting(self, intent):
-        reads.append(intent)
+        tier_reads.append(intent)
         return real(self, intent)
 
     monkeypatch.setattr(Engine, "_tier_blocks_submission", counting)
-    _e, _v, pf, _i, result = _tick(monkeypatch, reads=None)
-    assert result.orders and pf.open_positions, result.errors
-    assert len(reads) == 1, f"the tier was read {len(reads)} times for one allowed candidate"
+    _e, _v, pf, _i, result = _tick(monkeypatch, reads=entry_reads, cfg_extra={"paper_friction_budget_enabled": friction_switch})
+    assert result.orders and pf.open_positions and entry_reads.calls, result.errors
+    assert len(tier_reads) == 1, f"the tier was read {len(tier_reads)} times for one allowed candidate (friction switch {friction_switch})"
 
 
 def test_the_fresh_entry_read_judged_the_spanning_half_differently(monkeypatch):

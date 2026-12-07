@@ -207,13 +207,15 @@ def test_a_paper_profile_left_the_lift_row_alone():
     assert load_config(env={"TBOT_LONG_TERM_R17_SPAN_LIFT": "true"})[KEY] is True
 
 
-def test_a_frozen_config_from_before_the_lift_raised_on_the_missing_key():
+def test_a_frozen_config_from_before_the_lift_raised_on_the_missing_key(caplog):
     """A rule registered before this key existed froze every DEFAULTS key of that day: the key is missing, and a frozen configuration RAISES on a missing key.
     The reader asks with `in` first and reads OFF."""
     old = {k: v for k, v in DEFAULTS.items() if k not in NEVER_SHARED and k != KEY}
     frozen = FrozenConfig(old)
     assert KEY not in frozen
-    assert r17_span_lift_on(frozen) is False
+    with caplog.at_level(logging.ERROR):
+        assert r17_span_lift_on(frozen) is False
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR], "a missing key was read with `.get` and the raise was swallowed and logged"
     full = {k: v for k, v in DEFAULTS.items() if k not in NEVER_SHARED}
     assert r17_span_lift_on(FrozenConfig({**full, "profile": "paper"})) is True
 
