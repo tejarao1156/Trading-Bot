@@ -347,3 +347,19 @@ def test_the_prior_sessions_were_chosen_by_the_loader_and_not_by_the_rule():
     assert tuple(v.indicator_dates) == tuple(usable), (v.indicator_dates, usable)
     assert tuple(v.prior_dates) == tuple(first20), (v.prior_dates, first20)
     assert rt.inputs_for(monday).prior is rt.inputs_for(monday).prior          # the one tuple, not rebuilt each call
+
+
+def test_the_prior_sessions_were_read_as_of_now_and_not_of_the_open():
+    """A hole the bot refills later in the day (bars that became final after the open) must not change today's prior sets: the gate reads them ONCE per
+    Eastern date with as_of = the session's open. A restart at 14:00 reads the same sets as the 09:30 boot. On 22 Oct 2026 an as_of of 'now' gives
+    17 usable sessions where the open gives 15."""
+    for day in (dt.date(2026, 10, 22), dt.date(2026, 11, 3)):
+        s = session_for(day)
+        at_open, _ = sup.runtime_for(day)
+        late, _ = sup.runtime_for(day)
+        at_open.prepare(s.open + dt.timedelta(seconds=5))
+        late.prepare(s.close - dt.timedelta(minutes=60))
+        a, b = at_open.inputs_for(day), late.inputs_for(day)
+        assert a is not None and b is not None
+        assert a.info["usable_dates"] == b.info["usable_dates"], (day, a.info["usable_dates"], b.info["usable_dates"])
+        assert a.info["first20_dates"] == b.info["first20_dates"], (day, a.info["first20_dates"], b.info["first20_dates"])
