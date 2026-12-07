@@ -27,6 +27,18 @@ the rules sold (his hand Sells apart). "Hurts" is the mirror. A pass is a PROPOS
 Offline research code: not loaded by the bot, no order, no setting, no schema, no write (the review script writes the day files). Reads: the bot's own bar files (each
 final minute bar with the instant it became final) and a bounded tail of its log. Hindsight on recorded fresh bids, one a cycle: a replay is not a fill model.
 Not claimed: any edge. The history says the rung loses money on 1 and 5 minutes and seldom fires on 15 and 30; the most likely result is "no pass" (R-G section 7).
+
+PART E, HIS CUSTOM SELL PRICE (family ``tp-gap-E1``, 7 Dec 2026; design: ``docs/audit/research/gap-max-part-e-2026-12-06.md`` section 8). He asked, 6 Dec 2026, 23:37:41 ET:
+"it knows how big the gap is so that it can understand how good the swing is, right? Depending upon it, we can have a custom sell price." The practice copy sets, at
+the buy, a take-profit target T from the size of the MACD gap (``HG_k`` = side x histogram / ATR14 of the same k-bars) and from RSI's distance from 50 (``RG_k`` = side x
+(RSI14 - 50)) on the newest k-bar the bot HAD at the buy. The stop, the profit floor and the same-day sale are the live ones; only the target changes
+(``evening_arms.replay(lot, overrides={"long_term_take_profit_fraction": T})``). Judged, K = 2: ``TG_HG5`` (the tercile of HG5, map UP: 10 / 15 / 20%) and ``TG_BOTH5`` (HG5
+and RG5 together: 20% when both are high, 10% when both are low, else 15%). The other forms are descriptive: never judged, never ranked. An unknown reading sets the control's
+15% and is counted. This family has its OWN count: it is never pooled with ``GM_*`` (a target arm and a peak-rung arm answer two questions; a combined arm would be a new
+pre-registered test) and never with ``tp-shadow-A1``. The cut points were fitted by the research (R-G part E, ``out/E_cuts.json`` and ``out/E1b_hp_cuts.json``) on the TRAIN tape
+F2 entries (4 Sep 2018 to 31 Dec 2022) on Sun 6 Dec 2026; they are pinned here and never refitted on live lots (a refit is a new tag). ATR14 is R-D's ``rd_lib.atr14``: the mean true
+range of the last 14 k-bars of one continuous k-bar series (prior sessions then today); a test holds it equal to that formula. A changed cut point, map or tag is a new
+``tp_version()`` and a new count. E3 (the fill-quality line) is descriptive only: what the spread cost on the real fills, never a saving.
 """
 from __future__ import annotations
 
@@ -37,6 +49,9 @@ from dataclasses import dataclass
 
 __all__ = [
     "ALPHA",
+    "BOTH_HIGH_T",
+    "BOTH_LOW_T",
+    "CONTROL_T",
     "DESCRIPTIVE",
     "FAMILY",
     "FIRST_COUNTED_DAY",
@@ -49,9 +64,20 @@ __all__ = [
     "RULE_TAG",
     "RUNGS",
     "TIMEFRAMES",
+    "TP_CUTS",
+    "TP_DESCRIPTIVE",
+    "TP_FAMILY",
+    "TP_MAPS",
+    "TP_TAG",
+    "TP_TARGETS",
+    "TP_T_MAX",
+    "TP_T_MIN",
     "RungSpec",
+    "TargetSpec",
     "gm_version",
     "rung",
+    "target_spec",
+    "tp_version",
 ]
 
 RULE_TAG = "gm-rules-1"
@@ -119,3 +145,100 @@ def gm_version() -> str:
         "rungs": [[r.name, r.kind, list(r.ks), r.require_profit, r.judged] for r in RUNGS],
     }
     return "gm" + hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()[:8]
+
+
+# ----------------------------------------------------------------------------------------------------------------- Part E: his custom sell price
+TP_TAG = "tp-gap-E1"
+"""The tag of the target family. A changed cut point, map or form is a NEW tag (``tp-gap-E2``): it never moves this one."""
+CONTROL_T = 0.15
+"""The live take-profit (``long_term_take_profit_fraction``): the control, and the target an unknown reading sets."""
+TP_T_MIN = 0.05
+TP_T_MAX = 0.30
+"""The setting's range. The live reader (``profile_from_config``) silently reads a value outside it as 0.15, so a target outside it is refused here."""
+BOTH_HIGH_T = 0.20
+BOTH_LOW_T = 0.10
+"""``BOTH``: 20% when the gap and RSI are both in the high tercile, 10% when both are in the low tercile, else 15%."""
+
+TP_MAPS: dict[str, tuple[float, float, float]] = {
+    "UP": (0.10, 0.15, 0.20),
+    "UPW": (0.05, 0.15, 0.30),
+    "DOWN": (0.20, 0.15, 0.10),
+}
+"""The target for the (low, mid, high) tercile of a measure, as a fraction of the premium. UP is his reading (a bigger gap, a higher target); UPW is the wide one; DOWN is the sign check."""
+
+TP_CUTS: dict[str, tuple[float, float]] = {
+    "HG1": (0.059018177880196386, 0.20213444072240458),
+    "HG5": (0.1453445252994383, 0.31449565586893),
+    "HG10": (0.14837682757753054, 0.30218417648999585),
+    "HG15": (0.10429214643009156, 0.2844826784231214),
+    "HG30": (0.005244510004232578, 0.19851384803152325),
+    "RG1": (13.187242834296976, 19.230396187020972),
+    "RG5": (13.494084639506305, 20.483502947579556),
+    "RG10": (9.969775058292, 18.950261445236777),
+    "RG15": (7.375655785664977, 18.23941733110698),
+    "RG30": (-0.82586314022955, 13.813498265874113),
+    "HP1": (0.00018993323416308165, 0.0006118737359913476),
+    "HP5": (0.0008859424241683535, 0.0024709056517866197),
+    "HP15": (0.0011276514889620023, 0.0031714168080412414),
+}
+"""The 33rd and 67th percentiles of each measure over the TRAIN F2 entries (tape, 4 Sep 2018 to 31 Dec 2022), fitted by the research of 6 Dec 2026: ``HG*`` and ``RG*`` from
+``out/E_cuts.json`` (``rg_e.py``), ``HP*`` from ``out/E1b_hp_cuts.json`` (``rg_e2.py``). A value at or under the first cut is the LOW tercile, at or under the second the MID, above it the HIGH one
+(the research's ``<=``). Never refitted on live lots."""
+
+
+@dataclass(frozen=True, slots=True)
+class TargetSpec:
+    """One target form. ``measure`` is ``HG``, ``RG``, ``HP`` (a map of one measure on ``k``), ``BOTH`` (HG and RG on ``k`` together) or ``FIXED`` (the constant ``fixed``)."""
+
+    name: str
+    measure: str
+    k: int | None
+    map: str | None
+    judged: bool = False
+    fixed: float | None = None
+
+
+TP_TARGETS: tuple[TargetSpec, ...] = (
+    TargetSpec("TG_HG5", "HG", 5, "UP", True),
+    TargetSpec("TG_BOTH5", "BOTH", 5, "UP", True),
+    TargetSpec("TG_HG1", "HG", 1, "UP"),
+    TargetSpec("TG_HG10", "HG", 10, "UP"),
+    TargetSpec("TG_HG15", "HG", 15, "UP"),
+    TargetSpec("TG_HG30", "HG", 30, "UP"),
+    TargetSpec("TG_RG1", "RG", 1, "UP"),
+    TargetSpec("TG_RG5", "RG", 5, "UP"),
+    TargetSpec("TG_RG10", "RG", 10, "UP"),
+    TargetSpec("TG_RG15", "RG", 15, "UP"),
+    TargetSpec("TG_RG30", "RG", 30, "UP"),
+    TargetSpec("TG_HP1", "HP", 1, "UP"),
+    TargetSpec("TG_HP5", "HP", 5, "UP"),
+    TargetSpec("TG_HP15", "HP", 15, "UP"),
+    TargetSpec("TG_BOTH1", "BOTH", 1, "UP"),
+    TargetSpec("TG_BOTH15", "BOTH", 15, "UP"),
+    TargetSpec("TG_HG5_UPW", "HG", 5, "UPW"),
+    TargetSpec("TG_HG5_DOWN", "HG", 5, "DOWN"),
+    TargetSpec("TG_T30", "FIXED", None, None, False, 0.30),
+)
+"""Every target form of the family ``tp-gap-E1``. ``TG_T30`` is one line, "not in tp-shadow-A1"; a fixed 10% and 20% are not repeated (A1 grades them)."""
+TP_FAMILY = tuple(t.name for t in TP_TARGETS if t.judged)
+"""The judged members (K = 2): ``('TG_HG5', 'TG_BOTH5')``. The 5-minute timeframe is chosen by rule (the middle of the gate's three), not by the results."""
+TP_DESCRIPTIVE = tuple(t.name for t in TP_TARGETS if not t.judged)
+
+
+def target_spec(name: str) -> TargetSpec:
+    """The target form called ``name``; ``KeyError`` for a name that is not in the family."""
+    for spec in TP_TARGETS:
+        if spec.name == name:
+            return spec
+    raise KeyError(name)
+
+
+def tp_version() -> str:
+    """``tp`` plus the first 8 hex of a hash of every constant of the target family (tag, cut points, maps, forms, range) and of the judging rule: a changed one is a new version."""
+    parts = {
+        "tag": TP_TAG, "control": CONTROL_T, "range": [TP_T_MIN, TP_T_MAX], "both": [BOTH_LOW_T, BOTH_HIGH_T],
+        "maps": {k: list(v) for k, v in TP_MAPS.items()}, "cuts": {k: list(v) for k, v in TP_CUTS.items()},
+        "targets": [[t.name, t.measure, t.k, t.map, t.judged, t.fixed] for t in TP_TARGETS],
+        "looks": list(LOOKS), "sessions": MIN_CLEAN_SESSIONS, "alpha": ALPHA, "first": FIRST_COUNTED_DAY.isoformat(),
+    }
+    return "tp" + hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()[:8]
