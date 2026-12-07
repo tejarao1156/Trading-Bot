@@ -34,8 +34,10 @@ are ALL present, whatever the rest of their day holds. There are TWO prior sets 
 interpreter). One memo of the prior sessions' derived series is kept per list of ``SessionBars`` objects (they are immutable); it
 changes speed only, never a result.
 
-**Not claimed.** Any edge. R-D's own verdict on this rule: +12.6 bp gross a trade on TRAIN, -0.7 bp on VALIDATION; the recent
-period has 20 trades and is insufficient. This module makes no claim about money. It says whether the rule's conditions hold.
+**Not claimed.** Any edge. R-D's own figures for this rule (F2, 1-, 5- and 15-minute bars; ``RD/REPORT.md`` section 5): +8.9 bp gross a
+trade on TRAIN (388 trades) and +5.7 bp gross on VALIDATION (306 trades). Both are under the round-trip cost: about -5.7 and -8.7 bp a day
+net at a 25 bp cost. On 20 recent trades the partial rule (the volatility label was unknown there) made +13.5 bp a day net at 25 bp: that
+is insufficient. This module makes no claim about money. It says whether the rule's conditions hold.
 """
 from __future__ import annotations
 

@@ -371,7 +371,7 @@ NORMAL_CYCLE_NOTES = (
     # LONG-TERM-STOP-COUNT (24 Nov 2026): the halt after N stops in a day and the pause after a stop, in the same order as the engine's list.
     "long_term: halted for the day, ",
     "long_term: paused, a lot was stopped out ",
-    # G-W (6 Dec 2026): a refusal or a pass of the F2 entry gate (`tbot.paper_trading.compute.long_term_entry_gate.NOTE_PREFIX` after `long_term: `),
+    # G-W (6 Dec 2026): a refusal or a pass of the F2 entry gate (the entry-gate module's NOTE_PREFIX, after `long_term: `),
     # in the same order as the other list. The gate's fault text `F2 GATE FAILED` is NOT listed: red on purpose.
     "long_term: F2 gate: ",
 )

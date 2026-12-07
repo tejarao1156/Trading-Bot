@@ -23,9 +23,11 @@ Eastern date (``inputs_stale``), any fault (``fault:<Class>``), a verdict that i
 before the tick (never inside ``Engine.tick``), and the daily closes for D2 are taken from the hourly daily-history fetch the bot
 already makes (``get_regime``): this module sends no request and reads no file by itself.
 
-**Not claimed.** Any edge. R-D's own verdict on the rule: +12.6 bp gross a trade on its training years, -0.7 bp on its validation
-years, 20 trades in the recent period. This module says when the rule's conditions hold. It is paper only in effect (``long_term`` is
-pinned off on a prod profile), and not locked to paper in code.
+**Not claimed.** Any edge. R-D's own figures for this rule (F2, 1-, 5- and 15-minute bars; ``RD/REPORT.md`` section 5): +8.9 bp gross a
+trade on its training years (388 trades) and +5.7 bp gross on its validation years (306 trades). Both are under the round-trip cost: about
+-5.7 bp a day net on training and -8.7 bp a day net on validation, at a 25 bp cost. On 20 recent trades the partial rule (the volatility
+label was unknown there) made +13.5 bp a day net at 25 bp: that is insufficient, not a finding. This module says when the rule's conditions
+hold. It is paper only in effect (``long_term`` is pinned off on a prod profile), and not locked to paper in code.
 """
 from __future__ import annotations
 

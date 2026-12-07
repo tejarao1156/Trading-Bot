@@ -147,7 +147,10 @@ def test_legacy_webull_trading_keys_were_read_silently(tmp_path):
         app.close()
 
 
-def test_no_legacy_names_present_logs_nothing_about_them(tmp_path):
+def test_no_legacy_names_present_logs_nothing_about_them(tmp_path, real_long_term_entry_gate):
+    # 6 Dec 2026 (G-W fix round 1): the suite holds `long_term_entry_gate` at `legacy_1m` (the old one-minute rule), and with that value the
+    # entry-gate boot line says "legacy_1m". That word is a VALUE of a new key, not a legacy credential name, and the shipped default
+    # (`multi_tf`) writes no such word. This test reads the shipped boot, so it asks for the shipped default; the check below is not weakened.
     from tbot.app import build
 
     env = {"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"}
