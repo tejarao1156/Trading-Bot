@@ -74,6 +74,8 @@ __all__ = [
     "LONG_TERM_PROFIT_FLOOR_PAUSE_ROLLBACK",
     "LONG_TERM_PROFIT_FLOOR_PINNED",
     "LONG_TERM_PROFIT_FLOOR_ROLLBACK",
+    "LONG_TERM_R17_SPAN_LIFT_PINNED",
+    "LONG_TERM_R17_SPAN_LIFT_ROLLBACK",
     "LONG_TERM_RANGES",
     "LONG_TERM_ROLLBACK",
     "LONG_TERM_SAME_DAY_PINNED",
@@ -1965,6 +1967,16 @@ DEFAULTS: dict[str, Any] = {
     # (`LONG_TERM_SESSION_END_STALE_ROLLBACK`; `standing_rollback_rows` keeps it), then a restart. The key is NEW: no stale settings
     # row can outrank it. The defaults of this entry are the coordinator's; the operator has said nothing about this rung.
     "long_term_session_end_stale_ok": True,
+    # --- R17-SPAN-LIFT (plan item L1, 7 Dec 2026, paper account only; brief docs/audit/research/R17-BRIEF-2026-12-07.md) --- R17's SPANNING half refuses any
+    # contract whose expiry is on or after the next Tesla earnings date; `long_term`'s normal 28-day pick spans the report from Tue 29 Dec 2026 to Fri 22 Jan
+    # 2027. His words of Sun 6 Dec 2026: 19:32:13 ET "there should be no blocking override" and, to the bot's restatement, 19:33:01 ET "Yes, no blocking".
+    # With this switch on, that half is lifted for a BUY-only, real-tier `long_term` intent that passed the F2 gate (it carries `meta["long_term"]["rule"]`),
+    # on a paper profile, while `long_term_same_day_only` is on and `earnings_blackout_mode` is `same_day` (`tbot.data.events.r17_span_lift_on`; the flag
+    # is set by `Engine._rule_context` alone). The 14:00 ET cut-off of the report day, the deliveries and FOMC windows and the blind-calendar refusal stay.
+    # **Paper only, and enforced**: `LONG_TERM_R17_SPAN_LIFT_PINNED` holds a prod profile (or any real-money venue's credentials) at False. Rollback is one row
+    # to SET, not clear: `long_term_r17_span_lift` false (`LONG_TERM_R17_SPAN_LIFT_ROLLBACK`; `standing_rollback_rows` keeps it), then a restart. The key is
+    # NEW: no stale settings row can outrank it, and it moves the frozen configuration (run `scripts/registration_pin_step.py check` before any registration).
+    "long_term_r17_span_lift": True,
     # --- LONG-TERM-STOP-COUNT (24 Nov 2026; brief docs/audit/research/long-term-stop-count-and-pause-2026-11-24.md) --- two numbers,
     # BOTH OFF (0) as shipped, on every profile: nothing changes until a settings row is set (needs the operator's word, one setting at
     # a time; he has written no word about either, and his 18 Nov words about paper trading point the other way). A "stop" is exactly
@@ -3548,6 +3560,23 @@ A row to **keep**, not to clear: the built-in default (``True``) is the paper de
 with no fresh printed bid is then held and asked again every cycle, as before.
 """
 
+LONG_TERM_R17_SPAN_LIFT_PINNED: dict[str, Any] = {"long_term_r17_span_lift": False}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (R17-SPAN-LIFT, plan item L1, 7 Dec 2026).
+
+The lift removes a refusal (R17's spanning half) for the paper account's own rule. On real money the conservative reading is the full rule: OFF. Moot today
+(``long_term`` is off on prod: ``LONG_TERM_PINNED``, and ``R17_PINNED`` holds the earnings mode at ``full``, which the reader and R17 itself also check), held
+anyway at every door: the environment, the settings table and ``enforce_profile`` called again after it. Judged with ``is not`` so a ``1``, a string or ``None``
+is replaced by the real boolean. A separate dict from :data:`PROD_PINNED` (held to an exact equality by its own test).
+"""
+
+LONG_TERM_R17_SPAN_LIFT_ROLLBACK: dict[str, Any] = {"long_term_r17_span_lift": False}
+"""The one row that puts R17's spanning half back for ``long_term`` (R17-SPAN-LIFT). Then a restart: the configuration is read once at boot.
+
+A row to **keep**, not to clear: the built-in default (``True``) is the paper decision, so deleting the ``False`` row would re-seed ``True`` under the rollback
+(:func:`standing_rollback_rows`). The key is NEW, so no old default can have seeded a stale ``False``. Only the spanning half comes back: the wider row
+``earnings_blackout_mode`` ``full`` also puts back the whole report window for every strategy.
+"""
+
 LONG_TERM_FIRST_ENTRY_ROLLBACK: dict[str, Any] = {"long_term_first_entry_min": 1.0}
 """The one row that puts the first buy back at 09:31 (LONG-TERM-FIRST-ENTRY, 27 Nov 2026): at 1.0 R23 refuses nothing, because the direction window
 opens at the same minute (`DIRECTION_FIRST_ENTRY_MIN`). Then a restart: the configuration is read once at boot.
@@ -4763,7 +4792,8 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # LONG-TERM-ONE-SIDE and LONG-TERM-GATE-FIRST-SHADOW (wave 3): the way back is one row each (each set to
     # False), both NEW keys with no stale seeded copy; a bare `--apply` would delete either and re-seed True
     # under the rollback. A bool only, judged with `is`.
-    for rollback in (LONG_TERM_ONE_SIDE_ROLLBACK, LONG_TERM_GATE_FIRST_ROLLBACK, LONG_TERM_ENTRY_RECORD_ROLLBACK):
+    for rollback in (LONG_TERM_ONE_SIDE_ROLLBACK, LONG_TERM_GATE_FIRST_ROLLBACK, LONG_TERM_ENTRY_RECORD_ROLLBACK,
+                     LONG_TERM_R17_SPAN_LIFT_ROLLBACK):      # R17-SPAN-LIFT (7 Dec 2026): a NEW bool key, the row is the operator going back
         kept |= frozenset(k for k, v in rollback.items() if k in rows and rows[k] is v)
     # LONG-TERM-PROFIT-FLOOR (24 Nov 2026): the way back is one row (`long_term_profit_floor_enabled` false), a NEW key with no
     # stale seeded copy; a bare `--apply` would delete it and re-seed True under the rollback. A bool only, judged with `is`.
@@ -5254,6 +5284,13 @@ def enforce_profile(cfg: dict[str, Any],
                 log.warning(
                     "prod: %s=%r is the paper account's long-term profit floor; using %r. The floor runs on paper "
                     "only", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # R17-SPAN-LIFT (plan item L1, 7 Dec 2026): the lift removes a refusal for the paper account's own rule. A prod profile (or any real-money
+        # venue's credentials) holds it OFF at every door, judged with `is not`.
+        for key, pinned in LONG_TERM_R17_SPAN_LIFT_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r would lift the earnings rule's spanning half for long_term; using %r. The lift runs on paper only", key, cfg[key], pinned)
                 cfg[key] = pinned
         # LONG-TERM-SESSION-END-STALE (24 Nov 2026): the close sale prices an order off an OLD print: the paper account's own
         # decision. A prod profile (or any real-money venue's credentials) holds it OFF at every door, judged with `is not`.

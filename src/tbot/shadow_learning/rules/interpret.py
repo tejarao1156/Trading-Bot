@@ -146,6 +146,10 @@ GATE_TABLES: Mapping[str, tuple[GateNote, ...]] = {
         _g("R23 first entry (long_term)", "replayed",
            "no long_term buy before the exchange's open plus long_term_first_entry_min (20 minutes: 09:50 ET) when the rule's frozen config "
            "holds the key; a rule frozen before it has none and buys from 09:31 as before (LONG-TERM-FIRST-ENTRY, 27 Nov 2026)"),
+        _g("R17 spanning lift (long_term)", "dropped",
+           "the live engine lifts R17's spanning half (a contract that lives through the next Tesla report) for a long_term buy that passed the F2 gate on a paper "
+           "profile while the same-day sale is on (long_term_r17_span_lift, 7 Dec 2026); the replay cannot see the F2 record and never sets the flag, so it keeps "
+           "the block: a replayed rule is refused on the sessions from Tue 29 Dec 2026 to Fri 22 Jan 2027 where the live bot buys"),
         _g("R7 friction budget", "replayed",
            "not enforced for a long_term buy when the rule's frozen config says profile paper, "
            "paper_friction_budget_enabled false and long_term_mode act (as the live engine, "
