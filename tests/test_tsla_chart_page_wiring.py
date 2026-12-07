@@ -351,3 +351,25 @@ def test_a_hostile_string_in_the_chart_route_reached_the_page_through_a_refresh(
     assert not [i for i, n in found.items() if n["tag"]], f"a server string reached the page as markup: {[i for i, n in found.items() if n['tag']]}"
     assert found.get("tsla-chart-body", {}).get("text", 0) >= 1, "the chart's free text was not drawn at all, so the guard saw nothing"
     assert "tc-grid" in out["html"]["tsla-chart-body"], "the chart itself was not drawn in this run"
+
+
+def test_a_chart_with_no_bars_was_drawn_as_empty_axes(tmp_path):
+    """Planted defect `no_bars_drawn_as_empty_axes` (Part P1's re-run, 7 Dec 2026): a payload whose timeframes hold no bars, but which still carries the open, the
+    trigger lines and the session, must be a stated reason and nothing else. The first form of the test fed a payload with no open price, so the price domain was
+    empty and no axes were drawn whether or not the block guarded the empty bar list; here the domain exists (the 09:30 open and the two trigger prices) and a block
+    that forgets to check the bars draws a price axis, a time axis, the panels and the legend around nothing."""
+    out = run("""
+const empty=(P0)=>{ const q=JSON.parse(JSON.stringify(P0));
+  for(const k of Object.keys(q.timeframes)){ const t=q.timeframes[k]; for(const f of Object.keys(t)) if(Array.isArray(t[f])) t[f]=[]; t.why=null; }
+  return q; };
+const E=empty(P), res=[];
+for(const tf of ["1","5","15","1c","5c","15c","10","30"]) for(const narrow of [false,true]) res.push([tf,narrow,tcSectionHtml(E,{tf,narrow})]);
+// the same payload through the page's own repaint of the section
+window.location={hash:"",pathname:"/",search:""}; renderTslaChart({tsla:E,at:Date.now()});
+__out={res,open:E.open_px,up:E.trigger_up,dn:E.trigger_down,body:__els["tsla-chart-body"].innerHTML,line:__els["sum-chart"].innerHTML};""", tmp_path, {"/api/tsla_chart": golden()})
+    assert out["open"] and out["up"] and out["dn"], "the payload must keep its price lines, or the test cannot tell a guard from a missing domain"
+    for tf, narrow, html in out["res"]:
+        assert "<svg" not in html and "ch-ytick" not in html and "ch-xtick" not in html and "tc-vg" not in html, (tf, narrow, "axes were drawn around no bars")
+        assert 'class="chempty"' in html and "no final" in html and "-minute bars yet" in html, (tf, narrow, html[:300])
+        assert "tc-grid" not in html
+    assert "<svg" not in out["body"] and "ch-ytick" not in out["body"] and "no final" in out["body"], out["body"][:300]

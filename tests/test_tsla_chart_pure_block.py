@@ -223,11 +223,12 @@ const html=tcSectionHtml(P,{tf:"5"});
 const ax=[...html.matchAll(/class="ch-xtick"[^>]*>([^<]*)<\\/text>/g)].map(m=>m[1]);
 __out={ax,evening:tcHM(Date.parse("2026-12-08T01:30:00Z")),midnight:tcHM(Date.parse("2026-12-07T05:00:00Z")),
  asof:/newest final 1-minute bar ([\\d:]+) ET/.exec(html)[1],hov:/<title>(\\d\\d:\\d\\d) ET · O /.exec(html)[1]};""", tmp_path, pz, tz="Asia/Tokyo")
-    assert out["ax"][:2] == ["09:30", "10:30"], out["ax"]
+    # the WHOLE axis is the Eastern hour ticks of the session (09:30 to 16:00, the close as the last label). A UTC drawing of the same payload would read 14:30 ... 21:00
+    # and a Tokyo one 23:30 ...; a single tick such as "14:30" is a real Eastern tick (the first build asserted its absence and failed for that), so the list is compared whole.
+    assert out["ax"] == ["09:30", "10:30", "11:30", "12:30", "13:30", "14:30", "15:30", "16:00"], out["ax"]
     assert out["evening"] == "20:30" and out["midnight"] == "00:00"
     assert out["asof"] == "10:42"
-    # 14:30 is a real Eastern hour tick of a full session (09:30 to 16:00); 14:30 UTC would be the FIRST tick, and Tokyo's first tick would be 23:30
-    assert "23:30" not in out["ax"] and "20:30" not in out["ax"], out["ax"]
+    assert "09:30" <= out["hov"] < "16:00", out["hov"]        # a UTC hover would read 14:30 or later
 
 
 def test_a_half_day_chart_ran_to_1600(tmp_path):
