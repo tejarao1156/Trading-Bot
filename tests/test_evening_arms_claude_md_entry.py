@@ -260,7 +260,8 @@ def test_the_entry_counted_the_change_rows_wrongly():
     pc = _module("tbot.research.paper_changes")
     entry = _entry()
     # 6 Dec 2026 (G-W): two rows were added at the end (`long-term-off`, `long-term-f2-gate`); the entry of 27 Nov counts its own fourteen.
-    assert len(pc.PAPER_CHANGES) == 16 and "fourteen rows" in entry, "the table holds 14 rows after part (b): ten of 18 to 27 Nov, R1 step 1 and three pending"
+    # 7 Dec 2026 (R17-SPAN-LIFT): one more row at the end (`long-term-r17-span-lift`, pending); the entry of 27 Nov still counts its own fourteen.
+    assert len(pc.PAPER_CHANGES) == 17 and "fourteen rows" in entry, "the table holds 14 rows after part (b): ten of 18 to 27 Nov, R1 step 1 and three pending"
     pending = sorted(c.id for c in pc.PAPER_CHANGES if c.pending)
     assert pending == [] and "Three are PENDING" in entry, pending   # 7 Dec 2026: the F2 gate's go-live commit cleared its row too   # the J28 go-live commit (29 Nov 2026) cleared the flag; the entry keeps the record and says so below
     assert "Amended 29 Nov 2026 (J28 go-live commit" in entry and "no longer PENDING" in entry

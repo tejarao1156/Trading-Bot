@@ -53,7 +53,8 @@ def test_the_seeds_instants_were_not_the_bots_own_start_rows():
     m = pc()
     got = {c.id: m.derive_live_from(c, starts()) for c in m.PAPER_CHANGES}
     added = {"more-warm-batches", "stop-2readings", "first-entry-20", "build-id-token",
-             "long-term-off", "long-term-f2-gate"}      # 6 Dec 2026 (G-W): two rows written after the last start row of the copy
+             "long-term-off", "long-term-f2-gate",      # 6 Dec 2026 (G-W): two rows written after the last start row of the copy
+             "long-term-r17-span-lift"}                 # 7 Dec 2026 (R17-SPAN-LIFT): a pending row, loaded by no start of the copy
     assert set(got) - added == set(LOADED_BY), sorted((set(got) - added) ^ set(LOADED_BY))
     for cid, derived in got.items():
         if cid in added:
