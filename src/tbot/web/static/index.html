@@ -393,12 +393,6 @@
   .cap{font-size:10.5px;color:var(--dim);margin:0 0 8px;line-height:1.5}
   .cap.warn{color:var(--warn)}
   .cap.dead{color:var(--bad);font-weight:700}
-  /* MACD/RSI (paper): a raw signal and a signal the flat filter ignored stand out of a day of
-     "no-signal" rows. The tint is behind the text, never the only carrier of the meaning. */
-  tr.mr-signal td{background:rgba(56,208,122,.12);font-weight:700}
-  tr.mr-flat td{background:rgba(255,176,32,.12)}
-  .mrstale{color:var(--bad);font-weight:700;border:1px solid var(--bad);padding:0 5px;
-    margin-right:6px}
   /* The first column of the tables that scroll sideways stays in view. It
      paints a LAYERED background -- the state tint over the panel colour -- so
      rows scrolling underneath it cannot show through the semi-transparent
@@ -418,9 +412,6 @@
   .stick td{white-space:nowrap}
   .stick td.whycell,.stick tbody tr.why td{white-space:normal}
   .stick td.whycell{min-width:28ch;text-align:left}
-  .dsk{display:grid;grid-template-columns:auto 1fr;gap:1px 12px;font-size:10.5px;
-    margin:4px 0 8px}
-  .dsk dt{color:var(--dim)} .dsk dd{margin:0}
   @media(max-width:1100px){section,.s6,.s8{grid-column:span 12}}
   /* UI-8 step 1 (2026-11-05): the side-by-side pair layout is gone with the candidates column
      (only "open positions" survives, folded into Paper Trading); the narrow-screen height cap on

@@ -9240,12 +9240,11 @@ def create_app(state: DashboardState) -> FastAPI:
 
         The operator's spec, 6 Nov 2026: each box's trade entries carry their
         own dollar P&L and their own open/close date and time -- never just a
-        win/loss flag. `long_term`'s box is under `paper`; every other
-        strategy and Strategy Lab's books are under `shadow` / `lab_books`
-        -- the two sides never mix. Every figure here is read from an
-        existing source (`shadow_prediction`, the real ledger, the live
-        position list, the cycle's own ranked signals, the lab journal) --
-        nothing is scored or computed a second time.
+        win/loss flag. `long_term` is the only strategy (removal of 5 Dec
+        2026, G1): its box is the only one, under `paper`, and the route
+        serves no `shadow` or `lab_books` side. Every figure here is read
+        from an existing source (the real ledger, the live position list)
+        -- nothing is scored or computed a second time.
 
         `closed` and `all` are both windowed to the last
         `_TRADE_HISTORY_WINDOW_DAYS` days (TRADE-HISTORY-WINDOW, 7 Nov
