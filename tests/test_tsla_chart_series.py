@@ -149,7 +149,7 @@ def test_an_unknown_indicator_was_drawn_as_zero():
 
 def test_the_series_without_indicators_served_none_and_never_asked_the_prior():
     """``indicators=False`` (the inputs are not prepared): price and VWAP only, every indicator None, and the prior sessions are not read."""
-    priors, s, bars, now = synthetic_world()
+    _priors, s, bars, now = synthetic_world()
     sr = _series(5, [], s, bars, now, indicators=False)
     assert len(sr.end) == 40 and all(v is not None for v in sr.vwap[2:])
     assert all(x is None for x in (*sr.macd, *sr.signal, *sr.hist, *sr.rsi))

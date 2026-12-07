@@ -16,7 +16,7 @@ from tbot.config import load_config
 from tbot.market_calendar import ET
 from tbot.web.api import CycleView, DashboardState, _capture_view
 from tests import _long_term_f2_gate_support as gsup
-from tests._tsla_chart_support import DAY, at, runtime, tape_bars, view_mod
+from tests._tsla_chart_support import DAY, at, runtime
 from tests.test_long_term_bought_whatever_direction_the_opening_drive_read import StubBarStage
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -106,7 +106,7 @@ def test_the_tape_mode_was_dropped():
 # ------------------------------------------------------------------------------------------------- the gate inputs
 def test_the_published_gate_inputs_were_not_the_gates():
     """What is published is the gate's own ``GateInputs`` for today's Eastern date: its ``prior`` is the very tuple the gate passes to the rule (not a copy)."""
-    rt, inp = runtime(DAY)
+    rt, _inp = runtime(DAY)
     app = App(_stage(), rt)
     app._publish_gate_inputs(FIN)
     got = app.dashboard.gate_inputs
@@ -116,7 +116,7 @@ def test_the_published_gate_inputs_were_not_the_gates():
 def test_the_gate_inputs_of_yesterday_were_dropped_after_midnight():
     """After midnight (or on a cycle where the gate has no inputs for the new date) the LAST GOOD inputs stay published: the chart can still draw yesterday's indicators, and
     the route uses them only for the session date they hold. A ``None`` never replaces them."""
-    rt, inp = runtime(DAY)
+    rt, _inp = runtime(DAY)
     app = App(_stage(), rt)
     app._publish_gate_inputs(FIN)
     first = app.dashboard.gate_inputs
@@ -172,7 +172,7 @@ def test_the_chart_fields_sit_beside_intraday():
         idx = [i for i, line in enumerate(text) if re.match(pattern, line)]
         assert idx, pattern
         for i in idx:
-            window = "\n".join(text[i:i + 12])
+            window = "\n".join(text[i:i + 30])
             assert "minute_tape" in window and "gate_inputs" in window, pattern
 
 

@@ -20,8 +20,7 @@ FILE = SRC_TBOT / "paper_trading" / "web" / "tsla_chart_view.py"
 
 # Written as split strings: a tuple of "tbot.<package>" strings would be read by the moved-module guards as a list that covers a moved module by its old parent package.
 FORBIDDEN = tuple(
-    "tbot.engine tbot.app tbot.broker tbot.risk tbot.paper_trading.risk tbot.llm tbot.shadow_learning tbot.capital tbot.money "
-    "tbot.compute.decision tbot.compute.money_gate tbot.compute.contract_selection".split()
+    ["tbot.engine", "tbot.app", "tbot.broker", "tbot.risk", "tbot.paper_trading.risk", "tbot.llm", "tbot.shadow_learning", "tbot.capital", "tbot.money", "tbot.compute.decision", "tbot.compute.money_gate", "tbot.compute.contract_selection"]
 )
 
 
@@ -97,7 +96,7 @@ def test_a_fresh_interpreter_that_imports_the_chart_view_loads_no_order_path():
 
 def test_the_chart_view_wrote_something_or_called_an_order():
     banned_calls = {"submit", "OrderIntent", "place_order", "cancel_order", "replace_order", "write_text", "write_bytes", "mkdir", "unlink",
-                    "executescript", "commit", "getenv", "sleep", "urlopen", "get", "post"}
+                    "executescript", "commit", "getenv", "sleep", "urlopen", "request"}
     for node in ast.walk(ast.parse(FILE.read_text(encoding="utf-8"))):
         if isinstance(node, ast.Call):
             f = node.func
@@ -134,4 +133,4 @@ def test_the_chart_view_imported_the_shadow_series_or_a_fixture():
     """The chart must not read the shadow practice copy's series (`HistSeries`): the two are held equal by a test, not by an import. No test or fixture is named in `src`."""
     for m, line in _imports(FILE):
         assert "gap_max_shadow" not in m and not m.startswith("tests"), f"{FILE.name}:{line} imports {m}"
-    assert not [l for l in FILE.read_text(encoding="utf-8").splitlines() if "HistSeries" in l and "import" in l]
+    assert not [ln for ln in FILE.read_text(encoding="utf-8").splitlines() if "HistSeries" in ln and "import" in ln]

@@ -240,6 +240,7 @@ from tbot.paper_trading.risk.long_term_gate_first import (
     GateFirstAlternatives,
 )
 from tbot.paper_trading.storage.long_term_log import LongTermLog
+from tbot.paper_trading.web.tsla_chart_view import MinuteTape
 from tbot.research.big_moves import maybe_run_nightly as _maybe_run_big_moves
 from tbot.research.trials import TrialRegistry
 from tbot.risk.cost_gate import (
@@ -2146,6 +2147,53 @@ class Application:
         except Exception:
             log.exception("long_term F2 gate: the pre-tick step raised; the gate refuses until it succeeds")
 
+    def _publish_minute_tape(self, at: dt.datetime) -> None:
+        """Copy this cycle's one-minute tape into ``dashboard.minute_tape`` for the Tesla chart (7 Dec 2026). **Record only**: it reads what the bar step
+        above already took this cycle (``trading_series`` at the cycle clock ``at``, the same read ``long_term``'s direction makes; no network, no wall clock) and keeps an immutable copy.
+        A bar book that is not ``on``, has no series or raises is published as an empty tape with its own words, never as "no chart". **Never raises.**"""
+        try:
+            dashboard = getattr(self, "dashboard", None)
+            if dashboard is None:
+                return
+            stage = getattr(self, "bar_stage", None)
+            mode = getattr(stage, "mode", None) if stage is not None else None
+            if stage is None:
+                dashboard.minute_tape = MinuteTape(at=at, bars=(), reason="there is no Webull bar book in this process", mode=None)
+                return
+            if mode != "on":
+                dashboard.minute_tape = MinuteTape(at=at, bars=(), reason=f"the Webull bar book is {mode!r}, not 'on'", mode=mode)
+                return
+            try:
+                series = stage.trading_series("1m", at)
+            except Exception as exc:
+                dashboard.minute_tape = MinuteTape(at=at, bars=(), reason=f"the Webull bars could not be read ({type(exc).__name__})", mode=mode)
+                return
+            if series is None or not getattr(series, "bars", None):
+                try:
+                    why = stage.reason("1m", at)
+                except Exception:
+                    why = None
+                dashboard.minute_tape = MinuteTape(at=at, bars=(), reason=why or "the bar book gave no usable one-minute series", mode=mode)
+                return
+            dashboard.minute_tape = MinuteTape(at=at, bars=tuple(series.bars), reason=None, mode=mode)
+        except Exception:
+            log.exception("tsla chart: publishing the one-minute tape failed; the chart keeps the last one")
+
+    def _publish_gate_inputs(self, at: dt.datetime) -> None:
+        """Copy the F2 gate's prepared inputs for today's Eastern date into ``dashboard.gate_inputs`` for the Tesla chart (7 Dec 2026). **Record only**: it asks the gate's
+        runtime for what ``_prepare_long_term_gate`` just prepared (the same prior-session tuple the rule is given, so the rule's memo is hit). A cycle with none leaves the
+        last good value (the chart uses it only for the session date it holds). **Never raises.**"""
+        try:
+            dashboard = getattr(self, "dashboard", None)
+            gate = getattr(self, "long_term_gate", None)
+            if dashboard is None or gate is None:
+                return
+            got = gate.inputs_for(market_date(at))
+            if got is not None:
+                dashboard.gate_inputs = got
+        except Exception:
+            log.exception("tsla chart: publishing the gate's inputs failed; the chart keeps the last ones")
+
     def _step(self, name: str):
         """``with self._step("watcher"):`` times a stage of the cycle (N2). Outside a cycle, or
         with no timer (many tests build an ``Application`` with ``__new__``), it is a no-op.
@@ -2333,6 +2381,9 @@ class Application:
         if self.bar_stage is not None:
             with self._step("bars"):
                 self.bar_stage.refresh(at)
+        # The Tesla chart (7 Dec 2026): the one-minute tape this cycle holds, copied for the dashboard. Record only; reads what the step above fetched.
+        with self._step("chart_tape"):
+            self._publish_minute_tape(at)
         # The chart is read BEFORE the cycle, because the proposer reads
         # ``state.regime`` and this is the only thing that sets it. Refreshing
         # it afterwards left the first cycle with no chart read at all and every
@@ -2471,6 +2522,9 @@ class Application:
 
         # G-W (6 Dec 2026): the F2 gate's inputs are prepared HERE, once per Eastern date from the session's open, and never inside the tick.
         self._prepare_long_term_gate(at)
+        # The Tesla chart: the inputs the gate just prepared (the same prior-session tuple the rule is given). Record only.
+        with self._step("chart_inputs"):
+            self._publish_gate_inputs(at)
         with self._step("tick"):
             result = self.engine.tick(at)
         # N2b: the tail begins here. If it is still running TAIL_TRACE_AFTER_S from now the log gets

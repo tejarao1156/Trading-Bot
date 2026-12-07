@@ -60,7 +60,7 @@ def test_the_chart_drew_a_forming_bar():
     """A bar whose end is after the tape's cycle clock is not served (the bot's tape holds final bars only, and the chart does not trust that alone)."""
     s = session_for(DAY)
     forming = Bar(ts=at(DAY, "10:15") + dt.timedelta(seconds=5), open=400.0, high=401.0, low=399.0, close=400.5, volume=5.0)
-    view, tape, inp, fin = world(DAY, "10:15", extra_after=[forming])
+    view, _tape, _inp, fin = world(DAY, "10:15", extra_after=[forming])
     core = core_of(view)
     assert core["available"] is True
     assert dt.datetime.fromisoformat(core["newest_bar_end"]) <= fin
@@ -76,7 +76,7 @@ def test_the_chart_read_other_minutes_than_the_gate():
     prev = max(d for d in H.days() if d < DAY)
     pre = [Bar(ts=at(DAY, "08:00") + i * MIN, open=399.0, high=399.5, low=398.5, close=399.2, volume=10.0) for i in range(60)]
     yesterday = list(gsup.cycle_at(prev, at(prev, "16:00")).bars)
-    view, tape, inp, fin = world(DAY, "10:15", extra_before=[*yesterday, *pre])
+    view, tape, _inp, fin = world(DAY, "10:15", extra_before=[*yesterday, *pre])
     seen: list[list[Bar]] = []
     real = rule.evaluate
 
@@ -101,7 +101,7 @@ def test_the_chart_read_other_minutes_than_the_gate():
 def test_the_chart_used_another_prior_set_than_the_gate():
     """An identity check (``is``): the series, the checks and the verdict are all given the very tuple the gate's inputs hold, so the rule's memo of the prior sessions is hit
     (a second tuple would be a second set of sessions)."""
-    view, tape, inp, fin = world(DAY, "10:15")
+    view, _tape, inp, _fin = world(DAY, "10:15")
     got: dict[str, list] = {"series": [], "evaluate": [], "readings": []}
     real = (rule.timeframe_series, rule.evaluate, rule.timeframe_readings)
 
@@ -124,7 +124,7 @@ def test_the_chart_used_another_prior_set_than_the_gate():
 def test_indicators_were_drawn_without_the_rules_inputs():
     """The gate's inputs are not prepared (or are for another date): the price is still served, every indicator is None with the reason, and the verdict says so. An
     indicator computed over today's closes alone would be a number the rule never reads."""
-    view, tape, inp, fin = world(DAY, "10:15", with_inputs=False)
+    view, tape, _inp, _fin = world(DAY, "10:15", with_inputs=False)
     core = core_of(view, long_term_enabled=False)
     assert core["available"] is True and core["inputs"]["available"] is False
     assert "long_term is off" in core["inputs"]["why"]
@@ -142,14 +142,14 @@ def test_indicators_were_drawn_without_the_rules_inputs():
 
 
 def test_the_gate_mode_and_the_switch_were_named_in_the_reason():
-    view, tape, inp, fin = world(DAY, "10:15", with_inputs=False)
+    view, _tape, _inp, _fin = world(DAY, "10:15", with_inputs=False)
     assert "legacy_1m" in core_of(view, gate_mode="legacy_1m")["inputs"]["why"]
     assert "09:30" in core_of(view)["inputs"]["why"]
 
 
 def test_an_unknown_indicator_was_drawn_as_zero():
     """A short history (the warm-up): the arrays carry None, ``warmup`` says how many closes there were against how many are needed, and no 0.0 stands in for a number."""
-    view, tape, inp, fin = world(DAY, "10:15")
+    _view, tape, inp, _fin = world(DAY, "10:15")
     short = type(inp)(inp.day, inp.prior[-3:], inp.d2, inp.info)             # three prior sessions only
     core = core_of(cycle_view(tape, short))
     t = core["timeframes"]["30"]
@@ -210,7 +210,7 @@ def test_a_half_day_chart_ran_to_1600():
 
 def test_a_timestamp_was_drawn_in_utc():
     """Every instant in the payload carries the Eastern offset (December: -05:00)."""
-    view, tape, inp, fin = world(DAY, "10:15")
+    view, _tape, _inp, fin = world(DAY, "10:15")
     out = payload_of(view, fin)
     texts = [out["tape_at"], out["newest_bar_end"], out["session"]["open"], out["session"]["close"], out["window"]["from"], out["window"]["to"],
              *out["timeframes"]["5"]["end"]]
@@ -218,7 +218,7 @@ def test_a_timestamp_was_drawn_in_utc():
 
 
 def test_the_10_and_30_minute_views_were_called_part_of_the_rule():
-    view, tape, inp, fin = world(DAY, "10:15")
+    view, _tape, _inp, _fin = world(DAY, "10:15")
     tf = core_of(view)["timeframes"]
     assert {k: tf[k]["in_rule"] for k in tf} == {"1": True, "5": True, "10": False, "15": True, "30": False}
     assert tf["10"]["now"]["checks"] is None and tf["30"]["now"]["checks"] is None
@@ -227,7 +227,7 @@ def test_the_10_and_30_minute_views_were_called_part_of_the_rule():
 def test_the_box_checks_were_derived_again_and_not_read_from_the_rule():
     """The four checks of 1, 5 and 15 minutes come from ``timeframe_readings(..., side, ks=DISPLAY_TIMEFRAMES)``: a spy proves the call and its arguments, and the
     served checks equal what it returned. With no side there are no checks."""
-    view, tape, inp, fin = world(DAY, "11:20")
+    view, _tape, _inp, _fin = world(DAY, "11:20")
     calls = []
     real = rule.timeframe_readings
 
@@ -257,7 +257,7 @@ def test_the_box_checks_were_derived_again_and_not_read_from_the_rule():
 
 def test_the_change_since_the_last_bar_was_computed_on_the_page_or_wrongly():
     """``prev`` is the previous bar of the same timeframe and ``change`` its difference, both served; the first bar has none."""
-    view, tape, inp, fin = world(DAY, "11:20")
+    view, _tape, _inp, _fin = world(DAY, "11:20")
     t = core_of(view)["timeframes"]["5"]
     now, prev, change = t["now"], t["now"]["prev"], t["now"]["change"]
     assert prev["end"] == t["end"][-2] and prev["hist"] == t["hist"][-2] and prev["rsi"] == t["rsi"][-2]
@@ -266,7 +266,7 @@ def test_the_change_since_the_last_bar_was_computed_on_the_page_or_wrongly():
 
 def test_an_unknown_value_changed_by_a_number():
     """No change is served when either value is unknown (warm-up), and the other fields stay."""
-    view, tape, inp, fin = world(DAY, "10:15")
+    _view, tape, inp, _fin = world(DAY, "10:15")
     short = type(inp)(inp.day, inp.prior[-3:], inp.d2, inp.info)
     t = core_of(cycle_view(tape, short))["timeframes"]["30"]
     assert t["now"]["change"] is None or t["now"]["change"] == {"hist": None, "rsi": None}
@@ -275,7 +275,7 @@ def test_an_unknown_value_changed_by_a_number():
 def test_a_stale_chart_was_drawn_as_current():
     """In session, a newest bar older than the rule's own 120 s (or a cycle older than three) is STALE with the reason; out of session it is not stale, and the age is
     computed from the clock of the request, never frozen in a cached core."""
-    view, tape, inp, fin = world(DAY, "10:15")
+    view, _tape, _inp, fin = world(DAY, "10:15")
     core = core_of(view)
     fresh = view_mod().tsla_chart_payload(view, fin + dt.timedelta(seconds=30), None, core=core)
     assert fresh["stale"] is False and fresh["stale_why"] is None and fresh["session"]["in_session"] is True
@@ -288,7 +288,7 @@ def test_a_stale_chart_was_drawn_as_current():
 
 def test_a_cached_core_was_computed_again():
     """Two payloads from one core call the rule once: the heavy part is computed per published view, only the ages per request."""
-    view, tape, inp, fin = world(DAY, "10:15")
+    view, _tape, _inp, fin = world(DAY, "10:15")
     n = {"series": 0}
     real = rule.timeframe_series
 
@@ -340,7 +340,7 @@ def test_a_naive_cycle_clock_was_read_as_a_zone():
 
 
 def test_the_payload_was_not_json_safe():
-    view, tape, inp, fin = world(DAY, "11:20")
+    view, _tape, _inp, fin = world(DAY, "11:20")
     _json_safe(payload_of(view, fin))
     holes = minute_tape(HOLE_DAY, at(HOLE_DAY, "15:58") + dt.timedelta(seconds=20))
     _json_safe(payload_of(cycle_view(holes, runtime(HOLE_DAY)[1]), at(HOLE_DAY, "15:58")))
@@ -348,7 +348,7 @@ def test_the_payload_was_not_json_safe():
 
 def test_the_trigger_lines_and_the_window_were_typed():
     """The trigger prices are the rule's own threshold on the 09:30 open; the window is 09:50 to the close minus 30 minutes from the calendar."""
-    view, tape, inp, fin = world(DAY, "10:15")
+    view, tape, _inp, fin = world(DAY, "10:15")
     core = core_of(view)
     a = rule.a_signal(list(tape.bars), session_for(DAY).open, fin)
     open_px = core["open_px"]
@@ -510,7 +510,7 @@ def test_a_gate_fault_was_drawn_as_a_refusal(tmp_path):
     conn.close()
     s = session_for(DAY)
     reads = view_mod().read_chart_ledger(read_only(path), DAY, s.open, s.close)
-    view, tape, inp, fin = world(DAY, "10:30")
+    view, _tape, _inp, _fin = world(DAY, "10:30")
     gate_out = core_of(view, reads)["gate"]
     kinds = [m["kind"] for m in gate_out["marks"]]
     assert kinds == ["fault", "fault", "check"], kinds
@@ -531,7 +531,7 @@ def test_the_gate_rows_of_another_day_or_code_were_drawn(tmp_path):
     conn.close()
     s = session_for(DAY)
     reads = view_mod().read_chart_ledger(read_only(path), DAY, s.open, s.close)
-    view, tape, inp, fin = world(DAY, "10:30")
+    view, _tape, _inp, _fin = world(DAY, "10:30")
     marks = core_of(view, reads)["gate"]["marks"]
     assert [m["code"] for m in marks] == ["tf1_fail:macd"]
     assert marks[0]["t"] == at(DAY, "10:31").isoformat() and marks[0]["side"] == "put"
@@ -542,7 +542,7 @@ def test_the_ledger_could_not_be_read_and_the_chart_said_nothing_happened(tmp_pa
     m = view_mod()
     bad = m.read_chart_ledger(object(), DAY, session_for(DAY).open, session_for(DAY).close)
     assert bad.gate_ok is False and bad.fills_ok is False and bad.gate_why and bad.fills_why
-    view, tape, inp, fin = world(DAY, "10:30")
+    view, _tape, _inp, _fin = world(DAY, "10:30")
     out = core_of(view, bad)
     assert out["gate"]["read"] is False and out["gate"]["why"] and out["gate"]["marks"] == []
     assert out["fills"]["read"] is False and out["fills"]["why"]
@@ -566,7 +566,7 @@ def test_a_simulator_fill_was_drawn_as_a_buy(tmp_path):
     path, _ = _ledger_with_fills(tmp_path)
     s = session_for(DAY)
     reads = view_mod().read_chart_ledger(read_only(path), DAY, s.open, s.close)
-    view, tape, inp, fin = world(DAY, "14:30")
+    view, _tape, _inp, _fin = world(DAY, "14:30")
     marks = core_of(view, reads)["fills"]["marks"]
     assert [m["occ"] for m in marks].count(OCC_A) == 2 and len(marks) == 3, marks
     assert not any(m["price"] == 7.0 for m in marks)
@@ -577,7 +577,7 @@ def test_a_held_lots_buy_had_no_mark(tmp_path):
     path, _ = _ledger_with_fills(tmp_path)
     s = session_for(DAY)
     reads = view_mod().read_chart_ledger(read_only(path), DAY, s.open, s.close)
-    view, tape, inp, fin = world(DAY, "14:30")
+    view, _tape, _inp, _fin = world(DAY, "14:30")
     marks = core_of(view, reads)["fills"]["marks"]
     held = next(m for m in marks if m["occ"] == "TSLA261218P00350000")
     assert held["side"] == "buy" and held["price"] == 5.0 and held["net"] is None and held["reason"] is None
@@ -590,7 +590,7 @@ def test_an_exit_with_no_trip_got_a_net_of_zero(tmp_path):
     conn = read_only(path)
     s = session_for(DAY)
     reads = view_mod().read_chart_ledger(conn, DAY, s.open, s.close)
-    view, tape, inp, fin = world(DAY, "14:30")
+    view, _tape, _inp, _fin = world(DAY, "14:30")
     sell = next(m for m in core_of(view, reads)["fills"]["marks"] if m["side"] == "sell")
     from tbot.storage.roundtrips import read_round_trips
 
@@ -621,7 +621,7 @@ def test_the_f2_readings_at_a_buy_were_dropped(tmp_path):
     conn.close()
     s = session_for(DAY)
     reads = view_mod().read_chart_ledger(read_only(path), DAY, s.open, s.close)
-    view, tape, inp, fin = world(DAY, "10:30")
+    view, _tape, _inp, _fin = world(DAY, "10:30")
     mark = core_of(view, reads)["fills"]["marks"][0]
     assert mark["rule"] == rec
 

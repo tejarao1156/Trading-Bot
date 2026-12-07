@@ -15,7 +15,17 @@ from tbot.market_calendar import session_for
 from tbot.paper_trading.compute import long_term_entry_gate as gate
 from tests import _long_term_f2_gate_support as gsup
 from tests._daily_invariants_support import OCC_A, lot, stop_order
-from tests._tsla_chart_support import DAY, GOLDEN, at, cycle_view, ledger, minute_tape, read_only, runtime, view_mod
+from tests._tsla_chart_support import (
+    DAY,
+    GOLDEN,
+    at,
+    cycle_view,
+    ledger,
+    minute_tape,
+    read_only,
+    runtime,
+    view_mod,
+)
 from tests.eod_review_fixture import add_rejection
 
 FIN = at(DAY, "10:15") + dt.timedelta(seconds=20)
