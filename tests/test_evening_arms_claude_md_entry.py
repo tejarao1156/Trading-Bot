@@ -30,6 +30,11 @@ from tests._transcript_stamp import eastern_stamp
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
 ENTRY_TEST = "tests/test_evening_arms_claude_md_entry.py"
+ORDER_AT = "34d2eecf"
+"""The commit the stated revert order is applied at: the one that last edited THIS test before G-W (the F2 gate, 6 Dec 2026), which edited it
+again (the row counts and the routine-note counts). "The commit that last edited this test" moved past the entry with that edit, and at a G-W
+commit the tree also holds G-A, G-B and G-W, so an order for this item's commits could not leave the base's tree there. The pattern of the
+STOP-10, STOP-COUNT and S1 entries; ``test_the_order_anchor_was_not_a_commit_that_edited_this_test`` holds it to a commit that edited this file."""
 LEAD = "- **The evening comparison: his target in paper days, every arm replayed through the live exit function"
 WHATIF = "- **The what-if re-grade: each graded what-if row replayed through the live exit"
 NOTE = "*Amended 27 Nov 2026 (W3; the entry \"The evening comparison"
@@ -491,8 +496,8 @@ def test_a_commit_of_the_build_was_left_out_of_the_order():
     order = _order()
     if not (ROOT / ".git").exists():
         pytest.skip("not a git checkout (no .git)")
-    last = _git(ROOT, "log", "-1", "--format=%H", "--", ENTRY_TEST).stdout.strip()
-    assert last, f"git knows no commit that edited {ENTRY_TEST}"
+    last = _git(ROOT, "rev-parse", f"{ORDER_AT}^{{commit}}").stdout.strip()
+    assert last, f"{ORDER_AT} is not a commit here"
     listed = _git(ROOT, "rev-list", "--no-merges", f"{RL_MERGE}..{last}^").stdout.split()
     assert {s[:8] for s in listed} == set(order["part_b"]), f"the order and the history of part (b) differ: {sorted({s[:8] for s in listed} ^ set(order['part_b']))}"
     first = _git(ROOT, "rev-list", "--no-merges", f"{MERGE}..{ENTRY_A}^").stdout.split()
@@ -511,8 +516,8 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
         pytest.skip("not a git checkout (no .git)")
     for sha in (BASE, *_all_shas(order)):
         assert _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0, f"{sha} is not a commit here"
-    last = _git(ROOT, "log", "-1", "--format=%H", "--", ENTRY_TEST)
-    assert last.returncode == 0 and last.stdout.strip(), f"git knows no commit that edited {ENTRY_TEST}: commit this test before running it"
+    last = _git(ROOT, "rev-parse", f"{ORDER_AT}^{{commit}}")
+    assert last.returncode == 0 and last.stdout.strip(), f"{ORDER_AT} is not a commit here"
     entry_commit = last.stdout.strip()
     clone = tmp_path / "clone"
     made = _git(tmp_path, "clone", "--shared", "--no-checkout", "-q", str(ROOT), str(clone))
@@ -535,14 +540,25 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
 
 
 def test_the_order_test_was_tried_at_head_and_not_at_the_commit_that_last_edited_the_test():
-    """The order test must not use HEAD: at the join HEAD holds other items' commits, which this order does not revert."""
+    """The order test must not use HEAD: at the join HEAD holds other items' commits, which this order does not revert. It is applied at ``ORDER_AT``."""
     tree = ast.parse(pathlib.Path(__file__).read_text())
     func = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "test_the_stated_revert_order_did_not_apply")
     calls = [[a.value if isinstance(a, ast.Constant) else None for a in c.args[1:]]
              for c in ast.walk(func) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == "_git"]
-    assert ["log", "-1", "--format=%H", "--", None] in calls, "the order is not applied at the commit that last edited this test"
+    assert ["rev-parse", None] in calls, "the order is not applied at the pinned commit ORDER_AT"
     assert ["checkout", "--detach", "-q", None] in calls
     assert not [c for c in calls if "HEAD" in c], "the order was tried at HEAD"
+
+
+def test_the_order_anchor_was_not_a_commit_that_edited_this_test():
+    """``ORDER_AT`` must be a commit that edited THIS file (a pinned anchor that names any other commit would apply the order on a tree the entry
+    does not describe). With no ``.git`` (an export) it is skipped."""
+    if not (ROOT / ".git").exists():
+        pytest.skip("not a git checkout (no .git)")
+    full = _git(ROOT, "rev-parse", f"{ORDER_AT}^{{commit}}")
+    assert full.returncode == 0, f"{ORDER_AT} is not a commit here"
+    touched = _git(ROOT, "log", "-1", "--format=%H", full.stdout.strip(), "--", ENTRY_TEST).stdout.strip()
+    assert touched == full.stdout.strip(), f"{ORDER_AT} did not edit {ENTRY_TEST}"
 
 
 def test_the_stated_order_was_not_newest_first():
