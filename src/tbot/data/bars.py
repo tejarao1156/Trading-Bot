@@ -533,9 +533,27 @@ class StockAnalysisBarClient:
             headers={"User-Agent": BOT_USER_AGENT},
         )
         self._breaker = _StockAnalysisBreaker()
+        # The dated rows of the newest ``closes()`` call that returned a series (see
+        # ``dated_closes``). Empty until then, and empty again after a call that returned [].
+        self._dated: list[tuple[dt.date, float]] = []
 
     def close(self) -> None:
         self._client.close()
+
+    def dated_closes(self) -> list[tuple[dt.date, float]]:
+        """``(date, close)`` pairs, oldest-first, of the newest ``closes()`` call.
+
+        **This sends no request.** The bot already asks the vendor for the daily history once
+        an hour (``get_regime``); ``closes()`` keeps the dates of that one answer and this
+        method hands them back, so the volatility label of the multi-timeframe rule reads the
+        same rows as the realised-volatility baseline and costs the vendor nothing. The pairs
+        are exactly the series ``closes()`` returned: a refused (stale) or failed call leaves
+        ``[]``, so a caller never gets dates for a series it was not given. The date is the
+        row's own session date (the vendor's ``t``). A copy: editing the list changes nothing.
+
+        Before any ``closes()`` call it is ``[]``. Unknown is empty, never a guess.
+        """
+        return list(self._dated)
 
     def closes(self, symbol: str = "TSLA", *, range_: str = "10Y",
                now: dt.datetime | None = None) -> list[float]:
@@ -576,6 +594,7 @@ class StockAnalysisBarClient:
             now = dt.datetime.now(dt.UTC)
         elif now.tzinfo is None:
             raise ValueError("timestamp must be timezone-aware")
+        self._dated = []         # the dates of an older read never stand beside a new answer
         if self._breaker.blocked(now):
             return []
         try:
@@ -598,6 +617,7 @@ class StockAnalysisBarClient:
                         "stopped advancing and the series is refused as stale",
                         symbol, dated[-1][0], oldest_current)
             return []
+        self._dated = list(dated)
         return [c for _, c in dated]
 
 def _dated_daily_closes(payload: object) -> list[tuple[dt.date, float]]:
