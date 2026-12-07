@@ -397,9 +397,3 @@ tbot.storage.shadow:arm_rows_by_market_date  # G1 of the removal of 5 Dec 2026 r
 tbot.storage.shadow:rows_by_market_date  # G1 of the removal of 5 Dec 2026 removed its last reader (`/api/shadow`); the shared shadow rows go in G9
 tbot.storage.shadow:unresolved_due_times  # G1 of the removal of 5 Dec 2026 removed its last reader (`/api/shadow`); the shared shadow rows go in G9
 tbot.storage.watch_log:WatchLog.read_latest  # G1 of the removal of 5 Dec 2026 removed its last reader (`/api/watch_macd_rsi`); the module goes in G8 (B2)
-tbot.paper_trading.compute.multi_tf_rule:timeframe_series  # pending G-CHART: the Tesla chart's route (Part P2, 7 Dec 2026) is the one caller of the server half built in Part S; this line goes when that call lands
-tbot.paper_trading.web.tsla_chart_view:chart_core  # pending G-CHART: the Tesla chart's route (Part P2, 7 Dec 2026) is the one caller of the server half built in Part S; this line goes when that call lands
-tbot.paper_trading.web.tsla_chart_view:gate_code_info  # pending G-CHART: the Tesla chart's route (Part P2, 7 Dec 2026) is the one caller of the server half built in Part S; this line goes when that call lands
-tbot.paper_trading.web.tsla_chart_view:parse_gate_note  # pending G-CHART: the Tesla chart's route (Part P2, 7 Dec 2026) is the one caller of the server half built in Part S; this line goes when that call lands
-tbot.paper_trading.web.tsla_chart_view:read_chart_ledger  # pending G-CHART: the Tesla chart's route (Part P2, 7 Dec 2026) is the one caller of the server half built in Part S; this line goes when that call lands
-tbot.paper_trading.web.tsla_chart_view:tsla_chart_payload  # pending G-CHART: the Tesla chart's route (Part P2, 7 Dec 2026) is the one caller of the server half built in Part S; this line goes when that call lands

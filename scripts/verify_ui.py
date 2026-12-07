@@ -34,12 +34,13 @@ SHOTS = Path(sys.argv[2]) if len(sys.argv) > 2 else None
 # (the groups below, in the order of the notes), plus the header and the always-visible block `#attention`
 # (the held lots with Sell, the standing-sell head, the money line). The name TABS is kept: the coordinator's
 # browser check reads it from this file.
-TABS = ("sec-trades", "sec-strategies", "sec-why", "sec-money", "sec-learning", "sec-health", "sec-market",
+TABS = ("sec-chart", "sec-trades", "sec-strategies", "sec-why", "sec-money", "sec-learning", "sec-health", "sec-market",
         "sec-switches", "sec-logs")
 
 # (heading shown to the operator, element id it fills, may be legitimately empty)
 PANELS = [
     # One line under each section title (step 4b): it says what the section holds while the section is closed. Never empty.
+    ("Section line: Tesla chart", "sum-chart", False),
     ("Section line: Trades and results", "sum-trades", False),
     ("Section line: Strategies", "sum-strategies", False),
     ("Section line: Why no trade right now", "sum-why", False),
@@ -106,6 +107,11 @@ PANELS = [
     # (Switches) that holds a route read once a minute while the section is closed; empty while the figures are fresh.
     # (The Strategies and Learning age lines went in G1 of the removal of 5 Dec 2026: no route of those sections is read slowly now.)
     ("Switches section age",   "sec-age-switches",   True),
+    # The Tesla chart (7 Dec 2026): the section's body (the switch row and the chart, or one sentence saying why there is none: it is never blank) and
+    # the chart's own figure, which the fixture serves a payload for. The bars fold sits inside the figure's body; it has no id of its own.
+    ("Tesla chart section age", "sec-age-chart", True),
+    ("Tesla chart",            "tsla-chart-body",    False),
+    ("Tesla chart figure",     "ch-tsla-f2",         False),
     # PANEL-COVERAGE. Painted by the page and never listed here, so a blank one would have
     # gone unnoticed: the existing guard only ran PANELS -> page (every row here exists on
     # the page), never page -> PANELS. Each of these draws an honest sentence when its
