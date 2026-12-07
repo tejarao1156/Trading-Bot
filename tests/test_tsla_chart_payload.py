@@ -670,3 +670,74 @@ def test_the_warm_up_number_drifted_from_the_indicators():
     assert view_mod().WARMUP_CLOSES == ind.MACD_WARMUP + 1 == 181
     closes = [100.0 + (i % 7) * 0.1 for i in range(181)]
     assert ind.macd(closes).histogram[179] is None and ind.macd(closes).histogram[180] is not None
+
+
+# --------------------------------------------------------------------------- the plain words of the gate codes (7 Dec 2026, the coordinator's survivor `view_golden_word_changed`)
+PINNED_CODE_WORDS = {
+    'passed': ('pass', 'The rule said buy: every check held on the 1, 5 and 15 minute bars.'),
+    'candidate': ('pass', 'The rule said buy: every check held on the 1, 5 and 15 minute bars.'),
+    'before_0950': ('window', 'Too early: the rule starts at 09:50, 20 minutes after the open.'),
+    'after_cut': ('window', 'Too late: the rule stops 30 minutes before the close.'),
+    'outside_session': ('window', 'The exchange is not open: the gate says nothing.'),
+    'no_0930_bar': ('data', 'There is no 09:30 bar yet, so the rule has nothing to read.'),
+    'today_unusable': ('data', 'Too many minutes of today are missing (more than 10), so the rule does not read today.'),
+    'stale_bar': ('data', 'The newest one-minute bar is older than 120 seconds, so the rule does not trust it.'),
+    'd2_unknown': ('data', 'The volatility label of the last 20 days (D2) is not known, so the rule says no.'),
+    'd2_low': ('calm', 'The last 20 days were calm (D2 low): the rule does not buy on a calm stretch.'),
+    'd5a_unknown': ('data', 'The size of the first 20 minutes against the last 20 days (D5a) is not known, so the rule says no.'),
+    'd5a_narrow': ('calm', 'The first 20 minutes were narrow against the last 20 days (D5a narrow): the rule does not buy.'),
+    'no_a_signal': ('no_side', 'TSLA has not moved 0.15% from the open: the rule has no side.'),
+    'inputs_not_wired': ('data', "The gate has no inputs object, so it cannot read the rule's history."),
+    'bars_off': ('data', 'The Webull bar book is not on, so the gate has no bars.'),
+    'bars_unusable': ('data', 'The bar book gave no usable one-minute series.'),
+    'already_bought_today': ('bought', 'long_term has bought today: the rule allows one buy a day.'),
+    'inputs_stale': ('data', "The prepared history is not for today's date, so the gate says no."),
+    'side_mismatch': ('mismatch', "The rule's side and long_term's own direction read disagree, so there is no buy."),
+}
+"""The kind and the plain words of every reason code, typed here on purpose: a reworded refusal text is a change the operator reads, so it must fail a test and not pass
+in silence (the golden holds only the codes of one morning)."""
+PINNED_CHECK_WORDS = {
+    "above_open": "the price is not on the side of the open that the trade needs",
+    "above_vwap": "the price is not on the side of the day's VWAP that the trade needs",
+    "macd": "the MACD histogram is not on the side that the trade needs",
+    "rsi": "the RSI is not on the side of 50 that the trade needs",
+}
+
+
+def test_a_refusal_text_was_reworded_and_no_test_noticed():
+    """Every reason code the rule or the gate writes keeps its kind and its plain words; a code the table does not know says so and names the code."""
+    v = view_mod()
+    assert set(v._FIXED) == set(PINNED_CODE_WORDS), sorted(set(v._FIXED) ^ set(PINNED_CODE_WORDS))
+    for code, want in PINNED_CODE_WORDS.items():
+        assert v.gate_code_info(code) == want, code
+    assert v._CHECK_WORDS == PINNED_CHECK_WORDS
+    for k in (1, 5, 15):
+        for check, words in PINNED_CHECK_WORDS.items():
+            assert v.gate_code_info(f"tf{k}_fail:{check}") == ("check", f"The {k}-minute bar failed a check: {words}.")
+        assert v.gate_code_info(f"tf{k}_fail:no_bar") == ("data", f"The {k}-minute timeframe has no closed bar to read yet.")
+    assert v.gate_code_info("fault:RuntimeError") == ("fault", "The gate raised an error (RuntimeError): there was no buy this cycle.")
+    assert v.gate_code_info("what_is_this") == ("unknown", "The gate gave a reason this chart has no words for: what_is_this")
+
+
+def test_the_verdict_now_used_a_label_of_its_own_and_not_the_gates_d2():
+    """The coordinator's survivor `view_second_rule_for_the_verdict`: ``verdict_now`` must be the rule's answer for the D2 label the GATE prepared (``gate_inputs.d2``).
+    With a typed label the verdict is the same on a day whose label is that one and wrong on every other. For each label the verdict equals ``rule.evaluate`` with that label,
+    and at one clock at least two labels give two different verdicts (so a typed label cannot pass)."""
+    import dataclasses
+
+    s = session_for(DAY)
+    differing = None
+    for hhmm in ("09:55", "10:05", "10:12", "10:30", "11:00", "11:20", "12:00", "13:00"):
+        _view, tape, inp, fin = world(DAY, hhmm)
+        seen = {}
+        for label in ("low", "middle", "high", "unknown"):
+            d2 = dataclasses.replace(inp.d2, label=label)
+            fake = dataclasses.replace(inp, d2=d2)
+            core = core_of(cycle_view(tape, fake))
+            want = rule.evaluate(list(tape.bars), fake.prior, s.open, s.close, fin, label)
+            assert core["verdict_now"]["reason"] == want.reason, (hhmm, label, core["verdict_now"]["reason"], want.reason)
+            assert core["inputs"]["d2"] == label
+            seen[label] = want.reason
+        if len(set(seen.values())) > 1:
+            differing = (hhmm, seen)
+    assert differing is not None, "no clock of the day made the D2 label change the verdict: the test could not tell a typed label from the gate's"

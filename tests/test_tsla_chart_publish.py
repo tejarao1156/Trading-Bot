@@ -237,3 +237,78 @@ def test_the_chart_row_was_shipped_without_a_pending_row():
     assert row.pending and row.commit is None and row.written_at == pc.PENDING_WRITTEN_AT and row.kind == "build"
     assert "display" in row.aim.lower() or "record" in row.aim.lower()
     assert pc.derive_live_from(row, [dt.datetime(2026, 12, 9, 6, 0, tzinfo=ET)]) is None
+
+
+# --------------------------------------------------------------------------- a fault of any class (7 Dec 2026, the coordinator's survivor `app_tape_publish_may_raise`)
+class _ModeRaises:
+    """A bar stage whose ``mode`` property raises: ``getattr(stage, "mode", None)`` only hides AttributeError, so the fault reaches the step's OUTER handler."""
+
+    def __init__(self, exc):
+        self._exc = exc
+
+    @property
+    def mode(self):
+        raise self._exc("the stage's mode could not be read")
+
+
+class _BarsIterRaises:
+    def __iter__(self):
+        raise RuntimeError("the bars cannot be walked")
+
+    def __bool__(self):
+        return True
+
+
+class _SeriesWithBadBars:
+    bars = _BarsIterRaises()
+
+
+class _StageWithBadBars:
+    mode = "on"
+
+    def trading_series(self, interval, now=None):
+        return _SeriesWithBadBars()
+
+
+def test_a_tape_publish_fault_of_another_class_stopped_the_cycle():
+    """The tape step never raises, whatever the class of the fault (a cycle never raises): a ``RuntimeError``, a ``ValueError``, a ``KeyError``, a ``TypeError`` or an
+    ``OSError`` raised where the inner handlers do not reach it leaves the cycle going and the chart's last tape in place. Narrowing the outer ``except Exception`` to one
+    class (a planted defect of Part S, ``ZeroDivisionError``) would let every other class out."""
+    import pytest
+
+    for exc in (RuntimeError, ValueError, KeyError, TypeError, OSError):
+        app = App(_ModeRaises(exc))
+        last = object()
+        app.dashboard.minute_tape = last
+        try:
+            app._publish_minute_tape(FIN)
+        except Exception as raised:
+            pytest.fail(f"{exc.__name__} stopped the cycle: {raised!r}")
+        assert app.dashboard.minute_tape is last, f"{exc.__name__}: the last good tape was replaced by a faulted one"
+    app = App(_StageWithBadBars())
+    last = object()
+    app.dashboard.minute_tape = last
+    app._publish_minute_tape(FIN)                 # the series' bars raise while they are copied
+    assert app.dashboard.minute_tape is last
+
+
+def test_a_gate_inputs_publish_fault_of_another_class_stopped_the_cycle():
+    """The same for the gate's inputs: a gate that raises any class of exception leaves the last good inputs and does not stop the cycle."""
+    import pytest
+
+    class Gate:
+        def __init__(self, exc):
+            self.exc = exc
+
+        def inputs_for(self, day):
+            raise self.exc("the prepared inputs could not be read")
+
+    for exc in (RuntimeError, ValueError, KeyError, TypeError, OSError):
+        app = App(_stage(), Gate(exc))
+        last = object()
+        app.dashboard.gate_inputs = last
+        try:
+            app._publish_gate_inputs(FIN)
+        except Exception as raised:
+            pytest.fail(f"{exc.__name__} stopped the cycle: {raised!r}")
+        assert app.dashboard.gate_inputs is last
