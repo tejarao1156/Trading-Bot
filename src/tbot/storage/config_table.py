@@ -71,6 +71,7 @@ from tbot.config import (
     HELD_WATCH_ACT_REFUSAL,
     HELD_WATCH_MODES,
     HELD_WATCH_RANGES,
+    LONG_TERM_ENTRY_GATES,
     LONG_TERM_ENTRY_READ_MODES,
     LONG_TERM_RANGES,
     MACD_RSI_RANGES,
@@ -369,6 +370,8 @@ FORMATS: dict[str, tuple[Callable[[str], bool], str]] = {
     # back and a legal row. `enforce_profile` pins a prod profile to `off`.
     "long_term_entry_read_mode": (lambda v: v in LONG_TERM_ENTRY_READ_MODES,
                                   '"off", "shadow", "read" or "read_resend"'),
+    # LONG-TERM-F2-GATE (G-W, 6 Dec 2026): two words, exact lower case. A row of any other spelling is refused, never read as the nearest.
+    "long_term_entry_gate": (lambda v: v in LONG_TERM_ENTRY_GATES, '"multi_tf" or "legacy_1m"'),
     "held_watch_mode": (
         lambda v: v in HELD_WATCH_MODES,
         f'"off" or "publish" -- {HELD_WATCH_ACT_REFUSAL}: "act" is reserved for the engine acting '

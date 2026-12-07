@@ -28,7 +28,8 @@ from tests.page_harness import js, run_page
 NOW = dt.datetime(2026, 10, 2, 12, 0, tzinfo=dt.UTC)
 MODE_KEYS = ("long_term_mode", "opening_drive_mode", "macd_rsi_mode", "signal_desk_mode", "held_read_mode",
              "held_watch_mode", "exit_trend_mode", "chart_gate_mode", "earnings_blackout_mode",
-             "long_term_entry_read_mode")
+             "long_term_entry_read_mode", "long_term_entry_gate")
+# G-W (6 Dec 2026): `long_term_entry_gate` is the eleventh string mode (multi_tf / legacy_1m); it has no rollback line on purpose.
 STRATEGY_MODE_KEYS = ("long_term_mode", "opening_drive_mode", "macd_rsi_mode", "signal_desk_mode")
 NOT_MODES = {"expiry_no_open_after", "account_type", "profile"}      # the other keys of config_table.FORMATS
 

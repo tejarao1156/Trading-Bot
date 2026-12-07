@@ -94,6 +94,7 @@ def pytest_configure(config):
     if config is None or not config.getoption("--network"):
         install_the_third_party_host_guard()
     ship_the_paper_loss_switches_on_for_the_old_suite()
+    hold_the_long_term_entry_gate_at_the_old_rule_for_the_old_suite()
 
 
 def pytest_unconfigure(config):
@@ -103,6 +104,40 @@ def pytest_unconfigure(config):
         module.uninstall()
     uninstall_the_third_party_host_guard()
     put_the_paper_loss_switches_back()
+    put_the_long_term_entry_gate_back()
+
+
+LONG_TERM_ENTRY_GATE_KEY = "long_term_entry_gate"
+_shipped_entry_gate: dict[str, object] = {}
+"""G-W (6 Dec 2026): ``long_term_entry_gate`` as shipped (``multi_tf``), kept while the suite runs it at ``legacy_1m``. Empty when not held."""
+
+
+def hold_the_long_term_entry_gate_at_the_old_rule_for_the_old_suite() -> None:
+    """Run the whole session with ``long_term_entry_gate`` ``legacy_1m``, from COLLECTION onward.
+
+    The F2 gate (G-W, 6 Dec 2026) ships ON (``multi_tf``): it refuses every ``long_term`` buy that has no prepared inputs, a bar book
+    ``on`` and a passing rule. About twenty test files call ``_long_term_intents`` or ``_make_proposer`` with ``load_config(...)`` built
+    at import (some at MODULE level) and expect the old one-minute rule's intents; a fixture that patched only per test would leave the
+    module-level configurations carrying ``multi_tf``. The same pattern as :func:`ship_the_paper_loss_switches_on_for_the_old_suite`.
+    The tests of the gate itself request ``real_long_term_entry_gate`` (or set the key on the configuration they build).
+    """
+    try:
+        from tbot.config import DEFAULTS
+    except Exception:
+        return
+    if LONG_TERM_ENTRY_GATE_KEY in DEFAULTS and LONG_TERM_ENTRY_GATE_KEY not in _shipped_entry_gate:
+        _shipped_entry_gate[LONG_TERM_ENTRY_GATE_KEY] = DEFAULTS[LONG_TERM_ENTRY_GATE_KEY]
+        DEFAULTS[LONG_TERM_ENTRY_GATE_KEY] = "legacy_1m"
+
+
+def put_the_long_term_entry_gate_back() -> None:
+    try:
+        from tbot.config import DEFAULTS
+    except Exception:
+        return
+    for key, value in _shipped_entry_gate.items():
+        DEFAULTS[key] = value
+    _shipped_entry_gate.clear()
 
 
 PAPER_LOSS_SWITCHES = ("paper_loss_halts_enabled", "paper_friction_budget_enabled")
@@ -1302,6 +1337,26 @@ def real_paper_loss_switches():
     off on paper, ``tests/test_paper_loss_halts_off.py``) requests this fixture and then reads them
     as shipped. Nothing else should ask for it.
     """
+
+
+@pytest.fixture
+def real_long_term_entry_gate():
+    """Opt out of ``_the_long_term_entry_gate_is_the_old_rule_unless_a_test_asks``: the test reads ``long_term_entry_gate`` as shipped
+    (``multi_tf``). The tests of the F2 gate itself, and any test of the shipped default, request it. Nothing else should."""
+
+
+@pytest.fixture(autouse=True)
+def _the_long_term_entry_gate_is_the_old_rule_unless_a_test_asks(request, monkeypatch):
+    """No existing test meets the F2 gate by accident (G-W, 6 Dec 2026). The whole session holds the DEFAULT at ``legacy_1m``
+    (:func:`hold_the_long_term_entry_gate_at_the_old_rule_for_the_old_suite`) and this fixture holds it there for each test, unless the
+    test requests ``real_long_term_entry_gate`` (then the shipped ``multi_tf``) or sets the key on the configuration it builds."""
+    from tbot.config import DEFAULTS
+
+    if "real_long_term_entry_gate" in request.fixturenames:
+        monkeypatch.setitem(DEFAULTS, LONG_TERM_ENTRY_GATE_KEY,
+                            _shipped_entry_gate.get(LONG_TERM_ENTRY_GATE_KEY, DEFAULTS[LONG_TERM_ENTRY_GATE_KEY]))
+        return
+    monkeypatch.setitem(DEFAULTS, LONG_TERM_ENTRY_GATE_KEY, "legacy_1m")
 
 
 @pytest.fixture(autouse=True)

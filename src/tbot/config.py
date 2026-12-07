@@ -59,6 +59,7 @@ __all__ = [
     "HELD_WATCH_RANGES",
     "HELD_WATCH_ROLLBACK",
     "LEARNING_ARCHIVE_ROLLBACK",
+    "LONG_TERM_ENTRY_GATES",
     "LONG_TERM_ENTRY_READ_MODES",
     "LONG_TERM_ENTRY_READ_PINNED",
     "LONG_TERM_ENTRY_READ_ROLLBACK",
@@ -2016,6 +2017,14 @@ DEFAULTS: dict[str, Any] = {
     # value but the default is kept by `standing_rollback_rows`, because deleting it re-seeds the
     # default. An unreadable value reads `off`, never the nearest mode. The key is NEW.
     "long_term_entry_read_mode": "read_resend",
+    # --- LONG-TERM-F2-GATE (G-W, 6 Dec 2026) --- WHEN `long_term` may buy. `multi_tf` (the default): the operator's new rule F2 (R-D's
+    # pre-registered rule; 1-, 5- and 15-minute bars all agree with the side of a 0.15% move from the open; not a calm day; one buy a
+    # day) decides, inside `long_term`, before its picker; everything after (the picker, R2 to R23, the exits, the money limits) is
+    # `long_term`'s own. `legacy_1m`: the old one-minute rule, which the operator STOPPED on 6 Dec 2026. It is NOT the way to stop
+    # buying: set `long_term_mode` to `shadow` (from the next cycle, no restart) or `long_term_enabled` false (then a restart). A value
+    # that is neither word, or no value at all, reads `multi_tf` (unknown restrains: the gate only refuses). No rollback row and no
+    # prod pin on purpose (`long_term` is pinned off on prod). The key is NEW.
+    "long_term_entry_gate": "multi_tf",
     # --- TIER-PROMOTION (5 Nov 2026) --- docs/audit/research/dashboard-and-shadow-learning-
     # redesign-2026-11-05.md section 6. The operator: "right now one thing is working good
     # [long_term], so you'll be having that in the ... paper money, apart from it, everything
@@ -3573,6 +3582,13 @@ Declared once and read by every door: ``config_table.FORMATS`` (a settings row),
 none of the four is NEVER read as the nearest one: it reads ``off``, the reading that changes nothing.
 """
 
+LONG_TERM_ENTRY_GATES: tuple[str, ...] = ("multi_tf", "legacy_1m")
+"""The values ``long_term_entry_gate`` may hold, from ANY source (LONG-TERM-F2-GATE, G-W, 6 Dec 2026). Declared once and read by every door
+(``config_table.FORMATS``, the environment door ``TBOT_LONG_TERM_ENTRY_GATE``, the Switches page). ``multi_tf`` (the default) first.
+Equal to ``tbot.paper_trading.compute.long_term_entry_gate.ENTRY_GATE_VALUES`` (a test holds the two equal: the gate module imports no
+configuration module). A word that is neither is NEVER read as ``legacy_1m``: it reads ``multi_tf``, the reading that only refuses.
+There is NO rollback dict for this key: ``legacy_1m`` is the rule the operator stopped."""
+
 LONG_TERM_ENTRY_READ_PINNED: dict[str, Any] = {"long_term_entry_read_mode": "off"}
 """Keys a PROD profile runs at exactly this value, whatever any source says (LONG-TERM-ENTRY-READ, wave 3).
 
@@ -4423,6 +4439,14 @@ def _refuse_meaningless(env_name: str, key: str, value: Any) -> Any:
             return normal
         why = f"is not one of {list(LONG_TERM_ENTRY_READ_MODES)}"
         replacement = "off"
+    elif key == "long_term_entry_gate":
+        # LONG-TERM-F2-GATE (G-W, 6 Dec 2026): an unreadable value is NEVER read as the old rule `legacy_1m` (which the operator stopped):
+        # it is refused at ERROR and the gate runs (`multi_tf`), the reading that only refuses a buy.
+        normal = str(value).strip().lower()
+        if normal in LONG_TERM_ENTRY_GATES:
+            return normal
+        why = f"is not one of {list(LONG_TERM_ENTRY_GATES)}"
+        replacement = "multi_tf"
     elif key == "held_watch_mode":
         # Two spellings are real and `act` is not one of them (HELD-WATCH-A). An unreadable mode
         # is read as OFF -- the loop as it was -- never as `publish`: a value the operator typed

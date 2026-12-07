@@ -9123,8 +9123,8 @@ def _earnings_blackout_detail(cfg: Mapping[str, Any], rows_table: Mapping[str, A
 
 _MODE_KEYS = ("long_term_mode", "opening_drive_mode", "macd_rsi_mode", "signal_desk_mode", "held_read_mode",
               "held_watch_mode", "exit_trend_mode", "chart_gate_mode", "earnings_blackout_mode",
-              "long_term_entry_read_mode")
-"""The ten string settings the Switches page listed none of. ``tests/test_p21w2_switch_string_modes.py`` fails the
+              "long_term_entry_read_mode", "long_term_entry_gate")
+"""The eleven string settings the Switches page listed none of. ``tests/test_p21w2_switch_string_modes.py`` fails the
 build when ``config_table.FORMATS`` gains a mode that is not here."""
 
 
@@ -9136,7 +9136,8 @@ def _mode_legal() -> dict[str, tuple[str, ...]]:
             "held_read_mode": tuple(c.HELD_READ_MODES), "held_watch_mode": tuple(c.HELD_WATCH_MODES),
             "exit_trend_mode": tuple(c.TREND_MODES), "chart_gate_mode": tuple(c.CHART_GATE_MODES),
             "earnings_blackout_mode": tuple(c.EARNINGS_BLACKOUT_MODES),
-            "long_term_entry_read_mode": tuple(c.LONG_TERM_ENTRY_READ_MODES)}
+            "long_term_entry_read_mode": tuple(c.LONG_TERM_ENTRY_READ_MODES),
+            "long_term_entry_gate": tuple(c.LONG_TERM_ENTRY_GATES)}
 
 
 _MODE_LEGAL: dict[str, tuple[str, ...]] = _mode_legal()
@@ -9145,14 +9146,16 @@ _MODE_LEGAL: dict[str, tuple[str, ...]] = _mode_legal()
 _MODE_ROLLBACK: dict[str, str | None] = {
     "long_term_mode": None, "opening_drive_mode": "shadow", "macd_rsi_mode": "shadow",
     "signal_desk_mode": "shadow", "held_read_mode": "off", "held_watch_mode": "off", "exit_trend_mode": "off",
-    "chart_gate_mode": "veto", "earnings_blackout_mode": "full", "long_term_entry_read_mode": "off"}
+    "chart_gate_mode": "veto", "earnings_blackout_mode": "full", "long_term_entry_read_mode": "off",
+    "long_term_entry_gate": None}
 """The documented way back for each mode (the dated entries of CLAUDE.md sections 3 to 7): ``shadow`` for the three
 strategies that ship in shadow, ``off`` for the held reads and the chart-reading exit, ``full`` for the earnings
 blackout, ``off`` for the long_term entry read (LONG-TERM-ENTRY-READ; ``read`` and ``shadow`` are steps down, not the
 way back), and ``veto`` for the chart gate (``config.py``: "The one row back is `chart_gate_mode` veto";
 ``docs/chart-gate.md``). ``record`` is the paper default, so a line that said ``record`` changed nothing (W2).
 ``long_term_mode`` has NO way back through this key: ``shadow`` would STOP paper trading of ``long_term``; its
-rollback is four other rows (``config.LONG_TERM_ROLLBACK``), said in ``rollback_note``."""
+rollback is four other rows (``config.LONG_TERM_ROLLBACK``), said in ``rollback_note``. ``long_term_entry_gate`` has none either, on purpose:
+its other value ``legacy_1m`` is the one-minute rule the operator stopped on 6 Dec 2026 (G-W); to stop buying, ``long_term_mode`` ``shadow``."""
 
 _MODE_WHAT: dict[str, str] = {
     "long_term_mode": "act: long_term may place a paper order. shadow: it reads the market and records graded "
@@ -9180,7 +9183,11 @@ _MODE_WHAT: dict[str, str] = {
                                 "contract is read fresh and the read is recorded, and nothing is decided on it. "
                                 "read: the entry is priced off a fresh read of the chosen contract and every risk "
                                 "rule judges that price again. read_resend: read, and a cancelled entry that filled "
-                                "nothing is sent once more at a new fresh read. A prod profile always runs off."}
+                                "nothing is sent once more at a new fresh read. A prod profile always runs off.",
+    "long_term_entry_gate": "multi_tf: long_term buys only when the F2 rule passes (a 0.15% move from the open; the newest closed "
+                            "1-, 5- and 15-minute bars all agree with it; not a calm day; one buy a day). legacy_1m: the old "
+                            "one-minute rule, which the operator stopped on 6 Dec 2026. To stop buying, set long_term_mode to "
+                            "shadow (from the next cycle, no restart)."}
 
 _MODE_VALUE_SAYS: dict[str, dict[str, str]] = {
     "long_term_mode": {
@@ -9223,7 +9230,11 @@ _MODE_VALUE_SAYS: dict[str, dict[str, str]] = {
         "read": "the entry is priced off a fresh read of the chosen contract, and every risk rule judges that "
                 "price again; a failed read falls back to the chain row.",
         "read_resend": "read, and a cancelled entry that filled nothing is sent once more at a new fresh read "
-                       "(the paper default)."}}
+                       "(the paper default)."},
+    "long_term_entry_gate": {
+        "multi_tf": "long_term buys only when the F2 rule passes (the paper default).",
+        "legacy_1m": "the old one-minute rule, which the operator stopped on 6 Dec 2026. It is not the way to stop buying: "
+                     "set long_term_mode to shadow."}}
 """What each legal value of each mode does, in the words of the dated entries, so a line the page offers never
 changes more than it says (W2). ``tests/test_p21w2_switch_string_modes.py`` fails when a legal value has no line."""
 
@@ -9356,6 +9367,10 @@ def _switch_modes(cfg: Mapping[str, Any], pinned: Collection[str], rows_table: M
 
 def _mode_rollback_note(key: str) -> str:
     """Why a mode has no single way-back line, and what its rollback is instead (``long_term_mode`` only)."""
+    if key == "long_term_entry_gate":
+        return ("legacy_1m is the old one-minute rule, which the operator stopped on 6 Dec 2026; it is not a way back. To stop "
+                "buying, set long_term_mode to shadow (from the next cycle, no restart; held lots still exit) or "
+                "long_term_enabled to false (then a restart).")
     if key != "long_term_mode":
         return ""
     try:

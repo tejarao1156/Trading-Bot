@@ -37,6 +37,8 @@ KNOWN_DEFAULTS = {
     "paper_loss_halts_enabled": "conftest holds it True for the old suite "
                                 "(ship_the_paper_loss_switches_on_for_the_old_suite)",
     "paper_friction_budget_enabled": "conftest holds it True for the old suite",
+    "long_term_entry_gate": "conftest holds it legacy_1m for the old suite (G-W, 6 Dec 2026: "
+                            "hold_the_long_term_entry_gate_at_the_old_rule_for_the_old_suite); shipped is multi_tf",
 }
 KNOWN_CONSTANTS = {
     "CHAIN_CONCURRENCY": "conftest builds the chain at 1 unless a test asks "
@@ -100,4 +102,5 @@ def test_the_two_known_differences_are_still_differences():
         assert shipped["constants"][key] != repr(getattr(wc, key)), (
             f"the suite no longer differs from shipped on {key}: remove it from KNOWN_CONSTANTS")
     assert shipped["defaults"]["paper_loss_halts_enabled"] == "False"
+    assert shipped["defaults"]["long_term_entry_gate"] == "'multi_tf'", "the shipped default of the F2 gate is multi_tf"
     assert shipped["constants"]["CHAIN_CONCURRENCY"] == "6"
