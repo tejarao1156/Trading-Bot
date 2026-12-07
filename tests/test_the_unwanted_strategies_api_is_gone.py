@@ -117,6 +117,20 @@ def test_all_trades_stopped_answering(snapshot, tmp_path):
     assert "lab_note" not in body and "shadow_totals_note" not in body
 
 
+def test_all_trades_dropped_the_paper_note_with_the_lab_notes(snapshot, tmp_path):
+    """The two Lab notes went; the paper note (what a paper row is, and that it is after fees) stays. Review mutant M18 (``paper_note`` dropped) survived the first tests."""
+    from tbot.storage.db import connect, migrate
+
+    conn = connect(tmp_path / "tbot.sqlite3")
+    migrate(conn)
+    app = create_app(DashboardState(
+        config={**load_config(env={}), "data_dir": str(tmp_path), "dry_run": True},
+        portfolio=Portfolio(starting_cash=5000.0), registry=SourceRegistry(), snapshot=snapshot, conn=conn))
+    body = TestClient(app).get("/api/all_trades?days=5").json()
+    note = body.get("paper_note")
+    assert isinstance(note, str) and "after fees" in note and "never excluded as degraded" in note, body.get("paper_note")
+
+
 def test_the_feature_list_still_named_a_removed_feature(client):
     c, _ = client
     body = c.get("/api/features").json()
