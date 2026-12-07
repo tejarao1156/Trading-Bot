@@ -22,14 +22,14 @@ EXPECTED_IDS = (*SEED_IDS, "long-term-off", "long-term-f2-gate",      # 7 Dec 20
                 "long-term-r17-span-lift")                         # 7 Dec 2026 (night join): the R17 spanning lift's row (R17-SPAN-LIFT)
 """The exact id set of the real table, in order. A group that adds a row appends its id here (the removal's rows come last)."""
 
-EXPECTED_PENDING: frozenset[str] = frozenset({"long-term-r17-span-lift"})   # 7 Dec 2026 (night join): pending until the go-live commit stamps it
+EXPECTED_PENDING: frozenset[str] = frozenset()   # 7 Dec 2026 (night join): the go-live commit stamped the R17 spanning lift's row
 """The ids of the real table that are PENDING (no time, no commit). Today none (the J28 go-live commit of 29 Nov 2026 cleared the three). A group adds
 its row as pending and lists it here; the go-live commit stamps the removal's rows and empties this set again."""
 
-LAST_LISTED_COMMIT = "0b1c048f"      # 7 Dec 2026: the F2 gate row (G-W) is the last listed build; ``long-term-off`` carries no commit
+LAST_LISTED_COMMIT = "5c13cfe7"      # 7 Dec 2026 (night join): the R17 spanning lift's row, stamped by the go-live commit, is the last listed build (it was "0b1c048f", the F2 gate)
 """The commit of the last row of the real table that carries one. The go-live commit stamps the removal's rows with the pre-go-live commit and edits this."""
 
-LAST_COMMIT_WITH_THREE_SEEDS_PENDING = "0b1c048f"      # 7 Dec 2026: the F2 gate row (after the three seeds) carries a commit, so it is the last one
+LAST_COMMIT_WITH_THREE_SEEDS_PENDING = "5c13cfe7"      # 7 Dec 2026 (night join): the R17 spanning lift's row (after the three seeds) carries a commit, so it is the last one
 """The last commit among the rows when the three seed rows ``PENDING_SEEDS`` are turned back into pending rows (the table before the J28 go-live commit)."""
 PENDING_SEEDS = ("stop-2readings", "first-entry-20", "build-id-token")
 
