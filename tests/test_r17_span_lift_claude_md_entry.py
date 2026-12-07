@@ -199,7 +199,7 @@ def test_the_top_of_the_file_had_no_rollback_paragraph_for_the_lift():
     assert TOP_START in CLAUDE
     assert CLAUDE.index(PRACTICE_TOP) < CLAUDE.index(TOP_START) < CLAUDE.index("\n## 1. Time and dates")
     top = _top()
-    for words in ("take it out first", f"--set {KEY}=false", "`git revert --no-commit`", "`git log -1 --format=%H -- tests/test_r17_span_lift_claude_md_entry.py`", "newest first",
+    for words in ("take it out first", f"--set {KEY}=false", "`git revert --no-commit ", "`git log -1 --format=%H -- tests/test_r17_span_lift_claude_md_entry.py`", "newest first",
                   "the tree of `d8fd691d`", "`tests/test_r17_span_lift_claude_md_entry.py`", "the paragraph above (the practice copy) applies as written"):
         assert words in top, words
 
