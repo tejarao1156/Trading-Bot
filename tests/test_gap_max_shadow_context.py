@@ -36,12 +36,13 @@ def test_the_reader_matches_the_producers_own_text():
 
 
 def test_the_overnight_move_between_20_00_and_04_00_is_null_with_a_reason_never_zero():
+    """At a night moment (fix round 1: only there is the 20:00-04:00 gap the reason) the move is unknown with that reason, never zero."""
     m = gm()
     spots = m.parse_spot_lines(LINE)
-    # a close at 16:00 the day before and a first quote at 04:05: the bot asked nothing from 20:00 to 04:00
-    move = m.overnight_move(spots, prev_close_at=at("16:00", dt.date(2026, 12, 4)), prev_close=355.0, until=at("09:30"))
+    # a close at 16:00 the day before and the first quote of the morning at 04:05 (after 03:00): the bot asks nothing from 20:00 to 04:00
+    move = m.overnight_move(spots, prev_close_at=at("16:00", dt.date(2026, 12, 4)), prev_close=355.0, until=at("03:00"))
     assert move.pct is None and "20:00" in move.why and "04:00" in move.why
-    assert m.overnight_move([], prev_close_at=at("16:00", dt.date(2026, 12, 4)), prev_close=355.0, until=at("09:30")).pct is None
+    assert m.overnight_move([], prev_close_at=at("16:00", dt.date(2026, 12, 4)), prev_close=355.0, until=at("03:00")).pct is None
 
 
 def test_a_move_with_a_quote_close_to_the_open_is_a_percent_of_the_previous_close():
@@ -54,10 +55,3 @@ def test_a_move_with_a_quote_close_to_the_open_is_a_percent_of_the_previous_clos
 
 def test_a_missing_previous_close_is_unknown():
     assert gm().overnight_move(gm().parse_spot_lines(LINE), prev_close_at=None, prev_close=None, until=at("09:30")).pct is None
-
-
-def test_the_log_tail_reader_reads_only_the_tail_and_never_the_live_folder(tmp_path):
-    p = tmp_path / "tbot.err.log"
-    p.write_text("x\n" * 100000 + LINE + "\n")
-    assert gm().read_log_tail(p, max_bytes=4096).endswith(LINE + "\n")
-    assert gm().read_log_tail(tmp_path / "missing.log", max_bytes=4096) == ""

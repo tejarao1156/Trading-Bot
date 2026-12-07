@@ -34,9 +34,10 @@ def _patched(monkeypatch):
 
 def test_the_script_block_builds_section_5e_for_a_recorded_session(monkeypatch, tmp_path):
     day = _patched(monkeypatch)
+    monkeypatch.setattr(gm(), "FIRST_COUNTED_DAY", day)         # fix round 1: lots before the first counted day are not read; the fixture session stands in for it
     x = arm_lot(day=day, opened="10:20", closed="15:41")
     arms = types.SimpleNamespace(arm_lots={day: ((x, "order-1"),)}, clean_days=frozenset({day}))
-    report = _script()._gap_max_report(day, arms, {"rules": {}, "fills": {day: [{"side": "BUY", "price": 8.1, "qty": 1, "spread_at_fill": 0.2, "touch_price": 8.1, "limit_price": 8.15}]}},
+    report = _script()._gap_max_report(day, arms, {"rules": {}, "fills": {day: [{"side": "BUY", "price": 8.1, "qty": 1, "spread_at_fill": 0.2, "touch_price": 8.1, "touch_gap_s": 1.0, "limit_price": 8.15}]}},
                                        data_dir=tmp_path, out_dir=tmp_path)
     assert report.json["version"] == gm().gm_version()
     assert report.json["lots"][0]["judged"] is False                      # no record of the gate's readings on the order, and no held path

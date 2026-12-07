@@ -153,26 +153,26 @@ def test_an_unknown_reading_lot_is_counted_and_a_lot_with_no_record_is_not_judge
 # ---------------------------------------------------------------------------- E3: what the spread cost on the real fills
 def test_the_fill_line_reads_the_touch_and_the_spread_and_never_calls_unknown_zero():
     m = gm()
-    buy = m.fill_given_up({"side": "BUY", "price": 8.10, "qty": 1, "spread_at_fill": 0.20, "touch_price": 8.10, "limit_price": 8.15})
+    buy = m.fill_given_up({"side": "BUY", "price": 8.10, "qty": 1, "spread_at_fill": 0.20, "touch_price": 8.10, "touch_gap_s": 1.0, "limit_price": 8.15})
     assert buy["given_up_usd"] == pytest.approx((8.10 - (8.10 - 0.10)) * 100)       # 10.0: the half spread
     assert buy["concession_usd"] == pytest.approx(0.0)
-    sell = m.fill_given_up({"side": "SELL", "price": 8.00, "qty": 2, "spread_at_fill": 0.20, "touch_price": 8.00, "limit_price": 7.90})
+    sell = m.fill_given_up({"side": "SELL", "price": 8.00, "qty": 2, "spread_at_fill": 0.20, "touch_price": 8.00, "touch_gap_s": 1.0, "limit_price": 7.90})
     assert sell["given_up_usd"] == pytest.approx(((8.00 + 0.10) - 8.00) * 100 * 2)
     assert sell["concession_usd"] == pytest.approx(0.0)
-    paid_under = m.fill_given_up({"side": "SELL", "price": 7.90, "qty": 1, "spread_at_fill": 0.20, "touch_price": 8.00, "limit_price": 7.90})
+    paid_under = m.fill_given_up({"side": "SELL", "price": 7.90, "qty": 1, "spread_at_fill": 0.20, "touch_price": 8.00, "touch_gap_s": 1.0, "limit_price": 7.90})
     assert paid_under["concession_usd"] == pytest.approx(10.0)        # a sell below the touch gave up $0.10 a share
     assert paid_under["given_up_usd"] == pytest.approx(20.0)
-    paid_over = m.fill_given_up({"side": "BUY", "price": 8.20, "qty": 1, "spread_at_fill": 0.20, "touch_price": 8.10, "limit_price": 8.20})
+    paid_over = m.fill_given_up({"side": "BUY", "price": 8.20, "qty": 1, "spread_at_fill": 0.20, "touch_price": 8.10, "touch_gap_s": 1.0, "limit_price": 8.20})
     assert paid_over["concession_usd"] == pytest.approx(10.0)
     for missing in ({"touch_price": None}, {"spread_at_fill": None}, {"price": None}):
-        rec = {"side": "BUY", "price": 8.1, "qty": 1, "spread_at_fill": 0.2, "touch_price": 8.1, "limit_price": 8.15, **missing}
+        rec = {"side": "BUY", "price": 8.1, "qty": 1, "spread_at_fill": 0.2, "touch_price": 8.1, "touch_gap_s": 1.0, "limit_price": 8.15, **missing}
         out = m.fill_given_up(rec)
         assert out["given_up_usd"] is None and out["why"]
 
 
 def test_the_fill_line_says_what_it_does_not_claim():
     m = gm()
-    lines = m.fill_lines([{"side": "BUY", "price": 8.1, "qty": 1, "spread_at_fill": 0.2, "touch_price": 8.1, "limit_price": 8.15}])
+    lines = m.fill_lines([{"side": "BUY", "price": 8.1, "qty": 1, "spread_at_fill": 0.2, "touch_price": 8.1, "touch_gap_s": 1.0, "limit_price": 8.15}])
     text = "\n".join(lines)
     assert "fills at the touch" in text and "not measured" in text
     assert "saving" not in text.lower().replace("not a saving", "")
