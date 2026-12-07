@@ -19,15 +19,15 @@ ARMS_VERSION_AT_THE_BASE = "wa425bfd0d"
 def _sbk(*, peak5=True, peak15=True, peak1=True, sign=1):
     """Series of 1, 5 and 15 minutes for a fill at 10:20. First peaks: k1 confirmed by the bar ending 10:21 (known 10:21:40), k5 by the bar ending 10:25 (known 10:25:40),
     k15 by the bar ending 10:30 (known 10:30:40). ``sign`` -1 gives the mirror (a put's falling histogram)."""
-    s1 = [0.0] * 49 + ([1.0, 2.0, 1.5] if peak1 else [1.0, 2.0, 3.0])
-    s5 = [0.0] * 9 + ([1.0, 2.0, 1.5, 1.0, 0.5, 0.2] if peak5 else [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    s1 = [0.0] * 48 + ([1.0, 2.0, 1.5] if peak1 else [1.0, 2.0, 3.0])
+    s5 = [0.0] * 8 + ([1.0, 2.0, 1.5, 1.0, 0.5, 0.2] if peak5 else [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
     s15 = [0.0, 1.0, 2.0, 1.5, 1.0] if peak15 else [0.0, 1.0, 2.0, 3.0, 4.0]
     return {1: series(1, [sign * x for x in s1]), 5: series(5, [sign * x for x in s5]), 15: series(15, [sign * x for x in s15])}
 
 
 def _good(sbk):
     """The order's record of the gate's readings, equal to the series at bar 5 of each timeframe."""
-    return {"readings": [{"k": k, "bar_end": sbk[k].point(5).bar_end.isoformat(), "macd_hist": sbk[k].point(5).hist, "rsi": None} for k in (1, 5, 15)]}
+    return {"readings": [{"k": k, "bar_end": sbk[k].point(3).bar_end.isoformat(), "macd_hist": sbk[k].point(3).hist, "rsi": None} for k in (1, 5, 15)]}
 
 
 # ---------------------------------------------------------------------------- the keyword on the live replay

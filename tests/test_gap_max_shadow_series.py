@@ -200,7 +200,7 @@ def test_the_hist_series_differed_from_the_gates_readings():
     for k in (1, 5, 15):
         s = gm().HistSeries.build(finals, prior, o, c, k)
         checked = 0
-        for j in (20, 40, 60):
+        for j in (5, 15, 24):
             p = s.point(j)
             assert p is not None and p.hist is not None
             bars = H.final_bars(day, p.known_at)

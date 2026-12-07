@@ -24,10 +24,10 @@ def _lot(day: dt.date, hour: int, *, effect: float = 20.0, live: float = -10.0, 
     return ea.PairedLot(day, o, o + dt.timedelta(minutes=30), live, live + effect, live, live + effect, hand)
 
 
-def _series(n_days: int, per_day: int = 2, **kw) -> list[ea.PairedLot]:
+def _series(n_days: int, per_day: int = 2, *, start: dt.date = dt.date(2026, 12, 7), **kw) -> list[ea.PairedLot]:
     jitter = [0.0, 3.0, -3.0, 6.0, -6.0]
     out = []
-    for i, d in enumerate(_days(n_days)):
+    for i, d in enumerate(_days(n_days, start)):
         for h in range(per_day):
             e = kw.get("effect", 20.0) + jitter[(i + h) % 5]
             out.append(_lot(d, 10 + 2 * h, **{**kw, "effect": e}))

@@ -499,13 +499,15 @@ def check_parity(series_by_k: Mapping[int, HistSeries] | None, rule_record: Mapp
         pt = None if s is None or end.tzinfo is None else s.by_end(end)
         if pt is None:
             return Parity(False, checked, f"k={k}: no bar of ours ends at the recorded bar_end {r.get('bar_end')}")
+        compared = False
         for name, ours, scale in (("macd_hist", pt.hist, 1.0), ("rsi", pt.rsi, 1e3)):
             rec = r.get(name)
             if rec is None:
                 continue
             if ours is None or abs(float(rec) - ours) > PARITY_TOLERANCE * max(1.0, abs(float(rec))) * scale:
                 return Parity(False, checked, f"k={k}: {name} recorded {rec} against ours {ours}")
-        checked += 1
+            compared = compared or name == "macd_hist"
+        checked += 1 if compared else 0
     return Parity(True, checked, None)
 
 
@@ -859,7 +861,7 @@ def read_log_tail(path: Any, *, max_bytes: int = 4_000_000) -> str:
             fh.seek(0, 2)
             size = fh.tell()
             fh.seek(max(0, size - max_bytes))
-            return fh.read().decode("utf-8", "replace")
+            return fh.read().decode("utf-8", "ignore")
     except OSError:
         return ""
 
