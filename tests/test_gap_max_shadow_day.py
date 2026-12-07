@@ -20,7 +20,7 @@ def _day():
 
 def test_the_buy_readings_use_one_continuous_atr_series_and_the_bar_the_bot_had():
     """HG5 is side x histogram / ATR14 of the 5-minute bars: the last three prior sessions then today, up to the bar the bot HAD at the fill (known by the fill)."""
-    _day_, o, c, finals, prior = _day()
+    *_, o, c, finals, prior = _day()
     m = gm()
     fill = o + dt.timedelta(minutes=95)
     r = m.buy_readings(finals, prior, o, c, fill, 1)
@@ -43,7 +43,7 @@ def test_the_buy_readings_use_one_continuous_atr_series_and_the_bar_the_bot_had(
 
 
 def test_a_reading_before_the_first_bar_is_unknown_and_never_zero():
-    _day_, o, c, finals, prior = _day()
+    *_, o, c, finals, prior = _day()
     r = gm().buy_readings(finals, prior, o, c, o + dt.timedelta(seconds=30), 1)
     assert all(v is None for v in r.values())
 
