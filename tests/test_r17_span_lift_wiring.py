@@ -107,6 +107,7 @@ def test_a_pending_spanning_lift_row_was_called_listed_by_the_unlisted_check():
 def test_the_spanning_lift_row_changed_another_rows_period():
     """Adding the row moved no live row: the others keep their ids, order and instants."""
     ids = [c.id for c in pc.PAPER_CHANGES]
-    assert ids[-1] == "long-term-r17-span-lift" and ids[-2] == "long-term-f2-gate"
+    # 7 Dec 2026 (the Tesla chart, fix round 1): the chart's pending row `tsla-chart` is appended after this row, so the row is checked by its place beside the F2 gate's
+    assert ids[ids.index("long-term-r17-span-lift") - 1] == "long-term-f2-gate" and ids[-1] in ("long-term-r17-span-lift", "tsla-chart")
     f2 = next(c for c in pc.PAPER_CHANGES if c.id == "long-term-f2-gate")
     assert dataclasses.replace(f2).written_at == dt.datetime(2026, 12, 7, 6, 16, 0, tzinfo=pc.ET)

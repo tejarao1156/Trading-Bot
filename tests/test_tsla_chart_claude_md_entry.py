@@ -24,10 +24,16 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
 INDEX = (ROOT / "src" / "tbot" / "web" / "static" / "index.html").read_text(encoding="utf-8")
 BASE = "53eb019f"
-"""The join head Part P2 was built on (G1, Part S and Part P1 joined). The first part of the revert order leaves exactly this tree."""
+"""The join head Part P2 was built on (G1, Part S and Part P1 joined). The record order (the one before the merge of ``base_tsla``) leaves exactly this tree."""
 MERGES = ("53eb019f", "cc13941c")
 """The merge of Part P1 and the merge of Part S into the G1 head. ``git revert -m 1`` of both leaves the tree of ``G1_HEAD``."""
 G1_HEAD = "101ca415"
+OLD_HEAD = "12cae717"
+"""The head of the chart branch before it merged ``base_tsla`` (the commit that then last edited this test): the first stated order applies only there."""
+JOIN = "cf55edba"
+"""The merge of ``base_tsla`` (``e7611891``, live: the removal group G1, the R17 spanning lift and their go-live commit) into the chart branch, 7 Dec 2026 (chart fix round 1)."""
+LIVE = "e7611891"
+"""The live head the chart branch merged. With the chart joined, the order leaves exactly this tree."""
 THIS = "tests/test_tsla_chart_claude_md_entry.py"
 TRANSCRIPT_NAME = "55d982db-e68e-4765-b261-c38b7ce86505.jsonl"
 PROJECT = "-Users-tejaraognadra-Documents-GitHub-https--github-com-tejarao1156-Trading-Bot-git"
@@ -210,12 +216,16 @@ def test_the_gates_paragraph_claimed_a_gate_nobody_ran():
 
 # ---------------------------------------------------------------------------------------------- the rollback order
 def test_the_top_of_the_file_had_no_rollback_paragraph_for_the_chart():
-    """After the practice copy's paragraph and before section 1; it says to take the chart out first, names both parts and both merges."""
+    """After the night join's paragraph (so after the practice copy's) and before section 1; it says to take the chart out first, before the night join, names the
+    three steps of the order (the commits after the merge, a commit, the merge with ``-m 2``), and keeps the record order of the chart before the merge."""
     assert TOP_START in CLAUDE
-    assert CLAUDE.index(PRACTICE_TOP) < CLAUDE.index(TOP_START) < CLAUDE.index("\n## 1. Time and dates")
+    night = "**Rollback order of the night join of Mon 7 Dec 2026 (the removal G1 and the R17 spanning lift).**"
+    assert CLAUDE.index(PRACTICE_TOP) < CLAUDE.index(night) < CLAUDE.index(TOP_START) < CLAUDE.index("\n## 1. Time and dates")
     top = _top()
-    for words in ("take it out first", "`git revert --no-commit -m 1`", "`git rev-list --first-parent 53eb019f..<the head>`", "newest first", "the tree of `53eb019f`",
-                  "`git revert --no-commit -m 1 53eb019f cc13941c`", "the tree of `101ca415`", "`tests/test_tsla_chart_claude_md_entry.py`", "one restart while flat"):
+    for words in ("take it out first, before the paragraph of the night join", "`git rev-list --first-parent cf55edba..<the head>`", "newest first", "`git commit`",
+                  "`git revert --no-commit -m 2 cf55edba`", "the tree of `e7611891`", "`git rev-list --first-parent 53eb019f..<the head>`", "applies only at `12cae717`",
+                  "the tree of `53eb019f`", "`git revert --no-commit -m 1 53eb019f cc13941c`", "the tree of `101ca415`", "`tests/test_tsla_chart_claude_md_entry.py`",
+                  "one restart while flat"):
         assert words in top, words
 
 
@@ -227,49 +237,85 @@ def _git(cwd: pathlib.Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=600, env=env)
 
 
+def _orders() -> list[list[str]]:
+    """Every ``git revert --no-commit -m 1 <commits>`` of the rollback paragraph: the first is the order for the head with ``base_tsla`` merged, the second is the
+    record of the order before that merge, the third is the record's pair of merges."""
+    found = re.findall(r"`git revert --no-commit -m 1 ((?:[0-9a-f]{8} ?)+)`", _paragraph("**Rollback.**"))
+    assert len(found) == 3, "the rollback paragraph must state the order after the merge, the record order before it and the merge pair of the record"
+    assert found[2].split() == list(MERGES), "the last pair is the record's step for Part P1 and Part S"
+    return [m.split() for m in found[:2]]
+
+
 def _stated_order() -> list[str]:
-    m = re.search(r"`git revert --no-commit -m 1 ((?:[0-9a-f]{8} ?)+)`", _paragraph("**Rollback.**"))
-    assert m, "the rollback paragraph names no commit list"
-    return m.group(1).split()
+    return _orders()[0]
+
+
+def _old_order() -> list[str]:
+    return _orders()[1]
 
 
 def _need_git():
     if not (ROOT / ".git").exists():
         pytest.skip("not a git checkout (no .git)")
-    for sha in (BASE, G1_HEAD, *MERGES):
+    for sha in (BASE, G1_HEAD, OLD_HEAD, JOIN, LIVE, *MERGES):
         assert _git(ROOT, "rev-parse", "--verify", sha + "^{commit}").returncode == 0, f"{sha} is not a commit here"
 
 
 def test_the_stated_commit_list_was_not_the_branch():
-    """Every commit that ``git rev-list --first-parent 53eb019f..<the commit that last edited this test>`` lists, except that commit, is in the stated list, newest
-    first, and the list names nothing else; each named commit exists."""
+    """Every commit that ``git rev-list --first-parent cf55edba..<the commit that last edited this test>`` lists, except that commit, is in the first stated list, newest
+    first, and the list names nothing else; the record list is exactly ``git rev-list --first-parent 53eb019f..12cae717`` without its first commit; each named commit exists."""
     _need_git()
     last = _git(ROOT, "log", "-1", "--format=%H", "--", THIS).stdout.strip()
     assert last, "this test is not committed"
-    listed = _git(ROOT, "rev-list", "--first-parent", f"{BASE}..{last}").stdout.split()
+    listed = _git(ROOT, "rev-list", "--first-parent", f"{JOIN}..{last}").stdout.split()
     assert listed and listed[0] == last
     stated = _stated_order()
     assert [c[:8] for c in listed[1:]] == stated, (stated, [c[:8] for c in listed[1:]])
+    old = _git(ROOT, "rev-list", "--first-parent", f"{BASE}..{OLD_HEAD}").stdout.split()
+    assert old and old[0].startswith(OLD_HEAD)
+    assert [c[:8] for c in old[1:]] == _old_order(), (_old_order(), [c[:8] for c in old[1:]])
+
+
+def _clone_at(tmp: str, commit: str) -> pathlib.Path:
+    clone = pathlib.Path(tmp) / "clone"
+    assert _git(ROOT, "clone", "--shared", "--no-checkout", "--quiet", str(ROOT), str(clone)).returncode == 0
+    assert _git(clone, "checkout", "--quiet", commit).returncode == 0
+    return clone
+
+
+def _revert_all(clone: pathlib.Path, commits) -> None:
+    for commit in commits:
+        done = _git(clone, "revert", "--no-commit", "-m", "1", commit)         # `-m 1` takes the first parent as the mainline; git accepts it on a commit that is not a merge
+        assert done.returncode == 0, f"{commit[:8]}: {done.stdout[-300:]}{done.stderr[-300:]}"
 
 
 def test_the_stated_revert_order_did_not_apply():
-    """In a throwaway shared clone at the commit that last edited this test: the commit itself, then the stated list, newest first, each ``git revert --no-commit -m 1`` (the merge of the G1 fix round is in the list; git accepts ``-m 1`` on a commit that is not a merge),
-    applies clean and leaves exactly the tree of ``53eb019f``; then ``git revert --no-commit -m 1 53eb019f cc13941c`` applies clean and leaves exactly the tree
-    of ``101ca415``. With git and a missing commit it FAILS (it does not skip); with no ``.git`` (an export) it skips."""
+    """In a throwaway shared clone at the commit that last edited this test: the commit itself, then the first stated list, newest first, each ``git revert --no-commit -m 1``
+    applies clean and leaves exactly the tree of the merge ``cf55edba``; after one ``git commit``, ``git revert --no-commit -m 2 cf55edba`` (``-m 2`` keeps the side
+    of ``base_tsla``) applies clean and leaves exactly the tree of ``e7611891``, the live head. With git and a missing commit it FAILS (it does not skip); with no
+    ``.git`` (an export) it skips."""
     _need_git()
     last = _git(ROOT, "log", "-1", "--format=%H", "--", THIS).stdout.strip()
-    order = [last, *_stated_order()]
     with tempfile.TemporaryDirectory(prefix="tsla-chart-order-") as tmp:
-        clone = pathlib.Path(tmp) / "clone"
-        assert _git(ROOT, "clone", "--shared", "--no-checkout", "--quiet", str(ROOT), str(clone)).returncode == 0
-        assert _git(clone, "checkout", "--quiet", last).returncode == 0
-        for commit in order:
-            done = _git(clone, "revert", "--no-commit", "-m", "1", commit)       # `-m 1` takes the first parent as the mainline; git accepts it on a commit that is not a merge
-            assert done.returncode == 0, f"{commit[:8]}: {done.stdout[-300:]}{done.stderr[-300:]}"
+        clone = _clone_at(tmp, last)
+        _revert_all(clone, [last, *_stated_order()])
+        assert _git(clone, "diff", "--cached", "--stat", JOIN).stdout.strip() == "", "the tree is not the tree of the merge"
+        assert _git(clone, "diff", "--stat", JOIN).stdout.strip() == ""
+        assert _git(clone, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "scratch: the commits after the merge out").returncode == 0
+        done = _git(clone, "revert", "--no-commit", "-m", "2", JOIN)
+        assert done.returncode == 0, f"{JOIN}: {done.stdout[-300:]}{done.stderr[-300:]}"
+        assert _git(clone, "diff", "--cached", "--stat", LIVE).stdout.strip() == "", "the tree is not the tree of the live head"
+        assert _git(clone, "diff", "--stat", LIVE).stdout.strip() == ""
+
+
+def test_the_record_order_before_the_merge_did_not_apply_at_its_own_head():
+    """The first order of this entry (before ``base_tsla`` was merged) applies at ``12cae717`` only: the commit itself, the record list, then
+    ``git revert --no-commit -m 1 53eb019f cc13941c``; the first part leaves the tree of ``53eb019f``, the second the tree of ``101ca415``."""
+    _need_git()
+    with tempfile.TemporaryDirectory(prefix="tsla-chart-old-") as tmp:
+        clone = _clone_at(tmp, OLD_HEAD)
+        _revert_all(clone, [OLD_HEAD, *_old_order()])
         assert _git(clone, "diff", "--cached", "--stat", BASE).stdout.strip() == "", "the tree is not the tree of the join head"
-        assert _git(clone, "diff", "--stat", BASE).stdout.strip() == ""
         assert _git(clone, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "scratch: Part P2 out").returncode == 0
-        for merge in MERGES:
-            done = _git(clone, "revert", "--no-commit", "-m", "1", merge)
-            assert done.returncode == 0, f"{merge[:8]}: {done.stdout[-300:]}{done.stderr[-300:]}"
+        _revert_all(clone, MERGES)
         assert _git(clone, "diff", "--cached", "--stat", G1_HEAD).stdout.strip() == "", "the tree is not the tree of the G1 head"
