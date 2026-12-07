@@ -651,3 +651,12 @@ def test_the_route_was_served_before_the_page_read_it():
 
     paths = {getattr(r, "path", "") for r in create_app(DashboardState()).routes}
     assert not any("tsla_chart" in p for p in paths), sorted(p for p in paths if "tsla" in p)
+
+
+def test_the_warm_up_number_drifted_from_the_indicators():
+    """The view cannot import the indicators (a test forbids it), so its ``WARMUP_CLOSES`` is typed: it must stay ``MACD_WARMUP + 1`` (the first closes with a MACD value)."""
+    from tbot.compute import indicators as ind
+
+    assert view_mod().WARMUP_CLOSES == ind.MACD_WARMUP + 1 == 181
+    closes = [100.0 + (i % 7) * 0.1 for i in range(181)]
+    assert ind.macd(closes).histogram[179] is None and ind.macd(closes).histogram[180] is not None

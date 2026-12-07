@@ -282,7 +282,7 @@ def test_the_before_period_was_an_empty_period():
 def test_an_empty_before_period_printed_a_figure():
     m = cr()
     pc = __import__("tbot.research.paper_changes", fromlist=["x"])
-    change = pc.PAPER_CHANGES[-1]
+    change = next(c for c in pc.PAPER_CHANGES if c.id == "long-term-f2-gate")   # 7 Dec 2026: the table now ends in a pending row (`tsla-chart`)
     after = m.period_stats([lot(net=10.0)])
     empty = "\n".join(m.render_change_lines(m.ChangeResponse(change, m.period_stats([]), after, None, (), False)))
     assert "Before: insufficient" in empty and "Before: no lot" not in empty
@@ -357,7 +357,7 @@ def test_a_p2_change_was_replayed_with_the_second_reading_still_on():
 
     m, e = cr(), ea()
     pc = __import__("tbot.research.paper_changes", fromlist=["x"])
-    change = dataclasses.replace(pc.PAPER_CHANGES[-1], id="p2-test", replay={"long_term_stop_second_reading": False})
+    change = dataclasses.replace(next(c for c in pc.PAPER_CHANGES if c.id == "long-term-f2-gate"), id="p2-test", replay={"long_term_stop_second_reading": False})
     base = dials_at(LONG_TERM_LADDER, at("10:00"))
     live = dataclasses.replace(base, values={**base.values, "long_term_stop_second_reading": True, "long_term_stop_hard_fraction": 0.15,
                                              "long_term_stop_fraction": 0.10})
