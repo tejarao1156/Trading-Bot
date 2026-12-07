@@ -33,7 +33,13 @@ from tbot.risk.rules import (
 )
 from tbot.storage.db import connect, migrate
 from tbot.storage.trades import record_rejection
-from tbot.web.api import LONG_TERM_GATE_CODES, LONG_TERM_GATE_RULES, DashboardState, _refusal_plain, create_app
+from tbot.web.api import (
+    LONG_TERM_GATE_CODES,
+    LONG_TERM_GATE_RULES,
+    DashboardState,
+    _refusal_plain,
+    create_app,
+)
 from tests.page_harness import js, run_page
 from tests.test_long_term_capital_envelope import _candidate
 from tests.test_risk_rules import account, ctx

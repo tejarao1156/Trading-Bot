@@ -80,7 +80,7 @@ def test_a_quotation_of_his_in_the_removal_entry_is_not_in_the_transcript():
     from tests.test_night_21_nov_claude_md_entries import _found_in_transcript
 
     entry = _entry()
-    for stamp, words in (*HIS_WORDS, DIALOG):
+    for _stamp, words in (*HIS_WORDS, DIALOG):
         assert words in entry, f"the entry does not hold the quotation {words!r}"
     for time in ("19:29:14", "20:29:32", "10:09:47", "10:11:52", "10:56:40"):
         assert f"{time} ET" in entry, time

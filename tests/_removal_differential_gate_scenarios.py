@@ -28,7 +28,14 @@ from tbot.market_calendar import ET, session_for
 from tbot.paper_trading.compute import long_term_entry_gate as gate_module
 from tests import _long_term_f2_gate_support as gsup
 from tests import _multi_tf_support as msup
-from tests._removal_differential_support import NORMAL_DAY, at, build_world, collect, cycle, patched_engine_time
+from tests._removal_differential_support import (
+    NORMAL_DAY,
+    at,
+    build_world,
+    collect,
+    cycle,
+    patched_engine_time,
+)
 
 PASS_DAY = dt.date(2026, 11, 24)
 """The recorded day on which the rule passes at 10:15 for a put (``tests/test_long_term_f2_gate_wiring.py``'s ``PASS_DAY``)."""
