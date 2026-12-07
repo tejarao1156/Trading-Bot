@@ -7136,10 +7136,14 @@ function tcGateGroups(p,tfo,k){
   for(const m of marks){
     const ms=tcMarkMs(m,p.session);
     if(ms==null) continue;
-    let at=null;
+    // The decision belongs to the LAST candle whose end is at or before the judged bar's end: that candle was final when the gate read it.
+    // (The candle that contains the time is still forming and was not read.) A decision a whole candle or more after the newest candle, or
+    // before the first one ended, is its own group at its own time.
+    let at=null, last=-1;
     for(let j=0;j<ends.length;j++){
-      if(ends[j]!=null&&ends[j]>=ms&&ends[j]-k*60000<ms){ at=ends[j]; break; }
+      if(ends[j]!=null&&ends[j]<=ms) last=j;
     }
+    if(last>=0&&!(last===ends.length-1&&ms>=ends[last]+k*60000)) at=ends[last];
     if(at==null) at=Math.floor(ms/60000)*60000;
     const kd=tcGateKind(m&&m.kind);
     const g=groups.get(at)||{ms:at,kind:"no",n:0,lines:[]};
@@ -7193,7 +7197,9 @@ function tcFillMarks(p,tfo,k,xf,sy){
 function tcSvg(p,tfo,k,style,geo){
   const xf=tcXFn(p&&p.session,geo);
   if(!xf) return {svg:null,why:"the session's open and close are not served, so no time axis can be drawn"};
-  if(!tfo||tfo.available===false||!Array.isArray(tfo.end)||!tfo.end.length)
+  // Chart fix round 1 (note 4a): a timeframe whose indicators are unknown (warm-up, no inputs) still has its bars: the price is drawn, the
+  // unknown panels say so, and the reason goes in `note`. Only a timeframe with no bars at all draws nothing.
+  if(!tfo||!Array.isArray(tfo.end)||!tfo.end.length)
     return {svg:null,why:(tfo&&tfo.why)||"no final "+k+"-minute bars yet"};
   const barPx=tcBarPx(xf,k), mode=tcDrawStyle(style,barPx), step=k*60000;
   const px=tcPoints(tfo,"c",xf), vw=tcPoints(tfo,"vwap",xf);
@@ -7270,6 +7276,7 @@ function tcSvg(p,tfo,k,style,geo){
     g+=`<path class="tc-macd" d="${tcPath(mc,sm)}"/><path class="tc-sig" d="${tcPath(sg,sm)}"/>`;
   }
   g+=`<path class="tc-rsi" d="${tcPath(rs,sr)}"/>`;
+  if(!rs.some(q=>q.v!=null)) g+=`<text class="tc-pl" x="${geo.l+4}" y="${chR(geo.rsiTop+geo.rsiH/2)}">RSI: unknown (warm-up or no inputs)</text>`;
   // the F2 gate strip, one tick per candle with the strongest kind
   const groups=tcGateGroups(p,tfo,k);
   g+=`<text class="tc-pl" x="${geo.l-6}" y="${geo.gateTop+geo.gateH-2}" text-anchor="end">F2</text>`;
@@ -7310,7 +7317,7 @@ function tcSvg(p,tfo,k,style,geo){
       +`<title>${esc(tcRowText(tfo,j,words))}</title></g>`;
   }
   const aria=TC_TITLE+", "+k+"-minute "+mode+", newest bar "+(tcHM(tcMs(now.end))||"unknown")+" ET";
-  return {svg:chSvg(geo,g,aria),mode,barPx};
+  return {svg:chSvg(geo,g,aria),mode,barPx,note:tfo.available===false?(tfo.why!=null?String(tfo.why):"the indicators are not known for this timeframe"):null};
 }
 function tcCheckText(c){
   if(c==null||typeof c!=="object") return "—";
@@ -7349,7 +7356,14 @@ function tcHeadLines(p){
   const sd=a.side===1||a.side==="call"?"call side":a.side===-1||a.side==="put"?"put side":"no side";
   let out=`<div class="tc-hd">The move from the 09:30 open: ${mv==null?"unknown":esc((mv>=0?"+":"")+(mv*100).toFixed(2)+"%")} · ${esc(sd)}</div>`;
   out+=`<div class="tc-hd">${inp.available===false?"The rule's inputs: "+esc(inp.why||"not served"):"D2 "+esc(tcLabel(inp.d2,3))+" · D5a "+esc(tcLabel(inp.d5a,3))}</div>`;
-  if(vn.words!=null) out+=`<div class="tc-hd">The gate's last reading: ${esc(vn.words)}</div>`;
+  // The gate's own last record is the only thing called "the gate's reading". The recomputed verdict (the rule on the chart's bars) knows nothing
+  // of the day's one buy or of a side mismatch, so it is labelled as what it is.
+  const gl=p&&p.gate&&p.gate.last&&typeof p.gate.last==="object"?p.gate.last:null;
+  if(gl&&gl.words!=null){
+    const when=tcMs(gl.at);
+    out+=`<div class="tc-hd">The gate's last reading: ${esc(gl.words)}${when==null?"":" ("+esc(tcHM(when))+")"}</div>`;
+  }
+  if(vn.words!=null) out+=`<div class="tc-hd">The rule on these bars: ${esc(vn.words)}</div>`;
   return out;
 }
 // Every bar, newest first, for the chosen timeframe: this is "for each and every timestamp" with no hover.
@@ -7400,7 +7414,7 @@ function tcSectionLine(p){
   if(g&&g.read===false) parts.push("F2 record not read: "+(g.why!=null?ex(g.why):"unknown"));
   else if(g){
     const passes=g.counts&&chN(g.counts.pass)!=null?chN(g.counts.pass):0;
-    parts.push("F2 today: "+passes+" pass"+(passes===1?"":"es")+(p.verdict_now&&p.verdict_now.words!=null?"; last: "+ex(p.verdict_now.words):""));
+    parts.push("F2 today: "+passes+" pass"+(passes===1?"":"es")+(g.last&&g.last.words!=null?"; last: "+ex(g.last.words):""));
   }
   return {text:parts.join(" · "),cls:tcStale(p).stale?"warn":""};
 }
@@ -7433,7 +7447,8 @@ function tcSectionHtml(p,o){
   const legend=`<span>price</span><span>VWAP (dashed)</span><span>the 09:30 open</span><span>F2 gate: blue passed, grey said no, amber could not judge, red fault</span><span>${esc("▲ buy ▼ sell")}</span>`;
   const fig=chFrame({id:"ch-tsla-f2",key:"tsla-chart",title:TC_TITLE,svg:res.svg,why:res.why,asof,stale:st.stale,staleWhy:st.why,readAt:o.readAt,legend:res.svg?legend:"",foot:res.svg?foot:""});
   if(!res.svg) return fig;
-  return tcHeadLines(p)+`<div class="tc-grid"><div class="tc-main">${fig}</div><div class="tc-side">${tcValuesBox(p)}</div></div>`+tcBarsHtml(p,tfo,k);
+  const note=res.note?`<div class="cap warn">Indicators not shown: ${esc(res.note)}</div>`:"";
+  return tcHeadLines(p)+note+`<div class="tc-grid"><div class="tc-main">${fig}</div><div class="tc-side">${tcValuesBox(p)}</div></div>`+tcBarsHtml(p,tfo,k);
 }
 // ===== end of tsla chart =====
 function renderGraphs(D){

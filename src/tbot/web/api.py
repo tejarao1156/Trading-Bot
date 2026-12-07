@@ -10733,6 +10733,8 @@ def create_app(state: DashboardState) -> FastAPI:
                 if window is not None:
                     ok, got = _ro_read(state, lambda ro: chart.read_chart_ledger(ro, window[0], window[1], window[2]))
                     reads = got if ok else chart.ChartLedger(False, str(got), (), False, str(got), ())
+                    # read_chart_ledger swallows a failed statement and says so in the answer: a read that failed in either half is not kept
+                    ok = ok and bool(getattr(reads, "gate_ok", False)) and bool(getattr(reads, "fills_ok", False))
                 return ok, chart.chart_core(view, reads, long_term_enabled=long_term_on, gate_mode=mode)
 
             _ok, core = _ledger_cached(state, "tsla_chart", view, day, compute)
