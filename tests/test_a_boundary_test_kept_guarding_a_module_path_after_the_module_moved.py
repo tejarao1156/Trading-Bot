@@ -56,6 +56,10 @@ BORN_UNDER_PAPER_TRADING = (
     # MULTI-TF-RULE (G-A, 6 Dec 2026): the pure multi-timeframe buy rule F2 for long_term (bars in, a verdict out). It imports no
     # shadow module and no order path (`tests/test_multi_tf_rule_cannot_reach_the_live_desk.py`).
     "tbot.paper_trading.compute.multi_tf_rule",
+    # MULTI-TF INPUTS (6 Dec 2026, G-B): the prior sessions and the D2 volatility label of the multi-timeframe rule.
+    # Read only: it imports the bar book, the bar type and the calendar, never a shadow module or an order path
+    # (`tests/test_multi_tf_inputs.py` pins its imports).
+    "tbot.paper_trading.data.multi_tf_inputs",
 )
 
 # Group A's own test places a SYNTHETIC module at the old name to unit-test its import
