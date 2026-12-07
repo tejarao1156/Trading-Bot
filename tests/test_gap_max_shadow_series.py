@@ -132,7 +132,7 @@ def test_the_one_timeframe_rung_lists_every_peak_only_when_it_needs_them():
     s5 = series(5, [0, 0, 0, 0, 1.0, 2.0, 1.5, 1.8, 1.6])
     assert len(m.rung_instants(m.rung("GM_5"), {5: s5}, 1, FILL)) == 1
     assert len(m.rung_instants(m.rung("GM_5P"), {5: s5}, 1, FILL)) == 2          # the in-profit form may need a later peak
-    assert m.rung_instants(m.rung("GM_5"), {5: s5}, -1, FILL) == ()
+    assert m.rung_instants(m.rung("GM_5"), {5: series(5, [0.1 * i for i in range(9)])}, -1, FILL) == ()    # a rising gap is a falling x for a put: no peak
 
 
 def test_a_rung_with_a_missing_timeframe_series_has_no_instant():
