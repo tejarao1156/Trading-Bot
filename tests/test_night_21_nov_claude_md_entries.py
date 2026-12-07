@@ -109,8 +109,11 @@ def _transcript() -> pathlib.Path | None:
 def _text_of(content) -> str | None:
     if isinstance(content, str):
         return content
-    if isinstance(content, list) and all(isinstance(x, dict) and x.get("type") == "text" for x in content):
-        return "\n".join(x.get("text", "") for x in content)
+    # 7 Dec 2026 (removal G1): a message of his with a PDF or an image attached holds a ``document`` or ``image`` item beside its text; only
+    # those two kinds are skipped, so a tool result or any other list is still not a message of his.
+    if isinstance(content, list) and all(isinstance(x, dict) and x.get("type") in ("text", "document", "image") for x in content):
+        texts = [x.get("text", "") for x in content if x.get("type") == "text"]
+        return "\n".join(texts) if texts else None
     return None
 
 

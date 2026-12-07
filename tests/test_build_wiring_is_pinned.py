@@ -221,14 +221,16 @@ def test_the_f2_gate_object_was_never_built(source):
     assert any("must assign lt_gate" in p for p in w.source_problems(ast.unparse(tree)))
 
 
-@pytest.mark.parametrize("needle", ["PriorSessionLoader(bar_stage.recorder", "not read_only", 'config.get("long_term_enabled") is True'])
+@pytest.mark.parametrize("needle", ["PriorSessionLoader(bar_stage.recorder", "not read_only", "config.get('long_term_enabled') is True"])
 def test_the_f2_gate_object_lost_a_piece_of_its_assignment(source, needle):
     import ast
 
     tree = ast.parse(source)
     build = w._function(tree, "build")
     node = next(n for n in build.body if isinstance(n, ast.Assign) and [ast.unparse(t) for t in n.targets] == ["lt_gate"])
-    node.value = ast.parse(ast.unparse(node.value).replace(needle, "None"), mode="eval").body
+    # a needle that holds an open parenthesis keeps the text valid when only its argument goes (``PriorSessionLoader(None``)
+    replacement = needle.replace("bar_stage.recorder", "None") if needle.startswith("PriorSessionLoader(") else "None"
+    node.value = ast.parse(ast.unparse(node.value).replace(needle, replacement), mode="eval").body
     assert any(needle in p for p in w.source_problems(ast.unparse(tree))), needle
 
 

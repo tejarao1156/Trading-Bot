@@ -133,3 +133,24 @@ def test_the_stated_removal_g1_revert_order_did_not_apply():
             assert done.returncode == 0, f"{commit[:8]}: {done.stdout[-300:]}{done.stderr[-300:]}"
         assert _git(clone, "diff", "--stat", BASE).stdout.strip() == "", "the tree is not the tree of the base"
         assert _git(clone, "diff", "--cached", "--stat", BASE).stdout.strip() == ""
+
+
+def test_the_transcript_reader_dropped_a_message_with_a_pdf_attached():
+    """His 5 Dec 19:29:14 ET message carries a PDF beside its text (a ``document`` item). The reader of the quotation tests returned None for any list with
+    an item that is not text, so the quotation was "not found". Only ``document`` and ``image`` items are skipped; a tool result is still no message."""
+    from tests.test_night_21_nov_claude_md_entries import _text_of
+
+    assert _text_of([{"type": "document", "source": {}}, {"type": "text", "text": "Right now we have"}]) == "Right now we have"
+    assert _text_of([{"type": "image"}, {"type": "text", "text": "a"}, {"type": "text", "text": "b"}]) == "a\nb"
+    assert _text_of([{"type": "document"}]) is None
+    assert _text_of([{"type": "tool_result", "content": "x"}, {"type": "text", "text": "a"}]) is None
+
+
+def test_the_removal_entry_had_no_gates_paragraph_with_its_mutants():
+    """The entry says which gates ran and what each mutant of the fix round was killed by, and says that the F2 red cannot be shown on the merge head."""
+    entry = _entry()
+    assert "**Gates, said plainly (fix round 1, 7 Dec 2026" in entry
+    for mutant in ("M15", "M16", "M18", "M19", "M20", "O1", "O2", "O3", "O4", "O5"):
+        assert mutant in entry, mutant
+    assert "cannot be shown red on the merge head" in entry
+    assert "10 of 10 killed" in entry

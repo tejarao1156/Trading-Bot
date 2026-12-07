@@ -55,7 +55,7 @@ not change it); it is required exactly when the tree holds the gate (``app.py`` 
 without the gate (the rollback of G-W). Why it must stay: with the shipped switch ``multi_tf`` and no gate object the proposer refuses EVERY ``long_term``
 buy (``inputs_not_wired``), with no error and with the old suite (held at ``legacy_1m``) green."""
 F2_GATE_MODULE = "long_term_entry_gate"
-F2_LT_GATE_ASSIGNMENT_NEEDLES = ("EntryGateRuntime(", "PriorSessionLoader(bar_stage.recorder", 'config.get("long_term_enabled") is True', "not read_only")
+F2_LT_GATE_ASSIGNMENT_NEEDLES = ("EntryGateRuntime(", "PriorSessionLoader(bar_stage.recorder", "config.get('long_term_enabled') is True", "not read_only")
 """The pieces of ``lt_gate = (EntryGateRuntime(PriorSessionLoader(bar_stage.recorder, ...)) if long_term is on and not read-only else None)`` of ``build()``."""
 
 

@@ -1843,9 +1843,9 @@ C path of a removed file in a string	tests/test_long_term_prediction_readers.py	
 C path of a removed file in a string	tests/test_long_term_reach_range_wiring.py	263	G10 (X7)	src/tbot/learning/long_term_entry_readings.py [not lazy]
 C path of a removed file in a string	tests/test_long_term_session_end_stale_claude_md_entry.py	141	G4	scripts/registration_pin_step.py [not lazy]
 C path of a removed file in a string	tests/test_monday_rules_claude_md_entry.py	317	G4	scripts/registration_pin_step.py [not lazy]
-C path of a removed file in a string	tests/test_night_21_nov_claude_md_entries.py	2075	G5 (rewritten)	docs/rules-daily/README.md [lazy]
-C path of a removed file in a string	tests/test_night_21_nov_claude_md_entries.py	2093	G5 (rewritten)	docs/rules-daily/README.md [lazy]
-C path of a removed file in a string	tests/test_night_21_nov_claude_md_entries.py	2094	G5 (rewritten)	docs/rules-daily/README.md [lazy]
+C path of a removed file in a string	tests/test_night_21_nov_claude_md_entries.py	2078	G5 (rewritten)	docs/rules-daily/README.md [lazy]
+C path of a removed file in a string	tests/test_night_21_nov_claude_md_entries.py	2096	G5 (rewritten)	docs/rules-daily/README.md [lazy]
+C path of a removed file in a string	tests/test_night_21_nov_claude_md_entries.py	2097	G5 (rewritten)	docs/rules-daily/README.md [lazy]
 C path of a removed file in a string	tests/test_opening_drive_arms_preregistration.py	54	G4	rules/seed/ [not lazy]
 C path of a removed file in a string	tests/test_opening_drive_arms_preregistration.py	55	G4	rules/versions/ [not lazy]
 C path of a removed file in a string	tests/test_operator_set_rows_claude_md_entry.py	121	G4	rules/seed/ [lazy]
@@ -1987,8 +1987,8 @@ E named test function required in a file	tests/test_long_term_stop_claude_md_ent
 E named test function required in a file	tests/test_money_figures_claude_md_entry.py	147	ANY group that deletes the test (R-F (3))	absent = sorted(n for n in names if f"def {n}(" not in corpus)
 E named test function required in a file	tests/test_more_tesla_warm_batches_claude_md_entry.py	269	ANY group that deletes the test (R-F (3))	assert f"def {name}(" in corpus, f"{name} is not a test of this build"
 E named test function required in a file	tests/test_more_tesla_warm_batches_claude_md_entry.py	277	ANY group that deletes the test (R-F (3))	assert f"def {name}(" in corpus or f"def {name}(" in named_files, f"{name} (named somewhere in the entry) is not a test the entry's Files line names"
-E named test function required in a file	tests/test_night_21_nov_claude_md_entries.py	575	ANY group that deletes the test (R-F (3))	missing = sorted(n for n in names if f"def {n}(" not in corpus and not removed_test(n))
-E named test function required in a file	tests/test_night_21_nov_claude_md_entries.py	1870	ANY group that deletes the test (R-F (3))	assert f"def {name}(" in _source("tests/test_bar_regular_session_follows_the_exchange_calendar.py")
+E named test function required in a file	tests/test_night_21_nov_claude_md_entries.py	578	ANY group that deletes the test (R-F (3))	missing = sorted(n for n in names if f"def {n}(" not in corpus and not removed_test(n))
+E named test function required in a file	tests/test_night_21_nov_claude_md_entries.py	1873	ANY group that deletes the test (R-F (3))	assert f"def {name}(" in _source("tests/test_bar_regular_session_follows_the_exchange_calendar.py")
 E named test function required in a file	tests/test_night_quote_claude_md_entry.py	248	ANY group that deletes the test (R-F (3))	assert f"def {name}(" in corpus, f"{name} is not a test of this build"
 E named test function required in a file	tests/test_night_quote_claude_md_entry.py	614	ANY group that deletes the test (R-F (3))	assert f"def {name}(" in corpus, f"{name} is not a test of this build"
 E named test function required in a file	tests/test_opening_drive_arms_claude_md_entry.py	103	ANY group that deletes the test (R-F (3))	missing = sorted(n for n in names if f"def {n}(" not in haystack)
@@ -2050,9 +2050,9 @@ F read of a document or rule file of a removed feature	tests/test_long_term_arms
 F read of a document or rule file of a removed feature	tests/test_money_figures_fix_round.py	244	G4, G5	rules-daily [not lazy]
 F read of a document or rule file of a removed feature	tests/test_money_figures_fix_round.py	248	G4, G5	rules-daily [not lazy]
 F read of a document or rule file of a removed feature	tests/test_money_figures_rule_review.py	158	G4, G5	rules-daily [not lazy]
-F read of a document or rule file of a removed feature	tests/test_night_21_nov_claude_md_entries.py	2075	G4, G5	`git checkout 04a39e66 -- docs/rules-daily/README.md` [lazy]
-F read of a document or rule file of a removed feature	tests/test_night_21_nov_claude_md_entries.py	2093	G4, G5	docs/rules-daily/README.md [lazy]
-F read of a document or rule file of a removed feature	tests/test_night_21_nov_claude_md_entries.py	2094	G4, G5	docs/rules-daily/README.md [lazy]
+F read of a document or rule file of a removed feature	tests/test_night_21_nov_claude_md_entries.py	2078	G4, G5	`git checkout 04a39e66 -- docs/rules-daily/README.md` [lazy]
+F read of a document or rule file of a removed feature	tests/test_night_21_nov_claude_md_entries.py	2096	G4, G5	docs/rules-daily/README.md [lazy]
+F read of a document or rule file of a removed feature	tests/test_night_21_nov_claude_md_entries.py	2097	G4, G5	docs/rules-daily/README.md [lazy]
 F read of a document or rule file of a removed feature	tests/test_opening_drive_arms_preregistration.py	54	G4, G5	rules/seed/opening_drive@adx20.json [not lazy]
 F read of a document or rule file of a removed feature	tests/test_opening_drive_arms_preregistration.py	54	G4, G5	rules/seed/opening_drive@base.json [not lazy]
 F read of a document or rule file of a removed feature	tests/test_opening_drive_arms_preregistration.py	55	G4, G5	rules/versions/opening_drive@inverse.json [not lazy]
