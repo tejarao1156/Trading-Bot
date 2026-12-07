@@ -1,0 +1,173 @@
+{
+ "candidates": {
+  "rows": 330,
+  "rules": {
+   "control_15": {
+    "all_paired": 330,
+    "all_sum": null,
+    "fallbacks": 0,
+    "g": null,
+    "graded": 12,
+    "paired": 12,
+    "target_max": 0.15,
+    "target_median": 0.15,
+    "target_min": 0.15,
+    "unpaired": 0
+   },
+   "fixed_10": {
+    "all_paired": 330,
+    "all_sum": 2929.94,
+    "fallbacks": 0,
+    "g": 3.749923,
+    "graded": 12,
+    "paired": 12,
+    "target_max": 0.1,
+    "target_median": 0.1,
+    "target_min": 0.1,
+    "unpaired": 0
+   },
+   "fixed_20": {
+    "all_paired": 330,
+    "all_sum": -374.99,
+    "fallbacks": 0,
+    "g": 0.0,
+    "graded": 12,
+    "paired": 12,
+    "target_max": 0.2,
+    "target_median": 0.2,
+    "target_min": 0.2,
+    "unpaired": 0
+   },
+   "reachable": {
+    "all_paired": 330,
+    "all_sum": -469.99,
+    "fallbacks": 5,
+    "g": 0.0,
+    "graded": 12,
+    "paired": 12,
+    "target_max": 0.3,
+    "target_median": 0.207486,
+    "target_min": 0.06,
+    "unpaired": 0
+   },
+   "spread_x4": {
+    "all_paired": 330,
+    "all_sum": 379.99,
+    "fallbacks": 0,
+    "g": 0.0,
+    "graded": 12,
+    "paired": 12,
+    "target_max": 0.223464,
+    "target_median": 0.160001,
+    "target_min": 0.1,
+    "unpaired": 0
+   },
+   "time_left": {
+    "all_paired": 330,
+    "all_sum": 30.0,
+    "fallbacks": 0,
+    "g": 0.0,
+    "graded": 12,
+    "paired": 12,
+    "target_max": 0.15,
+    "target_median": 0.109579,
+    "target_min": 0.06,
+    "unpaired": 0
+   },
+   "trail_after_15": {
+    "all_paired": 330,
+    "all_sum": -464.99,
+    "fallbacks": 0,
+    "g": 0.0,
+    "graded": 12,
+    "paired": 12,
+    "target_max": 0.3,
+    "target_median": 0.3,
+    "target_min": 0.3,
+    "unpaired": 0
+   }
+  },
+  "thinned": 12
+ },
+ "close": "normal close",
+ "control_hash": "90d37159b115",
+ "control_hashes": [
+  "90d37159b115"
+ ],
+ "counted": true,
+ "day": "2026-12-01",
+ "day_type": {
+  "bars": 390,
+  "close": 424.46,
+  "expected": 390,
+  "flip_label": "choppy",
+  "flips": 5,
+  "high": 425.66,
+  "label": "trend",
+  "low": 413.13,
+  "open": 417.691,
+  "ratio": 0.540223,
+  "why": null
+ },
+ "degraded": false,
+ "family": "tp-shadow-A1",
+ "in_sample": false,
+ "not_counted": [],
+ "notes": [],
+ "real": {
+  "complete": 3,
+  "fidelity": {
+   "lots": 3,
+   "manual": 0,
+   "max_abs": 0.01,
+   "mean_abs": 0.01,
+   "same_reason": 3,
+   "within_15": 3
+  },
+  "left_out": 0,
+  "left_out_why": [],
+  "lots": 3,
+  "manual": 0,
+  "read": true,
+  "rules": {
+   "control_15": {
+    "mean": -28.1287,
+    "n": 3,
+    "sum": -84.39
+   },
+   "fixed_10": {
+    "mean": 24.9995,
+    "n": 3,
+    "sum": 75.0
+   },
+   "fixed_20": {
+    "mean": 0.0,
+    "n": 3,
+    "sum": 0.0
+   },
+   "reachable": {
+    "mean": 0.0,
+    "n": 3,
+    "sum": 0.0
+   },
+   "spread_x4": {
+    "mean": 24.9995,
+    "n": 3,
+    "sum": 75.0
+   },
+   "time_left": {
+    "mean": 31.666,
+    "n": 3,
+    "sum": 95.0
+   },
+   "trail_after_15": {
+    "mean": 0.0,
+    "n": 3,
+    "sum": 0.0
+   }
+  },
+  "unmatched": 0
+ },
+ "schema": 1,
+ "stale": []
+}

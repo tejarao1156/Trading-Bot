@@ -847,9 +847,8 @@ def test_the_veto_reached_the_refusal_writer_the_chip_and_the_ledger(drive_app, 
     recent = client.get("/api/refusals").json()["recent"]
     stored = [r["detail"] for r in recent if r["detail"].startswith("opening drive")]
     assert stored == lines
-    chip = client.get("/api/opening_drive").json()
-    assert chip["why"] == reading.why and "(a)" in chip["why"] and chip["fires"] is False
-    assert "(b)" in chip["why"] and "5m" in chip["why"]
+    # (the chip's route, /api/opening_drive, was removed with the page's drive chip: the removal of 5 Dec 2026, G1)
+    assert "(a)" in reading.why and "(b)" in reading.why and "5m" in reading.why
 
 
 def test_an_unreadable_chart_through_the_proposer_bought_nothing(drive_app, snapshot):
@@ -875,10 +874,8 @@ def test_the_pass_was_recorded_with_the_order_and_survived_the_fill(drive_app, s
     """The pass's writer is the drive (``reading.chart``), its readers are the chip
     (``/api/opening_drive`` ``why``), the order's meta (``why_bought.drive.chart`` in
     ``/api/trades``) and the drive's own log row, which a restart reads back."""
-    from fastapi.testclient import TestClient
 
     from tbot.storage.roundtrips import _why_bought
-    from tbot.web.api import create_app
 
     app = drive_app
     agree = find_cut("up", ())
@@ -890,12 +887,10 @@ def test_the_pass_was_recorded_with_the_order_and_survived_the_fill(drive_app, s
     reading = app.dashboard.opening_drive
     assert reading.fires is True and "chart agrees" in reading.why
 
-    # the chip says so, in the drive's own `why`
-    chip = TestClient(create_app(app.dashboard)).get("/api/opening_drive").json()
-    assert chip["fires"] is True and chip["why"] == reading.why
+    # the drive's own `why` (the route that served it was removed in the removal of 5 Dec 2026, G1)
     # the trigger the app RUNS, never a typed 0.30% (it is 0.15% on paper since 13 Oct 2026)
     trigger = app.config["opening_drive_move_threshold"]
-    assert "chart agrees" in chip["why"] and f"clears +/-{trigger:.2%}" in chip["why"]
+    assert "chart agrees" in reading.why and f"clears +/-{trigger:.2%}" in reading.why
     # the trades list passes the drive's meta through whole
     assert _why_bought(intents[0].meta)["drive"]["chart"] == drive["chart"]
 

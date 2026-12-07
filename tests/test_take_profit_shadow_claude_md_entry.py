@@ -38,6 +38,9 @@ WHATIF_LEAD = "- **The what-if re-grade: each graded what-if row replayed throug
 BASE = "1590431c"
 """The live head the build started from (`base_tsla` at 26 Nov 2026 after the P1 fix round): the tree is equal to it after the order."""
 THIS = "tests/test_take_profit_shadow_claude_md_entry.py"
+ORDER_AT = "260e317a"
+"""The commit the stated revert order is applied at: this test's own last edit before the 5 Dec 2026 removal (plan X13). It is pinned and not found
+with ``git log -1``, because the removal edits this file and a found anchor would move with every edit (``tests/test_the_entry_tests_pin_their_revert_anchors.py``)."""
 FIX_ROUND = "tests/test_take_profit_shadow_fix_round.py"
 TEST_FILES = ("tests/test_take_profit_shadow_rules.py", "tests/test_take_profit_shadow_trail.py", "tests/test_take_profit_shadow_walk.py",
               "tests/test_take_profit_shadow_decision.py", "tests/test_take_profit_shadow_review.py",
@@ -333,9 +336,9 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
     assert len(commits) >= 6, commits
     if not (ROOT / ".git").exists():
         pytest.skip("no git history here (an export): the commits cannot be looked up")
-    log = _git(ROOT, "log", "-1", "--no-merges", "--format=%H", "--", THIS)
+    log = _git(ROOT, "log", "-1", "--no-merges", "--format=%H", ORDER_AT, "--", THIS)
     item_head = log.stdout.strip()
-    assert log.returncode == 0 and item_head, f"this test file has no history in this repository: {log.stderr.strip()[:200]}"
+    assert log.returncode == 0 and item_head.startswith(ORDER_AT), f"{ORDER_AT} is not a commit that edited {THIS}: {log.stderr.strip()[:200]}"
     missing = _not_commits([BASE, *commits])
     assert not missing, f"the entry names {missing}, which are not commits of this repository"
     sorted_commits = [c for c in _git(ROOT, "rev-list", "--no-merges", f"{BASE}..{item_head}").stdout.split() if c[:8] in commits]
@@ -351,6 +354,8 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
 
 
 def test_the_order_test_was_tried_at_head_and_not_at_the_commit_that_last_edited_the_test():
+    """Since the 5 Dec 2026 removal (plan X13) the anchor is the pinned commit ``ORDER_AT``, which edited this file, not whatever commit edits it last."""
     text = pathlib.Path(__file__).read_text()
-    assert '"log", "-1", "--no-merges", "--format=%H", "--", THIS' in text
+    assert '"log", "-1", "--no-merges", "--format=%H", ORDER_AT, "--", THIS' in text
+    assert re.fullmatch(r"[0-9a-f]{8}", ORDER_AT), "the anchor is not a pinned short sha"
     assert 'checkout", "--detach", "-q", item_head' in text and "checkout\", \"--detach\", \"-q\", \"HEAD\"" not in text

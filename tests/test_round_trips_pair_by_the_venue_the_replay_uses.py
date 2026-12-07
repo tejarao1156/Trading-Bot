@@ -44,7 +44,7 @@ from tbot.storage.db import connect, migrate
 from tbot.storage.ledger_join import join_round_trips, tier_of
 from tbot.storage.roundtrips import CROSS_VENUE, load_round_trips
 from tbot.storage.trades import rebuild_portfolio, record_order
-from tests.test_readiness_reads_the_ledger import FEES, _fill
+from tests._ledger_support import FEES, _fill
 from tests.test_risk_rules import TRADING_TS, quote
 
 OCC = "TSLA260925C00402500"

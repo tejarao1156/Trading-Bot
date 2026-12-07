@@ -42,20 +42,16 @@ from tests.page_harness import legacy_path
 from tests.test_dashboard_render import READS_STOPPED_ON_PURPOSE, fetched_paths, script_code
 
 #: Pinned by name. Changing a route's bucket must change this file too.
-PAPER = {"/api/long_term"}
-SHADOW = {
-    "/api/drive_earn_back", "/api/opening_drive", "/api/macd_rsi", "/api/watch_macd_rsi",
-    "/api/lab", "/api/shadow",
-    "/api/shadow_pnl", "/api/shadow_auto_promotions", "/api/exit_arms",
-    "/api/strategy_boxes", "/api/signals", "/api/rule_loop",
-}
+PAPER = {"/api/long_term", "/api/strategy_boxes"}
+# 5 Dec 2026 (removal of every strategy but long_term, group G1): the shadow bucket is empty; its routes were removed and
+# /api/strategy_boxes (rewritten for long_term) moved to the paper bucket.
+SHADOW: set[str] = set()
 
 #: The query strings the page itself sends (index.html's refresh()).
 PAGE_QUERIES = {
     "/api/potential": "?limit=400",
     "/api/trades": "?limit=200",
     "/api/cycles": "?limit=30",
-    "/api/watch_macd_rsi": "?symbol=all",
     "/api/all_trades": "?days=5",
 }
 
@@ -107,7 +103,7 @@ def _old_paths(app) -> set[str]:
 # ------------------------------------------------------------------ classification
 def test_every_served_route_has_exactly_one_bucket(app):
     old = _old_paths(app)
-    assert len(old) >= 50, f"the route walk found almost nothing: {sorted(old)}"
+    assert len(old) >= 30, f"the route walk found almost nothing: {sorted(old)}"
     assert not old - set(API_NAMESPACE), (
         f"served but not classified in tbot.web.api_namespace: {sorted(old - set(API_NAMESPACE))}")
     assert not set(API_NAMESPACE) - old, (
@@ -124,7 +120,7 @@ def test_the_buckets_are_the_ones_the_plan_decided():
     # The ledger, the cross-strategy summaries and the switches stay common.
     for path in ("/api/positions", "/api/trades", "/api/pnl", "/api/money_confidence",
                  "/api/potential", "/api/strategy_status", "/api/features",
-                 "/api/confidence", "/api/switches", "/api/parameter_proposals"):
+                 "/api/confidence", "/api/switches"):
         assert path in data, path
     assert len(paper) + len(shadow) + len(data) == len(API_NAMESPACE)
 

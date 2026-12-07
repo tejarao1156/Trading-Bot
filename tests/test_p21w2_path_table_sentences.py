@@ -88,23 +88,6 @@ def test_a_path_row_under_30_windows_drew_a_verdict_colour(tmp_path):
         "an insufficient row must carry no verdict colour"
 
 
-def test_the_shadow_glance_table_called_windows_trades(tmp_path):
-    row = _real_path_row()
-    out = _stats(tmp_path, {"long_term": row})
-    assert "Live-fill trades" not in out["html"], "windows are not trades"
-    assert "windows" in out["html"] and "right on direction" in out["html"].lower()
-    assert f"({row['lots']} lots)" in _cell(out["html"], "long_term"), "the lots behind the windows"
-    assert "trade" not in out["tag"] and "windows" in out["tag"], out["tag"]
-    assert "not the modelled record below" in out["tag"]
-
-
-def test_the_glance_table_judged_a_hit_rate_under_the_floor(tmp_path):
-    row = _real_path_row()
-    one = _cell(_stats(tmp_path, {"long_term": row})["html"], "long_term")
-    assert f"insufficient: {row['n']} of {MIN_PATH_SAMPLE} windows" in one, one
-    assert "at or above the 80% bar" not in one
-
-
 # ============================================================ the dropped lessons and what they made
 def test_the_set_aside_lessons_were_dropped_without_their_money(tmp_path):
     row = _real_path_row(dropped_net=723.26)

@@ -25,7 +25,7 @@ import pytest
 from tbot.learning.loop import LearningLoop
 from tbot.learning.reflection import Outcome, Reflection
 from tbot.storage.db import connect, migrate
-from tests.test_readiness_reads_the_ledger import FEES, OCC, _fill
+from tests._ledger_support import FEES, OCC, _fill
 
 BASE = dt.datetime(2026, 9, 18, 14, 16, tzinfo=dt.UTC)
 

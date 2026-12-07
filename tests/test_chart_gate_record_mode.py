@@ -146,9 +146,7 @@ def test_a_vetoed_fire_was_refused_in_record_mode_through_the_proposer(record_ap
     """The same, through the real proposer: the drive BUYS (an intent exists) with the verdict on
     its meta, nothing is filed as a chart refusal, and the chip says the chart disagreed and the
     drive went ahead."""
-    from fastapi.testclient import TestClient
 
-    from tbot.web.api import create_app
 
     app = record_app
     veto = find_cut("up", ("a", "b"))
@@ -159,8 +157,7 @@ def test_a_vetoed_fire_was_refused_in_record_mode_through_the_proposer(record_ap
     assert not [e for e in result.errors if "chart gate vetoed" in e], result.errors
     reading = app.dashboard.opening_drive
     assert reading.fires is True and "not enforced" in reading.why
-    chip = TestClient(create_app(app.dashboard)).get("/api/opening_drive").json()
-    assert chip["fires"] is True and "would have vetoed" in chip["why"]
+    assert "would have vetoed" in reading.why      # the chip's route was removed in the removal of 5 Dec 2026 (G1)
 
     # the one row: the same book, now refused
     app.config[CHART_MODE_KEY] = "veto"

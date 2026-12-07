@@ -141,13 +141,15 @@ def test_the_counts_line_drew_a_net_without_its_se(tmp_path):
 
 
 def test_the_what_if_line_drew_a_net_without_its_se(tmp_path):
-    atr = {"as_of": "2026-11-24T15:00:00-05:00",
-           "days": [{"date": "2026-11-24", "is_today": True, "strategies": [{"name": "opening_drive", "kinds": {"what_if": {
+    # 5 Dec 2026 (removal, group G1): the line is long_term's own what-if block in the one trades panel
+    # (`whatIfTodayHtml` and the other strategies' blocks are gone).
+    atr = {"available": True, "floor": 30, "as_of": "2026-11-24T15:00:00-05:00", "sources": [],
+           "days": [{"date": "2026-11-24", "is_today": True, "strategies": [{"name": "long_term", "kinds": {"what_if": {
                "ok": True, "counts": {"rows": 6, "graded": 5, "open": 1, "unknown": 0, "contracts": 3, "independent_n": 4,
                                       "independent_net": -90.0, "verdict": "insufficient", "floor": 30,
                                       "summary": _summary(4, -22.5)}, "rows": []}}}]}]}
-    out = run_page(f"__out=whatIfTodayHtml('opening_drive', {js(atr)}, null);", tmp_path=tmp_path)
-    assert "independent net $90.00" in out or "independent net -$90.00" in out, out
+    out = run_page(f"__out=allTradesHtml({js(atr)});", tmp_path=tmp_path)
+    assert "net -$90.00" in out, out
     assert "SE n/a (one session)" in out, out
 
 

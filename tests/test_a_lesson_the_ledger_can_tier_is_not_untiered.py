@@ -48,7 +48,7 @@ from tbot.learning.loop import LearningLoop
 from tbot.learning.reflection import Outcome, Reflection
 from tbot.storage.db import connect, migrate
 from tbot.storage.ledger_join import join_round_trips, tier_of
-from tests.test_readiness_reads_the_ledger import FEES, OCC, _fill
+from tests._ledger_support import FEES, OCC, _fill
 
 NOW = dt.datetime(2026, 9, 18, 20, 0, tzinfo=dt.UTC)
 BASE = dt.datetime(2026, 9, 18, 14, 16, tzinfo=dt.UTC)

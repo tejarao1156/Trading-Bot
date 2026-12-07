@@ -99,13 +99,11 @@ from tbot.paper_trading.compute.long_term import (
     profile_from_config as long_term_profile_from_config,
 )
 from tbot.paper_trading.risk.long_term_exits import profit_floor_prices
-from tbot.research.pnl_summary import clustered_se
 from tbot.risk.cost_gate import cost_gate
 from tbot.risk.drawdown import CLEAR_COMMAND, float_state
 from tbot.risk.exits import (
     EDGE_TOLERANCE,
     ExitRules,
-    event_aware_rules,
     quick_profit_target,
     trading_hours_between,
 )
@@ -118,14 +116,10 @@ from tbot.risk.losing_streak import (
 from tbot.risk.portfolio import Portfolio, affordable_cap, per_contract_ceiling
 from tbot.risk.r17_report import SAME_DAY_SCOPE, next_report_sentence, same_day_scope_words
 from tbot.risk.rules import passes_liquidity
-from tbot.shadow_learning.research.lab_heartbeat import sentence as lab_sentence
 from tbot.storage.capital import capital_timeline, load_capital_events
 from tbot.storage.db import write_lock
 from tbot.storage.ledger_join import (
-    RECORDED,
     SIMULATED_VENUES,
-    join_round_trips,
-    tier_of,
 )
 from tbot.storage.post_exit_trace import trace_for as post_exit_trace_for
 from tbot.storage.postmortem import read_postmortems
@@ -143,7 +137,6 @@ from tbot.web.buystate import (
     buy_state,
     index_signals,
 )
-from tbot.web.prior_close import drive_prior_close_fields
 
 log = logging.getLogger(__name__)
 
@@ -441,7 +434,6 @@ moving, is none of those, and folding it into LIVE is how the panel reported a
 dead subsystem as running (BLIND-RUN-BCD-W5, survivor 10).
 """
 
-LAB_MISSED_CYCLES = 3
 """New chains the lab may skip before the panel stops calling it running."""
 
 # What each feature actually is, for the operator who has to decide whether to
@@ -489,24 +481,12 @@ FEATURES: list[tuple[str, str, str | None, str]] = [
      "capability ladder, watchdog and supervised restart, computed from live health"),
     ("dashboard", "LIVE", "2026-09-04",
      "read-only, separate process, every panel stamped with the age of its data"),
-    ("strategy lab", DERIVED, None, "read from the running process"),
     # Derived rather than written down, because whether the halt is armed is a
     # property of *this* process and not of the code: it is live against a
     # remote venue and inert against the in-process simulator, and both are
     # supported configurations. A hand-written "LIVE" here would be the same
     # claim that reported the strategy lab as PLANNED while it served books.
     ("venue halt", DERIVED, None, "read from the running process"),
-    # The window, the threshold and the budget share are READ from the configuration
-    # when the registry is served (``_fill_feature_text``), not typed: the text said
-    # 09:46-09:58 for two weeks after the window ran to 15:30, and again after the
-    # drive began at 09:31 (DRIVE-EARLY review, C3).
-    ("opening drive", "LIVE", "2026-09-08",
-     "fires {drive_window} on a {drive_move} move from the official open, capped at "
-     "{drive_budget} of the desk's per-contract cap, graded on its own; measured evidence is "
-     "n=57, 56.1%, t=1.58 -- not significant"),
-    ("readiness gate", "LIVE", "2026-09-08",
-     "seven conditions, Wilson bound widened for every configuration tried, "
-     "breakeven from medians so outliers cannot lower their own bar"),
     # Derived from the mirror's own published status. It was a hand-written
     # LIVE, "24 tables mirrored", while the mirror reported 10 -- and on a host
     # with no credentials it is disabled.
@@ -528,108 +508,10 @@ FEATURES: list[tuple[str, str, str | None, str]] = [
 ]
 
 
-def _drive_window(config: Mapping[str, Any] | None,
-                  now: dt.datetime | None = None) -> dict[str, str] | None:
-    """The opening drive's entry window, from the configuration the process runs with.
-
-    The start is ``opening_drive_first_entry_min`` minutes after the OFFICIAL open and
-    the end ``opening_drive_end_min`` after it (``shadow_learning.compute.opening_drive``'s own
-    arithmetic), so a changed key is right. ``None`` when either value is not a real number or
-    no session is found: an unreadable window is said to be unreadable, never replaced by a
-    typed time.
-
-    **The end never passes the minute the engine stops opening (D2 of the half-day rehearsal,
-    25 Nov 2026).** The configured end is 360 minutes after the open, 15:30 on a full day, and on
-    a 13:00 close that is 150 minutes after the bell: the label said "09:31-15:30 ET" for a drive
-    that cannot fire after 12:38. The engine refuses every new position from the flatten window
-    plus one cycle before the close (``too_late_to_open``: 12:39:00 on a 13:00 close, 15:39:00 on
-    a full day, 15:29:00 on the eve of a Tesla report), so the end is the earlier of the two,
-    taken from the same release-aware ``ExitRules`` the engine reads. DISPLAY ONLY: the engine's
-    own gate was always right. A full day is unchanged (15:30 is before 15:39).
-    """
-    cfg = config or {}
-    try:
-        first, end = cfg.get("opening_drive_first_entry_min"), cfg.get("opening_drive_end_min")
-    except AttributeError:
-        return None
-    for value in (first, end):
-        if isinstance(value, bool) or not isinstance(value, int | float) \
-                or not math.isfinite(value):
-            return None
-    if not 0 <= first < end:
-        return None
-    day = market_date(now or dt.datetime.now(dt.UTC))
-    session = None
-    for _ in range(10):
-        session = session_for(day)
-        if session is not None:
-            break
-        day -= dt.timedelta(days=1)
-    if session is None:
-        return None
-    # ``opening_drive_end_min`` is a ceiling key, kept AS WRITTEN even when absurd (a
-    # sign typo must refuse trades, not be replaced by a looser default), so 1e308 is
-    # reachable through the environment: ``timedelta`` and the date arithmetic after it
-    # raise OverflowError, which made /api/features and /api/opening_drive answer 500
-    # instead of "a window this page could not read".
-    try:
-        start = (session.open + dt.timedelta(minutes=first)).astimezone(ET)
-        stop = (session.open + dt.timedelta(minutes=end)).astimezone(ET)
-        # The minute the engine stops opening, from its own rules: never a typed 12:39. A calendar or a
-        # rule that cannot answer leaves the configured end as it was (a label is not worth a 500).
-        stops_opening = _engine_stops_opening_at(cfg, session)
-        if stops_opening is not None and stops_opening < stop:
-            stop = stops_opening
-        if stop <= start:
-            return None
-    except (OverflowError, ValueError):
-        return None
-    return {"start": f"{start:%H:%M}", "end": f"{stop:%H:%M}",
-            "label": f"{start:%H:%M}-{stop:%H:%M} ET"}
 
 
-def _engine_stops_opening_at(cfg: Mapping[str, Any], session: Any) -> dt.datetime | None:
-    """The first instant ``tbot.risk.exits.too_late_to_open`` is True on ``session``'s day, in Eastern, or ``None``.
-
-    The flatten window plus one cycle before the close, read from the release-aware rules the engine itself builds
-    (``event_aware_rules``), with the cycle from the configuration (60 s when it is not a usable number). Display only; never raises.
-    """
-    try:
-        seconds = cfg.get("cycle_seconds")
-        usable = (isinstance(seconds, int | float) and not isinstance(seconds, bool)
-                  and math.isfinite(seconds) and seconds > 0)
-        rules = event_aware_rules(session.open, ExitRules(cycle_seconds=float(seconds)) if usable else ExitRules())
-        lead = dt.timedelta(minutes=rules.close_before_end_min + rules.cycle_seconds / 60.0)
-        return (session.close - lead).astimezone(ET)
-    except Exception:
-        log.exception("the drive window's end could not be read from the engine's own rules; the configured end stands")
-        return None
 
 
-def _fill_feature_text(why: str, config: Mapping[str, Any] | None) -> str:
-    """Put the configuration's own drive numbers into a registry sentence.
-
-    Each ``{drive_*}`` token becomes the value the process runs with, or a plain statement
-    that it could not be read -- never a typed number.
-    """
-    if "{drive_" not in why:
-        return why
-    cfg = config or {}
-
-    def number(key: str) -> float | None:
-        value = cfg.get(key)
-        return (float(value) if isinstance(value, int | float) and not isinstance(value, bool)
-                and math.isfinite(value) else None)
-
-    window = _drive_window(cfg)
-    move, share = number("opening_drive_move_threshold"), number("opening_drive_budget_share")
-    return (why
-            .replace("{drive_window}", window["label"] if window
-                     else "in a window this page could not read")
-            .replace("{drive_move}", f"+/-{move * 100:.2f}%" if move is not None
-                     else "threshold-sized (the threshold could not be read)")
-            .replace("{drive_budget}", f"{share * 100:.0f}%" if share is not None
-                     else "a share (not readable here)"))
 
 
 _EMPTY: Mapping[str, Any] = MappingProxyType({})
@@ -1881,39 +1763,6 @@ def _derived_feature_rows(
     today = market_date(dt.datetime.now(dt.UTC)).isoformat()
     rows: dict[str, tuple[str, str | None, str]] = {}
 
-    lab = getattr(state, "lab", None)
-    missed = int(getattr(state, "_lab_missed", 0) or 0)
-    if lab is None:
-        rows["strategy lab"] = (
-            "OFF", today,
-            "shadow_learning/research/lab.py is built and wired through app.build; no board is "
-            "attached to this process, so lab_enabled is off")
-    elif missed >= LAB_MISSED_CYCLES:
-        # Attached is not running. `app._run_lab` only logs when the stage
-        # raises, so a lab failing every cycle read LIVE here for as long as
-        # the board was attached (BLIND-RUN-BCD-W5, survivor 10). The evidence
-        # is its own cycle count not moving across new chains.
-        rows["strategy lab"] = (
-            DOWN, today,
-            f"attached, and its cycle count has not moved across the last "
-            f"{missed} cycles that brought a new chain -- the stage is failing "
-            f"or not being called; see the log for 'strategy lab failed'")
-    else:
-        books = len(getattr(lab, "books", ()) or ())
-        # Idle is said, not hidden under "scored every cycle": on a halted
-        # desk or a carried-forward chain the lab declines by design.
-        idle = ("; idle this cycle -- no new chain, or the desk is halted "
-                "(L0), where the lab does not run by design"
-                if getattr(state, "_lab_was_due", None) is False else "")
-        rows["strategy lab"] = (
-            "LIVE", today,
-            f"{books} books scored on every new chain the desk may act on, "
-            f"against the proposer's own "
-            f"view, {getattr(lab, 'cycles_run', getattr(lab, 'cycles', 0))} "
-            f"cycles recorded across every restart; /api/lab serves the "
-            f"leaderboard with a readiness verdict and a per-cycle heartbeat "
-            f"per row{idle}")
-
     # The historical event study, from the file the study writes (EV-2).
     rows["historical event study"] = _event_study_feature_row(state, today)
 
@@ -2009,56 +1858,9 @@ def _regular_session_open(now: dt.datetime) -> bool:
     return sess is not None and sess.contains(now)
 
 
-def _aware(ts: object) -> dt.datetime | None:
-    """``ts`` if it is a timezone-aware datetime, else ``None``: a naive stamp is
-    not guessed at, it is unknown."""
-    return ts if isinstance(ts, dt.datetime) and ts.tzinfo is not None else None
 
 
-DRIVE_VIEW_AHEAD_CYCLES = 1.5
-"""The published view may be this many cycles newer than the drive reading before
-the proposer is called not reached. One cycle is the ordinary skew between the
-reading's stamp and the view's; a second is a cycle that published without it."""
 
-DRIVE_STALE_CYCLES = 3
-"""A drive reading older than this many cycles of SESSION time is stale."""
-
-
-def _drive_freshness(at: object, view_at: object, now: dt.datetime,
-                     cycle_s: float) -> tuple[bool | None, str, float | None]:
-    """``(stale, why, age_s)`` for the opening-drive reading. Display only.
-
-    The reading is rewritten only when the proposer is reached, so ``fires`` stayed
-    true through four halted cycles (docs/audit/research/monday-rehearsal.md, the
-    TEN-SEC row). Stale is decided in SESSION time, so the chip is not alarming all
-    night and all weekend: with the market closed it is ``None`` (not applicable) and
-    says so. In a session it is stale when the reading is older than three cycles of
-    market time, when it is from an earlier session, or when the published view is
-    newer than the reading by more than a cycle and a half (cycles kept publishing,
-    the proposer was not reached). A naive stamp is not guessed at: age ``None``.
-    """
-    stamp = _aware(at)
-    if stamp is None:
-        return None, ("the reading carries no timezone-aware time, so its age is "
-                      "unknown and is not guessed"), None
-    age_s = round(max(0.0, (now - stamp).total_seconds()), 1)
-    if not _regular_session_open(now):
-        return None, "market closed", age_s
-    if market_date(stamp) != market_date(now):
-        return True, ("the reading is from an earlier session; this session's "
-                      "proposer has not written one"), age_s
-    held = market_seconds_between(stamp, now)
-    if held > DRIVE_STALE_CYCLES * cycle_s:
-        return True, (f"the reading is {held:.0f} s of market time old, more than "
-                      f"{DRIVE_STALE_CYCLES} cycles of {cycle_s:.0f} s"), age_s
-    view = _aware(view_at)
-    if view is not None:
-        behind = market_seconds_between(stamp, view)
-        if behind > DRIVE_VIEW_AHEAD_CYCLES * cycle_s:
-            return True, (f"cycles kept publishing but the proposer was not reached: "
-                          f"the published view is {behind:.0f} s newer than this "
-                          f"reading"), age_s
-    return False, "", age_s
 
 
 BALANCE_STALE_S = 3 * _BALANCE_REFRESH_S
@@ -2844,532 +2646,6 @@ def _news_to_trade(
                  "haircut": haircut, "why": data.get("why"),
                  "fix": data.get("fix") or ""},
         "note": note,
-    }
-
-
-def _readiness_base_note(state: DashboardState, capital: float) -> str:
-    """The sentence that says which number the readiness drawdown is measured against, and the float in force.
-
-    P3-5 (W3-PAGE, 21 Nov 2026; his 19:13:40 ET decision, line 2: "only the dashboard's readiness text shows the
-    $2,000 float"). ``capital`` is the SETTING (``cfg["capital"]``, $1,000): it is the base of the drawdown
-    (``research/readiness.py``: the equity curve starts at ``starting_capital``), so the verdict is computed on it and
-    this text says so. The float in force (``_effective_float``: the ledger's float once a capital event applies) is
-    said beside it and is NOT used: a base change would move ``max_drawdown`` and needs his word. Text only; the verdict
-    does not read this. A float that cannot be read is said so: unknown is not zero, and not the setting. Never raises.
-
-    Fix round (F3 of the review). ``_effective_float`` falls back to the SETTING in three cases that are not a float
-    read, and the first version called each of them "also the float in force": the capital record could not be read at
-    boot (``capital_record_unknown``: the book was built without its events, so a deposit may be missing); events on
-    the book but no float on it; and a float that is zero or below (a sum nobody sized against: it was drawn as
-    ``$0.00`` or ``$-5.00``). The first is "could not be confirmed", the others "could not be read"."""
-    base = f"The maximum drawdown is measured against the ${capital:,.2f} capital setting"
-    try:
-        if _capital_unknown_why(state) is not None:
-            return f"{base}. The float in force could not be confirmed: the capital record could not be read."
-        in_force = _effective_float(state)
-        pf = state.portfolio
-        book = _book_of(pf)
-        if book is not None and tuple(getattr(book, "capital", ()) or ()) and _book_float(pf, book) is None:
-            in_force = None                            # events, no float on the book: the setting was a fallback
-        known = in_force is not None and math.isfinite(in_force) and in_force > 0
-    except Exception:                                  # a panel never raises
-        in_force, known = None, False
-    if not known:
-        return f"{base}. The float in force could not be read."
-    if abs(in_force - capital) < 0.005:
-        return f"{base}, which is also the float in force."
-    return f"{base}. The float in force is ${in_force:,.2f}; this check does not use it."
-
-
-def _readiness_view(state: DashboardState) -> dict[str, Any]:
-    """Whether any strategy has earned real money yet. Usually not, and it says why.
-
-    Reads the resolved reflections, which are the only record of a belief and
-    its outcome together. Never raises: a verdict that can break the dashboard
-    would take out the panel that explains why the bot is not trading.
-
-    Three things about the sample, all of them corrections:
-
-    **Only grades that are usable.** Every other consumer of this log filters
-    on `Reflection.usable_for_learning` -- `LearningLoop.summary`, `calibrate`,
-    `ReflectionLog.hit_rate`, `lessons_asof`. The one consumer that decides
-    whether real money moves did not, so a PROVISIONAL grade -- a mark on a
-    position that is still open, which `Reflection` itself calls "learning from
-    a price nobody was paid" -- counted as a completed trade, and an IMPAIRED
-    grade taken at L2/L1/L0 counted too, against "periods when the system was
-    degraded are excluded". Measured on one live pair: `/api/learning` reported
-    ``usable: 0, hit_rate: None, net_pnl: 0`` while `/api/readiness` reported
-    ``trades: 2, win_rate: 0.5, net_after_costs: $32.90`` -- two panels on one
-    dashboard, the same trades, opposite answers, and the one that drives the
-    go-live decision was the wrong one.
-
-    **Only trades whose cost was measured.** ``(o.friction or 0.0) +
-    (o.fees or 0.0)`` turned an unmeasured cost into a free trade, which is the
-    exact failure `Outcome`'s docstring exists to stop: those fields are
-    ``None`` when the cost was not measured, never 0.0. An unpriced trade is
-    excluded and counted rather than credited with a cost nobody observed.
-
-    **The float, not an account size from a previous era.** ``starting_capital``
-    is the configured capital the engine is actually sizing against.
-
-    **The money comes from the ledger, not from the reflection.**
-    ``outcome.realised_pnl`` is read off ``Position.realised``, which is one
-    pool for the whole *contract*, so three lots of ``TSLA260928C00390000``
-    bought a minute apart each settled to the position's entire +$241.00.
-    Measured read-only on the live store 2026-09-19: sixteen resolved rows
-    summing to **$714.00** against the fill ledger's thirteen FIFO round trips
-    at **$103.95** -- 6.8x, in the direction that loosens a gate, on the one
-    component that decides whether this bot may trade a funded account.
-    ``/api/account`` reports equity $1,103.9507 against a $1,000 float, so the
-    ledger and the book agree to the cent and this gate was the outlier.
-
-    The reflections are kept as the *integrity filter* and the ledger supplies
-    the *money*: a wholesale swap to :func:`load_round_trips` would have thrown
-    away ``usable_for_learning``, ``costs_known``, provisional and impaired,
-    which are the only place "periods when the system was degraded are
-    excluded" is enforced.
-
-    **One provenance tier, never a sum across tiers.** The verdict is computed
-    on round trips both of whose halves filled at one real venue. Simulated,
-    unknown and mixed-venue trips are reported in ``tiers`` and never added:
-    on the live store the $103.95 all-tier figure is one simulator trip at
-    -$65.08 beside twelve recorded trips at +$169.03. Because of that this
-    verdict and ``/api/pnl`` describe different populations whenever
-    ``reconciles_with_pnl`` is false, and ``notes`` says so rather than letting
-    two numbers disagree silently on one dashboard.
-
-    **With no ledger attached the panel still answers**, from the reflections,
-    and says so in ``money_source`` and in ``notes``. A gate that blanks is a
-    gate nobody can act on, and a caveated number is not the same claim as an
-    uncaveated one.
-    """
-    from tbot.learning.promotion import ALL_PATHS
-    from tbot.research.readiness import _z_for_trials, assess_readiness
-
-    def entry_date(loop, decision_id: str) -> dt.date | None:
-        """The Eastern session a decision was TAKEN in, or ``None`` if unrecorded.
-
-        This used ``refl.resolved_at.date()``, which is the day the settle loop
-        happened to grade the trade rather than the day the trade was taken,
-        and `assess_readiness` counts distinct ``opened`` values as trading
-        days. Its docstring is explicit about what that must mean: "Thirty
-        trades in two sessions is one market condition sampled thirty times...
-        This is the condition that most often fails quietly."
-
-        The two dates come apart exactly when this bot is at its least
-        reliable. A decision made at 15:30 ET resolves after 16:30, and every
-        decision still inside its sixty-minute window when the process dies is
-        settled on whatever date the replacement process first runs --
-        `loop.save`'s own docstring records the case: "the three decisions in
-        the live lessons.json.bak were made at 14:46 with a 15:46 horizon and
-        were still pending when the process was replaced". On restart `load()`
-        restores all three and the first `settle` grades all three at one
-        `now`, so three sessions report as one trading day. This bot restarted
-        six times in four days; at the desk's ~1 trade a day, fifteen real
-        sessions could report as few as nine or ten, and the fifteen-session
-        floor recedes at the rate the supervisor restarts.
-
-        ``LearningLoop._entry`` holds the entry instant, is written at decision
-        time, is persisted with the lessons and is never discarded when a
-        decision settles, so it survives the restart that causes the defect.
-        Eastern, because the market's date is never UTC: at 21:34 Eastern the
-        UTC date is already tomorrow.
-
-        ``None`` on an entry that was never recorded, or one whose timestamp is
-        naive -- a naive datetime is an error, not a default-to-UTC, and a
-        guessed zone is how a session ends up on the wrong date. An undated
-        trade still counts toward the sample and toward no trading day, which
-        is the conservative direction: it can only make the floor harder to
-        clear.
-        """
-        entries = getattr(loop, "_entry", None) or {}
-        at = (entries.get(decision_id) or {}).get("at")
-        if not isinstance(at, dt.datetime) or at.tzinfo is None:
-            return None
-        return at.astimezone(ET).date()
-
-    loop = getattr(state, "learning_loop", None)
-    resolved = list(getattr(getattr(loop, "reflections", None), "resolved", []) or [])
-    cfg = getattr(state, "config", None) or {}
-    try:
-        capital = float(cfg.get("capital", DEFAULTS["capital"]))
-    except (TypeError, ValueError):
-        capital = float(DEFAULTS["capital"])
-    if capital <= 0:
-        capital = float(DEFAULTS["capital"])
-
-    usable = [r for r in resolved if getattr(r, "usable_for_learning", False)]
-    provisional = sum(1 for r in resolved if getattr(r, "provisional", False))
-    impaired = sum(1 for r in resolved if getattr(r, "impaired", False))
-    priced = [r for r in usable if getattr(r.outcome, "costs_known", False)]
-    unpriced = len(usable) - len(priced)
-
-    notes: list[str] = []
-    if provisional or impaired:
-        notes.append(
-            f"{len(resolved) - len(usable)} of {len(resolved)} graded rows are "
-            f"excluded from the verdict: {provisional} provisional (a mark on a "
-            f"position still open, which is a price nobody was paid) and "
-            f"{impaired} taken while the system was degraded")
-    if unpriced:
-        notes.append(
-            f"{unpriced} trade(s) excluded because their cost was never "
-            f"measured; an unmeasured cost is not a free trade, and this book "
-            f"pays $15-46 a round trip")
-
-    if not priced:
-        why = (f"{len(resolved)} graded, none of them a settled, priced trade"
-               if resolved else "nothing has been graded, so nothing can be judged")
-        return {"ready": False, "trades": 0, "trading_days": 0,
-                "win_rate": None, "wilson_low": None, "wilson_z": None, "breakeven": None,
-                "margin": None, "net_after_costs": None,
-                "net_after_haircut": None, "max_drawdown": None, "n_trials": 1,
-                "graded": len(resolved), "unusable": len(resolved) - len(usable),
-                "unpriced": unpriced, "undated": 0,
-                "starting_capital": capital,
-                "money_source": None, "tier": None, "tiers": [],
-                "unledgered": [], "unkeyed_trips": 0, "ledger_trips": 0,
-                "reconciles_with_pnl": False,
-                "summary": f"NOT READY: {why}", "failures": [why],
-                "notes": notes}
-
-    class _T:
-        __slots__ = ("net", "opened", "won")
-
-        def __init__(self, net: float, opened: dt.date | None):
-            self.net = net
-            self.opened = opened
-            self.won = net > 0
-
-    def _from_reflection(refl) -> _T:
-        """Today's arithmetic, kept for the case where there is no ledger.
-
-        Fees, not `total_cost`. `total_cost` is friction + fees, and the
-        friction half is already inside `realised_pnl`; charging it again
-        flipped `won` on any trade whose gross move was smaller than its own
-        spread.
-
-        `realised_pnl` is the CONTRACT'S CUMULATIVE figure, which is the defect
-        the ledger join below exists to close. It is still what this path
-        returns, because with no ledger attached there is nothing truer to
-        return -- but the caller says so in `notes` and in `money_source`
-        rather than publishing it as though it were the trade's own result.
-        """
-        o = refl.outcome
-        return _T(o.realised_pnl - (o.fees or 0.0),
-                  entry_date(loop, refl.decision_id))
-
-    # The money comes from the LEDGER; the reflections stay the judge of which
-    # trades count.
-    #
-    # `outcome.realised_pnl` is read off `Position.realised`, one pool for the
-    # whole contract, so every lot of a contract booked the position's entire
-    # run. Measured on the live store 2026-09-19, read-only: sixteen resolved
-    # rows summing to $714.00 against the fill ledger's thirteen FIFO round
-    # trips at $103.95 -- 6.8x, and in the LOOSENING direction, on the one
-    # component that decides whether this bot may trade a funded account.
-    # `/api/account` reports equity $1,103.9507 against a $1,000 float, so the
-    # book and the ledger agree to the cent and this gate was the outlier.
-    #
-    # Swapping wholesale to `load_round_trips` would have lost the integrity
-    # filtering above -- `usable_for_learning`, `costs_known`, provisional,
-    # impaired -- and quietly re-admitted every period the system was degraded
-    # in. So: the reflections choose the population, the ledger prices it.
-    join = join_round_trips(getattr(state, "conn", None))
-    unledgered: list[str] = []
-    tiers: list[dict[str, Any]] = []
-    tier_counts: dict[str, int] = {}
-    money_source = "reflections"
-    judged_tier: str | None = None
-    all_tier_curve: list = []
-    ledger_trips = 0
-    reconciles = False
-
-    try:
-        if not join.available:
-            trades = [_from_reflection(r) for r in priced]
-            notes.append(
-                "no trade ledger is attached, so each trade's money is taken "
-                "from its reflection, where `realised_pnl` is the CONTRACT'S "
-                "cumulative figure: a contract traded more than once books its "
-                "whole run on every one of its lessons. Measured on the live "
-                "store, that reads $711.95 where the ledger reads $103.95")
-        else:
-            money_source = "ledger"
-            paired = [(r, join.by_decision.get(r.decision_id)) for r in priced]
-            unledgered = [r.decision_id for r, trip in paired if trip is None]
-            by_tier: dict[str, list] = {}
-            for _refl, trip in paired:
-                if trip is not None:
-                    by_tier.setdefault(tier_of(trip), []).append(trip)
-            tier_counts = {k: len(v) for k, v in by_tier.items()}
-
-            # Ordered by CLOSED_AT, because the equity curve `assess_readiness`
-            # draws its drawdown from moves when the money moves, and money
-            # moves when a position closes.
-            #
-            # MEASURED on the live store, read-only 2026-09-19, and here is the
-            # exact recipe, because a review could not reproduce it from the
-            # earlier one-line version. "Reflection order" means the order the
-            # rows appear in `resolved[]` in ~/.trading-bot/lessons.json -- the
-            # order the settle loop happened to grade them in -- NOT the order
-            # `load_round_trips` returns. Joining those sixteen resolved rows
-            # to the ledger gives thirteen trips, and over the SAME thirteen:
-            #
-            #   reflection order (resolved[] as written) : 17.74%
-            #   sorted by opened_at                      : 17.74%
-            #   sorted by closed_at                      : 18.95%
-            #   `load_round_trips` order                 : 18.95%
-            #
-            # So ledger order happens to agree with closed_at on this store,
-            # which is why checking it looks like a no-op; reflection order
-            # does not. On the recorded tier alone -- the twelve this gate now
-            # judges -- it is 11.23% in reflection order against 12.44%
-            # ordered. Understated both times, and understated is the
-            # loosening direction.
-            def _curve(trips_in: list) -> list[_T]:
-                return [_T(t.net, t.opened_on)
-                        for t in sorted(trips_in, key=lambda t: t.closed_at)]
-
-            for name, rows in sorted(by_tier.items()):
-                tiers.append({
-                    "tier": name,
-                    "venues": sorted({t.venue or VENUE_UNKNOWN for t in rows}),
-                    "trades": len(rows),
-                    "wins": sum(1 for t in rows if t.won),
-                    "net": round(sum(t.net for t in rows), 2),
-                    "trading_days": len({t.opened_on for t in rows}),
-                    "judged": name == RECORDED,
-                })
-
-            # One tier, never a sum across tiers. A venue that was its own
-            # counterparty is not evidence about live money, and a round trip
-            # entered at one venue and exited at another is not evidence about
-            # either. Measured on the live store: the $103.95 all-tier headline
-            # is one simulator trip at -$65.08 beside twelve recorded trips at
-            # +$169.03, and the gate additionally counted three simulator trips
-            # from a ledger replaced on 2026-09-14.
-            judged_tier = RECORDED
-            trades = _curve(by_tier.get(RECORDED, []))
-            # Kept so the panel can say which DIRECTION the split moved the
-            # headline. See the comparison after the verdict is computed.
-            all_tier_curve = _curve(
-                [t for rows_in in by_tier.values() for t in rows_in])
-            other = {k: v for k, v in tier_counts.items() if k != RECORDED}
-            if other:
-                notes.append(
-                    "judged on the recorded-fill tier alone ("
-                    + ", ".join(f"{n} {k}" for k, n in sorted(other.items()))
-                    + " round trip(s) held apart and never added): a venue "
-                    "that was its own counterparty is not evidence about live "
-                    "money. /api/pnl's all-time headline is the same tier, so "
-                    "the two are directly comparable; its `book_total` is the "
-                    "across-tier sum and is not")
-            if unledgered:
-                notes.append(
-                    f"{len(unledgered)} priced lesson(s) have no round trip in "
-                    f"this ledger and are excluded rather than counted at a "
-                    f"number nothing can check: "
-                    + ", ".join(sorted(unledgered)[:4])
-                    + ("..." if len(unledgered) > 4 else ""))
-            if join.unkeyed:
-                notes.append(
-                    f"{len(join.unkeyed)} round trip(s) carry no idempotency "
-                    f"key, so no decision can be named for them; they are "
-                    f"reported and never attributed by guesswork")
-            # The reconciliation sentence, stated rather than left to the
-            # reader. `/api/pnl` sums EVERY round trip in the ledger; this gate
-            # judges only the ones a usable, priced reflection vouches for, at
-            # one provenance tier. When those two populations differ the two
-            # figures differ, and a dashboard carrying two numbers that
-            # disagree with no explanation is the failure this note closes.
-            # `/api/pnl`'s all-time headline is now the RECORDED tier of every
-            # round trip in the ledger, not a sum across tiers -- see
-            # `pnl_summary`. So the two panels reconcile exactly when every
-            # recorded trip in the ledger is vouched for by a usable, priced
-            # reflection. A trip held apart in another tier is no longer a
-            # reason they differ, because the headline does not contain it
-            # either.
-            ledger_trips = len(join.by_decision) + len(join.unkeyed)
-            recorded_in_ledger = sum(
-                1 for t in (*join.by_decision.values(), *join.unkeyed)
-                if tier_of(t) == RECORDED)
-            unvouched = recorded_in_ledger - len(trades)
-            if unvouched > 0:
-                notes.append(
-                    f"{unvouched} further recorded round trip(s) are in the "
-                    f"ledger and not in this verdict because no usable, priced "
-                    f"reflection vouches for them -- an ungraded trade cannot "
-                    f"be shown to have been taken while the system was healthy")
-            reconciles = unvouched == 0
-            if reconciles:
-                notes.append(
-                    f"this verdict and /api/pnl's all-time headline describe "
-                    f"the same population: all {len(trades)} recorded round "
-                    f"trip(s) in this ledger, at one tier, and they are "
-                    f"expected to agree to the cent")
-            else:
-                notes.append(
-                    f"this verdict covers {len(trades)} of the ledger's "
-                    f"{recorded_in_ledger} recorded round trip(s) (and "
-                    f"{ledger_trips} in total), so it is NOT expected to equal "
-                    f"/api/pnl's all-time headline")
-
-        undated = sum(1 for t in trades if t.opened is None)
-        if undated:
-            notes.append(
-                f"{undated} trade(s) have no recorded entry time, so they count "
-                f"toward the sample and toward no trading day; dating a trade by "
-                f"when it was graded is what let one restart report three "
-                f"sessions as one")
-        # P-10 (LEARN-10, 21 Nov 2026): the deflation is the number of paths the promotion gate counts, not one.
-        #
-        # This block used to say the record was not SELECTED -- "the desk chose nothing: it ran one configuration
-        # continuously" -- and pass `n_trials=1`. That was written on 19 Sep. The desk's rules have been changed by
-        # decision more than six times since 5 Oct and the record pools the opening drive, `long_term`, `mean_reversion`
-        # and `macd_rsi` lots into one, so "the only configuration the desk has run" is no longer true, and one trial
-        # is the weakest deflation there is. The promotion gate (`promotion.assess_paths`) counts every path a producer
-        # can stamp, `len(promotion.ALL_PATHS)`; this page now counts the same, imported and never retyped. It is
-        # still NOT the lab's registry count (`state.n_trials`: 81 keys, 24 books plus 57 rows left behind by earlier
-        # rosters, which is the lab's search and not the desk's), and it is not a per-strategy, per-rule-version trial
-        # count: what a trial is, is the operator's to define, so the note below says the record is not corrected for
-        # the rule changes. No gate reads this: it changes what the page quotes, and `summary()` quotes the first
-        # failure, so the first line can change the day this merges.
-        n_trials = len(ALL_PATHS)
-        v = assess_readiness(trades, n_trials=n_trials, starting_capital=capital)
-
-        # **Which way the tier split moved the headline, said out loud.**
-        #
-        # Holding the simulator apart is required -- a venue that was its own
-        # counterparty is not evidence about live money -- but it must not be
-        # SOLD as a tightening, because on this data it is not. MEASURED
-        # read-only on the live store 2026-09-19, both populations ordered by
-        # `closed_at`:
-        #
-        #   all tiers (13) : 30.77% against a 25.30% breakeven  = +5.5 pt
-        #                    wilson 12.68%  net $103.95  drawdown 18.95%
-        #   recorded (12)  : 33.33% against a 19.50% breakeven  = +13.8 pt
-        #                    wilson 13.81%  net $169.03  drawdown 12.44%
-        #
-        # The recorded tier is the more favourable population on every one of
-        # those four headlines. `ready` is False either way, because the Wilson
-        # test fails in both -- which is the substantive point -- but a reader
-        # who is told only "tiers are never blended" would take the split for a
-        # tightening, and on this record it is not one.
-        #
-        # Its own try/except: a note that cannot be computed must not cost the
-        # verdict. A cycle never raises, and neither does this.
-        if len(tier_counts) > 1 and all_tier_curve:
-            try:
-                blended = assess_readiness(all_tier_curve, n_trials=n_trials,
-                                           starting_capital=capital)
-                pts = [(v.win_rate, v.breakeven), (blended.win_rate,
-                                                   blended.breakeven)]
-                if all(a is not None and b is not None for a, b in pts):
-                    judged_pt = v.win_rate - v.breakeven
-                    blend_pt = blended.win_rate - blended.breakeven
-                    way = ("MORE favourable than" if judged_pt > blend_pt
-                           else "less favourable than" if judged_pt < blend_pt
-                           else "the same as")
-                    notes.append(
-                        f"direction of the tier split, stated rather than "
-                        f"assumed: judging the {judged_tier} tier alone gives "
-                        f"{v.win_rate:.1%} against a {v.breakeven:.1%} "
-                        f"breakeven ({judged_pt * 100:+.1f} pt), where all "
-                        f"{blended.trades} round trip(s) together give "
-                        f"{blended.win_rate:.1%} against {blended.breakeven:.1%} "
-                        f"({blend_pt * 100:+.1f} pt) -- so the split is {way} "
-                        f"the blend on point-estimate margin. Holding tiers "
-                        f"apart is required either way; it is not a tightening "
-                        f"and is not offered as one")
-            except Exception:          # a note is never worth the verdict
-                log.exception("could not compare the tier split against the "
-                              "blended population")
-    except Exception as exc:                       # never break the panel
-        # **Every field the verdict would have carried, at None.** This dict
-        # used to omit them, and omission is not the same as unknown once
-        # something renders it: `renderReadiness` drew
-        # `${Number(v.trading_days)||0} of 15`, so a verdict that could not be
-        # computed appeared on the page as a confident "0 of 15" -- an invented
-        # measurement, in the direction that makes the gate look further from
-        # ready than anyone has established. Every other unknown on that panel
-        # already degrades correctly: `money(undefined)` and `pctOf(undefined)`
-        # both draw a dash, and `assess_readiness([])` returns
-        # `net_after_costs = None`, so this dict was the one place a zero was
-        # invented. Before the panel existed the shape had no reader and was
-        # harmless; drawing it is what made it a defect.
-        #
-        # `trades` is None rather than `len(priced)`: `priced` counts PRICED
-        # REFLECTIONS, and by this point the population may already have been
-        # narrowed to one provenance tier, so `len(priced)` is not the number
-        # of judged trades and publishing it under that name is a second
-        # invented measurement. The population is reported under its own names
-        # -- `graded`, `unusable`, `unpriced`, `priced_population` -- where no
-        # reader can mistake it for a verdict.
-        log.exception("readiness verdict not computable")
-        return {"ready": False,
-                "trades": None, "trading_days": None,
-                "win_rate": None, "wilson_low": None, "wilson_z": None, "breakeven": None,
-                "margin": None, "net_after_costs": None,
-                "net_after_haircut": None, "max_drawdown": None,
-                "n_trials": None, "undated": None,
-                "graded": len(resolved), "unusable": len(resolved) - len(usable),
-                "unpriced": unpriced, "priced_population": len(priced),
-                "starting_capital": capital,
-                "money_source": money_source, "tier": judged_tier,
-                "tiers": tiers, "unledgered": unledgered,
-                "unkeyed_trips": len(join.unkeyed),
-                "ledger_trips": ledger_trips,
-                "reconciles_with_pnl": False,
-                "summary": f"readiness not computable: {type(exc).__name__}",
-                "failures": [],
-                "notes": [*notes,
-                          f"the verdict could not be computed "
-                          f"({type(exc).__name__}), so every figure below is "
-                          f"unknown rather than zero; {len(priced)} usable, "
-                          f"priced reflection(s) were in the population before "
-                          f"it failed"]}
-    notes = [*notes, *v.notes,
-             _readiness_base_note(state, capital),
-             f"The verdict is deflated for "
-             f"{v.n_trials} trials, the paths the promotion gate counts "
-             f"(tbot.learning.promotion.ALL_PATHS): one pooled record of every "
-             f"strategy and rule version, not corrected for the rule changes "
-             f"within them"]
-    return {
-        "ready": v.ready, "trades": v.trades, "trading_days": v.trading_days,
-        "win_rate": v.win_rate, "wilson_low": v.wilson_low,
-        "breakeven": v.breakeven, "margin": v.margin,
-        "net_after_costs": v.net_after_costs,
-        "net_after_haircut": v.net_after_haircut,
-        "max_drawdown": v.max_drawdown, "n_trials": v.n_trials,
-        # W3: the quantile the bound was computed at (`readiness._z_for_trials`, the Sidak-widened z; 1.96 only for one
-        # trial), so the row can say what the bound is and never call a 16-configuration bound "95%".
-        "wilson_z": _z_for_trials(v.n_trials),
-        "graded": len(resolved), "unusable": len(resolved) - len(usable),
-        "unpriced": unpriced, "undated": undated,
-        "starting_capital": capital,
-        # Provenance travels with the result. `money_source` says whether each
-        # trade's profit came from the fill ledger or from a reflection's
-        # contract-cumulative figure, and `tier` names the one provenance tier
-        # this verdict was computed on. A reader that cannot tell those apart
-        # cannot tell a measured $169.03 from a blended $103.95.
-        "money_source": money_source,
-        "tier": judged_tier,
-        "tiers": tiers,
-        # Named, not just counted: a lesson whose round trip is missing from
-        # this ledger is a disagreement between two stores, and the ids are
-        # what makes it checkable. Three today, all from a ledger replaced on
-        # 2026-09-14.
-        "unledgered": unledgered,
-        "unkeyed_trips": len(join.unkeyed),
-        "ledger_trips": ledger_trips,
-        # Whether this verdict and `/api/pnl`'s all-time headline describe the
-        # same population. False means they are EXPECTED to differ, and the
-        # reason is in `notes` -- two numbers disagreeing silently on one
-        # dashboard is the failure this flag exists to stop.
-        "reconciles_with_pnl": reconciles,
-        "summary": v.summary(), "failures": v.failures, "notes": notes,
     }
 
 
@@ -5479,238 +4755,8 @@ def _json_safe(value: Any, depth: int = 0) -> Any:
     return str(value)
 
 
-def _macd_rsi_rows(ro: sqlite3.Connection,
-                   day: dt.date) -> tuple[list[dict[str, Any]], str | None]:
-    """Today's ``macd_rsi_bar`` rows and, if they could not all be read, why. Read-only.
-
-    ``shadow_learning.storage.macd_rsi.read_day`` never raises: a missing table and a locked database both come
-    back as an empty list, which on a page is "no signal today". So the count is asked first, by
-    a statement that DOES raise (a missing table, a locked file), and a day whose rows were
-    counted and not all read says so. The error propagates to :func:`_ro_read`, which closes the
-    private connection and answers in words.
-    """
-    from tbot.shadow_learning.storage.macd_rsi import read_day
-
-    counted = ro.execute("SELECT COUNT(*) FROM macd_rsi_bar WHERE day = ?",
-                         (day.isoformat(),)).fetchone()[0]
-    rows = read_day(ro, day)
-    _attach_macd_rsi_shadow_rows(ro, rows, day)
-    if len(rows) < counted:
-        return rows, (f"The ledger holds {counted} bar rows for {day.isoformat()}. "
-                      f"The bot could read only {len(rows)}.")
-    return rows, None
 
 
-_MACD_RSI_SHADOW_AFTER_CLOSE_S = 300.0
-"""A shadow row belongs to a bar if it was written from the bar's open to this long after its close."""
-
-
-def _attach_macd_rsi_shadow_rows(ro: sqlite3.Connection, rows: list[dict[str, Any]], day: dt.date) -> None:
-    """Give each bar row its ``shadow`` list: the ``shadow_prediction`` rows of ``signal = 'macd_rsi'`` taken from it
-    (P-7, UI-N19, 21 Nov 2026). A read-time join, no schema change.
-
-    ``macd_rsi_bar.outcome`` is the LATEST cycle's word, so a bar whose first cycle priced a contract and whose
-    later cycle found none read "no-contract" beside a closed shadow trade of that very bar. A shadow row is a
-    bar's if it is for the bar's contract and was written from the bar's open to five minutes after its close;
-    a row that fits two bars (the windows overlap) goes to ONE, the latest bar that had already closed. Every row
-    is served. A bar that named no contract has nothing to join on: ``[]``. If the shadow table cannot be read the
-    list is ``None``, never ``[]``: unknown is not empty. Never raises."""
-    try:
-        got = ro.execute(
-            "SELECT cycle_at, occ_symbol, entry_price, risk_allowed, refusing_rule, resolved, resolution, "
-            "pnl_dollars, pnl_pct, exit_price, exit_at FROM shadow_prediction "
-            "WHERE market_date = ? AND signal = 'macd_rsi' ORDER BY cycle_at, id", (day.isoformat(),)).fetchall()
-    except sqlite3.Error as exc:
-        log.warning("the MACD/RSI shadow rows could not be read: %s", exc)
-        for r in rows:
-            r["shadow"] = None
-        return
-    bars: list[tuple[dict[str, Any], dt.datetime, dt.datetime]] = []
-    for r in rows:
-        r["shadow"] = []
-        opened, closed = _parse_instant(r.get("bar_ts")), _parse_instant(r.get("closes_at"))
-        if r.get("occ_symbol") and opened is not None and closed is not None:
-            bars.append((r, opened, closed))
-    after = dt.timedelta(seconds=_MACD_RSI_SHADOW_AFTER_CLOSE_S)
-    for g in got:
-        when = _parse_instant(g["cycle_at"])
-        if when is None:
-            continue
-        fits = [(r, o, c) for r, o, c in bars
-                if r["occ_symbol"] == g["occ_symbol"] and o <= when <= c + after]
-        if not fits:
-            continue
-        closed_before = [f for f in fits if f[2] <= when]
-        owner = max(closed_before, key=lambda f: f[2])[0] if closed_before else min(fits, key=lambda f: f[1])[0]
-        exit_at = _parse_instant(g["exit_at"])
-        owner["shadow"].append({
-            "cycle_at": when.astimezone(ET).isoformat(), "occ_symbol": g["occ_symbol"],
-            "entry_price": g["entry_price"], "risk_allowed": bool(g["risk_allowed"]),
-            "refusing_rule": g["refusing_rule"], "resolved": bool(g["resolved"]), "resolution": g["resolution"],
-            "pnl_dollars": g["pnl_dollars"], "pnl_pct": g["pnl_pct"], "exit_price": g["exit_price"],
-            "exit_at": None if exit_at is None else exit_at.astimezone(ET).isoformat()})
-
-
-def _macd_rsi_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
-    """The body of ``GET /api/macd_rsi``. Read-only; never raises.
-
-    ``state`` is the last cycle's published reading (``DashboardState.macd_rsi``) and ``rows`` are
-    today's per-bar rows from the ledger on the private read-only connection, for the EASTERN
-    market date of ``now`` (``market_date``, never the UTC date: at 21:34 Eastern the UTC date is
-    already tomorrow, and the page would show an empty day).
-
-    Freshness is :func:`_drive_freshness`'s rule, in session time: a state older than three
-    cycles, from an earlier session, or older than the published view by more than a cycle and a
-    half is ``stale`` with the reason; with the market closed it is not stale (nothing is being
-    written) and ``market_closed`` says so. A state whose ``as_of`` carries no timezone, or cannot
-    be read, has an UNKNOWN age: it is stale while the market is open, never fresh.
-
-    ``available`` is about the state alone (``False`` until a cycle has published one, with a
-    plain ``why``); the rows are served regardless, because they are the record.
-    """
-    cfg = state.config or {}
-    cycle_s = _cycle_seconds(cfg)
-    day = market_date(now)
-    published = getattr(state, "macd_rsi", None)
-    open_now = _regular_session_open(now)
-    # UI-N11 (20 Nov 2026): whether macd_rsi may place an order, from `macd_rsi_mode` ("act" or
-    # "shadow"; anything else is None, unknown). The block said "paper money" for a shadow strategy.
-    raw_mode = cfg.get("macd_rsi_mode", DEFAULTS.get("macd_rsi_mode"))
-    out: dict[str, Any] = {
-        "available": False, "why": "No cycle has published a MACD/RSI reading yet.",
-        "state": None, "day": day.isoformat(), "rows": [], "rows_error": None,
-        "age_s": None, "stale": False, "stale_why": None, "market_closed": not open_now,
-        "strategy_mode": raw_mode if raw_mode in ("act", "shadow") else None,
-        "cycle_seconds": cycle_s, "computed_at": now.isoformat()}
-
-    ok, got = _ro_read(state, lambda ro: _macd_rsi_rows(ro, day))
-    if ok:
-        out["rows"] = [_json_safe(r) for r in got[0]]
-        out["rows_error"] = got[1]
-    else:
-        out["rows_error"] = str(got)
-
-    if not isinstance(published, Mapping):
-        if published is not None:
-            out["why"] = ("The published MACD/RSI reading is not a table of fields. "
-                          "The page does not show it.")
-        return out
-    out["available"] = True
-    out["why"] = ""
-    out["state"] = _json_safe(published)
-    as_of = None
-    raw = published.get("as_of")
-    if isinstance(raw, dt.datetime):
-        as_of = raw
-    elif isinstance(raw, str):
-        with contextlib.suppress(ValueError):
-            as_of = dt.datetime.fromisoformat(raw)
-    stale, why, age_s = _drive_freshness(as_of, state.view.at, now, cycle_s)
-    if age_s is None and stale is None:
-        # An unreadable time is an unknown age; with the market open that is not "fresh".
-        stale = open_now
-    out["age_s"] = age_s
-    out["stale"] = bool(stale)
-    out["stale_why"] = why if stale else None
-    return out
-
-
-_MACD_RSI_BAR_STALE_S = 600.0
-"""A newest closed five-minute bar that closed longer ago than this, in session, is STALE on the
-TSLA page: two bar periods, the rule's own limit (``shadow_learning.compute.macd_rsi.STALE_BAR_PERIODS``)."""
-
-
-def _macd_rsi_fills(ro: sqlite3.Connection, day: dt.date) -> list[dict[str, Any]]:
-    """The REAL paper round trips the MACD/RSI strategy opened or closed on ``day``, from the
-    ledger on the private read-only connection. A lot is the strategy's only if the order that
-    opened it carries ``carried_by == "macd_rsi"`` in its recorded meta. Raises when the ledger
-    cannot be read (the caller says so; an unreadable ledger is not "no trade today")."""
-    from tbot.data.chain import parse_occ_symbol
-
-    read = read_round_trips(ro)
-    if read is None:
-        raise RuntimeError("the trade ledger could not be read")
-    out: list[dict[str, Any]] = []
-    for t in sorted(read[0], key=lambda trip: trip.closed_at):
-        if (t.why_bought or {}).get("carried_by") != "macd_rsi":
-            continue
-        if day not in (t.opened_on, t.closed_on):
-            continue
-        try:
-            right = parse_occ_symbol(t.occ_symbol)[2].upper()
-        except ValueError:
-            right = ""
-        out.append({
-            "contract": t.occ_symbol, "side": {"C": "call", "P": "put"}.get(right),
-            "qty": t.quantity, "entry": round(t.entry_price, 4), "exit": round(t.exit_price, 4),
-            "pnl": round(t.net, 2), "opened_at": t.opened_at.astimezone(ET).isoformat(),
-            "closed_at": t.closed_at.astimezone(ET).isoformat(),
-            "exit_reason": (t.why_sold or {}).get("reason"), "venue": t.venue})
-    return out
-
-
-def _macd_rsi_tsla_view(state: DashboardState, day: dt.date, now: dt.datetime) -> dict[str, Any]:
-    """TSLA's MACD/RSI page data from the TRADING path's own record: the published state and
-    ``macd_rsi_bar`` rows of ``GET /api/macd_rsi`` and the real paper fills in the ledger. Read-only;
-    never raises. The record-only watcher writes none of this and reads none of it."""
-    core = _macd_rsi_payload(state, now)
-    published = core.get("state") if isinstance(core.get("state"), Mapping) else None
-    rows = [r for r in (core.get("rows") or []) if isinstance(r, Mapping)]
-    out: dict[str, Any] = {"available": bool(core.get("available")),
-                           "note": core.get("why") or "", "rows": None}
-    if published is not None:
-        last = published.get("last") if isinstance(published.get("last"), Mapping) else {}
-        closes = last.get("closes_at")
-        closes_at = (dt.datetime.fromisoformat(closes) if isinstance(closes, str) else None)
-        if closes_at is not None and closes_at.tzinfo is None:
-            closes_at = None
-        five_age = None if closes_at is None else max(0.0, (now - closes_at).total_seconds())
-        closed = core.get("market_closed") is True
-        if closed:
-            name, why = "CLOSED", "the market is closed; the figures are as of the last bar"
-        elif core.get("stale"):
-            name, why = "STALE", str(core.get("stale_why") or "the published reading is stale")
-        elif published.get("enabled") is False:
-            name, why = "NO DATA", str(published.get("switch_why") or "the strategy is switched off")
-        elif five_age is None or five_age > _MACD_RSI_BAR_STALE_S:
-            name = "STALE"
-            why = ("no closed five-minute bar has been read yet" if five_age is None else
-                   f"the newest closed five-minute bar closed {five_age:.0f} s ago "
-                   f"(limit {_MACD_RSI_BAR_STALE_S:.0f} s)")
-        else:
-            name, why = "LIVE", "the trading path's reading of the newest closed five-minute bar"
-        out["live"] = {
-            "state": name, "live": name == "LIVE", "why": why, "cycle_at": published.get("as_of"),
-            "cycle_age_s": core.get("age_s"), "five_minute_bar_closes_at": closes,
-            "five_minute_age_s": five_age, "status": last.get("status"), "side": last.get("side"),
-            "reason": last.get("reason"), "in_window": last.get("status") != "out-of-window",
-            "reading": {k: last.get(k) for k in
-                        ("bar_ts", "closes_at", "rsi", "macd", "signal", "hist", "adx", "close",
-                         "age_s", "hist_prev")} | {"state": "ok" if last.get("rsi") is not None
-                                                   else "none", "why": last.get("reason")},
-            "phase": "session"}
-        out["fires_today"] = published.get("fires_today")
-        out["fires_cap"] = published.get("fires_cap")
-        out["open_position"] = published.get("open_position")
-        out["cooloff_until"] = published.get("cooloff_until")
-        out["params"] = published.get("params")
-    out["signals"] = [{
-        "signal_key": f"{r.get('bar_ts')}|{r.get('side')}", "bar_ts": r.get("bar_ts"),
-        "side": r.get("side"), "status": r.get("status"), "rsi": r.get("rsi"),
-        "hist": r.get("hist"), "adx": r.get("adx"), "close": r.get("close"),
-        "reason": r.get("reason"),
-        "outcome": (str(r.get("outcome") or "none")
-                    + (f": {r['outcome_detail']}" if r.get("outcome_detail") else ""))}
-        for r in rows if r.get("status") in ("signal", "flat-ignored")]
-    out["recent_bars"] = [{k: r.get(k) for k in
-                           ("bar_ts", "status", "side", "rsi", "macd", "hist", "adx", "close",
-                            "reason")} for r in rows[-12:]]
-    ok, got = _ro_read(state, lambda ro: _macd_rsi_fills(ro, day))
-    if ok:
-        out["rows"] = got
-    else:
-        out["note"] = f"{out['note']} The paper fills could not be read: {got}".strip()
-    return out
 
 
 def _ledger_cached(state: DashboardState, name: str, view: CycleView,
@@ -6509,293 +5555,12 @@ def _orphan_orders(orphans: list[dict], today: dt.date) -> list[dict[str, Any]]:
 
 # ---- signals: what each signal read, and when ----
 
-# Signals whose strategy no longer exists, with the words the page draws beside them (UI-N12, 20 Nov
-# 2026). "Top picks, graded" lists every signal ever graded, and `strategy_space` (removed on 12 Nov
-# 2026) was drawn like a live pick. Its rows are history and stay in the ledger.
-_REMOVED_SIGNALS: dict[str, str] = {"strategy_space": "removed 12 Nov 2026"}
-
-_SIGNAL_LABELS: dict[str, str] = {
-    "conviction": "News strength",
-    "momentum": "Momentum",
-    "mean_reversion": "Pull-back (RSI)",
-    "macd_cross": "MACD crossover",
-    "negative_gamma": "Negative gamma",
-    # Not a desk signal: the opening drive's counterfactual with its rich-expiry skip lifted
-    # (LEARN-RICH-SHADOW). Never proposed, so named as what it is.
-    "opening_drive_rich_lifted": "Rich expiries the opening drive skipped (what-if)",
-    # The arms (LEARN-RICH-SHADOW 2): never proposed, so named as what they are.
-    "opening_drive_arm_N0": "Arm N0: nearest expiry, cost gate and spread rule lifted (what-if)",
-    "opening_drive_arm_L1": "Arm L1: 5-9 DTE, cost gate and spread rule lifted (what-if)",
-    "opening_drive_arm_L2": "Arm L2: 10+ DTE, cost gate and spread rule lifted (what-if)",
-}
-"""A plain name for each of ``signal_desk.LIVE_SIGNALS``. Guarded by
-``test_every_signal_the_desk_reads_has_a_plain_name``, which iterates the live
-tuple and its ``_inverted`` twins."""
 
 
-def _signal_label(tag: str) -> str:
-    """A plain name for a desk tag; ``_inverted`` reads as ", reversed".
 
-    An unknown tag is shown as itself: a new signal must appear on the page the
-    moment the desk reports it, not vanish until somebody writes it a label.
-    """
-    base, inverted = (tag[:-len("_inverted")], True) if tag.endswith("_inverted") \
-        else (tag, False)
-    name = _SIGNAL_LABELS.get(base)
-    if name is None:
-        return tag
-    return name + (", reversed" if inverted else "")
-
-
-_DESK_DIRECTION = re.compile(
-    r"^(?P<dir>up|down) (?P<score>\d+(?:\.\d+)?)"
-    r"(?: \(<(?P<bar>\d+(?:\.\d+)?)\))?(?: \(held: (?P<held>.*)\))?$")
-
-
-def _desk_entry(text: str) -> dict[str, Any]:
-    """One ``tag: ...`` report of the signal desk, parsed on the server.
-
-    Read off the producer's own formats (``signal_desk.propose_signal_desk``):
-    ``up 0.31 (<0.40)`` (below the bar), ``up 0.44`` (cleared), a trailing
-    `` (held: ...)``, and the state words ``off``, ``no view``, ``error (X)``
-    and ``pricing error (X)``. An entry that does not parse keeps its raw text
-    in ``state`` and is never dropped.
-    """
-    tag, sep, rest = text.partition(": ")
-    tag, rest = (tag.strip(), rest.strip()) if sep else ("", text.strip())
-    entry: dict[str, Any] = {
-        "tag": tag, "label": _signal_label(tag) if tag else "",
-        "direction": None, "score": None, "bar": None, "cleared": None,
-        "state": None, "held": None}
-    m = _DESK_DIRECTION.match(rest)
-    if m is None:
-        entry["state"] = rest
-        return entry
-    entry["direction"] = m.group("dir")
-    entry["score"] = float(m.group("score"))
-    if m.group("bar") is not None:
-        entry["bar"] = float(m.group("bar"))
-    entry["cleared"] = m.group("bar") is None
-    entry["held"] = m.group("held")
-    return entry
-
-
-def _desk_entries(line: str) -> list[dict[str, Any]]:
-    """Split a signal-desk line into its per-signal reports and parse each."""
-    from tbot.shadow_learning.compute.signal_desk import LIVE_SIGNALS
-
-    names = "|".join(re.escape(n) for n in LIVE_SIGNALS)
-    tagged = re.compile(rf"(?:{names})(?:_inverted)?: ")
-    if line.startswith("signal desk: "):
-        body = line[len("signal desk: "):]
-    else:
-        # The paper-only prefix carries the money gate's free text, which may
-        # itself contain a colon: the reports begin at the first known tag.
-        m = tagged.search(line, len("signal desk (paper-only"))
-        body = line[m.start():] if m else ""
-    if not body:
-        return []
-    pieces = re.split(rf"; (?=(?:{names})(?:_inverted)?: )", body)
-    return [_desk_entry(p) for p in pieces if p.strip()]
-
-
-def _signal_desk_block(view: CycleView, now: dt.datetime) -> dict[str, Any]:
-    """The latest signal-desk line in this process's memory, and its age.
-
-    The line arrives once per in-session check as a NOTE on the check, and it
-    stops when the market closes -- so the page needs the LATEST line and its
-    age, not "this check's line". Scanned newest first over the PUBLISHED
-    view's checks (never ``state.cycles``, which is a second, unpaired read). A
-    ``signal desk crashed`` entry is never taken for a line: it is reported as
-    ``crash`` when it is newer than the line.
-    """
-    line = line_at = crash = None
-    scanned = list(view.cycles)
-    for c in reversed(scanned):
-        for entry in c.errors:
-            if line is None and (entry.startswith("signal desk: ")
-                                 or entry.startswith("signal desk (paper-only")):
-                line, line_at = entry, c.at
-            elif (crash is None and line is None
-                  and entry.startswith("signal desk crashed")):
-                crash = {"at": c.at.isoformat(),
-                         "error": entry.partition(": ")[2] or entry}
-        if line is not None:
-            break
-    return {
-        "line": line,
-        "at": line_at.isoformat() if line_at is not None else None,
-        "age_s": (round(max(0.0, (now - line_at).total_seconds()), 1)
-                  if line_at is not None else None),
-        "crash": crash,
-        "cycles_scanned": len(scanned),
-        "oldest_scanned_at": scanned[0].at.isoformat() if scanned else None,
-        "entries": _desk_entries(line) if line is not None else [],
-    }
 
 
 # ---- shadow: the forward loop's predictions, graded after the hold ----
-
-def _read_shadow_facts(ro: sqlite3.Connection) -> dict[str, Any]:
-    """Everything `/api/shadow` reads from the ledger, as instants and counts.
-
-    Four readers on the PRIVATE connection, none of which writes:
-    `graded_by_signal` (which itself calls `load_shadow_predictions` and
-    `degraded_windows`), `unresolved_due_times` and two counts. The result is
-    cached per published view; every age and every waiting/due/overdue split
-    is computed per request from it.
-    """
-    from tbot.storage.shadow import (
-        ARM_SIGNALS,
-        COUNTERFACTUAL_SIGNALS,
-        RICH_LIFTED_SIGNAL,
-        arm_rows_by_market_date,
-        graded_by_signal,
-        rows_by_market_date,
-        unresolved_due_times,
-    )
-
-    record = graded_by_signal(ro)
-    unresolved = unresolved_due_times(ro)
-    # "Last recorded" and "refused by the risk rules" are statements about the bot's REAL
-    # candidates. The rich-expiry-lifted counterfactual rows (LEARN-RICH-SHADOW) are neither:
-    # they were never proposed, and the skip that kept them out is not a risk rule. Counting
-    # them here would have made the page say the loop recorded a candidate a minute ago on a
-    # day it recorded none, and call a skip a risk refusal. They are served beside, below.
-    # The ARM rows (LEARN-RICH-SHADOW 2) are counterfactuals of the same kind and are kept out of
-    # both for the same reasons, by name; each arm has its own newest instant below.
-    # Every OTHER counterfactual is kept out of `newest` too (SHADOW-FRESHNESS-COUNTERFACTUAL,
-    # 10 Nov 2026), named after the mistake: the opening drive's confidence-refusal rows
-    # (OPENING-DRIVE-SHADOW-GAP, 9 Nov 2026) fell through to `newest`, so on a day the
-    # confidence gate refused ~100 checks the page read "last recorded a minute ago" while the
-    # real loop had recorded nothing (CLAUDE.md section 7: stale data is always visibly stale).
-    # `COUNTERFACTUAL_SIGNALS` is the one list of such signals; a new one is excluded here the
-    # day it joins it.
-    newest = lifted_newest = None
-    arms_newest: dict[str, dt.datetime] = {}
-    for row in ro.execute("SELECT cycle_at, signal FROM shadow_prediction").fetchall():
-        when = _parse_instant(row["cycle_at"])
-        if when is None:
-            continue
-        sig = row["signal"]
-        if sig == RICH_LIFTED_SIGNAL:
-            if lifted_newest is None or when > lifted_newest:
-                lifted_newest = when
-        elif sig in ARM_SIGNALS:
-            if sig not in arms_newest or when > arms_newest[sig]:
-                arms_newest[sig] = when
-        elif sig in COUNTERFACTUAL_SIGNALS:
-            continue
-        elif newest is None or when > newest:
-            newest = when
-    refused = ro.execute(
-        "SELECT count(*) FROM shadow_prediction WHERE risk_allowed = 0 "
-        "AND resolution IN ('WIN', 'LOSS') AND (signal IS NULL OR signal NOT IN ("
-        + ",".join("?" for _ in COUNTERFACTUAL_SIGNALS) + "))",
-        COUNTERFACTUAL_SIGNALS).fetchone()[0]
-    return {"record": record, "unresolved": unresolved, "newest": newest,
-            "refused": int(refused or 0), "lifted_newest": lifted_newest,
-            "lifted_by_date": rows_by_market_date(ro, RICH_LIFTED_SIGNAL),
-            "arms_newest": arms_newest,
-            "arms_by_date": {sig: arm_rows_by_market_date(ro, sig) for sig in ARM_SIGNALS}}
-
-
-def _shadow_pnl_window(conn, *, start: dt.date | None, end: dt.date) -> dict[str, Any]:
-    """One window's worth of `/api/shadow_pnl`: `graded_by_signal`'s own
-    statistics, verbatim, for every signal that is not a counterfactual and
-    not `long_term` (SHADOW-LLM-PAPER-SPLIT, 6 Nov 2026: `long_term` is a
-    promoted, paper-tier strategy -- its shadow-tracked record belongs on
-    Paper Trading, never here, even though the underlying table keeps
-    recording it unchanged)."""
-    from tbot.storage.shadow import COUNTERFACTUAL_SIGNALS, graded_by_signal
-
-    record = graded_by_signal(conn, start=start, end=end)
-    shown = [r for r in record.by_signal
-             if r.signal not in COUNTERFACTUAL_SIGNALS and r.signal != "long_term"
-             and r.signal not in _REMOVED_SIGNALS]
-    by_signal = [
-        {"signal": r.signal, "n": r.n, "wins": r.wins, "losses": r.losses,
-         "unknown": r.unknown, "net_dollars": r.net_dollars,
-         "sessions": r.sessions, "effective_n": r.effective_n,
-         "independent_wins": r.independent_wins, "win_rate": r.win_rate,
-         "excluded_degraded": r.excluded_degraded}
-        for r in shown
-    ]
-    # P-8 (UI-N24, 21 Nov 2026): the totals of this payload no longer count a REMOVED strategy (strategy_space,
-    # 12 Nov 2026), which the strategy table never lists, and say how many rows resolved inside an outage window
-    # and were removed (CLAUDE.md section 5), which the table counts. 478 against 473 was exactly 12 outage rows
-    # less 7 strategy_space rows. `excluded_degraded` below is the unchanged ledger-wide total (every signal,
-    # what-if and long_term rows included); `outage_rows_removed` is the part that belongs to the signals shown.
-    removed = [{"signal": r.signal, "removed": _REMOVED_SIGNALS[r.signal], "n": r.n, "wins": r.wins}
-               for r in record.by_signal if r.signal in _REMOVED_SIGNALS]
-    return {"by_signal": by_signal, "rows_read": record.rows_read,
-            "excluded_degraded": record.excluded_degraded,
-            "outage_rows_removed": sum(r.excluded_degraded for r in shown),
-            "removed_strategies": removed}
-
-
-def _shadow_pnl_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
-    """The body of `GET /api/shadow_pnl`. Never raises.
-
-    SHADOW-LLM-PAPER-SPLIT, 6 Nov 2026: the operator's words, "whatever is in
-    the shadow or learning, it shouldn't use any paper trade trading... it
-    should be like virtual shadow only." `long_term` is promoted (paper
-    tier), so it is excluded from every key this payload serves -- groups,
-    tiers, open counts, no-data flags -- never just hidden in the UI. The
-    underlying `shadow_prediction` rows for `long_term` are untouched and
-    keep recording exactly as before; only what THIS endpoint serves changes.
-    A comparison view belongs on the Paper Trading side, if ever asked for;
-    not built here.
-    """
-    from tbot.learning.tier_promotion import STRATEGY_TAGS, promoted_strategies
-    from tbot.storage.shadow import COUNTERFACTUAL_SIGNALS
-
-    if state.conn is None:
-        return {"available": False, "note": "no ledger attached"}
-
-    shadow_tags = {k: v for k, v in STRATEGY_TAGS.items() if k != "long_term"}
-
-    def read(ro) -> dict[str, Any]:
-        today = market_date(now)
-        monday = today - dt.timedelta(days=today.weekday())
-        windows = {
-            "today": _shadow_pnl_window(ro, start=today, end=today),
-            "week": _shadow_pnl_window(ro, start=monday, end=today),
-            "all_time": _shadow_pnl_window(ro, start=None, end=today),
-        }
-        # The counterfactual rows (the drive's confidence refusals, the rich-lifted rows, the
-        # arms) are what-ifs, not shadow trades: counted here they raised the headline "Open"
-        # total past the sum of the per-strategy opens (23 against 1 on 18 Nov 2026, 22 of them
-        # what-if rows). `COUNTERFACTUAL_SIGNALS` is the one list of them (item 17, fix (a)).
-        marks = ",".join("?" for _ in COUNTERFACTUAL_SIGNALS)
-        open_rows = ro.execute(
-            "SELECT signal, COUNT(*) AS n FROM shadow_prediction "
-            "WHERE resolved = 0 AND signal != 'long_term' "
-            f"AND (signal IS NULL OR signal NOT IN ({marks})) "
-            "GROUP BY signal", COUNTERFACTUAL_SIGNALS).fetchall()
-        seen = {r["signal"] for r in windows["all_time"]["by_signal"]}
-        # A strategy absent here is "no row in THIS table", never "did
-        # nothing" -- CLAUDE.md section 2: unknown is not zero.
-        no_data = sorted(name for name, tags in shadow_tags.items()
-                         if not (set(tags) & seen))
-        tiers = {k: v for k, v in promoted_strategies(state.config or {}).items()
-                 if k != "long_term"}
-        return {
-            "today": windows["today"], "week": windows["week"],
-            "all_time": windows["all_time"],
-            "open_by_signal": {r["signal"]: r["n"] for r in open_rows},
-            "strategy_groups": {k: list(v) for k, v in shadow_tags.items()},
-            "strategy_tiers": tiers,
-            "no_data_strategies": no_data,
-        }
-
-    ok, result = _ro_read(state, read)
-    if not ok:
-        return {"available": False, "note": result}
-    result["available"] = True
-    result["asof"] = market_date(now).isoformat()
-    return result
-
 
 _RECENT_TRADES_CAP = 20
 """How many entries "closed" keeps (most recent first), inside the window below."""
@@ -6838,20 +5603,6 @@ def _within_the_trade_history_window(
     return out
 
 
-def _entry_closed_on(e: dict[str, Any]) -> dt.date | None:
-    """A shadow-strategy trade entry's own closing date, Eastern -- `closed_at`,
-    or `opened_at` when the row has no close (the same closed-or-opened
-    fallback `_within_the_trade_history_window` already uses), or `None` when
-    neither parses. Feeds `strategy_window_counts`, whose `closed_on`
-    accessor needs a `date`, never the raw ISO string this module's own
-    entries carry."""
-    stamp = e.get("closed_at") or e.get("opened_at")
-    if not stamp:
-        return None
-    try:
-        return dt.datetime.fromisoformat(stamp).astimezone(ET).date()
-    except ValueError:
-        return None
 
 
 _TREND_WINDOWS = (("day", 1), ("week", 7), ("two_weeks", 14), ("four_weeks", 28))
@@ -6902,225 +5653,17 @@ def _trade_count_trend(entries: list[dict[str, Any]], now: dt.datetime) -> dict[
     return out
 
 
-_OD_FEATURE_FIELDS = ("od_move", "od_session_open", "od_last", "od_macd_hist", "od_ema",
-                     "od_rsi", "od_close", "od_bars", "od_adx",
-                     "od_why", "od_bar_age_s", "od_in_window",
-                     "od_quote_age_s", "od_underlying_age_s")
 """`od_why`/`od_bar_age_s`/`od_in_window`/`od_quote_age_s`/`od_underlying_age_s`
 (OD-MAXIMAL-CAPTURE, 13 Nov 2026) are `DriveReading`'s own reasoning sentence, the bar's
 freshness, whether the drive's own time window was open, and the real order's quote/
 underlying age -- added here beside the fields this tuple already carried."""
-_MR_FEATURE_FIELDS = ("mr_rsi", "mr_rsi_prev", "mr_macd", "mr_signal", "mr_hist",
-                     "mr_hist_prev", "mr_hist_prev2", "mr_adx", "mr_move_pct", "mr_move_mult",
-                     "mr_reason", "mr_bar_ts", "mr_closes_at", "mr_age_s", "mr_holes",
-                     "mr_in_window", "mr_slot_ts")
-"""`mr_reason`/`mr_bar_ts`/`mr_closes_at`/`mr_age_s`/`mr_holes`/`mr_in_window`/`mr_slot_ts`
-(MR-MAXIMAL-CAPTURE, 13 Nov 2026) are `macd_rsi`'s own `Decision.reason` and the bar/slot
-timestamps and freshness behind it -- added here the same way as `_OD_FEATURE_FIELDS` above."""
-_SHADOW_FEATURE_FIELDS = {"opening_drive": _OD_FEATURE_FIELDS, "macd_rsi": _MR_FEATURE_FIELDS}
-"""Which `shadow_decision_features` columns a shadow strategy's own trade entries may show
-(RAW-FEATURE-CAPTURE-DISPLAY, 8 Nov 2026, the operator's own ask: show each trade's actual
-parameters, not just store them). `signal_desk` is deliberately absent from THIS dict -- it
-is keyed by `(cycle_at, occ_symbol)` against `shadow_decision_features`, and most of
-`signal_desk`'s own readings never reach a contract (so never have an `occ_symbol`) at all --
-but `signal_desk` is no longer uncaptured: see `_SIGNAL_DESK_FEATURE_FIELDS` and
-`_signal_desk_feature_readout`, which read its own `signal_desk_decision_features` table,
-keyed by `(cycle_at, signal_name)` instead (SIGNAL-DESK-MAXIMAL-CAPTURE, 13 Nov 2026)."""
-
-_STRATEGIES_WITH_FEATURE_CAPTURE = frozenset(_SHADOW_FEATURE_FIELDS) | {"signal_desk"}
-"""Every strategy `_shadow_strategy_box` can show a real captured decision-time reading
-for -- used only by its own `features_note`, never by the readout dispatch itself (which
-checks `strategy == "signal_desk"` directly, in `feature_readout` above). `signal_desk`
-reads a different table under a different join key than `_SHADOW_FEATURE_FIELDS` describes
-(see that dict's own docstring), so it is listed here rather than folded into that dict."""
 
 
-def _feature_readout(features: dict, strategy: str, *,
-                     cycle_at_iso: str | None, occ_symbol: str) -> dict[str, Any] | None:
-    """One trade's own captured decision-time reading, or `None` if nothing is captured for
-    it -- either because this strategy isn't in `_SHADOW_FEATURE_FIELDS`, or because the trade
-    predates `shadow_decision_features` (added 7 Nov 2026) or this specific cycle's write
-    failed. Every value is passed through exactly as stored; a missing column is `None`, never
-    a fabricated zero (CLAUDE.md section 2)."""
-    fields = _SHADOW_FEATURE_FIELDS.get(strategy)
-    if fields is None or cycle_at_iso is None:
-        return None
-    row = features.get((cycle_at_iso, occ_symbol))
-    if row is None:
-        return None
-    out = {f: row.get(f) for f in fields}
-    out["volume"] = row.get("volume")
-    out["open_interest"] = row.get("open_interest")
-    return out
 
-
-def _od_readout_from_drive(drive: dict | None) -> dict[str, Any] | None:
-    """A `long_term` trade's own od_* readout, flattened straight from its real order's
-    recorded `why_bought['drive']` -- the exact sub-dict `_decision_features`
-    (`tbot.learning.shadow`) flattens for `opening_drive`, which `long_term` shares.
-
-    Deliberately NOT a join against `shadow_decision_features` by `(cycle_at, occ_symbol)`:
-    a `long_term` round trip's `opened_at` is its FILL time (`roundtrips.py`'s own words,
-    "the lot's fill time"), not the decision cycle's `cycle_at` -- the two are not guaranteed
-    to be the same instant, so a key-equality join here could silently match nothing, or
-    worse, drift. The order's own recorded belief carries no such risk. `volume`/
-    `open_interest` are not available through this path -- `None`, not a fabricated zero.
-
-    `od_why`/`od_bar_age_s`/`od_in_window` (OD-MAXIMAL-CAPTURE, 13 Nov 2026) are
-    `DriveReading`'s own `why`/`bar_age_s`/`in_window` fields -- confirmed live in code:
-    `app._drive_meta` already writes them into this exact `drive` sub-dict under their bare
-    names (not `od_`-prefixed, since that prefix is only `shadow_decision_features`'s own
-    column-naming convention), so they were already reaching this function unread before
-    tonight; this is the first line that actually surfaces them. `od_quote_age_s`/
-    `od_underlying_age_s` stay `None` here, unlike those three: they are never written into
-    `drive` itself (`tbot.learning.shadow.decision_features`'s own docstring -- they "live on
-    the intent itself, not inside its `drive` sub-dict"), so there is no key in this dict for
-    them to read, and `_why_bought` (`roundtrips.py`) carries no second field they could come
-    from either. `None`, not a fabricated reading, the same as `volume`/`open_interest`.
-    """
-    if not drive:
-        return None
-    chart = drive.get("chart") or {}
-    trend = drive.get("trend") or {}
-    return {
-        "od_move": drive.get("move"), "od_session_open": drive.get("session_open"),
-        "od_last": drive.get("last"), "od_macd_hist": chart.get("macd_hist"),
-        "od_ema": chart.get("ema"), "od_rsi": chart.get("rsi"),
-        "od_close": chart.get("close"), "od_bars": chart.get("bars"),
-        "od_adx": trend.get("adx"),
-        "od_why": drive.get("why"), "od_bar_age_s": drive.get("bar_age_s"),
-        "od_in_window": drive.get("in_window"),
-        "od_quote_age_s": None, "od_underlying_age_s": None,
-        "volume": None, "open_interest": None,
-    }
-
-
-_SIGNAL_DESK_FEATURE_FIELDS = (
-    "direction", "confidence", "why", "reasons", "blockers", "carried_by",
-    "chart_rsi", "chart_macd_line", "chart_macd_signal", "chart_macd_histogram",
-    "chart_momentum", "chart_extension", "chart_just_crossed", "chart_bars_used",
-    "gamma_regime", "gamma_flip", "net_gex", "quote_age_s", "underlying_age_s",
-)
 """Every `signal_desk_decision_features` reading column `_signal_desk_feature_readout`
 surfaces, beside the `(cycle_at, signal_name)` key it joins on. `market_date` and
 `recorded_at` are write-bookkeeping, not a reading, and stay out, the same as
 `_feature_readout` leaves `signal`/`market_date` out of its own `od_*`/`mr_*` readout."""
-
-
-def _signal_desk_feature_readout(features: dict, *, cycle_at_iso: str | None,
-                                 signal_name: str) -> dict[str, Any] | None:
-    """One `signal_desk` trade's own captured decision-time reading, read from
-    `signal_desk_decision_features` (SIGNAL-DESK-MAXIMAL-CAPTURE, 13 Nov 2026) --
-    `signal_desk`'s own table, joined by `(cycle_at, signal_name)`, its own primary key,
-    never `(cycle_at, occ_symbol)`: most of its rows never reach a contract at all (that
-    table's own `schema.sql` comment), so `occ_symbol` is frequently absent where
-    `signal_name` never is. Unlike `long_term`'s fill-time mismatch against the SHARED
-    `shadow_decision_features` table (see `_od_readout_from_drive`'s own docstring), a
-    `signal_desk` prediction's `cycle_at` IS the same decision instant this table's row was
-    written under -- both are written from the identical cycle's `result.at`, inside
-    `app.Application._record_signal_readings` (the signal-reading write and the
-    decision-features write immediately beside it, both keyed off the same `result.at`) --
-    so this equality join carries none of that drift risk.
-
-    `None` if nothing is captured for this reading, never a fabricated empty dict (CLAUDE.md
-    section 2, unknown is not zero).
-    """
-    if cycle_at_iso is None:
-        return None
-    row = features.get((cycle_at_iso, signal_name))
-    if row is None:
-        return None
-    return {f: row.get(f) for f in _SIGNAL_DESK_FEATURE_FIELDS}
-
-
-def _shadow_trade_entry(r) -> dict[str, Any] | None:
-    """One graded `shadow_prediction` row as a trade entry: its own dollar
-    P&L and its own open/close timestamps, never a second computation
-    (CLAUDE.md section 5 -- a row count is not a sample size, and a row's own
-    figure is not a figure this reader may restate differently)."""
-    if r.resolution not in ("WIN", "LOSS"):
-        return None
-    return {
-        "occ_symbol": r.occ_symbol, "opened_at": r.cycle_at.isoformat(),
-        "closed_at": r.exit_at.isoformat() if r.exit_at else None,
-        "pnl_dollars": r.pnl_dollars, "won": r.resolution == "WIN",
-    }
-
-
-def _shadow_strategy_box(conn, tags: tuple[str, ...], now: dt.datetime, *,
-                         strategy: str, features: dict,
-                         signal_desk_features: dict | None = None) -> dict[str, Any]:
-    """One shadow-tier strategy's potential/open/closed/all boxes, read
-    straight from `shadow_prediction` for every signal tag this strategy
-    owns (`tbot.learning.tier_promotion.STRATEGY_TAGS`). `potential` is
-    filled in by the caller, which has the live per-cycle reads; this
-    function only knows about recorded rows. `last_trade_at` reflects the
-    true last trade, even one older than the 30-day window "closed"/"all"
-    display (CLAUDE.md section 2 -- a strategy quiet for 45 days must say
-    so, not look identical to one quiet for 2). `trend` is the
-    day/week/2-week/4-week win-loss summary (`_trade_count_trend`), read
-    from the full history, not the 30-day slice.
-
-    `features` is `shadow_decision_features`'s own `(cycle_at, occ_symbol) -> row` map
-    (`tbot.storage.shadow.load_decision_features`, read once by the caller), joined onto
-    every trade entry here by its OWN `cycle_at` (RAW-FEATURE-CAPTURE-DISPLAY, 8 Nov 2026) --
-    exact, because `shadow_prediction.cycle_at` round-trips through `PredictionRow.cycle_at`
-    back to the identical ISO string the feature row was written under.
-
-    `signal_desk_features` (SIGNAL-DESK-MAXIMAL-CAPTURE, 13 Nov 2026) is
-    `signal_desk_decision_features`'s own `(cycle_at, signal_name) -> row` map
-    (`tbot.storage.signal_desk_features.load_signal_desk_decision_features`, also read once
-    by the caller) -- used only when `strategy == "signal_desk"`, whose readings join on the
-    trade's own `signal` tag rather than its `occ_symbol` (see `_signal_desk_feature_readout`).
-    `None` for every other strategy, which never reads it.
-    """
-    from tbot.storage.shadow import load_shadow_predictions
-
-    def feature_readout(cycle_at_iso: str, occ_symbol: str, signal: str) -> dict | None:
-        if strategy == "signal_desk":
-            return _signal_desk_feature_readout(
-                signal_desk_features or {}, cycle_at_iso=cycle_at_iso, signal_name=signal)
-        return _feature_readout(features, strategy,
-                                cycle_at_iso=cycle_at_iso, occ_symbol=occ_symbol)
-
-    rows = [r for r in load_shadow_predictions(conn) if r.signal in tags]
-    open_rows = [r for r in rows if not r.resolved]
-    graded = []
-    for r in rows:
-        if not r.resolved:
-            continue
-        e = _shadow_trade_entry(r)
-        if e is None:
-            continue
-        e["features"] = feature_readout(e["opened_at"], e["occ_symbol"], r.signal)
-        graded.append(e)
-    graded.sort(key=lambda e: e["opened_at"], reverse=True)
-    last_at = graded[0]["closed_at"] or graded[0]["opened_at"] if graded else None
-    trend = _trade_count_trend(graded, now)
-    # Today/this week/all-time win-loss counts, read from the FULL, unwindowed
-    # `graded` -- the same list `trend` above reads -- never the 30-day
-    # `recent` slice below (STRATEGIES-PAGE-SUMMARY, 13 Nov 2026).
-    summary = strategy_window_counts(
-        graded, now=now, closed_on=_entry_closed_on, won=lambda e: bool(e["won"]))
-    recent = _within_the_trade_history_window(
-        graded, now, key="closed_at", fallback_key="opened_at")
-    open_entries = [
-        {"occ_symbol": r.occ_symbol, "opened_at": r.cycle_at.isoformat(),
-         "resolve_after": r.resolve_after.isoformat(),
-         "features": feature_readout(r.cycle_at.isoformat(), r.occ_symbol, r.signal)}
-        for r in sorted(open_rows, key=lambda r: r.cycle_at, reverse=True)]
-    return {
-        "potential": None,
-        "open": open_entries or None,
-        "closed": _split_wins_losses(recent[:_RECENT_TRADES_CAP]),
-        "all": _split_wins_losses(recent),
-        "last_trade_at": last_at,
-        "trend": trend,
-        "summary": summary,
-        "features_note": (None if strategy in _STRATEGIES_WITH_FEATURE_CAPTURE else
-                          "shadow_decision_features does not capture this strategy's raw "
-                          "decision-time readings yet"),
-    }
 
 
 def _long_term_box(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
@@ -7137,15 +5680,13 @@ def _long_term_box(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
                 "all": {"wins": [], "losses": []}, "last_trade_at": None,
                 "trend": _trade_count_trend([], now),
                 "summary": {"today": dict(_zero_window), "week": dict(_zero_window),
-                           "all_time": dict(_zero_window)},
-                "features_note": None}
+                           "all_time": dict(_zero_window)}}
     read = read_round_trips(state.conn)
     trips = [] if read is None else [
         t for t in read[0] if (t.why_bought or {}).get("strategy") == "long_term"]
     entries = [
         {"occ_symbol": t.occ_symbol, "opened_at": t.opened_at.isoformat(),
-         "closed_at": t.closed_at.isoformat(), "pnl_dollars": t.net, "won": t.won,
-         "features": _od_readout_from_drive((t.why_bought or {}).get("drive"))}
+         "closed_at": t.closed_at.isoformat(), "pnl_dollars": t.net, "won": t.won}
         for t in sorted(trips, key=lambda t: t.closed_at, reverse=True)]
     last_at = entries[0]["closed_at"] if entries else None
     trend = _trade_count_trend(entries, now)
@@ -7158,10 +5699,7 @@ def _long_term_box(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
     open_rows = state.portfolio.positions.values() if state.portfolio else []
     open_entries = [
         {"occ_symbol": p.occ_symbol,
-         "opened_at": p.opened_at.isoformat() if p.opened_at else None,
-         # A live `Position` carries no order meta, so no `drive` reading is available for
-         # it this way -- `None`, not a fabricated readout (CLAUDE.md section 2).
-         "features": None}
+         "opened_at": p.opened_at.isoformat() if p.opened_at else None}
         for p in open_rows if p.quantity]
     # Today/this week/all-time win-loss counts, read from the FULL, unwindowed
     # `trips` -- the same filtered-by-strategy list `trend` above reads --
@@ -7177,342 +5715,37 @@ def _long_term_box(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
         "last_trade_at": last_at,
         "trend": trend,
         "summary": summary,
-        "features_note": None,
     }
 
 
-def _lab_book_box(journal, book_id: str, now: dt.datetime) -> dict[str, Any]:
-    """One Strategy Lab book's "all trades" box (item #9's own scope),
-    read from `LabJournal.of_book` -- the journal's existing per-cycle
-    event log, never a second ledger. `last_trade_at` reflects the true
-    last trade even if it falls outside the 30-day display window."""
-    closes = journal.of_book(book_id, event="close")
-    entries = [
-        {"occ_symbol": r.get("occ"), "opened_at": r.get("opened_at"),
-         "closed_at": r.get("ts"), "pnl_dollars": r.get("net"),
-         "won": (r.get("net") or 0) > 0}
-        for r in closes if r.get("ts") and r.get("occ")]
-    entries.sort(key=lambda e: e["closed_at"], reverse=True)
-    last_at = entries[0]["closed_at"] if entries else None
-    trend = _trade_count_trend(entries, now)
-    recent = _within_the_trade_history_window(entries, now, key="closed_at")
-    return {"all": _split_wins_losses(recent), "last_trade_at": last_at, "trend": trend}
-
-
-def _potential_by_carried_by(signals_payload: dict) -> dict[str, dict]:
-    """The cycle's own ranked signals (`/api/signals`), grouped by whichever
-    strategy carried each one -- already sorted by confidence, so the first
-    row kept per strategy is that strategy's own strongest current read.
-    Never a second scoring pass (CLAUDE.md section 3: a parser reads what a
-    proposer already decided, it does not decide again)."""
-    out: dict[str, dict] = {}
-    for row in (signals_payload or {}).get("signals") or []:
-        name = row.get("carried_by")
-        if name and name not in out:
-            out[name] = row
-    return out
-
-
-def _strategy_boxes_payload(
-        state: DashboardState, now: dt.datetime, *,
-        signals_payload: dict, macd_rsi_payload: dict) -> dict[str, Any]:
+def _strategy_boxes_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
     """The body of `GET /api/strategy_boxes`. Never raises.
 
-    One box per strategy, four sub-sections each: potential (what it is
-    looking at, not yet acted on), open, closed (most recent
-    `_RECENT_TRADES_CAP`), all -- every trade entry its own dollar P&L and
-    its own open/close timestamps (never just a win/loss flag). "closed" and
-    "all" both look back only `_TRADE_HISTORY_WINDOW_DAYS` days
-    (TRADE-HISTORY-WINDOW, 7 Nov 2026) -- everything older stays recorded,
-    just not displayed here; `last_trade_at` is never windowed, so a
-    strategy quiet longer than that still says so. Every box also carries a
-    fifth key, `trend` (TRADE-TREND-SUMMARY, 7 Nov 2026): win/loss counts
-    for the last day/week/2 weeks/4 weeks, each against the immediately
-    prior window of the same length, read from the FULL history (see
-    `_trade_count_trend`). A sixth key, `summary` (STRATEGIES-PAGE-SUMMARY,
-    13 Nov 2026): win/loss counts for today, this week (both the market's
-    own calendar day/week, matching `pnl_summary`'s own windows) and all
-    time -- the last read with NO date filter at all, never the 30-day
-    slice `closed`/`all` above serve under a similar name (see
-    `strategy_window_counts`). `long_term` is Paper Trading's box alone; every
-    other strategy plus Strategy Lab's books are Shadow/Learning's, and the
-    two sides never mix (SHADOW-LLM-PAPER-SPLIT, 6 Nov 2026).
+    `long_term` is the only strategy (removal of 5 Dec 2026, G1), so there is one box, under
+    `paper`: potential / open / closed (most recent `_RECENT_TRADES_CAP`) / all, every trade entry
+    with its own dollar P&L and its own open and close timestamps (never just a win/loss flag).
+    "closed" and "all" both look back only `_TRADE_HISTORY_WINDOW_DAYS` days
+    (TRADE-HISTORY-WINDOW, 7 Nov 2026) -- everything older stays recorded, just not displayed
+    here; `last_trade_at` is never windowed. The box carries `trend` (win/loss counts for the last
+    day/week/2 weeks/4 weeks against the prior window of the same length, from the FULL history:
+    `_trade_count_trend`) and `summary` (counts for today, this week and all time, with NO date
+    filter: `strategy_window_counts`).
     """
-    from tbot.learning.tier_promotion import STRATEGY_TAGS, promoted_strategies
+    from tbot.learning.tier_promotion import promoted_strategies
 
     if state.conn is None:
         return {"available": False, "note": "no ledger attached"}
 
-    carried = _potential_by_carried_by(signals_payload)
     tiers = promoted_strategies(state.config or {})
-
-    def read(ro) -> dict[str, Any]:
-        from tbot.storage.shadow import load_decision_features
-        from tbot.storage.signal_desk_features import load_signal_desk_decision_features
-
-        features = load_decision_features(ro)
-        signal_desk_features = load_signal_desk_decision_features(ro)
-        shadow: dict[str, Any] = {}
-        for name, tags in STRATEGY_TAGS.items():
-            if name == "long_term":
-                continue
-            box = _shadow_strategy_box(ro, tags, now, strategy=name, features=features,
-                                       signal_desk_features=signal_desk_features)
-            if name == "signal_desk":
-                desk = (signals_payload or {}).get("desk") or {}
-                box["potential"] = desk.get("entries")
-            elif name == "macd_rsi":
-                mr_state = (macd_rsi_payload or {}).get("state") or {}
-                box["potential"] = carried.get("macd_rsi") or mr_state.get("last")
-            else:
-                box["potential"] = carried.get(name)
-            box["tier"] = tiers.get(name, "shadow")
-            shadow[name] = box
-        return {"shadow": shadow}
-
-    ok, result = _ro_read(state, read)
-    if not ok:
-        return {"available": False, "note": result}
-
     long_term_box = _long_term_box(state, now)
-    long_term_box["potential"] = carried.get("long_term")
-    # UIS-7 (20 Nov 2026): `carried` is built from the ranked-signals list, and the long_term proposer's
-    # pick is never a ranked signal (its `carried_by` is on the ORDER meta). So this was null on every
-    # cycle and the page drew "no candidate this cycle", an idle state, on 318 cycles of 20 Nov when the
-    # strategy proposed a contract. Unknown (never wired) is said as such, not as a quiet cycle.
-    if long_term_box["potential"] is None:
-        long_term_box["potential_note"] = (
-            "not wired: the long_term proposer's pick is not published to this page (the ranked-signal "
-            "list this box reads is the news and desk path's), so a quiet cycle and a missing feed look alike")
+    # UIS-7 (20 Nov 2026): the long_term proposer's pick is not published to this page, so the box
+    # has no potential entry. Unknown (never wired) is said as such, not as a quiet cycle.
+    long_term_box["potential_note"] = (
+        "not wired: the long_term proposer's pick is not published to this page, so a quiet "
+        "cycle and a missing feed look alike")
     long_term_box["tier"] = tiers.get("long_term", "paper")
-
-    lab_books: dict[str, Any] = {}
-    lab_books_note = None
-    lab = getattr(state, "lab", None)
-    if lab is not None:
-        journal = getattr(lab, "journal", None)
-        # `LabJournal.read_error` has had no caller anywhere in this repo
-        # (`lab_journal.py`'s own docstring names this as a known, tracked
-        # gap) -- this is its first one: a read failure is reported, never
-        # silently read back as "these books have done nothing" (CLAUDE.md
-        # section 2, unknown is not zero).
-        if journal is not None and getattr(journal, "read_error", False):
-            lab_books_note = ("the lab journal could not be read; book "
-                              "histories below are not current")
-        elif journal is not None:
-            for book in getattr(lab, "books", []):
-                spec = getattr(book, "spec", None)
-                book_id = getattr(spec, "book_id", None) or getattr(book, "book_id", None)
-                if book_id:
-                    lab_books[book_id] = _lab_book_box(journal, book_id, now)
-
-    return {
-        "available": True, "asof": market_date(now).isoformat(),
-        "paper": {"long_term": long_term_box},
-        "shadow": result["shadow"],
-        "lab_books": lab_books, "lab_books_note": lab_books_note,
-    }
-
-
-def _shadow_payload(state: DashboardState, view: CycleView,
-                    now: dt.datetime) -> dict[str, Any]:
-    """The body of `GET /api/shadow`. Never raises."""
-    from tbot.learning.evidence import MIN_INDEPENDENT
-    from tbot.learning.shadow import LATE_BOOK_GRACE_S, hold_hours, wilson_interval
-    from tbot.storage.shadow import (
-        ARM_SIGNALS,
-        COUNTERFACTUAL_SIGNALS,
-        DETECTS,
-        RICH_LIFTED_SIGNAL,
-    )
-
-    day = market_date(now)
-    ok, facts = _ledger_cached(
-        state, "shadow", view, day,
-        lambda: _ro_read(state, _read_shadow_facts))
-    if not ok:
-        return {"available": False, "note": facts}
-
-    cfg = state.config or {}
-    hold = hold_hours(cfg)
-    top_n = int(cfg.get("shadow_loop_top_n", 5))
-    session = session_for(day)
-    flatten_at = None
-    if session is not None:
-        flatten_min = float(cfg.get("close_before_end_min", ExitRules().close_before_end_min))
-        flatten_at = (session.close - dt.timedelta(minutes=flatten_min)
-                      ).astimezone(ET).strftime("%H:%M ET")
-    record = facts["record"]
-    unresolved = facts["unresolved"]
-    newest = facts["newest"]
-
-    waiting = due = overdue = 0
-    for when in unresolved.due_times:
-        if when > now:
-            waiting += 1
-        elif (now - when).total_seconds() <= LATE_BOOK_GRACE_S:
-            due += 1
-        else:
-            overdue += 1
-
-    def _entry(r) -> dict[str, Any]:
-        enough = r.effective_n >= MIN_INDEPENDENT
-        last = r.resolved_to
-        return {
-            "signal": r.signal, "label": _signal_label(r.signal),
-            "removed": _REMOVED_SIGNALS.get(r.signal),
-            "n": r.n, "effective_n": r.effective_n, "sessions": r.sessions,
-            "verdict": "measured" if enough else "insufficient",
-            # Below the floor no win/loss split exists on the wire at all, so
-            # the page cannot leak one: a statistic below its sample floor is
-            # insufficient, never a finding (CLAUDE.md section 5).
-            "independent_wins": r.independent_wins if enough else None,
-            "win_rate": ((r.independent_wins / r.effective_n)
-                         if enough else None),
-            "interval": (list(wilson_interval(r.independent_wins, r.effective_n))
-                         if enough else None),
-            "unknown": r.unknown,
-            "excluded_degraded": r.excluded_degraded, "undated": r.undated,
-            "last_graded_at": last.isoformat() if last is not None else None,
-            "last_graded_age_s": (round(max(0.0, (now - last).total_seconds()), 1)
-                                  if last is not None else None),
-        }
-
-    # The rich-expiry-lifted counterfactual (LEARN-RICH-SHADOW) is read SEPARATELY and is not a
-    # row of `by_signal`: it was never proposed, it is graded on the same book by the same
-    # resolver, and it must not be read as part of what the bot's own picks did. `by_signal`,
-    # `refused_by_risk`, `excluded_rows` and `last_recorded_*` are exactly what they were.
-    lifted_rec = next((r for r in record.by_signal if r.signal == RICH_LIFTED_SIGNAL), None)
-    own = [r for r in record.by_signal if r.signal not in COUNTERFACTUAL_SIGNALS]
-    arm_recs = {r.signal: r for r in record.by_signal if r.signal in ARM_SIGNALS}
-    by_signal = [_entry(r) for r in own]
-    lifted_newest = facts.get("lifted_newest")
-    by_date = facts.get("lifted_by_date") or {}
-    ceiling = cfg.get("shadow_rich_lifted_max_rows_per_day", 600)
-    stats = getattr(state, "rich_lifted_stats", None)
-    lifted: dict[str, Any] = {
-        "signal": RICH_LIFTED_SIGNAL, "label": _signal_label(RICH_LIFTED_SIGNAL),
-        "enabled": bool(cfg.get("shadow_rich_lifted_enabled", True)),
-        "definition": (
-            "On a check where the opening drive fired and its rich-expiry skip left it no "
-            f"contract: the top {top_n} contracts that passed every OTHER rule, at the limit "
-            "the drive would have offered, sold at the bid when the hold ends. A "
-            "counterfactual: never proposed, never ordered, and refused by the skip, not by "
-            "a risk rule. Read apart from the bot's own picks above."),
-        "provenance": ("modelled from the recorded option chain, before fees; not fills, "
-                       "and not any venue's"),
-        "floor": MIN_INDEPENDENT,
-        "rows": sum(by_date.values()),
-        "rows_by_market_date": dict(list(by_date.items())[-10:]),
-        "market_dates": len(by_date),
-        "per_day_ceiling": ceiling if isinstance(ceiling, int) else None,
-        "last_recorded_at": (lifted_newest.isoformat()
-                             if lifted_newest is not None else None),
-        "last_recorded_age_s": (round(max(0.0, (now - lifted_newest).total_seconds()), 1)
-                                if lifted_newest is not None else None),
-        # Never a conclusion below the floor: an absent record is "insufficient" with no
-        # win/loss split on the wire, the same way `by_signal` serves it.
-        "result": (_entry(lifted_rec) if lifted_rec is not None else
-                   {"signal": RICH_LIFTED_SIGNAL, "label": _signal_label(RICH_LIFTED_SIGNAL),
-                    "n": 0, "effective_n": 0, "sessions": 0, "verdict": "insufficient",
-                    "independent_wins": None, "win_rate": None, "interval": None,
-                    "unknown": 0, "excluded_degraded": 0, "undated": 0,
-                    "last_graded_at": None, "last_graded_age_s": None}),
-        "recorder": stats.as_dict() if hasattr(stats, "as_dict") else None,
-        "recorder_note": ("counters since this process started; the rows above are the "
-                          "durable record"),
-    }
-
-    # The ARMS (LEARN-RICH-SHADOW 2): the contract the drive would have taken on the cycle it
-    # first fired, with the cost gate, the spread rule and the rich skip lifted. One row per arm
-    # per session per direction, so the independent unit is the SESSION and the floor is read
-    # against sessions (and non-overlapping windows), never rows. Below it: `insufficient`, no
-    # win/loss split on the wire.
-    def _arm_result(sig: str) -> dict[str, Any]:
-        r = arm_recs.get(sig)
-        if r is None:
-            return {"signal": sig, "label": _signal_label(sig), "n": 0, "effective_n": 0,
-                    "sessions": 0, "verdict": "insufficient", "independent_wins": None,
-                    "win_rate": None, "interval": None, "unknown": 0,
-                    "excluded_degraded": 0, "undated": 0, "last_graded_at": None,
-                    "last_graded_age_s": None}
-        out = _entry(r)
-        enough = min(r.sessions, r.effective_n) >= MIN_INDEPENDENT
-        if not enough:
-            out.update({"verdict": "insufficient", "independent_wins": None,
-                        "win_rate": None, "interval": None})
-        return out
-
-    arms_by_date = facts.get("arms_by_date") or {}
-    arms_newest = facts.get("arms_newest") or {}
-    arm_ceiling = cfg.get("shadow_arms_max_rows_per_day", 6)
-    arm_stats = getattr(state, "arms_stats", None)
-    arm_list = []
-    for sig in ARM_SIGNALS:
-        by_d = arms_by_date.get(sig) or {}
-        seen = arms_newest.get(sig)
-        arm_list.append({
-            "arm": sig.rsplit("_", 1)[-1], "signal": sig, "label": _signal_label(sig),
-            "rows": sum(by_d.values()), "market_dates": len(by_d),
-            "rows_by_market_date": dict(list(by_d.items())[-10:]),
-            "last_recorded_at": seen.isoformat() if seen is not None else None,
-            "last_recorded_age_s": (round(max(0.0, (now - seen).total_seconds()), 1)
-                                    if seen is not None else None),
-            "result": _arm_result(sig),
-        })
-    arms: dict[str, Any] = {
-        "enabled": bool(cfg.get("shadow_arms_enabled", True)),
-        "definition": (
-            "On the first check the opening drive fires in a session, for each direction: the "
-            "contract each of three arms would have taken with the cost gate, the spread rule "
-            "and the rich-expiry skip lifted and every other rule kept (N0 the nearest "
-            "expiry, L1 the nearest 5-9 DTE, L2 the nearest 10 or more DTE), at the limit "
-            "the drive would have offered, sold at the bid when the hold ends. Counterfactuals: "
-            "never proposed, never ordered. One observation per arm per session; below "
-            f"{MIN_INDEPENDENT} sessions an arm reads insufficient."),
-        "provenance": ("modelled from the recorded option chain, before fees; not fills, "
-                       "and not any venue's"),
-        "floor": MIN_INDEPENDENT, "unit": "sessions",
-        "per_day_ceiling": arm_ceiling if isinstance(arm_ceiling, int) else None,
-        "arms": arm_list,
-        "recorder": arm_stats.as_dict() if hasattr(arm_stats, "as_dict") else None,
-        "recorder_note": ("counters since this process started; the rows are the durable "
-                          "record"),
-    }
-
-    exit_clause = (f"or at {flatten_at} if that comes first, because the bot "
-                   f"never holds into the close"
-                   if flatten_at else
-                   "or at the session-end flatten if that comes first, because "
-                   "the bot never holds into the close")
-    return {
-        "available": True,
-        "note": None,
-        "hold_hours": hold,
-        "flatten_at": flatten_at,
-        "provenance": ("modelled from the recorded option chain, before fees; "
-                       "not fills, and not any venue's"),
-        "definition": (f"What the bot's top {top_n} ranked picks would have done "
-                       f"if bought at their limit price and sold at the bid when "
-                       f"the {hold:.1f}-hour hold ends, {exit_clause}."),
-        "floor": MIN_INDEPENDENT,
-        "computed_at": view.at.isoformat() if view.at is not None else None,
-        "computed_age_s": (round(max(0.0, (now - view.at).total_seconds()), 1)
-                           if view.at is not None else None),
-        "last_recorded_at": newest.isoformat() if newest is not None else None,
-        "last_recorded_age_s": (round(max(0.0, (now - newest).total_seconds()), 1)
-                                if newest is not None else None),
-        "waiting": waiting, "due": due, "overdue": overdue,
-        "undatable": unresolved.undatable,
-        "grace_hours": LATE_BOOK_GRACE_S / 3600.0,
-        "refused_by_risk": facts["refused"],
-        "excluded_rows": sum(r.excluded_degraded for r in own),
-        "excluded_windows": len(record.windows),
-        "searched_for": DETECTS,
-        "by_signal": by_signal,
-        "rich_lifted": lifted,
-        "arms": arms,
-    }
+    return {"available": True, "asof": market_date(now).isoformat(),
+            "paper": {"long_term": long_term_box}}
 
 
 # ---- exit arms: the shadow rows, read back and paired with the real exits ----
@@ -7527,272 +5760,6 @@ def _shadow_payload(state: DashboardState, view: CycleView,
 
 EXIT_ARMS_STALE_CYCLES = 3
 """A panel older than this many checks is drawn as not current."""
-
-
-def _clustered_se(by_session: Mapping[Any, Sequence[float]]) -> float | None:
-    """Standard error of the pooled mean, clustered on the session.
-
-    Lots opened the same day share one market, so they are not independent
-    draws: the sum of each session's deviations is squared, not each lot's
-    (CR1, with the ``G / (G - 1)`` small-sample factor). ``None`` below two
-    sessions or two values -- an unknown, never a zero.
-
-    The formula lives in :func:`tbot.research.pnl_summary.clustered_se` since 25 Nov 2026
-    (MONEY-FIGURES): the page's money totals, the review and this report share ONE copy.
-    """
-    return clustered_se(by_session)
-
-
-def _read_exit_arm_facts(ro: sqlite3.Connection) -> dict[str, Any]:
-    """Everything the exit-arms panel reads from the ledger, as plain values.
-
-    Three readers on the PRIVATE connection, none of which writes. A failed read
-    RAISES so ``_ro_read`` reports it: a panel that collapsed a failure into
-    "no rows" would tell the reader that nothing was graded.
-    """
-    from tbot.storage.exit_shadow import load_exit_shadow
-    from tbot.storage.shadow import all_degraded_windows
-
-    rows = load_exit_shadow(ro)
-    read = read_round_trips(ro)
-    if read is None:
-        raise sqlite3.OperationalError("the trade ledger could not be read")
-    # The union: the desk could not exit, and the host ran no cycle for part of
-    # a session. One exclusion rule (CLAUDE.md 5) with two detectors.
-    windows = [(w.start, w.end) for w in all_degraded_windows(ro)]
-    return {"rows": rows, "trips": read[0], "degraded": windows}
-
-
-def exit_arms_report(rows: Sequence[Any], trips: Sequence[Any],
-                     degraded: Sequence[tuple[dt.datetime, dt.datetime]], *,
-                     cycle_s: float, min_windows: int, min_days: int,
-                     venue: str = "webull") -> dict[str, Any]:
-    """Per arm, the paired comparison with the real exits, from stored rows.
-
-    ``rows`` are ``exit_shadow`` rows, ``trips`` the ledger's round trips. Pure.
-
-    *The unit is a lot.* A lot is every round trip that shares a contract and a
-    fill instant. Its real net is the ledger's, after fees. **An arm is graded from
-    ITS OWN first row**, not from the earliest row of any arm (QUICK-PROFIT-2, F5): a
-    lot that has a row for it is graded, and so is a lot opened on or after the arm's
-    first row that has none, where the arm did not fire before the real exit and the
-    paired difference is exactly zero, as in ``pair_with_real``. An arm that has
-    written nothing is ``NO_DATA``: it has no first row, so no lot is graded for it.
-    Taking the earliest row of ANY arm as every arm's start let an arm added later
-    read every earlier lot as "compared, no difference" and reach the sample floor
-    on a history of zeros it never evaluated (the reviewers read TP8, TP15, TP25 and
-    LK12_6 at ten lots and six windows with a mean of 0.00 on an arm that had never
-    run a cycle: ``test_a_new_arm_inherited_the_old_arms_sample_count``). The table
-    records no cycle in which the step ran, so the first row is the only evidence
-    an arm was running that this reader has, and it is not claimed to be more.
-
-    *Fired before the real exit.* A row exists only while the lot was held.
-    Priced at a LATER observation, it fired in an earlier cycle than the real
-    decision. Never priced and written within half a cycle of the real sell, it
-    fired in the SAME cycle: the real exit wins (a tie, difference zero, as in
-    ``pair_with_real``, which compares ``outcome.at < real_decided_at``).
-    Otherwise it counts at S0 only and its S1 is unknown, not zero.
-
-    *Pricing.* S0 is the firing observation's bid (``bid_at_signal``), S1 the next
-    observation's (``would_exit_price``); a lot with no readable price at either
-    is left out of that mean and counted as unpriced.
-    """
-    from tbot.risk.exit_arms import (
-        ARMS,
-        INELIGIBLE_RESTART,
-        ReportRow,
-        _overlaps,
-        arm_report,
-        price_verdict,
-    )
-    from tbot.storage.exit_shadow import INELIGIBLE_RESTART_REASON
-
-    arm_names = list(ARMS)
-    by_lot: dict[tuple[str, dt.datetime], dict[str, Any]] = {}
-    for t in trips:
-        key = (t.occ_symbol, t.opened_at.astimezone(dt.UTC))
-        lot = by_lot.setdefault(key, {
-            "occ": t.occ_symbol, "opened_at": t.opened_at, "closed_at": t.closed_at,
-            "net": 0.0, "venue": (t.entry_venue or "").lower() or "unknown",
-            "day": t.opened_on, "rows": {}})
-        lot["net"] += t.net
-        lot["closed_at"] = max(lot["closed_at"], t.closed_at)
-
-    arm_rows = [r for r in rows if r.rule in ARMS]
-    since: dt.datetime | None = None
-    since_by_arm: dict[str, dt.datetime | None] = dict.fromkeys(arm_names)
-    last_write: dt.datetime | None = None
-    unmatched = dict.fromkeys(arm_names, 0)
-    open_rows = dict.fromkeys(arm_names, 0)
-    for r in arm_rows:
-        for raw in (r.recorded_at, r.resolved_at, r.would_exit_at):
-            when = _parse_instant(raw)
-            if when is not None and (last_write is None or when > last_write):
-                last_write = when
-        made = _parse_instant(r.recorded_at)
-        if made is not None and (since is None or made < since):
-            since = made
-        own = since_by_arm[r.rule]
-        if made is not None and (own is None or made < own):
-            since_by_arm[r.rule] = made
-        opened = _parse_instant(r.opened_at)
-        lot = by_lot.get((r.occ_symbol, opened.astimezone(dt.UTC))) if opened else None
-        if lot is None:
-            if r.exit_reason == INELIGIBLE_RESTART_REASON or r.resolved:
-                unmatched[r.rule] += 1
-            else:
-                open_rows[r.rule] += 1        # the lot is still held: nothing to pair yet
-            continue
-        lot["rows"][r.rule] = r
-        lot["venue"] = (r.venue or lot["venue"]).lower()
-
-    report_rows: list[Any] = []
-    flags: dict[tuple[str, str], str] = {}
-    before_first_write = 0
-    half_cycle = cycle_s / 2.0
-    for key, lot in by_lot.items():
-        if since is not None and not lot["rows"] and lot["opened_at"] < since:
-            before_first_write += 1
-            continue
-        if since is None:
-            continue                          # nothing was ever written: nothing to grade
-        lot_key = f"{lot['occ']}@{key[1].isoformat()}"
-        for arm in arm_names:
-            row = lot["rows"].get(arm)
-            if row is None:
-                own = since_by_arm[arm]
-                if own is None or lot["opened_at"] < own:
-                    # Not graded: this arm had written nothing yet when the lot opened (or
-                    # has written nothing at all). Its history begins at its own first row.
-                    continue
-            d0: float | None = 0.0
-            d1: float | None = 0.0
-            status = "compared"
-            flag = "silent"
-            if row is not None and row.exit_reason == INELIGIBLE_RESTART_REASON:
-                status, d0, d1, flag = INELIGIBLE_RESTART, None, None, "ineligible"
-            elif row is not None:
-                signalled = _parse_instant(row.signal_at)
-                tied = (row.would_exit_price is None and row.would_exit_at is None
-                        and signalled is not None
-                        and (lot["closed_at"] - signalled).total_seconds() < half_cycle)
-                if tied:
-                    flag = "tied"            # fired in the real exit's own cycle: it won
-                else:
-                    pv = price_verdict(lot_price=row.avg_cost,
-                                       bid_at_signal=row.bid_at_signal,
-                                       next_bid=row.would_exit_price, qty=row.qty)
-                    d0 = (None if pv.net_at_signal is None
-                          else round(pv.net_at_signal - lot["net"], 4) + 0.0)
-                    d1 = (None if pv.net_at_next is None
-                          else round(pv.net_at_next - lot["net"], 4) + 0.0)
-                    flag = "fired" if d1 is not None else "fired_unpriced"
-            flags[(lot_key, arm)] = flag
-            report_rows.append(ReportRow(
-                lot["venue"], lot_key, arm, lot["day"], lot["opened_at"],
-                lot["closed_at"], status, d0, d1, 0))
-
-    summary = arm_report(report_rows, list(degraded), min_windows=min_windows,
-                         min_days=min_days, venue=venue)
-    arms_out: list[dict[str, Any]] = []
-    for arm in arm_names:
-        mine = [r for r in report_rows if r.arm == arm]
-        live = [r for r in mine if r.venue == venue and not _overlaps(r, degraded)
-                and r.status == "compared"]
-        rep = summary.get(arm)
-        counted = [flags[(r.lot_key, arm)] for r in live]
-        s0_by_day: dict[Any, list[float]] = {}
-        s1_by_day: dict[Any, list[float]] = {}
-        for r in live:
-            if r.diff_s0 is not None:
-                s0_by_day.setdefault(r.market_date, []).append(r.diff_s0)
-            if r.diff_s1 is not None:
-                s1_by_day.setdefault(r.market_date, []).append(r.diff_s1)
-        spec = ARMS[arm]
-        arms_out.append({
-            "arm": arm, "primary": spec.primary, "note": spec.note,
-            # `NO_DATA` is not `INSUFFICIENT`: an arm that has written no row has no history
-            # to be short of a floor on. It reads as what it is, never as zero lots of a
-            # sample or as lots compared with no difference.
-            "verdict": (rep.verdict if rep else
-                        ("NO_DATA" if since_by_arm[arm] is None else "INSUFFICIENT")),
-            "since": (since_by_arm[arm].isoformat()
-                      if since_by_arm[arm] is not None else None),
-            "lots": rep.lots if rep else 0,
-            "fired": sum(1 for f in counted if f in ("fired", "fired_unpriced")),
-            "fired_unpriced": sum(1 for f in counted if f == "fired_unpriced"),
-            "tied_with_real": sum(1 for f in counted if f == "tied"),
-            "mean_diff_s0": rep.mean_diff_s0 if rep else None,
-            "mean_diff_s1": rep.mean_diff_s1 if rep else None,
-            "se_s0": _clustered_se(s0_by_day), "se_s1": _clustered_se(s1_by_day),
-            "sessions_s1": len(s1_by_day),
-            "better_s1": rep.better_s1 if rep else 0,
-            "worse_s1": rep.worse_s1 if rep else 0,
-            "same_s1": rep.same_s1 if rep else 0,
-            "s1_unpriced": rep.s1_unpriced if rep else 0,
-            "independent_windows": rep.independent_windows if rep else 0,
-            "trading_days": rep.trading_days if rep else 0,
-            "min_windows": min_windows, "min_days": min_days,
-            "excluded_other_venue": rep.excluded_other_venue if rep else 0,
-            "excluded_degraded": rep.excluded_degraded if rep else 0,
-            "ineligible_restart": rep.ineligible_restart if rep else 0,
-            "rows_without_a_round_trip": unmatched[arm],
-            "rows_on_lots_still_open": open_rows[arm],
-        })
-    return {
-        "arms": arms_out, "since": since.isoformat() if since else None,
-        "last_write": last_write, "rows": len(arm_rows),
-        "lots_before_first_write": before_first_write,
-    }
-
-
-def _exit_arms_payload(state: DashboardState, view: CycleView,
-                       now: dt.datetime) -> dict[str, Any]:
-    """The body of ``GET /api/exit_arms``. Never raises."""
-    from tbot.research.metrics import MIN_SAMPLE as MIN_WINDOWS
-    from tbot.research.readiness import MIN_TRADING_DAYS as MIN_DAYS
-
-    cfg = state.config or {}
-    # The switch the engine reads, then the application's copy of it (older
-    # configurations carry only that); neither readable is unknown, never off.
-    raw = cfg.get("exit_arms_shadow_enabled")
-    if not isinstance(raw, bool):
-        raw = cfg.get("exit_arms_enabled")
-    enabled = raw if isinstance(raw, bool) else None
-    cycle_s = _cycle_seconds(cfg)
-    base: dict[str, Any] = {
-        "available": False, "note": None, "enabled": enabled,
-        "switched_off": enabled is False, "venue": "webull",
-        "floors": {"windows": MIN_WINDOWS, "days": MIN_DAYS},
-        "pricing": ("S1 sells at the NEXT observation's bid and is the one a verdict "
-                    "is judged on; S0 sells at the bid of the observation that fired. "
-                    "Both after the $0.12 round-trip fee."),
-        "computed_at": view.at.isoformat() if view.at is not None else None,
-        "computed_age_s": (round(max(0.0, (now - view.at).total_seconds()), 1)
-                           if view.at is not None else None),
-        "cycle_seconds": cycle_s,
-        "arms": None, "since": None, "rows": None,
-        "last_write_at": None, "last_write_age_s": None,
-        "lots_before_first_write": None,
-    }
-    base["stale"] = bool(base["computed_age_s"] is None
-                         or base["computed_age_s"] > EXIT_ARMS_STALE_CYCLES * cycle_s)
-    ok, facts = _ledger_cached(
-        state, "exit_arms", view, market_date(now),
-        lambda: _ro_read(state, _read_exit_arm_facts))
-    if not ok:
-        base["note"] = facts
-        return base
-    report = exit_arms_report(facts["rows"], facts["trips"], facts["degraded"],
-                              cycle_s=cycle_s, min_windows=MIN_WINDOWS,
-                              min_days=MIN_DAYS)
-    last = report.pop("last_write")
-    base.update(report)
-    base["available"] = True
-    base["last_write_at"] = last.isoformat() if last is not None else None
-    base["last_write_age_s"] = (round(max(0.0, (now - last).total_seconds()), 1)
-                                if last is not None else None)
-    return base
 
 
 AllTradesDays = Annotated[int, Query(ge=1, le=10)]
@@ -7874,74 +5841,6 @@ def _finite_or_none(value: Any) -> Any:
     return value
 
 
-def _premarket_view_lock_free(ro: sqlite3.Connection, now: dt.datetime):
-    """``tbot.learning.premarket.build_view``, read on the dashboard's private connection
-    WITHOUT ``write_lock()``.
-
-    ``build_view`` goes through ``tbot.storage.premarket_call.get_row`` / ``rows_for``, and
-    those take ``write_lock()`` even when handed a read-only connection: a request would
-    wait on the trading loop's write while holding the dashboard's ``_ro_lock``, and every
-    other private-connection panel would queue behind it. The ledger is in WAL mode; a
-    reader on its own connection needs no such lock, so ONE ``SELECT`` runs here and the same
-    pure functions (``analyze``, ``_today_view``) turn the rows into the same view.
-    ``tests/test_premarket_panel.py`` pins this against ``build_view`` row for row.
-
-    A ``sqlite3.Error`` is not caught: ``_ro_read`` closes the private connection and
-    answers "could not be read", which is the only honest state. Never an empty report.
-    """
-    from tbot.compute import premarket as pm
-    from tbot.learning import premarket as lp
-
-    today = market_date(now)
-    rows = [dict(r) for r in ro.execute(
-        "SELECT * FROM premarket_call WHERE symbol = ? ORDER BY market_date ASC",
-        (lp.SYMBOL,)).fetchall()]
-    row = next((r for r in rows if r["market_date"] == today.isoformat()), None)
-    report = lp.analyze(rows, symbol=lp.SYMBOL, today=today)
-    banner = None
-    if report.looks:
-        latest = report.looks[-1]
-        banner = f"Look {latest.look} reached {latest.reached_on}: {latest.status}"
-    return lp.PremarketView(
-        watch_only=True, never_trades=lp.WATCH_ONLY_SENTENCE,
-        rule_version=pm.RULE_VERSION, rule=pm.rule_params(), as_of=now.isoformat(),
-        today=lp._today_view(row, now), report=report, read_error=None,
-        look_banner=banner)
-
-
-def _premarket_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
-    """The body of ``GET /api/premarket``. Never raises.
-
-    ``available: false`` with the reason in words when the ledger cannot be read; never
-    an empty report, and never a state of ``silent`` that is really "could not look".
-    ``recorder_enabled`` is the key's own value: ``True``, ``False``, or ``None`` when it
-    cannot be read -- never defaulted, because an unread switch is not a switched-off one.
-    """
-    from dataclasses import asdict
-
-    from tbot.learning.premarket import WATCH_ONLY_SENTENCE
-
-    raw = (state.config or {}).get("premarket_recorder_enabled")
-    base: dict[str, Any] = {
-        "available": False, "note": None, "watch_only": True,
-        "never_trades": WATCH_ONLY_SENTENCE,
-        "recorder_enabled": raw if isinstance(raw, bool) else None,
-        "as_of": now.isoformat(),
-    }
-    ok, built = _ro_read(state, lambda ro: _premarket_view_lock_free(ro, now))
-    if not ok:
-        base["note"] = built
-        return base
-    body = _finite_or_none(asdict(built))
-    body.update(available=True, note=None, recorder_enabled=base["recorder_enabled"])
-    # `warn` is a property of the streak, so `asdict` does not carry it. It is served,
-    # not recomputed in the page: the page draws what it is told.
-    streak = built.report.process.outage if built.report is not None else None
-    if streak is not None:
-        body["report"]["process"]["outage"]["warn"] = streak.warn
-    return body
-
-
 # ---- cost alternatives: the nightly shadow ledger, read back ----
 #
 # UI-2b (docs/audit/research/cost-side-alternatives.md section 5.2). The writer is
@@ -7951,125 +5850,7 @@ def _premarket_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any
 # nothing the file does not already hold, and recommends nothing: the research's
 # own verdict is to keep the single option as the control and gather the sample.
 
-COST_ALTERNATIVES_FILE = "cost_alternatives.json"
 
-_CA_HOLD_KEYS = ("30", "60", "90", "120")
-
-
-def _last_close_at(now: dt.datetime) -> dt.datetime | None:
-    """The most recent regular close at or before ``now``, from the exchange
-    calendar. ``None`` if none is found within ten days (unknown, not 'never')."""
-    day = market_date(now)
-    for _ in range(10):
-        session = session_for(day)
-        if session is not None and session.close <= now:
-            return session.close
-        day -= dt.timedelta(days=1)
-    return None
-
-
-def _ca_unproduced(note: str, status: str, path: Path) -> dict[str, Any]:
-    return {"available": False, "status": status, "note": note,
-            "path": path.name, "structures": None}
-
-
-def _cost_alternatives_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
-    """The body of ``GET /api/cost_alternatives``. Never raises.
-
-    Three honest states besides a good file: ``not_produced`` (no file),
-    ``unreadable`` (a file that is not the report's shape) and ``ok``. A missing or
-    broken file is never drawn as zeros.
-    """
-    import json
-
-    from tbot.research import cost_alternatives as ca
-
-    data_dir = (state.config or {}).get("data_dir") or str(Path.home() / ".trading-bot")
-    path = Path(str(data_dir)).expanduser() / COST_ALTERNATIVES_FILE
-    if not path.exists():
-        return _ca_unproduced(
-            "no report has been written: scripts/cost_alternatives_report.py writes this file "
-            "by hand once after the close, and nothing schedules it", "not_produced", path)
-    try:
-        doc = json.loads(path.read_text())
-    except (OSError, ValueError) as exc:
-        return _ca_unproduced(f"the file could not be opened or parsed ({type(exc).__name__})",
-                              "unreadable", path)
-    summary = doc.get("summary") if isinstance(doc, dict) else None
-    structures = summary.get("structures") if isinstance(summary, dict) else None
-    if (not isinstance(structures, dict) or doc.get("schema") != ca.SCHEMA_VERSION
-            or not all(isinstance(v, dict) for v in structures.values())):
-        return _ca_unproduced(
-            "the file is not a version-"
-            f"{ca.SCHEMA_VERSION} cost-alternatives report", "unreadable", path)
-
-    floor_n, floor_days = ca.GATE_WINDOWS, ca.GATE_SESSIONS
-
-    def label(independent_n: Any, sessions: Any) -> str:
-        enough = (isinstance(independent_n, int) and independent_n >= floor_n
-                  and isinstance(sessions, int) and sessions >= floor_days)
-        return "AT_FLOOR" if enough else "INSUFFICIENT"
-
-    out_structs = []
-    for name, block in structures.items():
-        real = block.get("real_exit") or {}
-        sessions = len(real.get("per_session") or [])
-        holds = []
-        for key in _CA_HOLD_KEYS:
-            h = (block.get("holds") or {}).get(key)
-            if not isinstance(h, dict):
-                continue
-            hsessions = len(h.get("per_session") or [])
-            holds.append({
-                "minutes": int(key), "n_full_hold": h.get("n_full_hold"),
-                "excluded_cut_by_flatten": h.get("excluded_cut_by_flatten"),
-                "independent_n": h.get("independent_n"),
-                "sessions": hsessions,
-                "label": label(h.get("independent_n"), hsessions),
-                "mean_pnl_usd": h.get("mean_pnl_usd"),
-                "carry": h.get("carry")})
-        out_structs.append({
-            "name": name,
-            "execution": (ca.SINGLE_EXECUTION if name == ca.STRUCTURES[0]
-                          else ca.COMBO_EXECUTION),
-            "entries": block.get("entries"), "built": block.get("built"),
-            "excluded": block.get("excluded") or {},
-            "independent_n": real.get("independent_n"), "n": real.get("n"),
-            # The report sums an empty list to 0: with nothing priced that is no
-            # total at all, and zero would read as a measured break-even.
-            "total_usd": (real.get("total_usd") if (real.get("n") or 0) > 0 else None),
-            "per_session": real.get("per_session") or [],
-            "sessions": sessions,
-            "label": label(real.get("independent_n"), sessions),
-            "holds": holds})
-
-    generated = _parse_instant(doc.get("generated_at"))
-    last_close = _last_close_at(now)
-    stale = (generated is None or last_close is None or generated < last_close)
-    control = next((s for s in out_structs if s["name"] == ca.STRUCTURES[0]), None)
-    return {
-        "available": True, "status": "ok", "note": None, "path": path.name,
-        "generated_at": generated.isoformat() if generated else None,
-        "generated_age_s": (round(max(0.0, (now - generated).total_seconds()), 1)
-                            if generated else None),
-        "stale": stale,
-        "stale_reason": (
-            "no report has been produced since the last close (it is written by "
-            "hand once after 16:05 ET)" if stale and generated is not None
-            else "its time of writing is missing or unreadable" if stale else None),
-        "as_of_market_date": doc.get("as_of_market_date"),
-        "venue": doc.get("venue"), "source": doc.get("source"),
-        "price_basis": doc.get("price_basis"),
-        "combo_execution": doc.get("combo_execution") or ca.COMBO_EXECUTION,
-        "floors": {"windows": floor_n, "sessions": floor_days},
-        "independent_n": summary.get("independent_n"),
-        "sessions": control["sessions"] if control else None,
-        "label": label(summary.get("independent_n"),
-                       control["sessions"] if control else None),
-        "structures": out_structs,
-        "iv_ratio_statuses": summary.get("iv_ratio_statuses") or {},
-        "notes": [str(n) for n in (doc.get("notes") or [])][:12],
-    }
 
 
 # ---- the historical event study: the file the study writes, read back ----
@@ -10469,6 +8250,10 @@ def create_app(state: DashboardState) -> FastAPI:
         return {
             "live": state.is_live and not asleep,
             "heartbeat_age_s": _age(state.last_heartbeat),
+            # The loop's configured cadence in seconds. The page reads it here (it read it from
+            # `/api/news_to_trade` until the removal of 5 Dec 2026, G1): it sizes how stale a
+            # reading may be before the page says so. From the configuration, never typed.
+            "cycle_seconds": _cycle_seconds(state.config),
             "run_state": run_state,
             # The loop's own rhythm: cycles in the last 30 minutes against the number
             # expected, the longest gap, the age of the last cycle, the state and since
@@ -11470,44 +9255,17 @@ def create_app(state: DashboardState) -> FastAPI:
             orphans, market_date(dt.datetime.now(dt.UTC)))
         return out
 
-    @app.get("/api/shadow_pnl")
-    def shadow_pnl() -> dict[str, Any]:
-        """The shadow side's own P&L: today, this week, and the whole record.
-
-        Mirrors `/api/pnl`'s shape, for the strategies that place no real
-        order (`opening_drive`, `macd_rsi`, `signal_desk`'s five sub-signals).
-        Every number is `graded_by_signal`'s own
-        statistic -- a row count is not a sample size (CLAUDE.md section 5)
-        -- never recomputed here. Read-only: no write path exists.
-
-        **`long_term` is deliberately excluded**, even though its own
-        shadow-tracked rows keep being recorded unchanged
-        (SHADOW-LLM-PAPER-SPLIT, 6 Nov 2026: the operator's words, "whatever
-        is in the shadow or learning, it shouldn't use any paper trade
-        trading... it should be like virtual shadow only"). `long_term` is
-        promoted (paper tier); its own record belongs on Paper Trading, not
-        here.
-        """
-        try:
-            return _shadow_pnl_payload(state, dt.datetime.now(dt.UTC))
-        except Exception as exc:                    # a panel never raises
-            log.exception("shadow P&L not readable")
-            return {"available": False,
-                    "note": f"the shadow P&L record could not be read: "
-                            f"{type(exc).__name__}"}
-
     @app.get("/api/strategy_boxes")
     def strategy_boxes() -> dict[str, Any]:
         """One box per strategy: potential / open / closed / all trades.
 
         The operator's spec, 6 Nov 2026: each box's trade entries carry their
         own dollar P&L and their own open/close date and time -- never just a
-        win/loss flag. `long_term`'s box is under `paper`; every other
-        strategy and Strategy Lab's books are under `shadow` / `lab_books`
-        -- the two sides never mix. Every figure here is read from an
-        existing source (`shadow_prediction`, the real ledger, the live
-        position list, the cycle's own ranked signals, the lab journal) --
-        nothing is scored or computed a second time.
+        win/loss flag. `long_term` is the only strategy (removal of 5 Dec
+        2026, G1): its box is the only one, under `paper`, and the route
+        serves no `shadow` or `lab_books` side. Every figure here is read
+        from an existing source (the real ledger, the live position list)
+        -- nothing is scored or computed a second time.
 
         `closed` and `all` are both windowed to the last
         `_TRADE_HISTORY_WINDOW_DAYS` days (TRADE-HISTORY-WINDOW, 7 Nov
@@ -11516,147 +9274,11 @@ def create_app(state: DashboardState) -> FastAPI:
         thing"); everything older stays recorded, just not served here.
         """
         try:
-            return _strategy_boxes_payload(
-                state, dt.datetime.now(dt.UTC), signals_payload=signals(),
-                macd_rsi_payload=macd_rsi())
+            return _strategy_boxes_payload(state, dt.datetime.now(dt.UTC))
         except Exception as exc:                    # a panel never raises
             log.exception("strategy boxes not readable")
             return {"available": False,
                     "note": f"the strategy boxes could not be read: "
-                            f"{type(exc).__name__}"}
-
-    @app.get("/api/parameter_proposals")
-    def parameter_proposals() -> dict[str, Any]:
-        """Every stored per-strategy parameter-tuning proposal, plus a live demotion
-        verdict for every live shadow strategy (TRADE-LEARNING-LOOP, 7 Nov 2026).
-
-        Read-only, like every other panel here. `proposals` is a plain read of
-        `strategy_parameter_proposal` -- `tbot.learning.parameter_tuner.propose_nudge`/
-        `record_proposal` have no scheduled caller yet (a later phase, not this one), so
-        an empty list here is the honest, correct state today, never a bug to chase.
-        `demotions` is computed fresh on every read (the same "re-run every cycle, it is
-        a pure read" pattern `tier_promotion.compute_eligibility` already uses) -- nothing
-        here is stored or stale.
-        """
-        try:
-            if state.conn is None:
-                return {"available": False, "note": "no ledger attached"}
-            from tbot.learning.parameter_tuner import (
-                demotion_verdict,
-                proposal_history_for,
-                proposal_rows,
-            )
-            from tbot.learning.tier_promotion import STRATEGY_TAGS
-
-            def read(ro) -> dict[str, Any]:
-                proposals = []
-                # UI-N12 / F-UI2 (20 Nov 2026): a row of a strategy that no longer exists
-                # (`strategy_space`, removed 12 Nov) is not listed as a proposal. The row is NOT
-                # deleted: the table is the record. The count of what was left out is served, so the
-                # page can say it.
-                hidden_removed: dict[str, int] = {}
-                for r in proposal_rows(ro):
-                    if r["strategy"] not in STRATEGY_TAGS:
-                        hidden_removed[r["strategy"]] = hidden_removed.get(r["strategy"], 0) + 1
-                        continue
-                    row = dict(r)
-                    row["history"] = [dict(h) for h in
-                                      proposal_history_for(ro, r["strategy"], r["key"])]
-                    proposals.append(row)
-                demotions: dict[str, Any] = {}
-                for strategy in STRATEGY_TAGS:
-                    verdict, reasons, n = demotion_verdict(ro, strategy)
-                    demotions[strategy] = {"verdict": verdict.value,
-                                           "reasons": list(reasons),
-                                           "independent_n": n}
-                return {"proposals": proposals, "demotions": demotions,
-                        "hidden_removed": hidden_removed}
-
-            ok, result = _ro_read(state, read)
-            if not ok:
-                return {"available": False, "note": result}
-            return {"available": True, **result}
-        except Exception as exc:                    # a panel never raises
-            log.exception("parameter proposals not readable")
-            return {"available": False,
-                    "note": f"the parameter proposals could not be read: "
-                            f"{type(exc).__name__}"}
-
-    @app.get("/api/shadow_auto_promotions")
-    def shadow_auto_promotions() -> dict[str, Any]:
-        """Every automatic settings switch-over `tbot.shadow_learning.learning.shadow_auto_promotion` has
-        ever made (SHADOW-AUTO-PROMOTE, 9 Nov 2026), newest first.
-
-        Read-only, like every other panel here. Empty is the correct, honest state until
-        the first candidate clears the operator's 5-trade floor with a genuinely positive
-        verdict -- never a bug to chase. This is the "never silent" half CLAUDE.md section 5
-        requires for this mechanism: a log line fires at the moment of each switch-over, and
-        this row is how anyone looking at the dashboard later still sees it.
-        """
-        try:
-            if state.conn is None:
-                return {"available": False, "note": "no ledger attached"}
-            from tbot.shadow_learning.learning.shadow_auto_promotion import auto_promotion_rows
-
-            def read(ro) -> dict[str, Any]:
-                return {"promotions": [dict(r) for r in auto_promotion_rows(ro)]}
-
-            ok, result = _ro_read(state, read)
-            if not ok:
-                return {"available": False, "note": result}
-            return {"available": True, **result}
-        except Exception as exc:                    # a panel never raises
-            log.exception("shadow auto-promotions not readable")
-            return {"available": False,
-                    "note": f"the shadow auto-promotions could not be read: "
-                            f"{type(exc).__name__}"}
-
-    @app.get("/api/drive_earn_back")
-    def drive_earn_back() -> dict[str, Any]:
-        """`opening_drive`'s real readiness to earn its way back into real trading
-        (DRIVE-EARN-BACK, 11 Nov 2026), computed fresh on every request --
-        `tier_promotion.compute_eligibility` is a pure read with no state of its own, the
-        same way every other eligibility read in this codebase is served.
-
-        Read-only, like every other panel here. This endpoint cannot change what the bot
-        does: `opening_drive_earn_back_override` -- the one setting that can -- is read
-        straight from the live config and shown alongside the readiness numbers, never
-        written here or by anything this endpoint calls.
-        """
-        try:
-            if state.conn is None:
-                return {"available": False, "note": "no ledger attached"}
-            from tbot.learning.tier_promotion import compute_eligibility
-
-            now = dt.datetime.now(dt.UTC)
-
-            def read(ro) -> dict[str, Any]:
-                snap = compute_eligibility(ro, "opening_drive", now=now)
-                return {
-                    "strategy": snap.strategy,
-                    "parameter_version": snap.parameter_version,
-                    "window_started_at": (snap.window_started_at.isoformat()
-                                          if snap.window_started_at else None),
-                    "trading_days": snap.trading_days,
-                    "trades": snap.trades,
-                    "wins": snap.wins,
-                    "losses": snap.losses,
-                    "unknown": snap.unknown,
-                    "win_rate": snap.win_rate,
-                    "avg_pnl_dollars": snap.avg_pnl_dollars,
-                    "eligible": snap.eligible,
-                    "reasons": list(snap.reasons),
-                }
-
-            ok, result = _ro_read(state, read)
-            if not ok:
-                return {"available": False, "note": result}
-            override = bool((state.config or {}).get("opening_drive_earn_back_override", False))
-            return {"available": True, "override_active": override, **result}
-        except Exception as exc:                    # a panel never raises
-            log.exception("drive earn-back readiness not readable")
-            return {"available": False,
-                    "note": f"the drive earn-back readiness could not be read: "
                             f"{type(exc).__name__}"}
 
     @app.get("/api/trades")
@@ -12364,120 +9986,6 @@ def create_app(state: DashboardState) -> FastAPI:
                 for e in forward
             ],
             "summary": _put_call_summary(snap, asof, budget),
-        }
-
-    @app.get("/api/signals")
-    def signals(limit: Limit = 200) -> dict[str, Any]:
-        """The cycle's own ranked signals, exactly as the engine used them.
-
-        This used to re-derive everything at request time: re-scoring each news
-        cluster with a fresh clock, ranking with ``ceiling=1.0`` where the
-        engine passes the capability level's, calling ``rank_contracts`` with no
-        ``act_threshold`` at all, and never applying ``apply_volatility``.
-
-        Four consequences, all of them the panel disagreeing with the decision
-        it exists to explain:
-
-        * every ``action`` was decided at the module default of 0.75 while the
-          same response reported ``threshold: 0.44``, so a 0.60 signal arrived
-          as "hold" beside a stated bar of 44%;
-        * confidences ran up to 30% above the engine's, because the volatility
-          re-weight is bounded 0.70-1.10 and was missing;
-        * degraded cycles scored higher here than in the engine;
-        * one contract appeared once per news cluster, with a different
-          confidence each time, so any join picked whichever came first.
-
-        None of that is fixable by patching the re-derivation, because a second
-        implementation of a decision is a second decision. The proposer
-        publishes what it ranked; this serves it.
-        """
-        view = state.view
-        sigs = list(view.signals)
-        threshold = (view.signals_threshold if view.signals_threshold is not None
-                     else _threshold_in_force(state))
-        last_ranked_at = (view.signals_at.isoformat()
-                          if isinstance(view.signals_at, dt.datetime) else None)
-        # An earlier cycle's ranking is withheld, not served as this cycle's.
-        # `state.signals` is written only by `propose`, so every cycle that
-        # never called it (an engine halt, a tick that returned first) left the
-        # previous list standing -- hours of "actionable" rows after the engine
-        # stopped proposing (BLIND-RUN-BCD-W5, survivor 44). The age is still
-        # served.
-        stale_ranking = view.signals_current is False and bool(sigs)
-        if stale_ranking:
-            sigs = []
-        if not sigs:
-            # SAY WHICH ONE. This used to offer three candidate causes -- "no
-            # chain, no reading, or nothing survived the funnel" -- and leave
-            # the reader to guess, which on a quiet session is the whole
-            # content of the panel. All three are decidable from state that is
-            # already in hand, so the guess-list was a choice not to look.
-            snap = getattr(state.view, "snapshot", None)
-            quotes = len(getattr(snap, "quotes", ()) or ()) if snap else 0
-            # `CycleView` never carried a `reading` attribute -- this always
-            # read the `getattr` default, so the "a view was formed" branch
-            # below was dead code and `had_reading` was always False
-            # (BLIND-RUN-REST3 survivor api-2#3). `CycleResult.candidates`
-            # is the real, already-published count of what `propose`
-            # actually formed this cycle before ranking, so a positive count
-            # is genuine evidence a view was formed.
-            candidates = getattr(view.cycle, "candidates", None)
-            reading = candidates if candidates else None
-            if snap is None or not quotes:
-                why = ("no option chain this cycle, so there was nothing to "
-                       "rank at all")
-            elif not reading:
-                blocker = _binding_factor_note(state)
-                why = (f"the chain had {quotes:,} contracts, but no strategy "
-                       f"formed a view{blocker}")
-            else:
-                why = (f"a view was formed ({reading} candidate(s)), but none of "
-                       f"the {quotes:,} contracts survived the affordability and liquidity "
-                       f"funnel -- see the cost cap and the spread limit")
-            if stale_ranking:
-                why = (f"this cycle ranked nothing -- the engine returned before "
-                       f"proposing -- and the last ranking, from an earlier "
-                       f"cycle at {last_ranked_at or 'an unrecorded time'}, is "
-                       f"not served as this one's")
-            return {
-                "available": False, "threshold": threshold, "signals": [],
-                "actionable": 0, "contracts": quotes,
-                "had_reading": reading is not None,
-                "last_ranked_at": last_ranked_at,
-                "desk": _signal_desk_block(view, dt.datetime.now(dt.UTC)),
-                "note": why,
-            }
-        rows = [
-            {
-                "symbol": sig.row.occ_symbol, "strike": sig.row.strike,
-                "right": sig.row.right, "expiry": sig.row.expiry.isoformat(),
-                "dte": sig.row.dte, "cost": sig.row.cost,
-                "direction": sig.direction, "confidence": sig.confidence,
-                "news_factor": sig.news_factor,
-                "conviction_factor": sig.conviction_factor,
-                "flow_factor": sig.flow_factor,
-                "precedent_factor": sig.precedent_factor,
-                "regime_factor": sig.regime_factor,
-                "data_factor": sig.data_factor,
-                "carried_by": sig.carried_by, "agreement": sig.agreement,
-                "action": sig.action, "quantity": sig.quantity,
-                "reasons": list(sig.reasons), "blockers": list(sig.blockers),
-                "actionable": sig.is_actionable,
-            }
-            for sig in index_signals(sigs).values()
-        ]
-        rows.sort(key=lambda r: -r["confidence"])
-        actionable = [r for r in rows if r["actionable"]]
-        return {
-            "available": True,
-            "threshold": threshold,
-            "at": (view.signals_at.isoformat() if view.signals_at else None),
-            "last_ranked_at": last_ranked_at,
-            "desk": _signal_desk_block(view, dt.datetime.now(dt.UTC)),
-            "signals": rows[:limit],
-            "actionable": len(actionable),
-            "note": ("" if actionable else
-                     f"nothing reaches {threshold:.0%} this cycle"),
         }
 
     @app.get("/api/watchlist", response_model=None)
@@ -13242,15 +10750,9 @@ def create_app(state: DashboardState) -> FastAPI:
         cal = state.calibration
         if cal is None:
             return {"available": False,
-                    "note": "no calibration yet; every threshold at its prior",
-                    "readiness": _readiness_view(state)}
+                    "note": "no calibration yet; every threshold at its prior"}
         return {
             "available": True,
-            # The gate between virtual money, paper money and real money. Shown
-            # here rather than computed and filed away: a readiness verdict
-            # nobody can see is a readiness verdict nobody acts on, and this
-            # repository has a habit of building those.
-            "readiness": _readiness_view(state),
             "observations": getattr(cal, "observations", 0),
             "is_learning": getattr(cal, "is_learning", False),
             "summary": cal.summary() if hasattr(cal, "summary") else "",
@@ -13286,79 +10788,6 @@ def create_app(state: DashboardState) -> FastAPI:
                                    "last_restatement", None),
             "model_error_abs": getattr(cal, "model_error_abs", None),
         }
-
-    @app.get("/api/opening_drive")
-    def opening_drive() -> dict[str, Any]:
-        """What the clock and the tape said about the drive this cycle.
-
-        Read-only, like every route here. The drive fires inside the entry
-        window the configuration defines (``window``, read from
-        ``opening_drive_first_entry_min`` and ``opening_drive_end_min``, never a
-        typed time) on a move from the official open, so for most of the
-        session the useful answer is *why it did not* -- which was computed
-        every cycle and shown nowhere.
-        """
-        r = getattr(state, "opening_drive", None)
-        window = _drive_window(state.config)
-        if r is None:
-            return {"available": False, "window": window,
-                    "why": "no reading yet this session"}
-        now = dt.datetime.now(dt.UTC)
-        cycle_s = _cycle_seconds(state.config)
-        view_at = state.view.at
-        stale, stale_why, age_s = _drive_freshness(
-            getattr(r, "at", None), view_at, now, cycle_s)
-        return {
-            "available": True,
-            "window": window,
-            # How old the reading is, and whether the proposer is still writing
-            # it: `fires` is only rewritten when the proposer is reached, so it
-            # stayed true through four halted cycles (TEN-SEC). Display only.
-            "age_s": age_s,
-            "cycle_seconds": cycle_s,
-            "view_at": view_at.isoformat() if isinstance(view_at, dt.datetime) else None,
-            "stale": stale,
-            "stale_why": stale_why,
-            "market_closed": not _regular_session_open(now),
-            "at": getattr(r, "at", None).isoformat() if getattr(r, "at", None) else None,
-            "fires": getattr(r, "fires", None),
-            "in_window": getattr(r, "in_window", None),
-            "direction": getattr(r, "direction", None),
-            "move": getattr(r, "move", None),
-            "session_open": getattr(r, "session_open", None),
-            "last": getattr(r, "last", None),
-            "bar_age_s": getattr(r, "bar_age_s", None),
-            "why": getattr(r, "why", ""),
-            # F15 (24 Nov 2026): the previous session's close and the move against it, beside the move from today's open
-            # (``move``). The chip said "drive up" all day after a gap; it now says both. Read from the stored final
-            # bars (``tbot.web.prior_close``), from ``config["data_dir"]`` only. Display only: nothing reads these but the chip.
-            **drive_prior_close_fields((state.config or {}).get("data_dir"), getattr(r, "at", None),
-                                       getattr(r, "session_open", None), getattr(r, "last", None)),
-        }
-
-    @app.get("/api/macd_rsi")
-    def macd_rsi() -> dict[str, Any]:
-        """The operator's MACD/RSI reversal rule, run on PAPER money: the last cycle's state and
-        today's per-bar rows.
-
-        Read-only, like every route here. The writer is ``Application._record_macd_rsi`` (the
-        state, once a cycle, and the ``macd_rsi_bar`` rows); this reads the state and, on the
-        private read-only connection, today's rows for the EASTERN market date. It carries its own
-        age and a stale marker in session time, says so when no cycle has published yet, and
-        says why the rows could not be read rather than serving an empty day. **A decision of the
-        operator's, not a measured edge**; one GET is all there is, and no field here can reach
-        a trade.
-        """
-        try:
-            return _macd_rsi_payload(state, dt.datetime.now(dt.UTC))
-        except Exception as exc:                    # a panel never raises
-            log.exception("the MACD/RSI reading is not readable")
-            built = f"The bot could not build the MACD/RSI reading: {type(exc).__name__}."
-            return {"available": False, "state": None, "rows": [], "day": None,
-                    "rows_error": built, "why": built,
-                    "age_s": None, "stale": True,
-                    "stale_why": "The endpoint failed. Nothing here is current.",
-                    "market_closed": None, "cycle_seconds": _cycle_seconds(state.config)}
 
     @app.get("/api/cycles")
     def cycles(limit: Limit = 30) -> list[dict[str, Any]]:
@@ -13494,56 +10923,6 @@ def create_app(state: DashboardState) -> FastAPI:
                      "is a refusal to open, not a loss."),
         }
 
-    @app.get("/api/shadow")
-    def shadow() -> dict[str, Any]:
-        """The forward shadow loop's top picks, graded after the hold.
-
-        ``Application._record_shadow_loop`` writes a ``shadow_prediction`` row
-        for the bot's top ranked candidates on every check that has any, and
-        grades the due ones every check. Nothing read it back except an offline
-        script, so the whole record was invisible on the one page anyone looks
-        at. This is that reader.
-
-        **A counterfactual, never an outcome.** Every row is modelled from the
-        recorded option chain (bought at its limit, sold at the bid when the
-        hold ends), before fees; none is a fill. Below the thirty
-        non-overlapping holds CLAUDE.md section 5 names as the floor, the
-        response carries NO win or loss split at all -- ``independent_wins``,
-        ``win_rate`` and ``interval`` are null -- so the page cannot leak a
-        finding the sample does not support.
-
-        Read on a private read-only connection, cached per published view; every
-        age and the waiting/due/overdue split are computed per request. Read
-        only, like everything here: no write path exists.
-        """
-        try:
-            return _shadow_payload(state, state.view, dt.datetime.now(dt.UTC))
-        except Exception as exc:                    # a panel never raises
-            log.exception("shadow record not readable")
-            return {"available": False,
-                    "note": f"the shadow record could not be read: "
-                            f"{type(exc).__name__}"}
-
-    @app.get("/api/exit_arms")
-    def exit_arms() -> dict[str, Any]:
-        """The live exit arms graded against the real exits, per arm.
-
-        EA-4. The writer is ``Engine._exit_arms_step`` (behind
-        ``exit_arms_shadow_enabled``, ON by default); this reads the ``exit_shadow`` rows
-        and the ledger's round trips on the private read-only connection, once per
-        published view, and pairs each lot with its real exit through
-        ``tbot.risk.exit_arms``. A failed read is ``available: false`` with a note,
-        never an empty table; below 30 independent windows over 15 trading days an
-        arm is INSUFFICIENT and the response says so. Read-only: no write path.
-        """
-        try:
-            return _exit_arms_payload(state, state.view, dt.datetime.now(dt.UTC))
-        except Exception as exc:                    # a panel never raises
-            log.exception("exit arms not readable")
-            return {"available": False, "arms": None, "enabled": None,
-                    "switched_off": False,
-                    "note": f"the exit arms could not be read: {type(exc).__name__}"}
-
     @app.get("/api/all_trades")
     def all_trades(days: AllTradesDays = 5) -> dict[str, Any]:
         """Every trade made or would-have-made, by kind, for the last ``days`` sessions.
@@ -13560,59 +10939,6 @@ def create_app(state: DashboardState) -> FastAPI:
             log.exception("all trades not readable")
             return {"available": False, "days": [],
                     "note": f"the trades could not be read: {type(exc).__name__}"}
-
-    @app.get("/api/premarket")
-    def premarket() -> dict[str, Any]:
-        """The pre-market call (watch only): today's state, the call, the inputs, the grade.
-
-        PM-B. The writer is ``PremarketRecorder`` (off by default); this reads the
-        ``premarket_call`` rows on the private read-only connection and computes today's
-        state against the calendar at request time, so a recorder that has died reads
-        SILENT and not as the last row it wrote. A failed read is ``available: false``
-        with the reason in words, never an empty report. Read-only: no write path, and
-        no field a trading path could act on.
-        """
-        try:
-            return _premarket_payload(state, dt.datetime.now(dt.UTC))
-        except Exception as exc:                    # a panel never raises
-            log.exception("the pre-market call is not readable")
-            return {"available": False, "watch_only": True, "recorder_enabled": None,
-                    "never_trades": "Never places, sizes or blocks a trade.",
-                    "note": f"the pre-market call could not be read: {type(exc).__name__}"}
-
-    @app.get("/api/watch_macd_rsi")
-    def watch_macd_rsi(symbol: str = "TSLA") -> dict[str, Any]:
-        """One symbol's MACD/RSI page: live RSI/MACD/ADX on closed 5-minute bars, today's signals
-        and what happened to each, the (shadow) trades, the pre-market look and the tallies.
-        TSLA is the only watched symbol since 20 Nov 2026 (N13: SPY and QQQ were removed), so it
-        is the default; any other symbol answers ``available: false``.
-
-        The writer is ``MacdRsiWatcher`` (once a cycle, after the tick; record only); this reads the
-        files it writes under ``<data_dir>/macd_rsi_watch/`` and the clock, nothing else. A symbol
-        with no file is ``NO DATA``, a stale bar is ``STALE``, and a tally below 30 sessions is
-        ``INSUFFICIENT``. ``symbol=all`` answers for every watched symbol at once (the dashboard's
-        one read a refresh). Carries the paper-experiment line: the rule has shown no measured edge.
-        Read-only: one GET, no write path, and no field a trading path could act on.
-        """
-        try:
-            from tbot.web import macd_rsi_watch_view
-
-            cfg = state.config or {}
-            now = dt.datetime.now(dt.UTC)
-
-            def traded(_symbol: str, day: dt.date) -> dict[str, Any]:
-                # Asked for TSLA only: the trading path's own record.
-                return _macd_rsi_tsla_view(state, day, now)
-
-            if str(symbol).strip().lower() == "all":
-                return macd_rsi_watch_view.payload_all(cfg, cfg.get("data_dir"), now,
-                                                       traded_provider=traded)
-            return macd_rsi_watch_view.payload(cfg, cfg.get("data_dir"), symbol, now,
-                                               traded_provider=traded)
-        except Exception as exc:                    # a panel never raises
-            log.exception("the MACD/RSI page is not readable")
-            return {"available": False,
-                    "note": f"the MACD/RSI page could not be read: {type(exc).__name__}"}
 
     @app.get("/api/long_term")
     def long_term() -> dict[str, Any]:
@@ -13637,32 +10963,6 @@ def create_app(state: DashboardState) -> FastAPI:
             return {"available": False,
                     "note": f"the long-term page could not be read: {type(exc).__name__}"}
 
-    @app.get("/api/rule_loop")
-    def rule_loop() -> dict[str, Any]:
-        """The learning loop's nightly report, read from the file the nightly writes.
-
-        LEARNING-LOOP T3.5. ``rule_loop/latest.json`` under the data directory (and the
-        automatic-pause state file beside it) is read, cached by modified time, with no
-        shared connection and no lock. A missing, broken or unfinished report answers 200 with
-        ``available: false`` and a plain note, never a 500 and never zeros; a report that does
-        not cover the latest completed session is marked ``stale``. Every figure is a virtual
-        replay, labelled so. Read-only: one GET, no write path, nothing a trading path could
-        act on.
-        """
-        try:
-            from tbot.web import rule_loop_view
-
-            return rule_loop_view.payload(state.config, dt.datetime.now(dt.UTC))
-        except Exception as exc:                    # a panel never raises
-            log.exception("the loop report is not readable")
-            return {"available": False, "status": "error", "labels": ["virtual replay, not paper"],
-                    "note": f"the loop report could not be read: {type(exc).__name__}",
-                    "stale": None, "age_s": None, "session_date": None, "written_at": None,
-                    "latest_completed_session": None, "fresh_until": None, "due_session": None,
-                    "due_by": None, "stale_reason": None, "report": None,
-                    "auto_pause": {"state": "unreadable", "record": None,
-                                   "note": "the automatic-pause state was not read"}}
-
     @app.get("/api/research_daily")
     def research_daily() -> dict[str, Any]:
         """The daily research run's report, read from the file the runner writes.
@@ -13683,23 +10983,6 @@ def create_app(state: DashboardState) -> FastAPI:
             log.exception("research daily not readable")
             return {"available": False, "status": "unreadable", "steps": None,
                     "why": f"the daily research report could not be read: {type(exc).__name__}"}
-
-    @app.get("/api/cost_alternatives")
-    def cost_alternatives() -> dict[str, Any]:
-        """The nightly cost-alternatives shadow ledger, read from its JSON.
-
-        CA-1 writes ``cost_alternatives.json`` by hand once after the close; this
-        serves what it holds with its own "as of" and a stale marker. A missing
-        file is ``not_produced``, a broken one ``unreadable``: neither is zeros.
-        It reports and recommends nothing.
-        """
-        try:
-            return _cost_alternatives_payload(state, dt.datetime.now(dt.UTC))
-        except Exception as exc:                    # a panel never raises
-            log.exception("cost alternatives not readable")
-            return {"available": False, "status": "unreadable", "structures": None,
-                    "note": "the cost-alternatives report could not be read: "
-                            f"{type(exc).__name__}"}
 
     @app.get("/api/event_study")
     def event_study() -> dict[str, Any]:
@@ -13754,118 +11037,6 @@ def create_app(state: DashboardState) -> FastAPI:
             return {"available": False, "rows": None,
                     "note": f"the switches could not be read: {type(exc).__name__}"}
 
-    @app.get("/api/lab")
-    def lab() -> dict[str, Any]:
-        """The Strategy Lab leaderboard. Read-only, like everything here.
-
-        Reports the readiness verdict beside every row rather than under it. A
-        leaderboard whose top line reads as a winner while the qualification
-        sits in a field nobody opens is how a book with eleven trades gets
-        quoted as a result.
-
-        And it reports the **heartbeat** beside the zeros, which is the half
-        that was missing. Twelve rows of "0 trades" is not a result, it is an
-        absence, and this panel had no way to say which absence: a book that
-        examined a thousand contracts and refused every one looked exactly like
-        a book whose rule had no view, and both looked exactly like a lab that
-        had stopped running. Each row now carries what it actually did, counted
-        per cycle -- see `shadow_learning/research/lab_heartbeat`.
-        """
-        board = getattr(state, "lab", None)
-        if board is None:
-            return {"available": False, "note": "the strategy lab is not running"}
-        marks = state.view.marks
-        try:
-            diag = board.diagnosis()
-            per_book = {b.spec.book_id: board.book_diagnosis(b.spec.book_id)
-                        for b in board.books}
-        except Exception:                      # never break the panel
-            log.debug("lab heartbeat unreadable", exc_info=True)
-            diag, per_book = {}, {}
-        return {
-            "available": True,
-            # The whole run, from the journal, not this process's counter. It
-            # read `cycles: 2` on a session that had run hundreds, because the
-            # supervisor restarts and the counter does not survive it --
-            # understating the work done on the one panel whose job is to
-            # explain an empty leaderboard.
-            "cycles": getattr(board, "cycles_run", board.cycles),
-            "cycles_this_process": board.cycles,
-            "n_trials": board.n_trials,
-            "heartbeat": diag,
-            "diagnosis": lab_sentence(diag, books=len(board.books)) if diag
-            else "no heartbeat recorded yet",
-            "books": [
-                {
-                    "book": s.spec.book_id,
-                    "name": s.spec.name,
-                    # What separates this book from the others. Without it the
-                    # panel shows twelve rows that differ only by an opaque id,
-                    # and the reader cannot tell a strategy from its mirror --
-                    # which is the whole comparison the pairs exist to make.
-                    "signal": s.spec.signal,
-                    "invert": s.spec.invert,
-                    # What decided the entry. A clock-triggered book reports an
-                    # act threshold of 0.00, which on its own reads as the
-                    # loosest row on the board; it is not a threshold that was
-                    # cleared, it is a book whose threshold is not the gate, and
-                    # a payload that carried only the bar could not say which.
-                    "trigger": s.spec.trigger,
-                    "scheduled_at": (s.spec.schedule.clock()
-                                     if s.spec.schedule else None),
-                    "side": s.spec.schedule.side if s.spec.schedule else None,
-                    "schedule": (s.spec.schedule.describe()
-                                 if s.spec.schedule else None),
-                    "delta": [s.spec.effective_delta_min,
-                              s.spec.effective_delta_max],
-                    "hypothesis": s.spec.hypothesis,
-                    "dte": [s.spec.dte_min, s.spec.dte_max],
-                    "max_cost_per_contract": s.spec.max_cost_per_contract,
-                    "capital": s.spec.capital,
-                    "hold_hours": s.spec.max_hold_hours,
-                    "target": s.spec.target_fraction,
-                    "trades": s.metrics.n_trades,
-                    "net": round(s.metrics.total_pnl, 2),
-                    # S8 (22 Nov 2026): `trades` and `net` count the judged
-                    # trades only (taken at L3 or L4); `equity` is the whole
-                    # book. These two say what the first two left out. For a
-                    # book with no open position:
-                    # equity - capital - net == unjudged_net. Additive keys.
-                    "unjudged_trades": s.unjudged_trades,
-                    "unjudged_net": round(s.unjudged_net, 2),
-                    "equity": round(s.equity, 2),
-                    "open_positions": s.open_positions,
-                    # "hand" for the books this repo declares directly. A model-proposed
-                    # book ("model") could once reach the registry; that path was removed
-                    # with the model layer (D12, 25 Nov 2026), so every book reads "hand".
-                    # Not the same thing as "provenance" below, which is price-data lineage.
-                    "origin": s.spec.origin,
-                    "provenance": s.metrics.provenance,
-                    # Provenance is not only the price tier. A book acting at a
-                    # lower bar than the desk is different evidence at the same
-                    # confidence, so the bar travels with the row and the count
-                    # that would also have cleared the desk travels beside it.
-                    "gates": s.spec.gates,
-                    "act_threshold": s.spec.bar,
-                    "exploring": s.is_exploring,
-                    "cleared_live_bar": s.cleared_live_bar,
-                    "verdict": str(s.verdict),
-                    "score": s.score,
-                    "ready": s.readiness.ready,
-                    "readiness": s.readiness.summary(),
-                    "failures": s.readiness.failures,
-                    # Why this row reads zero. Counted per cycle rather than
-                    # inferred from the absence of trades.
-                    "heartbeat": per_book.get(s.spec.book_id, {}),
-                    "why": lab_sentence(per_book[s.spec.book_id], books=1,
-                                        bar=s.spec.bar)
-                    if per_book.get(s.spec.book_id, {}).get("cycles")
-                    else "no cycle recorded for this book",
-                }
-                for s in board.leaderboard(marks=marks)
-            ],
-        }
-
     @app.get("/api/features")
     def features() -> dict[str, Any]:
         """What is running, what is built but unwired, and what is not built.
@@ -13889,7 +11060,7 @@ def create_app(state: DashboardState) -> FastAPI:
             if status == DERIVED or name in derived:
                 status, since, why = derived[name]
             rows.append({"name": name, "state": status, "since": since,
-                         "evidence": _fill_feature_text(why, state.config)})
+                         "evidence": why})
         return {
             "features": rows,
             "states": ["LIVE", DOWN, "OFF", "BUILDING", "PLANNED"],

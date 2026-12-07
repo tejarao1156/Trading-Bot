@@ -46,7 +46,7 @@ from tbot.storage.roundtrips import (
     pnl_summary,
     tier_of,
 )
-from tests.test_readiness_reads_the_ledger import (  # noqa: F401  (fixture)
+from tests._ledger_support import (  # noqa: F401  (fixture)
     OCC,
     _fill,
     ledger,

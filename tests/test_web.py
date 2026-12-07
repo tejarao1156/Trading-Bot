@@ -253,42 +253,6 @@ def test_a_beating_bot_reads_as_live():
     assert state.is_live
 
 
-# --------------------------------------------------------------- strategy lab
-def test_the_lab_endpoint_reports_unavailable_rather_than_empty(client):
-    """A lab that is switched off must not render as a lab with nothing in it.
-
-    Three books all showing zero is a real reading -- it is what a quiet session
-    looks like -- and returning the same shape when the lab is not running would
-    make a disabled subsystem indistinguishable from a working one."""
-    body = client.get("/api/lab").json()
-    assert body["available"] is False
-    assert "not running" in body["note"]
-
-
-def test_the_lab_endpoint_carries_the_verdict_beside_every_row(client, state):
-    """A leaderboard whose top line reads as a winner while the qualification
-    sits in a field nobody opens is how a book with eleven trades gets quoted as
-    a result."""
-    import datetime as dt
-
-    from tbot.config import load_config
-    from tbot.shadow_learning.research.lab import BOOKS, StrategyLab
-
-    state.lab = StrategyLab.build(load_config(), now=dt.datetime.now(dt.UTC))
-    body = client.get("/api/lab").json()
-    assert body["available"] is True
-    assert body["n_trials"] == len(BOOKS)
-    assert {b["book"] for b in body["books"]} == {s.book_id for s in BOOKS}
-    for row in body["books"]:
-        assert row["ready"] is False
-        assert "NOT READY" in row["readiness"]
-        assert row["provenance"] == "M"     # modelled; nobody crossed these spreads
-        assert row["score"] is None         # nothing is ranked below the floor
-        # Audit 2026-11-07 section 3.8: every one of the 24 hand-authored books
-        # must say so, distinct from "provenance" above (price-data lineage).
-        assert row["origin"] == "hand"
-
-
 def test_the_lab_endpoint_says_which_strategy_each_book_runs():
     """Twelve rows that differ only by an opaque id cannot be read.
 
@@ -421,21 +385,6 @@ def test_a_held_contract_never_renders_as_a_buy_through_the_api(buy_state_app):
     assert listed[strong.occ_symbol] == "HELD"
 
 
-def test_the_signals_endpoint_serves_the_cycle_and_not_a_re_derivation(buy_state_app):
-    """It used to re-score every cluster at request time.
-
-    With no `act_threshold`, no volatility re-weight and `ceiling=1.0`, it
-    reported `threshold: 0.44` beside actions decided at the module default of
-    0.75.
-    """
-    client, strong, _, _st = buy_state_app
-    d = client.get("/api/signals").json()
-    assert d["available"] and d["threshold"] == pytest.approx(0.44)
-    by = {s["symbol"]: s for s in d["signals"]}
-    assert by[strong.occ_symbol]["confidence"] == pytest.approx(0.80)
-    assert by[strong.occ_symbol]["actionable"] is True
-
-
 def test_the_contracts_payload_ships_the_gates_rather_than_the_page_typing_them():
     """R4's docstring says the delta band is 0.40-0.65; the config says 0.08.
 
@@ -446,31 +395,6 @@ def test_the_contracts_payload_ships_the_gates_rather_than_the_page_typing_them(
     cfg = load_config(env={})
     assert cfg["single_leg_delta_min"] == 0.08, \
         "the config moved; the payload must still be the source of truth"
-
-
-# ------------------------------------------------ the feature registry drifts
-def test_the_registry_reported_the_strategy_lab_as_planned_while_it_served_books(
-        client, state):
-    """The one panel whose job is saying what is live was wrong about the lab.
-
-    ``FEATURES`` asserted ``("strategy lab", "PLANNED", "no module in
-    src/tbot")`` while ``src/tbot/shadow_learning/research/lab.py`` existed, ``app.build``
-    attached it to the dashboard, and ``/api/lab`` served twelve books on the
-    live process at 127.0.0.1:8787. A hand-maintained list of what works drifts
-    the moment the thing it describes ships, so the rows that can be read off
-    the running system are now read off it.
-    """
-    import datetime as _dt
-
-    from tbot.config import load_config
-    from tbot.shadow_learning.research.lab import StrategyLab
-
-    state.lab = StrategyLab.build(load_config(), now=_dt.datetime.now(_dt.UTC))
-    rows = {f["name"]: f for f in client.get("/api/features").json()["features"]}
-    lab = rows["strategy lab"]
-    assert lab["state"] == "LIVE", "the lab is attached and serving and reads as unbuilt"
-    assert str(len(state.lab.books)) in lab["evidence"], \
-        "the evidence is asserted rather than counted off the running lab"
 
 
 def test_no_feature_row_claims_a_module_is_absent_that_imports(client):

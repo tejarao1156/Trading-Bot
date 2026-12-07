@@ -7,8 +7,9 @@
 # macOS `pmset -g log`. It writes nothing, calls no venue, reads no credential and changes no
 # process. The dashboard is read-only too (CLAUDE.md section 7); this is a reader of the reader.
 #
-# Read sections 1 (alive? what level), 2 (the last two cycles with every refusal sentence) and
-# 3 (the drive's reading and why) first.
+# Read sections 1 (alive? what level) and 2 (the last two cycles with every refusal sentence)
+# first. (The drive's own reading was section 3 until the removal of 5 Dec 2026: the opening
+# drive is gone, so its route is gone and the sections after it moved up by one.)
 #
 # Every section that asks the dashboard prints either an answer or a line saying NO ANSWER. A
 # section that printed nothing when its curl failed looked exactly like a quiet, healthy bot.
@@ -16,10 +17,10 @@
 #   TBOT_BASE   the dashboard, default http://127.0.0.1:8787
 #   TBOT_LOG    the service log, default <repository>/logs/tbot.err.log, found from this file's own
 #               directory so a copy or a second checkout reads its own log
-#   TBOT_OS     test hook: override `uname -s`; section 8 is host-specific (macOS pmset only) and
+#   TBOT_OS     test hook: override `uname -s`; section 7 is host-specific (macOS pmset only) and
 #               says NO ANSWER anywhere else
 #
-# Times in sections 2, 3 and 6 are printed with the UTC offset they were recorded with: a cycle
+# Times in sections 2 and 5 are printed with the UTC offset they were recorded with: a cycle
 # stamp is Eastern (-04:00 in summer), a refusal stamp is UTC (+00:00).
 
 # The bot is called stalled after 300 s without a beat (app.py WATCHDOG_TIMEOUT_S). This view
@@ -81,28 +82,23 @@ ask "/api/cycles?limit=2" '
   def hms: .[11:19] + " " + .[-6:];
   .[] | "   \(.at | hms) \(.summary) | elapsed \(.elapsed_s | if type == "number" then (floor | tostring) + "s" else "unknown" end) | orders \(.orders) | errors: \((.errors // []) | map(.[0:170]) | join(" || "))"' -r
 
-echo "-- 3 the drive's own reading (only refreshed on cycles where the ladder let the proposer run)"
-ask /api/opening_drive '
-  def hms: .[11:19] + " " + .[-6:];
-  {available, at: (if .at then (.at | hms) else null end), in_window, fires, direction, move, bar_age_s, why: ((.why // "") | .[0:200])}' -c
-
-echo "-- 4 sources that decide the ladder (critical webull_chain; webull_bars; the usual L3 binder pr_newswire)"
+echo "-- 3 sources that decide the ladder (critical webull_chain; webull_bars; the usual L3 binder pr_newswire)"
 ask /api/health '
   .[] | select(.source == "webull_chain" or .source == "webull_bars" or .source == "pr_newswire")
   | "   \(.source): \(.status) | critical \(.critical) | failures \(.consecutive_failures) | staleness \(.effective_staleness_s // "none") s | \(.detail[0:90])"' -r
 
-echo "-- 5 venue + halts + account"
+echo "-- 4 venue + halts + account"
 ask /api/webull '{connected, checked_age_s, halted, halt_reason: (.halt_reason // null)}' -c
 ask /api/drawdown '{paper_halts_off, drawdown_breached: .breached, drawdown_latched: .latched, streak_armed: .consecutive_losses.armed, streak_latched: .consecutive_losses.latched}' -c
 ask /api/account '{cash, float_equity, reserve, friction_today, friction_budget, paper_r7_off, open_positions}' -c
 
-echo "-- 6 refusals filed today, by rule (NO_CANDIDATE carries the drive's own sentences)"
+echo "-- 5 refusals filed today, by rule (NO_CANDIDATE carries the drive's own sentences)"
 ask "/api/refusals?limit=3" '
   def hms: .[11:19] + " " + .[-6:];
   "   today: \(.today.by_rule | tostring)  | writer silent: \(.writer.silent)\n"
   + ((.recent[0:3]) | map("   \(.as_of | hms) \(.rule_code): \(.detail[0:170])") | join("\n"))' -r
 
-echo "-- 7 the log, last relevant lines (chain floor, breaker, bars, capability, drive refusals, reconcile)"
+echo "-- 6 the log, last relevant lines (chain floor, breaker, bars, capability, drive refusals, reconcile)"
 if [ ! -r "$LOG" ]; then
   echo "   NO ANSWER: cannot read the log $LOG (set TBOT_LOG)"
 else
@@ -110,7 +106,7 @@ else
   if [ -n "$lines" ]; then echo "$lines"; else echo "   (no matching line in the last 400 log lines)"; fi
 fi
 
-echo "-- 8 did the machine sleep? (host-specific: macOS pmset only; Clamshell Sleep = lid closed)"
+echo "-- 7 did the machine sleep? (host-specific: macOS pmset only; Clamshell Sleep = lid closed)"
 if [ "$OS" = Darwin ] && command -v pmset >/dev/null 2>&1; then
   sleeps=$(pmset -g log 2>/dev/null | awk '$4 ~ /^(Sleep|Wake|DarkWake)$/ && $5 != "Requests"' | tail -n 4 | cut -c1-150)
   if [ -n "$sleeps" ]; then echo "$sleeps"; else echo "   (pmset answered; no sleep or wake event in its log)"; fi

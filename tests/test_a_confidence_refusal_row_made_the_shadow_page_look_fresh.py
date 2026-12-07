@@ -16,8 +16,6 @@ from __future__ import annotations
 import datetime as dt
 from types import SimpleNamespace
 
-from fastapi.testclient import TestClient
-
 from tbot.compute.timeto import market_date
 from tbot.config import load_config
 from tbot.data.chain import OptionQuote
@@ -25,8 +23,7 @@ from tbot.learning import shadow as shadow_loop
 from tbot.market_calendar import ET
 from tbot.storage import shadow as shadow_db
 from tbot.storage.db import connect, migrate
-from tbot.web import api as api_module
-from tbot.web.api import DashboardState, create_app
+from tbot.web.api import DashboardState
 
 DRIVE_AT = dt.datetime(2026, 11, 9, 9, 50, tzinfo=ET)
 REFUSED_FROM = dt.datetime(2026, 11, 9, 10, 0, tzinfo=ET)
@@ -75,40 +72,6 @@ def _ledger(tmp_path):
 
 def _state(conn) -> DashboardState:
     return DashboardState(config={"symbol": "TSLA", "capital": 1000.0}, conn=conn)
-
-
-def test_a_confidence_refusal_row_made_the_shadow_page_look_fresh(tmp_path):
-    """The refusal rows are the NEWEST in the table. The freshness reading must still be the
-    real loop's own last row, on the facts and on the page."""
-    conn = _ledger(tmp_path)
-    _real_drive_row(conn)
-    _confidence_refusals(conn, REFUSALS)
-    state = _state(conn)
-
-    ok, facts = api_module._ro_read(state, api_module._read_shadow_facts)
-    assert ok
-    assert facts["newest"] == DRIVE_AT, (
-        "the age of the newest REAL candidate moved for a confidence-refusal counterfactual")
-    assert facts["refused"] == 0, "a confidence refusal was counted as a risk-rule refusal"
-
-    body = TestClient(create_app(state)).get("/api/shadow").json()
-    assert body["available"] is True, body
-    assert dt.datetime.fromisoformat(body["last_recorded_at"]) == DRIVE_AT
-    assert [s["signal"] for s in body["by_signal"]] == ["opening_drive"]
-
-
-def test_a_day_of_only_confidence_refusals_has_no_last_recorded_instant(tmp_path):
-    """The exact symptom: the real loop recorded nothing and the gate refused all day. The
-    page must say nothing was recorded, not "a minute ago"."""
-    conn = _ledger(tmp_path)
-    _confidence_refusals(conn, REFUSALS)
-    state = _state(conn)
-
-    ok, facts = api_module._ro_read(state, api_module._read_shadow_facts)
-    assert ok
-    assert facts["newest"] is None
-    body = TestClient(create_app(state)).get("/api/shadow").json()
-    assert body["last_recorded_at"] is None and body["last_recorded_age_s"] is None
 
 
 def test_every_counterfactual_signal_is_kept_out_of_the_freshness_reading():

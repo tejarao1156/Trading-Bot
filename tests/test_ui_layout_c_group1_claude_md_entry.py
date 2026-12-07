@@ -32,6 +32,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
 ET = ZoneInfo("America/New_York")
 ENTRY_TEST = "tests/test_ui_layout_c_group1_claude_md_entry.py"
+ORDER_AT = "0fef1a6d"
+"""The commit the stated revert order is applied at: this test's own last edit before the 5 Dec 2026 removal (plan X13). It is pinned and not found
+with ``git log -1``, because the removal edits this file and a found anchor would move with every edit (``tests/test_the_entry_tests_pin_their_revert_anchors.py``)."""
 LEAD = "- **One page in two columns: the held lots and the money line first, a side column of closed sections"
 OLD_LEAD = "- **The page stops moving on its own and keeps what the reader opened (dashboard steps 1 and 2: B1 to B4, 26 Nov 2026)"
 HONESTY = "## 8. Honesty"
@@ -272,7 +275,7 @@ def _aside(page: str) -> str:
     return page[page.index('<aside class="cside"'):page.index("</aside>")]
 
 
-def test_the_entry_stated_a_constant_the_page_does_not_hold():
+def test_the_entry_stated_a_constant_the_page_does_not_hold(snapshot, tmp_path):
     """The numbers the entry gives for the page are the page's: the side column and its seven sections in order, the two wide sections, the
     nine titles, the order of `SECTIONS`, the storage key, the slow-read interval, the widths and the heights the CSS holds, and the 42 reads."""
     entry, page = _entry(), _page()
@@ -298,7 +301,22 @@ def test_the_entry_stated_a_constant_the_page_does_not_hold():
     assert "margin-left:calc(398px - 100vw + var(--sbw,0px))" not in _paragraph("**What changes, the frame", "**What changes, step 3")
     assert "45vh" in page and "60vh" in page and "45% of the screen high (60% under 1,100 px)" in entry
     reads = set(re.findall(r'get\("(/api/[a-z_/]+)', page))
-    assert len(reads) == 42 and "reads 42 routes at each poll where it read 50" in entry
+    # 5 Dec 2026 (removal, group G1): the count of reads changes from group to group (R-F (1)): the page reads 42 routes on the tree of 26 Nov and
+    # fewer after the removal. So the pin is "every route the page reads is served" (here: by the app itself) and "none of the eight stopped routes is read".
+    # The entry's 42 stays the record of 26 Nov.
+    assert reads and "reads 42 routes at each poll where it read 50" in entry
+    from fastapi.routing import APIRoute
+
+    from tbot.config import load_config
+    from tbot.ops.health import SourceRegistry
+    from tbot.risk.portfolio import Portfolio
+    from tbot.web.api import DashboardState, create_app
+
+    served = {r.path for r in create_app(DashboardState(
+        config={**load_config(env={}), "data_dir": str(tmp_path), "dry_run": True},
+        portfolio=Portfolio(starting_cash=5000.0), registry=SourceRegistry(), snapshot=snapshot)).routes if isinstance(r, APIRoute)}
+    for read in sorted(reads):
+        assert read in served, f"the page reads {read}, which the API does not serve"
     for path in EIGHT:
         assert f"`{path}`" in entry, f"the entry does not name the stopped read {path}"
         assert not any(read.endswith(path.split("/api/", 1)[1]) for read in reads), f"the page still reads {path}"
@@ -370,8 +388,10 @@ def test_the_entry_named_a_pinned_test_file_that_is_not_there():
     entry = _entry()
     named = sorted(set(re.findall(r"`(tests/[A-Za-z0-9_/]+\.py)`", entry)))
     assert len(named) >= 40, len(named)
+    from tests._model_layer_removed import exists_or_removed
+
     for rel in named:
-        assert (ROOT / rel).exists(), f"{rel} is named by the entry and is not on the tree"
+        assert exists_or_removed(ROOT, rel), f"{rel} is named by the entry and is not on the tree"
     pinned = _paragraph("**Pinned tests that changed", "**Gates, said plainly.**")
     files = re.findall(r"`(tests/[A-Za-z0-9_/]+\.py)`", pinned)
     assert len(files) == len(set(files)), "a pinned test file is listed twice"
@@ -472,10 +492,10 @@ def _stated_order() -> list[str]:
 
 
 def _last_edit() -> str:
-    """The commit that last edited this test: the entry's own commit, which the entry cannot name."""
-    found = _git(ROOT, "log", "-1", "--format=%H", "--", ENTRY_TEST)
+    """The pinned commit ``ORDER_AT``: this test's own last edit before the 5 Dec 2026 removal, which the entry cannot name (a commit cannot name itself)."""
+    found = _git(ROOT, "log", "-1", "--format=%H", ORDER_AT, "--", ENTRY_TEST)
     commit = found.stdout.strip()
-    assert found.returncode == 0 and commit, "git log finds no commit that edited this test (it is not committed yet)"
+    assert found.returncode == 0 and commit.startswith(ORDER_AT), f"{ORDER_AT} is not a commit that edited this test"
     return commit
 
 
@@ -538,7 +558,8 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
 
 
 def test_the_order_test_was_tried_at_head_and_not_at_the_commit_that_last_edited_the_test():
-    """The order test must not use HEAD: at the join HEAD holds other items' commits, which this order does not revert."""
+    """The order test must not use HEAD: at the join HEAD holds other items' commits, which this order does not revert. Since the 5 Dec 2026
+    removal (plan X13) the anchor is the pinned commit ``ORDER_AT``, which edited this file, not whatever commit edits it last."""
     tree = ast.parse(pathlib.Path(__file__).read_text())
     clone = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_clone_at_the_last_edit")
     calls = [[a.value if isinstance(a, ast.Constant) else None for a in c.args[1:]]
@@ -548,6 +569,8 @@ def test_the_order_test_was_tried_at_head_and_not_at_the_commit_that_last_edited
     last = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_last_edit")
     constants = [a.value for c in ast.walk(last) if isinstance(c, ast.Call) for a in c.args if isinstance(a, ast.Constant)]
     assert "log" in constants and "-1" in constants and "HEAD" not in constants
+    assert any(isinstance(n, ast.Name) and n.id == "ORDER_AT" for n in ast.walk(last)), "the anchor is not the pinned commit"
+    assert re.fullmatch(r"[0-9a-f]{8}", ORDER_AT), "the anchor is not a pinned short sha"
 
 
 # ---------------------------------------------------------------------------------------------- fix round 1 (the review of 26 Nov 2026)

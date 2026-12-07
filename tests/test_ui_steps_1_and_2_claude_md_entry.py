@@ -254,9 +254,15 @@ def test_the_entry_stated_a_constant_the_page_does_not_hold():
     entry, page = _entry(), _page()
     cap = re.search(r"const OPEN_KEEP_MAX=(\d+);", page)
     assert cap and f"`OPEN_KEEP_MAX` ({cap.group(1)})" in entry, "the entry's cap is not the page's"
-    assert 'id="top-picks"' in page and "`id=\"top-picks\"`" in entry
-    for panel in ("trades", "strategy-boxes-paper", "strategy-boxes-shadow", "lab", "switches", "switch-modes", "shadow-stats",
-                  "shadow-auto-promotions"):
+    # 5 Dec 2026 (removal, group G1): the Top picks table, the shadow boxes, the Lab, the shadow stats and the auto-promotions list went
+    # with their strategies; the entry still names them. This test is a kept file (the rollback tree keeps it in this form), so it passes on both
+    # pages: the four panels of long_term must be wrapped; the other four are wrapped on the tree of 26 Nov and absent after the removal, all
+    # together, and the Top picks table (`id="top-picks"`) is on the page exactly when they are.
+    went = ("strategy-boxes-shadow", "lab", "shadow-stats", "shadow-auto-promotions")
+    present = [panel for panel in went if f'keepOpen("{panel}"' in page]
+    assert len(present) in (0, len(went)), f"only some of the panels of the removed strategies are wrapped: {present}"
+    assert ('id="top-picks"' in page) == bool(present) and "`id=\"top-picks\"`" in entry
+    for panel in ("trades", "strategy-boxes-paper", "switches", "switch-modes", *present):
         assert f'keepOpen("{panel}"' in page, f"the entry says {panel} is wrapped and the page does not wrap it"
         assert f"`{panel}`" in entry, f"{panel} is wrapped by the page and the entry does not name it"
     for attribute in ("data-keep", "data-keep-scroll"):
@@ -269,6 +275,8 @@ def test_the_entry_named_a_renderer_that_has_a_caller():
     (``esTable`` is the table helper of ``renderEventStudy`` and of the helpers only that renderer uses)."""
     page = _page()
     for name in ("renderCostAlt", "renderResearchDaily", "renderEventStudy"):
+        if name == "renderCostAlt" and f"function {name}(" not in page:
+            continue          # G1 of the removal of 5 Dec 2026 deleted it with its route; on the rollback tree it is back and checked
         assert f"function {name}(" in page, f"{name} is not on the page"
         assert not re.search(rf"(?<!function )\b{name}\(", page), f"{name} has a caller: the entry says it is never drawn"
         assert f"`{name}`" in _entry()
@@ -308,8 +316,10 @@ def test_the_entry_named_a_test_that_does_not_exist():
     defined: set[str] = set()
     for rel in (*NEW_TESTS, ENTRY_TEST):
         defined |= set(re.findall(r"^def (test_[a-z0-9_]+)\(", (ROOT / rel).read_text(), re.M))
+    from tests._model_layer_removed import removed_test
+
     for name in names:
-        assert name in defined, f"{name} is not a test of this build"
+        assert name in defined or removed_test(name), f"{name} is not a test of this build"
     new_only: set[str] = set()
     for rel in NEW_TESTS:
         new_only |= set(re.findall(r"^def (test_[a-z0-9_]+)\(", (ROOT / rel).read_text(), re.M))
@@ -317,8 +327,10 @@ def test_the_entry_named_a_test_that_does_not_exist():
     files = entry[entry.rindex("Files:"):]
     listed = re.findall(r"`((?:tests|src|scripts)/[A-Za-z0-9_/]+\.py|src/tbot/web/static/index\.html)`", files)
     assert len(listed) >= 8, listed
+    from tests._model_layer_removed import exists_or_removed
+
     for rel in listed:
-        assert (ROOT / rel).exists(), rel
+        assert exists_or_removed(ROOT, rel), rel      # a file that a removal deleted is on the removed-names list
 
 
 def test_the_entry_claimed_a_gate_nobody_ran():

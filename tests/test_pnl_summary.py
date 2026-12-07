@@ -155,19 +155,16 @@ def test_a_sample_with_no_spread_had_no_lower_bound():
 
 # ------------------------------------------------------------------ one formula, one floor, nothing typed twice
 def test_the_clustered_se_had_two_formulas():
-    """`api._clustered_se` and the new helper must be one function: the exit-arms report and every money total read the
-    same CR1 arithmetic."""
+    """The exit-arms report had its own `_clustered_se` in the dashboard module, a second copy of the CR1 arithmetic
+    that the money totals share. The report was removed on 5 Dec 2026 (group G1): the dashboard module holds no copy
+    of the formula, so every money total reads the one in the leaf."""
     from tbot.web import api
 
-    cases = [{"a": [1.0, 1.0, 1.0], "b": [3.0, 3.0, 3.0]}, {"a": [1.0, 2.0], "b": [5.0], "c": [-3.0, 4.0, 1.0]},
-             {"a": [1.0, 2.0]}, {}, {"a": [], "b": [2.0, 3.0]}]
-    for case in cases:
-        assert api._clustered_se(case) == ps.clustered_se(case), case
+    assert not hasattr(api, "_clustered_se"), "a second clustered-SE function is back in the dashboard module"
     src = ast.parse(Path(api.__file__).read_text(encoding="utf-8"))
-    fn = next(n for n in ast.walk(src) if isinstance(n, ast.FunctionDef) and n.name == "_clustered_se")
-    called = {c.func.id if isinstance(c.func, ast.Name) else getattr(c.func, "attr", None)
-              for c in ast.walk(fn) if isinstance(c, ast.Call)}
-    assert "clustered_se" in called and "sqrt" not in called, "api._clustered_se holds its own copy of the formula again"
+    sqrt_def = [n for n in ast.walk(src) if isinstance(n, ast.FunctionDef) and "clustered" in n.name]
+    assert not sqrt_def, [n.name for n in sqrt_def]
+    assert ps.clustered_se({"a": [1.0, 2.0], "b": [5.0], "c": [-3.0, 4.0, 1.0]}) is not None
 
 
 def test_the_floor_was_typed_again():

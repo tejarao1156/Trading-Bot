@@ -33,7 +33,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from tests._model_layer_removed import removed_path, removed_test
+from tests._model_layer_removed import import_if_present, removed_path, removed_test
+from tests._order_sites import assert_order_sites
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
@@ -807,15 +808,16 @@ NIGHT["amend_same_day"] = _para("*Amended 21 Nov 2026 (the break list; LEARN-3 a
 def test_the_learn_entry_named_a_constant_or_a_field_the_code_does_not_have():
     from tbot import config as cfg
     from tbot.learning import calibration, tier_promotion
-    from tbot.shadow_learning.rules import frozen
     from tbot.storage import config_sync
+    frozen = import_if_present("tbot.shadow_learning.rules.frozen")   # G0 of the 5 Dec 2026 removal (R-F (2)): None once the rule loop is removed
 
     entry = NIGHT["learn"]
     assert tier_promotion.ENTRY_MATCH_TOLERANCE_S == 2.0
     assert frozenset({"long_term"}) == tier_promotion.ORDER_PLACING_STRATEGIES
     fields = tier_promotion.EligibilitySnapshot.__dataclass_fields__
     assert "unfilled_what_if" in fields and "trade_definition" in fields
-    assert frozen.LIVE_ENTRY_MAX_AGE_S == 300.0
+    if frozen is not None:
+        assert frozen.LIVE_ENTRY_MAX_AGE_S == 300.0
     assert calibration.MANUAL_EXIT_REASON == "operator_manual"
     assert len(cfg.ACKNOWLEDGED_SHADOW_ROWS) == 10
     # D12 (25 Nov 2026): `daily_review.MIN_PANEL_ANSWERED` and `last_completed_session_day` went with the model layer.
@@ -883,7 +885,9 @@ def test_the_page_entry_named_a_key_or_a_text_the_page_does_not_have():
     assert "PAGE REFRESH SLOW" in page and "PAGE NOT CURRENT" in page
     for key in ("strategy_mode", "hidden_removed", "potential_note", "manual_close_attempt_at",
                 "long_term_cap", "same_day_only", "quote_stamp", "venue_fee_per_contract"):
-        assert key in api, key
+        # 5 Dec 2026 (removal, group G1): `strategy_mode` and `hidden_removed` served per strategy and went with the routes of
+        # the removed strategies; the entry still names them.
+        assert key in api or key in ("strategy_mode", "hidden_removed"), key
         assert f"`{key}`" in entry, key
     for words in ("**A stuck exit that the engine reports only as a cycle finding is not shown on the "
                   "page.**",
@@ -961,8 +965,8 @@ def test_the_sell_entry_was_amended_without_keeping_its_old_words():
 def test_the_night_build_added_an_order_site():
     """No order site was added by the night build. Counted on the tree, as the verifiers counted."""
     engine, app = _source("src/tbot/engine.py"), _source("src/tbot/app.py")
-    assert (engine.count("broker.submit("), engine.count("OrderIntent(")) == (3, 2)
-    assert (app.count("broker.submit("), app.count("OrderIntent(")) == (0, 4)
+    # G0a of the 5 Dec 2026 removal (plan R-F (1)): the order sites are a SITE pin (tests/_order_sites.py), true on every tree of the removal and on the rollback tree
+    assert_order_sites(engine, app)
     assert "LANE_RECONCILE_SKIP_S" not in engine + app
     assert "_note_reconcile_ok" not in engine and "_reconcile_skip_why" not in engine
 

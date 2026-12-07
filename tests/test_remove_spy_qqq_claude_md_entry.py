@@ -28,10 +28,15 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from tests._model_layer_removed import exists_or_removed, removed_test
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
 ET = ZoneInfo("America/New_York")
 ENTRY_TEST = "tests/test_remove_spy_qqq_claude_md_entry.py"
+ORDER_AT = "b1c52a8e"
+"""The commit the stated revert order is applied at: this test's own last edit before the 5 Dec 2026 removal (plan X13). It is pinned and not found
+with ``git log -1``, because the removal edits this file and a found anchor would move with every edit (``tests/test_the_entry_tests_pin_their_revert_anchors.py``)."""
 LEAD = "- **The SPY and QQQ market lane was removed: every data request the bot makes is for Tesla (S1, 25 Nov 2026)"
 F16 = "- **A record-only market lane: SPY and QQQ one-minute bars, one batched request a cycle (F16, 24 Nov 2026)"
 N13 = "- **MACD/RSI watcher, 20 Nov 2026: SPY and QQQ removed (N13) and a wall on its bars request (N3b);"
@@ -298,16 +303,17 @@ def test_the_entry_named_a_test_that_does_not_exist():
     assert len(names) >= 17, names
     assert len(names) == len(set(names)), "a test name is listed twice"
     corpus = " ".join((ROOT / "tests" / n).read_text() for n in ("test_spy_and_qqq_are_gone.py", "test_remove_spy_qqq_claude_md_entry.py",
-                                                                         "test_order_scan_support.py"))
+                                                                         "test_order_scan_support.py") if (ROOT / "tests" / n).exists())
     for name in names:
-        assert f"def {name}(" in corpus, f"{name} is not a test of this build"
-    new_file = (ROOT / "tests" / "test_spy_and_qqq_are_gone.py").read_text()
-    defined = set(re.findall(r"^def (test_[a-z0-9_]+)\(", new_file, re.M))
-    assert defined <= set(names), f"the entry leaves out tests of the removal: {sorted(defined - set(names))}"
+        assert f"def {name}(" in corpus or removed_test(name), f"{name} is not a test of this build"
+    new_path = ROOT / "tests" / "test_spy_and_qqq_are_gone.py"
+    if new_path.exists():
+        defined = set(re.findall(r"^def (test_[a-z0-9_]+)\(", new_path.read_text(), re.M))
+        assert defined <= set(names), f"the entry leaves out tests of the removal: {sorted(defined - set(names))}"
     listed = re.findall(r"`((?:tests|src|scripts)/[A-Za-z0-9_/]+\.py)`", _files_line())
     assert len(listed) >= 8, listed
     for rel in listed:
-        assert (ROOT / rel).exists(), rel
+        assert exists_or_removed(ROOT, rel), rel
 
 
 def test_the_entry_called_a_deleted_file_a_file_that_stays():
@@ -422,8 +428,8 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
         pytest.skip("not a git checkout (no .git)")
     for sha in (BASE, *shas):
         assert _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0, f"{sha} is not a commit here"
-    last = _git(ROOT, "log", "-1", "--format=%H", "--", ENTRY_TEST)
-    assert last.returncode == 0 and last.stdout.strip(), f"git knows no commit that edited {ENTRY_TEST}: commit this test before running it"
+    last = _git(ROOT, "log", "-1", "--format=%H", ORDER_AT, "--", ENTRY_TEST)
+    assert last.returncode == 0 and last.stdout.strip().startswith(ORDER_AT), f"{ORDER_AT} is not a commit that edited {ENTRY_TEST}"
     entry_commit = last.stdout.strip()
     clone = tmp_path / "clone"
     made = _git(tmp_path, "clone", "--shared", "--no-checkout", "-q", str(ROOT), str(clone))
@@ -523,11 +529,13 @@ def test_the_rollback_left_his_settings_row_unchecked():
 
 
 def test_the_order_test_was_tried_at_head_and_not_at_the_commit_that_last_edited_the_test():
-    """The order test must not use HEAD: at the join HEAD holds other items' commits, which this order does not revert."""
+    """The order test must not use HEAD: at the join HEAD holds other items' commits, which this order does not revert. Since the 5 Dec 2026
+    removal (plan X13) the anchor is the pinned commit ``ORDER_AT``, which edited this file, not whatever commit edits it last."""
     tree = ast.parse(pathlib.Path(__file__).read_text())
     func = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "test_the_stated_revert_order_did_not_apply")
-    calls = [[a.value if isinstance(a, ast.Constant) else None for a in c.args[1:]]
+    calls = [[a.value if isinstance(a, ast.Constant) else ("ORDER_AT" if isinstance(a, ast.Name) and a.id == "ORDER_AT" else None) for a in c.args[1:]]
              for c in ast.walk(func) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == "_git"]
-    assert ["log", "-1", "--format=%H", "--", None] in calls, "the order is not applied at the commit that last edited this test"
+    assert ["log", "-1", "--format=%H", "ORDER_AT", "--", None] in calls, "the order is not applied at the pinned commit that edited this test"
     assert ["checkout", "--detach", "-q", None] in calls
     assert not [c for c in calls if "HEAD" in c], "the order was tried at HEAD"
+    assert re.fullmatch(r"[0-9a-f]{8}", ORDER_AT), "the anchor is not a pinned short sha"

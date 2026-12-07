@@ -363,23 +363,17 @@ def test_the_no_contract_reason_reached_the_ledger_the_panel_and_the_chip(
     # the chip: why it bought nothing FIRST (DRIVE-NEXT-BEST round 2: the chip is clipped at the
     # ledger's 400 and the reading sentence is long on a fire the chart gate read, so a
     # reading-first chip lost the cause), then the drive's own reason it fired
-    drive = client.get("/api/opening_drive").json()
+    # (the removal of 5 Dec 2026, G1, took the route that served it, /api/opening_drive; the reading on the dashboard state is the same text)
     reading = app.dashboard.opening_drive
-    assert drive["why"] == reading.why
-    assert drive["why"].startswith("no contract: " + words), drive["why"]
-    assert "+0.50% from the 400.00 open clears" in drive["why"], drive["why"]
-    assert len(drive["why"]) <= 400, drive["why"]
-    assert drive["fires"] is True and drive["direction"] == "up"
+    assert reading.why.startswith("no contract: " + words), reading.why
+    assert "+0.50% from the 400.00 open clears" in reading.why, reading.why
+    assert len(reading.why) <= 400, reading.why
+    assert reading.fires is True and reading.direction == "up"
 
 
 def test_the_chip_served_why_the_drive_fired_and_nothing_of_why_it_bought_nothing(
         app, snapshot):
-    """The reader half on its own: the page's chip tooltip is ``esc(d.why)`` of
-    ``/api/opening_drive``, and until now that was only the clock's reason."""
-    from pathlib import Path
-
-    page = (Path(app_module.__file__).parent / "web" / "static" / "index.html").read_text()
-    assert 'el.title=esc(d.why||"")+age+win' in page, "the chip no longer reads `why`"
+    """The reading's own `why` carries the cause (the chip that drew it went with the removal of 5 Dec 2026, G1)."""
     app.config.update(theta_budget=1e-9)
     _cycle(app, snapshot)
     assert "0 left after the decay ceiling" in app.dashboard.opening_drive.why

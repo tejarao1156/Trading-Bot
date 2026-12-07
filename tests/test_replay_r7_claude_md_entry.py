@@ -18,8 +18,9 @@ import subprocess
 
 import pytest
 
-from tbot.shadow_learning.rules import interpret
-from tbot.shadow_learning.rules.research import replay
+from tests._model_layer_removed import exists_or_removed, import_unless_removed, removed_test
+
+# G0 of the 5 Dec 2026 removal (plan R-F (2)): the rule loop's modules are imported lazily, inside the test that reads them, and skip only when they are on the removed-names list.
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
@@ -29,6 +30,9 @@ NEXT_ENTRY = "- **The Sell button sells within seconds"
 POINTER_4 = '*Amended 24 Nov 2026 (REPLAY-R7; the entry "The rule loop\'s replay applies R7" below in this section).*'
 POINTER_5 = '*Amended 24 Nov 2026 (REPLAY-R7; the entry "The rule loop\'s replay applies R7" in section 4).*'
 BASE = "20529576"
+ORDER_AT = "a2c4e104"
+"""The commit the stated revert order is applied at: this test's own last edit before the 5 Dec 2026 removal (plan X13). It is pinned and not found
+with ``git log -1``, because the removal edits this file and a found anchor would move with every edit (``tests/test_the_entry_tests_pin_their_revert_anchors.py``)."""
 TEST_FILES = ("tests/test_the_replay_refused_a_long_term_buy_by_r7_that_the_live_engine_allows.py",
               "tests/test_replay_r7_claude_md_entry.py")
 OLD_SENTENCE = ("the Strategy Lab, the replays and the nightly rule loop never set it, so they keep R7")
@@ -94,15 +98,17 @@ def test_the_entry_named_a_function_a_file_or_a_test_that_does_not_exist():
     for name in ("_r7_is_off_for", "paper_r7_off", "tier_from_mode", "GATE_TABLES", "not_as_live", "Engine._rule_context",
                  "Engine._r7_off_candidate"):
         assert re.search(r"`[^`]*" + re.escape(name) + r"[^`]*`", entry), f"the entry does not name {name}"
+    replay = import_unless_removed("tbot.shadow_learning.rules.research.replay")
+    interpret = import_unless_removed("tbot.shadow_learning.rules.interpret")
     assert hasattr(replay, "_r7_is_off_for") and hasattr(interpret, "GATE_TABLES") and hasattr(interpret.Plan, "order_tag")
     paths = set(re.findall(r"`((?:src|tests|scripts|docs|rules)/[A-Za-z0-9_@./-]+\.[a-z]+)`", entry))
     assert len(paths) >= 8, paths
-    missing = sorted(p for p in paths if not (ROOT / p).exists() and not p.startswith("docs/audit/"))
+    missing = sorted(p for p in paths if not exists_or_removed(ROOT, p) and not p.startswith("docs/audit/"))
     assert not missing, f"the entry names files that are not on the tree: {missing}"
-    corpus = "\n".join((ROOT / f).read_text() for f in TEST_FILES)
+    corpus = "\n".join((ROOT / f).read_text() for f in TEST_FILES if (ROOT / f).exists() or not exists_or_removed(ROOT, f))   # a listed test file that is on the removed-names list is not read
     names = set(re.findall(r"`(test_[a-z0-9_]+)`", entry))
     assert len(names) >= 15, names
-    absent = sorted(n for n in names if f"def {n}(" not in corpus)
+    absent = sorted(n for n in names if f"def {n}(" not in corpus and not removed_test(n))
     assert not absent, f"the entry names tests that no listed file defines: {absent}"
 
 
@@ -219,11 +225,11 @@ def _order_shas() -> list[str]:
 
 
 def _head_of_this_test(repo) -> str:
-    """The commit that last edited THIS test: the head for the scratch clone, never HEAD. At a join head other items have edited the files the
+    """The pinned commit that last edited THIS test before the 5 Dec 2026 removal: the head for the scratch clone, never HEAD. At a join head other items have edited the files the
     order names (``config.py``), so applying the order at HEAD can never give the base text there (the join's trial merges showed it red)."""
-    out = _git(repo, "log", "-1", "--no-merges", "--format=%H", "--", TEST_PATH)
+    out = _git(repo, "log", "-1", "--no-merges", "--format=%H", ORDER_AT, "--", TEST_PATH)
     sha = out.stdout.strip()
-    assert sha, f"no commit edits {TEST_PATH} yet: commit the test first (the order is applied at the commit that last edited it)"
+    assert sha.startswith(ORDER_AT), f"{ORDER_AT} is not a commit that edited {TEST_PATH} (git log found {sha[:8]!r})"
     return sha
 
 

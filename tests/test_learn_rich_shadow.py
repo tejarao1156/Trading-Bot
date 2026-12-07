@@ -33,7 +33,6 @@ import sqlite3
 from functools import cache
 
 import pytest
-from fastapi.testclient import TestClient
 
 import tbot.app as app_module
 import tbot.compute.contract_selection as selection_module
@@ -57,12 +56,10 @@ from tbot.shadow_learning.compute.opening_drive import (
 from tbot.storage import shadow as shadow_db
 from tbot.storage.db import connect, migrate
 from tbot.storage.option_book import OptionBookRecorder
-from tbot.web import api as api_module
-from tbot.web.api import DashboardState, create_app
+from tbot.web.api import DashboardState
 from tests._recorded_drive_chains import BASE, recorded_chains
 from tests.legacy_chart_gate import LEGACY_NO_CHART_GATE
 from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
-from tests.page_harness import js, run_page
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "tbot"
@@ -953,29 +950,7 @@ def test_the_rich_lifted_rows_leaked_into_the_opening_drive_shadow_statistics(tm
     names = [r.signal for r in shadow_db.graded_by_signal(both).by_signal]
     assert names == ["opening_drive", LIFTED]
 
-    # 2. the dashboard's facts: refused-by-risk, newest, excluded
-    state = DashboardState(config={"symbol": "TSLA", "capital": 1000.0}, conn=both)
-    ok, facts = api_module._ro_read(state, api_module._read_shadow_facts)
-    assert ok
-    assert facts["refused"] == 1, "a RICH_SKIP row was counted as refused by a risk rule"
-    assert facts["newest"] == (BASE_AT + dt.timedelta(hours=4)).astimezone(dt.UTC), (
-        "the age of the newest REAL candidate moved for a counterfactual")
-    assert facts["lifted_newest"] is not None and facts["lifted_newest"] > facts["newest"]
-    assert facts["lifted_by_date"] == {"2026-10-08": 6}
-
-    # 3. /api/shadow: by_signal is the drive's alone; the block is separate and below the floor
-    body = TestClient(create_app(state)).get("/api/shadow").json()
-    assert body["available"] is True, body
-    assert [s["signal"] for s in body["by_signal"]] == ["opening_drive"]
-    assert body["refused_by_risk"] == 1
-    rl = body["rich_lifted"]
-    assert rl["signal"] == LIFTED and rl["rows"] == 6 and rl["market_dates"] == 1
-    res = rl["result"]
-    assert res["n"] == 6 and res["effective_n"] == 6 and res["verdict"] == "insufficient"
-    assert res["win_rate"] is None and res["interval"] is None
-    assert res["independent_wins"] is None, "a win/loss split was served below the floor"
-    assert rl["floor"] == 30 and "counterfactual" in rl["definition"]
-    assert rl["rows_by_market_date"] == {"2026-10-08": 6}
+    # (2 and 3, the dashboard's facts and /api/shadow, went with the route in the removal of 5 Dec 2026, G1)
 
     # 4. the report: --signal opening_drive never shows it; the whole report shows a block of
     # its own that says it is a counterfactual and that the evidence is insufficient
@@ -1014,32 +989,6 @@ def test_the_lifted_rows_were_never_queued_for_the_grader(conn, tmp_path):
     assert len(unresolved.due_times) == 5
 
 
-def test_the_floor_is_thirty_non_overlapping_windows_not_rows(tmp_path):
-    """Below 30 independent windows the lifted block is 'insufficient' with no split; at 30 it
-    is measured. Counted per window, never per row."""
-    c = connect(tmp_path / "floor.sqlite3")
-    migrate(c)
-    # 40 rows in 5 windows
-    for k in range(5):
-        for r in range(8):
-            _predict(c, at=BASE_AT + dt.timedelta(hours=2 * k, minutes=r),
-                     occ=f"TSLA261016C006{r:02d}000", signal=LIFTED, resolution="LOSS",
-                     pnl=-10.0, risk_allowed=False, rule="RICH_SKIP")
-    state = DashboardState(config={"symbol": "TSLA", "capital": 1000.0}, conn=c)
-
-    client = TestClient(create_app(state))
-    res = client.get("/api/shadow").json()["rich_lifted"]["result"]
-    assert res["n"] == 40 and res["effective_n"] == 5 and res["verdict"] == "insufficient"
-    # 31 windows
-    for k in range(5, 36):
-        _predict(c, at=BASE_AT + dt.timedelta(hours=2 * k), occ="TSLA261016C00700000",
-                 signal=LIFTED, resolution="WIN", pnl=20.0, risk_allowed=False,
-                 rule="RICH_SKIP")
-    res = client.get("/api/shadow").json()["rich_lifted"]["result"]
-    assert res["effective_n"] >= 30 and res["verdict"] == "measured"
-    c.close()
-
-
 def test_an_older_reader_met_the_new_table_or_the_old_one(tmp_path):
     """The dashboard process may open a ledger the writer has not migrated (no sibling table):
     the context read is empty, not an error; and the statements the old writer ran are
@@ -1065,38 +1014,6 @@ def test_an_older_reader_met_the_new_table_or_the_old_one(tmp_path):
 
 
 # ====================================== the page: the reader is visible
-def test_the_rich_lifted_block_had_no_reader_in_the_page(tmp_path):
-    """The endpoint serves ``rich_lifted`` and the Top picks panel draws it, as its own line,
-    saying it is a counterfactual and that below the floor there is nothing to conclude."""
-    body = {
-        "available": True, "note": None, "hold_hours": 1.0, "flatten_at": "15:40 ET",
-        "provenance": "modelled", "definition": "d", "floor": 30, "computed_at": None,
-        "computed_age_s": None, "last_recorded_at": None, "last_recorded_age_s": None,
-        "waiting": 0, "due": 0, "overdue": 0, "undatable": 0, "grace_hours": 4.0,
-        "refused_by_risk": 0, "excluded_rows": 0, "excluded_windows": 0, "searched_for": "x",
-        "by_signal": [],
-        "rich_lifted": {
-            "signal": LIFTED, "label": "Rich expiries the opening drive skipped (what-if)",
-            "enabled": True, "definition": "A counterfactual: never proposed.", "floor": 30,
-            "rows": 12, "market_dates": 2,
-            "rows_by_market_date": {"2026-10-14": 7, "2026-10-15": 5},
-            "per_day_ceiling": 600, "last_recorded_at": None, "last_recorded_age_s": None,
-            "result": {"verdict": "insufficient", "effective_n": 3, "independent_wins": None,
-                       "interval": None},
-            "recorder": {"rows_written": 12, "cycles_written": 3, "rows_collided": 1,
-                         "rows_over_ceiling": 0, "unpriced": 2, "failures": 0,
-                         "last_failure": None},
-        },
-    }
-    out = run_page(f"renderShadow({js(body)}); __out=__els['shadowstatus'].innerHTML;",
-                   tmp_path=tmp_path)
-    assert "Rich expiries the opening drive skipped" in out
-    assert "12 row(s) over 2 market date(s)" in out and "2026-10-14: 7" in out
-    assert "not enough yet: 3 of 30" in out
-    assert "12 written on 3 checks" in out and "2 the drive could not have priced" in out
-    # the counters are this process's, and the page says so rather than reading as the record
-    assert "Recorder since this process started" in out
-    assert "A counterfactual" in out
 
 
 # ====================================== `unpriced` counts what it says and nothing else

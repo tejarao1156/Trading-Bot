@@ -15,10 +15,14 @@ The classification is the one in ``docs/audit/research/segregation-prep-H-2026-1
 The ledger routes (positions, trades, pnl, money_confidence) are common because the
 ledger tables under them stay unsplit (Group E). The cross-strategy summaries (potential,
 strategy_status, features, confidence) and ``/api/switches`` are common because each
-serves every strategy in one answer. ``/api/parameter_proposals`` is common because
-``tbot.learning.parameter_tuner`` stays common (plan, bucket 1b). ``/api/signals`` is
-shadow learning: the prep's route table and its 13-route count put it there, although
-one of its notes also listed it with the common summaries.
+serves every strategy in one answer.
+
+**Removal of 5 Dec 2026 (G1).** ``long_term`` is the only strategy, so 14 shadow and data
+routes are gone (the opening drive, MACD/RSI and its watch, the Strategy Lab, the earn-back,
+auto-promotion, the shadow totals, the signals list, the rule loop, the exit arms, the
+parameter proposals, the pre-market call and the cost alternatives) and ``/api/strategy_boxes``
+serves ``long_term`` alone, so it is in the paper bucket. The shadow bucket holds no route
+now; its name stays until the last group of the removal.
 
 **This is additive.** The prefixed route is a second route to the SAME handler
 (``add_namespaced_aliases``), so the two paths cannot answer differently. The old path
@@ -48,19 +52,8 @@ BUCKETS = (PAPER_TRADING, SHADOW_LEARNING, DATA)
 API_NAMESPACE: dict[str, str] = {
     # -- paper trading: long_term, the one strategy placing real paper orders
     "/api/long_term": PAPER_TRADING,
-    # -- shadow learning
-    "/api/drive_earn_back": SHADOW_LEARNING,
-    "/api/opening_drive": SHADOW_LEARNING,
-    "/api/macd_rsi": SHADOW_LEARNING,
-    "/api/watch_macd_rsi": SHADOW_LEARNING,
-    "/api/lab": SHADOW_LEARNING,
-    "/api/shadow": SHADOW_LEARNING,
-    "/api/shadow_pnl": SHADOW_LEARNING,
-    "/api/shadow_auto_promotions": SHADOW_LEARNING,
-    "/api/exit_arms": SHADOW_LEARNING,
-    "/api/rule_loop": SHADOW_LEARNING,
-    "/api/strategy_boxes": SHADOW_LEARNING,
-    "/api/signals": SHADOW_LEARNING,
+    "/api/strategy_boxes": PAPER_TRADING,
+    # -- shadow learning: no route is left (removal of 5 Dec 2026)
     # -- common: market data, the ledger, risk, health, review, summaries
     "/api/status": DATA,
     "/api/drawdown": DATA,
@@ -71,7 +64,6 @@ API_NAMESPACE: dict[str, str] = {
     "/api/quote": DATA,
     "/api/potential": DATA,
     "/api/pnl": DATA,
-    "/api/parameter_proposals": DATA,
     "/api/trades": DATA,
     "/api/all_trades": DATA,
     "/api/money_confidence": DATA,
@@ -92,9 +84,7 @@ API_NAMESPACE: dict[str, str] = {
     "/api/learning": DATA,
     "/api/cycles": DATA,
     "/api/refusals": DATA,
-    "/api/premarket": DATA,
     "/api/research_daily": DATA,
-    "/api/cost_alternatives": DATA,
     "/api/event_study": DATA,
     "/api/switches": DATA,
     "/api/features": DATA,

@@ -135,19 +135,27 @@ def test_an_unknown_reading_was_drawn_as_zero_in_a_section_line(tmp_path):
 
 
 def test_a_path_past_its_floor_was_counted_as_under_it(tmp_path):
-    """A path past the sample floor is served with `needs` null and a verdict that is not "insufficient" (opening_drive: 31 windows,
-    "unproven"); counting by `needs` called it under the floor. Counted by the verdict."""
-    text = _lines(tmp_path, GOOD)["learning"][0]
-    assert "2 graded paths: 1 past the sample floor, 1 under it" in text and text.startswith("nothing is ready for real money"), text
+    """A path past the sample floor is served with `needs` null and a verdict that is not "insufficient" (31 windows,
+    "unproven"); counting by `needs` called it under the floor. Counted by the verdict. 5 Dec 2026 (removal, group G1): the line
+    is about the one path left, long_term."""
+    under = _lines(tmp_path, GOOD)["learning"][0]
+    assert under == "long_term path: under the sample floor", under
+    past = {**GOOD, "lr": {**GOOD["lr"], "path_performance": {"long_term": {"verdict": "unproven", "needs": None}}}}
+    assert _lines(tmp_path, past)["learning"][0] == "long_term path: past the sample floor"
+    none = {**GOOD, "lr": {**GOOD["lr"], "path_performance": {}}}
+    assert _lines(tmp_path, none)["learning"][0] == "no long_term path graded yet"
 
 
 def test_a_stale_tier_was_drawn_as_current_in_the_strategies_line(tmp_path):
     """A tier not re-read for more than 15 minutes is unknown, not the word it last had."""
     fresh = _lines(tmp_path, GOOD)["strategies"]
-    assert fresh == ["paper orders: long_term · record only: macd_rsi, opening_drive", ""], fresh
+    assert fresh == ["long_term: paper orders", ""], fresh
     stale = {**GOOD, "st": {**GOOD["st"], "strategy_tiers": {**GOOD["st"]["strategy_tiers"], "age_s": 1000}}}
     text, cls = _lines(tmp_path, stale)["strategies"]
     assert "unknown" in text and cls == "warn" and "paper orders" not in text, (text, cls)
+    paused = {**GOOD, "st": {**GOOD["st"], "strategy_tiers": {**GOOD["st"]["strategy_tiers"], "tiers": {"long_term": "shadow"}}}}
+    text, cls = _lines(tmp_path, paused)["strategies"]
+    assert text == "long_term: paused (record only)" and cls == "warn", (text, cls)
 
 
 def test_a_stale_chain_was_drawn_grey_in_the_market_line(tmp_path):

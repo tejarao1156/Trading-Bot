@@ -153,11 +153,11 @@ ALLOWED = {
                                           "which the nightly loop runs on"),
     # D12 (25 Nov 2026, fix round): six became three. The three that went were the model layer's own routes (the
     # council, the daily review and the console history), deleted with that layer. The three that stay are read-only
-    # panels: `_bars_payload`, `_cost_alternatives_payload` and `_es_path`.
-    "web/api.py": (3, "read-only dashboard panels (`_bars_payload`, `_cost_alternatives_payload`, `_es_path`): a "
+    # panels: `_bars_payload`, `_cost_alternatives_payload` and `_es_path`. G1 of the removal of 5 Dec 2026: three became two
+    # (`_cost_alternatives_payload` went with its route), and the two read-only views `web/macd_rsi_watch_view.py` and
+    # `web/rule_loop_view.py` went with their routes.
+    "web/api.py": (2, "read-only dashboard panels (`_bars_payload`, `_es_path`): a "
                       "follow-up row (F-DATADIR-READERS), not a writer"),
-    "web/macd_rsi_watch_view.py": (1, "read-only view: follow-up row"),
-    "web/rule_loop_view.py": (1, "read-only view: follow-up row"),
 }
 FIXED = ("learning/parameter_tuner.py", "shadow_learning/learning/shadow_auto_promotion.py",
          "shadow_learning/learning/drive_earn_back.py", "research/research_daily_report.py")

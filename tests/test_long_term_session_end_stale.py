@@ -38,6 +38,7 @@ from tbot.risk.exits import (
     exit_limit,
 )
 from tbot.risk.portfolio import Portfolio
+from tests._order_sites import assert_order_sites
 from tests.test_long_term_exit_isolation import bought, engine_for, snapshot_of
 from tests.test_long_term_same_day import CFG_ON, DAY, EXPIRY, OCC, PAID, at, call, profile
 from tests.test_risk_rules import quote
@@ -800,8 +801,8 @@ def test_the_close_sale_added_an_order_site():
     as on the wave-5 base (``20529576``). The stale sale is a reason on the SAME exit loop."""
     engine = (SRC / "engine.py").read_text()
     app = (SRC / "app.py").read_text()
-    assert (engine.count("broker.submit("), engine.count("OrderIntent(")) == (3, 2)
-    assert (app.count("broker.submit("), app.count("OrderIntent(")) == (0, 4)
+    # G0a of the 5 Dec 2026 removal (plan R-F (1)): the order sites are a SITE pin (tests/_order_sites.py), true on every tree of the removal and on the rollback tree
+    assert_order_sites(engine, app)
     for name in ("paper_trading/risk/long_term_exits.py", "risk/exits.py", "config.py"):
         text = (SRC / name).read_text()
         assert "broker.submit(" not in text and "OrderIntent(" not in text, name

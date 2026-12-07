@@ -258,22 +258,6 @@ def test_the_neutral_module_picked_differently_from_the_opening_drive():
     assert picks == sum(1 for v in golden.values() if v[0]) >= 300
 
 
-def test_the_drives_evidence_fingerprint_lost_the_selections_keys():
-    """``learning.promotion`` builds the opening drive's evidence fingerprint from the config keys
-    its source reads. The selection's reads (the capital, the delta band, the tenor cap, the
-    liquidity floors, the decay budget) moved with it, and the first build scanned
-    ``opening_drive.py`` alone: the fingerprint dropped them, its value moved for the same
-    configuration, and a change to the delta band would no longer have reset the drive's
-    evidence. The neutral module is scanned for the drive's path, and is a strategy module."""
-    from tbot.learning import promotion as p
-
-    moved = p._literal_config_keys(cs) - p.EXCLUDED_CLAMP_KEYS
-    assert {"capital", "single_leg_delta_min", "single_leg_delta_max", "max_dte",
-            "min_premium", "theta_budget"} <= moved, sorted(moved)
-    assert moved <= p.PATH_KEYS[p.OPENING_DRIVE], sorted(moved - p.PATH_KEYS[p.OPENING_DRIVE])
-    assert cs in p._strategy_modules()
-
-
 @pytest.mark.parametrize(("capital", "live_cap", "share", "want"), [
     (1000.0, None, 1.0, 250.0),          # R2's cap on the declared $1,000 float
     (1000.0, 764.44 * 0.25, 1.0, 191.11),  # the drawn-down float: the live cap binds

@@ -24,7 +24,6 @@ import re
 
 import pytest
 
-from tbot.config import load_config
 from tbot.research import event_calendar as cal
 from tbot.research import event_study as es
 from tbot.web import api as api_mod
@@ -901,36 +900,6 @@ def test_the_event_study_reader_wrote_or_scheduled_something():
               "requests", "urlopen", "socket", "run_study", "load_tape", "write_text_atomically",
               "TradeClient", "webull"}
     assert not (used & banned), f"the event-study reader does more than read: {used & banned}"
-
-
-# ------------------------------------------------------------------ the drive window
-@pytest.mark.parametrize("absurd", [1e308, 1e18, 9e15, 1e12])
-def test_an_absurd_drive_window_made_the_features_endpoint_answer_500(tmp_path, absurd):
-    """``opening_drive_end_min`` is a ceiling key: a bad value is kept AS WRITTEN rather than
-    replaced by a looser default (config.py ``_CEILINGS``), so the environment can really
-    hand 1e308 to this page. ``timedelta`` overflowed and /api/features and
-    /api/opening_drive answered 500 instead of "a window this page could not read"."""
-    cfg = load_config({"TBOT_OPENING_DRIVE_END_MIN": repr(absurd)})
-    assert cfg["opening_drive_end_min"] == absurd, "the configuration no longer keeps the value"
-    cfg = {**cfg, "data_dir": str(tmp_path)}
-    assert api_mod._drive_window(cfg) is None
-    client = TestClient(create_app(DashboardState(config=cfg)), raise_server_exceptions=False)
-    for path in ("/api/features", "/api/opening_drive"):
-        r = client.get(path)
-        assert r.status_code == 200, f"{path} answered {r.status_code} for {absurd}"
-    row = next(x for x in client.get("/api/features").json()["features"]
-               if x["name"] == "opening drive")
-    assert "a window this page could not read" in row["evidence"]
-    assert client.get("/api/opening_drive").json()["window"] is None
-    # A real window still reads.
-    good = api_mod._drive_window({**cfg, "opening_drive_end_min": 28.0,
-                                  "opening_drive_first_entry_min": 1.0})
-    assert good and good["label"].endswith("ET")
-
-
-def test_both_ends_of_the_drive_window_were_absurd_together():
-    assert api_mod._drive_window({"opening_drive_first_entry_min": 1e300,
-                                  "opening_drive_end_min": 1e308}) is None
 
 
 # ------------------------------------------------------------------ the browser check

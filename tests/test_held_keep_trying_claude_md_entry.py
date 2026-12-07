@@ -16,6 +16,7 @@ import tbot.config as cfg
 import tbot.data.webull_chain as wc
 import tbot.data.webull_held_read as whr
 import tbot.data.webull_quotes as wq
+from tests._order_sites import assert_order_sites
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLAUDE = (ROOT / "CLAUDE.md").read_text()
@@ -126,8 +127,8 @@ def test_the_entry_said_the_retry_added_an_order():
     assert "`broker.submit(` 3 and `OrderIntent(` 2 in `engine.py`, 0 and 4 in `app.py`" in ENTRY
     engine = (ROOT / "src" / "tbot" / "engine.py").read_text()
     app = (ROOT / "src" / "tbot" / "app.py").read_text()
-    assert engine.count("broker.submit(") == 3 and engine.count("OrderIntent(") == 2
-    assert app.count("broker.submit(") == 0 and app.count("OrderIntent(") == 4
+    # G0a of the 5 Dec 2026 removal (plan R-F (1)): the order sites are a SITE pin (tests/_order_sites.py), true on every tree of the removal and on the rollback tree
+    assert_order_sites(engine, app)
 
 
 def test_the_entry_hid_what_the_fix_round_changed():

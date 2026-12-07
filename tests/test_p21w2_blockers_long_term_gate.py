@@ -95,9 +95,8 @@ def test_the_blockers_panel_named_news_while_long_term_was_refused_by_r21(tmp_pa
     html = _drawn(tmp_path, body)
     assert refusals["R21"] in html.replace("&#39;", "'").replace("&amp;", "&"), \
         "the real R21 refusal of long_term was not on the panel"
-    assert html.index(refusals["R21"][:40]) < html.index("Binding now"), \
-        "the long_term gate must come before the news funnel"
-    assert "Shadow path" in html, "the news funnel must be labelled as the shadow path"
+    # 5 Dec 2026 (removal, group G1): the news funnel (the shadow path's binding factor) is gone from the panel.
+    assert "Binding now" not in html and "Shadow path" not in html, "the news funnel is back on the panel"
 
 
 def test_the_served_gate_carries_the_newest_refusal_of_every_rule(tmp_path):

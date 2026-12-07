@@ -21,14 +21,13 @@ import datetime as dt
 import json
 import logging
 import time
-from dataclasses import dataclass, field
 from types import SimpleNamespace
 
 import pytest
 from freezegun import freeze_time
 
 import tbot.app as app_mod
-from tbot.app import _BarStage, _opening_drive_intents, bars_mode, build
+from tbot.app import _BarStage, _opening_drive_intents, bars_mode
 from tbot.compute.forecast import forecast_from_bars
 from tbot.config import load_config
 from tbot.data.bars import Bar, BarSeries
@@ -37,6 +36,13 @@ from tbot.market_calendar import ET
 from tbot.ops.health import Level, SourceRegistry
 from tbot.shadow_learning.compute.opening_drive import OpeningDriveLog
 from tbot.storage.bar_book import BarBook
+from tests._webull_bars_support import (  # noqa: F401  (moved: X25; other tests import them from here)
+    FakeBarReader,
+    FakeFetch,
+    Spies,
+    install_spies,
+)
+from tests._webull_bars_support import make_app as _make_app
 from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 from tests.test_opening_drive import EXPIRY, _quote, _series, _snapshot
 
@@ -58,103 +64,7 @@ WINDOW = et(9, 46, 9)                           # the live bot's phase is :09
 
 
 # ------------------------------------------------------------------ doubles
-@dataclass
-class FakeFetch:
-    series: BarSeries | None
-    delay_minutes: float | None
-    endpoint: str
-    requested_at: dt.datetime
-    count: int
-
-
-class FakeBarReader:
-    """A Webull reader that releases a minute only once it has ended.
-
-    ``price(day, i)`` is the minute-``i`` close (and open, high and low).
-    Carries ``overlays`` so ``build`` can take it as ``quotes_source``.
-    """
-
-    def __init__(self, days=(DAY,), *, price=None, endpoint="api.webull.com",
-                 delay: float | None = 0.0, lag_s: float = 0.2) -> None:
-        self.price = price or (lambda day, i: 400.0)
-        self.truth: dict[dt.datetime, Bar] = {}
-        for day in days:
-            for i in range(390):
-                ts = dt.datetime(day.year, day.month, day.day, 9, 30,
-                                 tzinfo=ET) + dt.timedelta(minutes=i)
-                p = self.price(day, i)
-                self.truth[ts] = Bar(ts, p, p, p, p, 1000.0 + i)
-        self.endpoint = endpoint
-        self.delay = delay
-        self.lag_s = lag_s
-        self.calls: list[tuple[dt.datetime, int]] = []
-        self.breaker: str | None = None
-        self.fail = False
-        self.raises = False
-        self.junk: object | None = None
-
-    def overlays(self, symbols):
-        return {}
-
-    def bar_breaker_reason(self) -> str | None:
-        return self.breaker
-
-    def stock_bars_fetch(self, symbol, count=200, *, now, end_time=None):
-        self.calls.append((now, count))
-        if self.raises:
-            raise RuntimeError("the reader blew up")
-        if self.junk is not None:
-            return self.junk
-        if self.breaker or self.fail:
-            return None
-        one = dt.timedelta(minutes=1)
-        bars = sorted((b for b in self.truth.values() if b.ts + one <= now),
-                      key=lambda b: b.ts)[-count:]
-        return FakeFetch(BarSeries(symbol, "1m", bars) if bars else None,
-                         self.delay, self.endpoint,
-                         now + dt.timedelta(seconds=self.lag_s), count)
-
-
-@dataclass
-class Spies:
-    """stockanalysis and Yahoo stand-ins that record every ask."""
-    intraday: list = field(default_factory=list)
-    yahoo: list = field(default_factory=list)
-    daily: list = field(default_factory=list)
-    rates: list = field(default_factory=list)
-    intraday_series: BarSeries | None = None
-
-
-def install_spies(monkeypatch, spies: Spies) -> None:
-    class Intraday:
-        def fetch(self, symbol, interval="5m", now=None):
-            spies.intraday.append(now)
-            return spies.intraday_series
-
-        def close(self):
-            pass
-
-    class Yahoo:
-        def fetch(self, symbol, interval="5m"):
-            spies.yahoo.append(interval)
-            return None
-
-        def close(self):
-            pass
-
-    class Daily:
-        def closes(self, symbol, now=None):
-            spies.daily.append(now)
-            return []
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(app_mod, "StockAnalysisIntradayClient", Intraday)
-    monkeypatch.setattr(app_mod, "YahooBarClient", Yahoo)
-    monkeypatch.setattr(app_mod, "StockAnalysisBarClient", Daily)
-    monkeypatch.setattr(app_mod, "refresh_rates",
-                        lambda now=None: spies.rates.append(now))
+# (FakeFetch, FakeBarReader, Spies and install_spies moved to tests/_webull_bars_support.py, G0 of the removal: X25)
 
 
 def drive_chain():
@@ -167,27 +77,15 @@ def drive_chain():
 
 def make_app(tmp_path, monkeypatch, *, bars, reader=None, spies=None,
              chain=None, env=None, dry_run="true", read_only=False):
-    """A whole application with the network replaced and the cycle closed."""
-    spies = spies if spies is not None else Spies()
-    install_spies(monkeypatch, spies)
-    e = {"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": dry_run,
-         "TBOT_OPENING_DRIVE_MAX_FIRES_PER_DAY": "1",
-         "TBOT_OPENING_DRIVE_END_MIN": "28.0",
-         # LEGACY_REAL_TIER (TIER-PROMOTION, 5 Nov 2026): these tests are about the drive
-         # reaching the venue, which needs it in the "act" tier; opening_drive_mode defaults
-         # to "shadow" now. tests/legacy_real_tier.py.
-         "TBOT_OPENING_DRIVE_MODE": "act", **(env or {})}
-    if bars is not None:
-        e["TBOT_WEBULL_BARS"] = bars
-    app = build(e, quotes_source=reader, read_only=read_only)
-    app.engine.fetch_chain = lambda now: chain
-    app.engine.fetch_news = lambda now: []
-    app.engine.marks = ((lambda: {q.occ_symbol: q.mid for q in chain.quotable()})
-                        if chain is not None else (lambda: {}))
-    app.engine.reconciled = True
-    app.quote_reader = None
-    app.spot_rotation = None
-    return app, spies
+    """A whole application with the network replaced and the cycle closed (the shared builder, with the drive's settings)."""
+    return _make_app(
+        tmp_path, monkeypatch, bars=bars, reader=reader, spies=spies, chain=chain, dry_run=dry_run, read_only=read_only,
+        env={"TBOT_OPENING_DRIVE_MAX_FIRES_PER_DAY": "1",
+             "TBOT_OPENING_DRIVE_END_MIN": "28.0",
+             # LEGACY_REAL_TIER (TIER-PROMOTION, 5 Nov 2026): these tests are about the drive
+             # reaching the venue, which needs it in the "act" tier; opening_drive_mode defaults
+             # to "shadow" now. tests/legacy_real_tier.py.
+             "TBOT_OPENING_DRIVE_MODE": "act", **(env or {})})
 
 
 def warm(app, hh=9, mm=43):

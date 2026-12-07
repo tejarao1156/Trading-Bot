@@ -39,11 +39,11 @@ needs_tools = pytest.mark.skipif(
 WHY_HEADER = re.compile(r"^-- (\d) ")
 TEN_HEADER = re.compile(r"^== (\d)\. ")
 GETS_PER_SECTION = {
-    "why_no_order": {1: 1, 2: 1, 3: 1, 4: 1, 5: 3, 6: 1},
-    "ten_seconds": {1: 1, 2: 1, 3: 1, 4: 2},
+    "why_no_order": {1: 1, 2: 1, 3: 1, 4: 3, 5: 1},       # the drive's reading was section 3 until the removal of 5 Dec 2026 (G1)
+    "ten_seconds": {1: 1, 2: 1, 3: 2},
 }
 HEADERS = {"why_no_order": WHY_HEADER, "ten_seconds": TEN_HEADER}
-LOG_SECTION = {"why_no_order": 7, "ten_seconds": 5}     # judged by its own test (a file, not a dashboard)
+LOG_SECTION = {"why_no_order": 6, "ten_seconds": 4}     # judged by its own test (a file, not a dashboard)
 
 
 # --------------------------------------------------------------------------- a fake dashboard
@@ -64,9 +64,6 @@ def _routes(heartbeat=35.3) -> dict:
     return {
         "/api/status": _status(heartbeat),
         "/api/cycles": _cycles(),
-        "/api/opening_drive": {"available": True, "at": "2026-10-02T09:31:49-04:00", "in_window": True,
-                               "fires": True, "direction": "up", "move": 0.0041, "bar_age_s": 12.0,
-                               "why": "move +0.41% over 3 bars"},
         "/api/health": [{"source": "webull_chain", "status": "healthy", "critical": True,
                          "consecutive_failures": 0, "effective_staleness_s": 14.2, "detail": "ok"},
                         {"source": "webull_bars", "status": "healthy", "critical": False,
@@ -212,7 +209,7 @@ def test_a_200_that_was_not_json_was_printed_as_nothing(name, tmp_path):
     """An HTML error page with status 200 (a proxy, a captive portal) parsed to nothing and printed
     nothing. Not JSON is no answer, in every section, including the python3 parse step."""
     routes = {f"/api/{p}": "<html>502 bad gateway</html>"
-              for p in ("status", "cycles", "opening_drive", "health", "webull", "drawdown", "account", "refusals")}
+              for p in ("status", "cycles", "health", "webull", "drawdown", "account", "refusals")}
     with _Dashboard(routes, raw=True) as dash:
         proc, _ = run(SCRIPTS[name], dash.url, log=_log_file(tmp_path))
     got = sections(name, proc.stdout)
@@ -263,7 +260,7 @@ def test_an_answer_of_the_wrong_shape_printed_a_traceback_or_a_blank(name, tmp_p
     with _Dashboard(routes) as dash:
         proc, _ = run(SCRIPTS[name], dash.url, log=_log_file(tmp_path))
     got = sections(name, proc.stdout)
-    cycles_section = 2 if name == "why_no_order" else 3
+    cycles_section = 2
     assert any("NO ANSWER" in line for line in got[cycles_section]), proc.stdout
     assert "Traceback" not in proc.stdout + proc.stderr
 
@@ -276,7 +273,7 @@ def test_the_refusal_parse_of_ten_seconds_had_no_fallback(tmp_path):
     routes["/api/refusals"] = []
     with _Dashboard(routes) as dash:
         proc, _ = run(TEN, dash.url, log=_log_file(tmp_path))
-    venue_and_refusals = sections("ten_seconds", proc.stdout)[4]
+    venue_and_refusals = sections("ten_seconds", proc.stdout)[3]
     assert sum("NO ANSWER" in line for line in venue_and_refusals) == 1, proc.stdout
     assert any("venue connected" in line for line in venue_and_refusals), "the venue line still prints"
 
@@ -498,7 +495,7 @@ def test_tbot_log_overrides_the_derived_path(tmp_path):
 
 @needs_tools
 def test_the_pmset_read_ran_on_a_host_that_has_no_pmset(tmp_path):
-    """Section 8 is macOS-only. On any other host it says NO ANSWER and never calls pmset (a fake pmset on
+    """Section 7 is macOS-only. On any other host it says NO ANSWER and never calls pmset (a fake pmset on
     PATH records a call if it happens)."""
     fake = tmp_path / "bin"
     fake.mkdir()
@@ -507,8 +504,8 @@ def test_the_pmset_read_ran_on_a_host_that_has_no_pmset(tmp_path):
     (fake / "pmset").chmod(0o755)
     env = {"TBOT_OS": "Linux", "PATH": f"{fake}:{os.environ['PATH']}"}
     proc, _ = run(WHY, _dead_url(), log=_log_file(tmp_path), extra_env=env)
-    section8 = sections("why_no_order", proc.stdout)[8]
-    assert any("NO ANSWER" in x and "macOS" in x for x in section8), section8
+    section7 = sections("why_no_order", proc.stdout)[7]
+    assert any("NO ANSWER" in x and "macOS" in x for x in section7), section7
     assert not marker.exists()
 
 
@@ -530,7 +527,7 @@ def test_a_hung_dashboard_held_the_ten_second_view_for_longer_than_it_claims(nam
     got = sections(name, proc.stdout)
     assert sum("NO ANSWER" in x for x in got[1]) == 1, proc.stdout
     assert "heartbeat: OK" not in proc.stdout
-    other = 2 if name == "why_no_order" else 3
+    other = 2
     assert any(x.strip() and "NO ANSWER" not in x for x in got[other]), "the other sections still answered"
 
 
@@ -556,7 +553,7 @@ def test_the_ten_second_view_showed_the_calendar_noise_again(tmp_path):
     text = proc.stdout
     assert "CALENDAR_STALE" not in text
     assert "NO_CANDIDATE" in text and "no contract in the delta band" in text
-    assert "fires: True" in text and "venue connected: True" in text
+    assert "venue connected: True" in text
 
 
 @needs_tools
@@ -564,13 +561,13 @@ def test_the_why_no_order_view_answers_every_section_when_the_dashboard_does(tmp
     with _Dashboard(_routes()) as dash:
         proc, _ = run(WHY, dash.url, log=_log_file(tmp_path, "2026-10-02 09:31 ET INFO webull_bars: ok\n"))
     got = sections("why_no_order", proc.stdout)
-    assert sorted(got) == [1, 2, 3, 4, 5, 6, 7, 8]
-    for number in range(1, 7):
+    assert sorted(got) == [1, 2, 3, 4, 5, 6, 7]
+    for number in range(1, 6):
         assert not any("NO ANSWER" in x for x in got[number]), (number, got[number])
         assert any(x.strip() for x in got[number]), f"section {number} printed nothing"
-    assert any("webull_chain" in x for x in got[4])
+    assert any("webull_chain" in x for x in got[3])
     assert any("09:31:49" in x for x in got[2])
-    assert any("NO_CANDIDATE" in x for x in got[6])
+    assert any("NO_CANDIDATE" in x for x in got[5])
 
 
 # =========================================================================== what each section SAYS
@@ -592,9 +589,6 @@ def _troubled() -> dict:
          "errors": [REFUSAL_1, REFUSAL_2, REFUSAL_3, "unrelated noise"]},
         {"at": "2026-10-02T09:31:49.500000-04:00", "level": "L2", "summary": "09:31:49 L2: cand 5",
          "elapsed_s": None, "orders": 0, "errors": []}]
-    routes["/api/opening_drive"] = {"available": True, "at": "2026-10-02T09:32:49-04:00", "in_window": False,
-                                    "fires": False, "direction": "down", "move": -0.0031, "bar_age_s": 77.5,
-                                    "why": "-0.31% is inside the +/-0.30% threshold", "ignored": "z"}
     routes["/api/health"] = [
         {"source": "webull_chain", "status": "dead", "critical": True, "consecutive_failures": 3,
          "effective_staleness_s": 412.5, "detail": "hot coverage 40% below the 90% floor"},
@@ -627,7 +621,7 @@ def _view(name: str, tmp_path, routes: dict, log_text: str = "") -> dict[int, li
     assert proc.returncode == 0, proc.stderr
     got = sections(name, proc.stdout)
     for number, lines in got.items():
-        if name == "why_no_order" and number == 8:        # pmset: host-specific, judged by its own test
+        if name == "why_no_order" and number == 7:        # pmset: host-specific, judged by its own test
             continue
         assert not any("NO ANSWER" in x for x in lines), (number, proc.stdout)
     return got
@@ -640,7 +634,7 @@ def _json_lines(lines: list[str]) -> list[dict]:
 @needs_tools
 def test_the_why_no_order_view_dropped_a_field_it_exists_to_show(tmp_path):
     """Section by section, the exact fields the operator reads. Cutting a filter down (the refusal sentences
-    out of section 2, the drive's fields out of section 3, a source out of section 4, the halt out of section 5)
+    out of section 2, a source out of section 3, the halt out of section 4)
     left every section answering and the suite green."""
     got = _view("why_no_order", tmp_path, _troubled())
     # 1: the process and the heartbeat verdict, with the number
@@ -653,18 +647,14 @@ def test_the_why_no_order_view_dropped_a_field_it_exists_to_show(tmp_path):
         f"09:32:49 -04:00 09:32:49 L2: cand 7 | elapsed 13s | orders 2 | errors: "
         f"{REFUSAL_1} || {REFUSAL_2} || {REFUSAL_3} || unrelated noise",
         "09:31:49 -04:00 09:31:49 L2: cand 5 | elapsed unknown | orders 0 | errors:"]
-    # 3: the drive's reading and its reason
-    assert _json_lines(got[3]) == [{"available": True, "at": "09:32:49 -04:00", "in_window": False,
-                                    "fires": False, "direction": "down", "move": -0.0031, "bar_age_s": 77.5,
-                                    "why": "-0.31% is inside the +/-0.30% threshold"}]
-    # 4: the three sources that decide the ladder, with status, criticality, failures, staleness and detail
-    health = [x.strip() for x in got[4] if x.strip()]
+    # 3: the three sources that decide the ladder, with status, criticality, failures, staleness and detail
+    health = [x.strip() for x in got[3] if x.strip()]
     assert health == [
         "webull_chain: dead | critical true | failures 3 | staleness 412.5 s | hot coverage 40% below the 90% floor",
         "webull_bars: degraded | critical false | failures 1 | staleness 95.0 s | newest 1m bar is 3 minutes old",
         "pr_newswire: stale | critical false | failures 0 | staleness 2000 s | no new release in 33 minutes"]
-    # 5: venue and halt (with its reason), drawdown and streak latches, and the whole account line
-    venue, drawdown, account = _json_lines(got[5])
+    # 4: venue and halt (with its reason), drawdown and streak latches, and the whole account line
+    venue, drawdown, account = _json_lines(got[4])
     assert venue == {"connected": False, "checked_age_s": 400.0, "halted": True, "halt_reason": REFUSAL_3}
     # PAPER-LOSS-HALTS-OFF (18 Nov 2026): a latch that is "armed" while the halts are OFF on paper
     # halts nothing, and the account's friction budget is not enforced on a long_term buy; a view
@@ -673,8 +663,8 @@ def test_the_why_no_order_view_dropped_a_field_it_exists_to_show(tmp_path):
                         "streak_armed": True, "streak_latched": True}
     assert account == {"cash": 123.45, "float_equity": 678.9, "reserve": 12.5, "friction_today": 3.25,
                        "friction_budget": 34.4, "paper_r7_off": True, "open_positions": 2}
-    # 6: today's count by rule, whether the writer is silent, and the newest three refusal sentences
-    refusals = [x.strip() for x in got[6] if x.strip()]
+    # 5: today's count by rule, whether the writer is silent, and the newest three refusal sentences
+    refusals = [x.strip() for x in got[5] if x.strip()]
     assert refusals == [
         'today: {"NO_CANDIDATE":3,"R17_EVENT_BLACKOUT":2}  | writer silent: true',
         "13:32:49 +00:00 CALENDAR_STALE: noise",
@@ -687,14 +677,11 @@ def test_the_ten_second_view_dropped_a_field_it_exists_to_show(tmp_path):
     got = _view("ten_seconds", tmp_path, _troubled())
     assert next(x.strip() for x in got[1] if x.strip()) =="run_state: degraded | level: L2 | market_open: False"
     assert any("heartbeat: STALE (142.5 s" in x for x in got[1])
-    assert [x.strip() for x in got[2] if x.strip()] == [
-        "at: 2026-10-02T09:32:49-04:00 | fires: False | move: -0.0031",
-        "why: -0.31% is inside the +/-0.30% threshold"]
     # the cycles: level, orders, seconds taken, and only the drive-relevant reasons (not 'unrelated noise')
-    cycles = [x.strip() for x in got[3] if x.strip()]
+    cycles = [x.strip() for x in got[2] if x.strip()]
     assert cycles == [f"09:32:49 L2: cand 7 | orders 2 | 13.7 s | {REFUSAL_1}; {REFUSAL_2}; {REFUSAL_3}",
                       "09:31:49 L2: cand 5 | orders 0 | unknown s | -"]
-    venue = [x.strip() for x in got[4] if x.strip()]
+    venue = [x.strip() for x in got[3] if x.strip()]
     assert venue[0] == f"venue connected: False | halted: True | {REFUSAL_3}"
     # the refusal log without the calendar noise: Eastern times, rule codes, sentences
     assert venue[1:] == ["Fri 09:32:49 NO_CANDIDATE sentence one",

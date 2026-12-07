@@ -11,7 +11,6 @@ from __future__ import annotations
 import datetime as dt
 
 import pytest
-from freezegun import freeze_time
 
 from tbot.market_calendar import ET
 from tbot.storage import shadow as shadow_db
@@ -89,20 +88,6 @@ def test_the_desk_daily_ceiling_was_not_listed_with_the_other_writers(ledger):
     assert (short["used"], short["max"], short["reached"]) == (3, 400, False)
     blind = next(c for c in _build(path, config={})["days"][0]["ceilings"] if c["key"] == DESK_KEY)
     assert (blind["max"], blind["reached"]) == (None, None)
-
-
-def test_a_desk_what_if_row_raised_the_open_headline(ledger):
-    """Item 17's fix (a) keeps the shared list's members out of the Shadow page's "Open" count;
-    the desk's names are in that list, so an open what-if row is not an open shadow trade."""
-    conn, _path = ledger
-    predict(conn, at=BASE, occ=occ(400), signal="opening_drive", resolution=None)
-    for i, name in enumerate(shadow_db.DESK_BELOW_BAR_SIGNALS):
-        predict(conn, at=BASE + dt.timedelta(minutes=i + 1), occ=occ(410 + i), signal=name,
-                risk_allowed=False, rule=DESK_BELOW_BAR_RULE, resolution=None)
-    client = TestClientFor(conn)
-    with freeze_time(CLOSE.astimezone(dt.UTC)):
-        body = client.get("/api/shadow_pnl").json()
-    assert body["open_by_signal"] == {"opening_drive": 1}, body["open_by_signal"]
 
 
 def TestClientFor(conn):

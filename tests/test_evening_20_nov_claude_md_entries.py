@@ -721,7 +721,10 @@ def test_the_entries_named_a_file_that_does_not_exist():
     named = set(re.findall(r"`((?:src|tests|scripts|docs)/[A-Za-z0-9_./-]+\.[a-z]+)`",
                            " ".join(ENTRIES.values()) + " " + R4 + " " + NINE_B))
     assert len(named) >= 30, named
-    missing = sorted(p for p in named if not (ROOT / p).exists())
+    from tests._model_layer_removed import exists_or_removed
+
+    # 5 Dec 2026 (removal, group G1): a file an older entry names may be on the removed-names list.
+    missing = sorted(p for p in named if not exists_or_removed(ROOT, p))
     assert not [p for p in missing if p not in NEW_FILES], missing
     if all(JOINED.values()):
         assert not missing, f"the join head lacks files the entries name: {missing}"

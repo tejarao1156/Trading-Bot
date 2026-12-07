@@ -381,23 +381,6 @@ def test_the_new_switch_texts_claimed_more_than_the_code_does():
 
 
 # ============================================================ P10: the chart factor below 1 was still a percent
-def test_the_chart_factor_below_one_was_drawn_as_a_percent(tmp_path):
-    """Every chart value is a multiplier on the product (CLAUDE.md volatility factor, 0.70 to 1.10). Only a value
-    above 1 was drawn "x1.05"; 0.95 drew "95%" and 1.00 "100%" beside it."""
-    def drawn(value):
-        blockers = {"factors": [{"name": "chart", "value": value, "why": "w"},
-                                {"name": "news", "value": 0.10, "why": "n"}],
-                    "binding_factor": "news", "current_best": 0.1, "threshold": 0.33, "market_open": True}
-        return _run(tmp_path, f"renderBlockers({js(blockers)}); __out=__els['blockers'].innerHTML;")
-
-    def labels(html):
-        """The right-hand label of each factor row (the bar's own `width:95%` style is not a label)."""
-        return re.findall(r'text-align:right;font-size:1[01]px"[^>]*>([^<]*)</span>', html)
-
-    for value, word in ((0.95, "x0.95"), (1.0, "x1.00"), (1.05, "x1.05"), (0.7, "x0.70")):
-        got = labels(drawn(value))
-        assert word in got and "10%" in got, (value, got)
-        assert not [g for g in got if g.endswith("%") and g != "10%"], (value, got)
 
 
 # ============================================================ P11: trend percentages carried no sample floor

@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "vocabulary": 1,
+  "rule_id": "signal_desk_mean_reversion@trendhold",
+  "version": 1,
+  "parent": null,
+  "origin": "claude",
+  "hypothesis": "The signal desk's mean-reversion signal's winners, held past the target while the 5-minute trend holds, beat the same trades sold at the target (declared: accuracy approximated, the acting bar dropped, no repricing).",
+  "stated_reason": "The operator's stated exit rule (PROFIT-TURN, 13 Oct 2026; CLAUDE.md section 4): sell when the trend turns, keep a winner while it holds. Exit tuning on the current entries is a dead family, so it is tested here on this stated reason. The format names one signal per base, so the desk's three bar-only signals are three files. Observed: it waits for a free forward slot (S3); its S5 and S6 clock starts with the session after it fills one. Kill rule (S5, gates.py): retired when its mean session net is at or below zero at 50 exposure sessions, when the confidence sequence's upper bound is under zero from the 30th, or when fewer than 15 of 60 judged sessions carry a lot; at S6 it is retired at look 1 if its t is under 1.28, at look 2 if not passed, and at once on a list C fail.",
+  "status_wanted": "observed",
+  "operator_words": null,
+  "paper_setting": null,
+  "entry": {
+    "base": "signal_desk:mean_reversion",
+    "direction": "base",
+    "window": null,
+    "conditions": []
+  },
+  "instrument": {
+    "side": "follow",
+    "dte_min": 1,
+    "dte_max": 90,
+    "delta_min": 0.08,
+    "delta_max": 0.65,
+    "cost_cap": 1500.0,
+    "max_spread_share": 0.05
+  },
+  "exit": {
+    "stop_fraction": 0.25,
+    "max_hold_minutes": 60,
+    "overnight": false,
+    "rungs": [
+      {
+        "kind": "target",
+        "fraction": "base"
+      },
+      {
+        "kind": "give_back",
+        "fraction": 0.25
+      },
+      {
+        "kind": "trend_turn",
+        "bars": 10
+      }
+    ],
+    "agree": 1,
+    "on_target": "hold_while(trend5_with_position == true)"
+  },
+  "risk": {
+    "max_open_lots": 5,
+    "entries_per_day": 15,
+    "cooloff_minutes": 15
+  }
+}

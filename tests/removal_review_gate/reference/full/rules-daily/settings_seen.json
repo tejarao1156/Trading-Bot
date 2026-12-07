@@ -1,0 +1,15 @@
+{
+ "macd_rsi_adx_flat": 5.0,
+ "macd_rsi_cooloff_min": 0.0,
+ "macd_rsi_last_signal_min": 385.0,
+ "macd_rsi_mode": "shadow",
+ "macd_rsi_rsi_high": 55.0,
+ "macd_rsi_rsi_low": 44.3,
+ "opening_drive_mode": "shadow",
+ "opening_drive_move_threshold": 0.0015,
+ "shadow_confidence_refusal_max_rows_per_day": 400,
+ "signal_desk_macd_cross_floor": 0.2,
+ "signal_desk_mean_reversion_rsi_high": 55.0,
+ "signal_desk_mean_reversion_rsi_low": 45.0,
+ "signal_desk_mode": "shadow"
+}

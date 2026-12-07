@@ -39,6 +39,9 @@ def _entry_text() -> str:
 
 ENTRY = _entry_text()
 THIS_TEST = "tests/test_cache_boot_warning_claude_md_entry.py"
+ORDER_AT = "78eb0af8"
+"""The commit the stated revert order is applied at: this test's own last edit before the 5 Dec 2026 removal (plan X13). It is pinned and not found
+with ``git log -1``, because the removal edits this file and a found anchor would move with every edit (``tests/test_the_entry_tests_pin_their_revert_anchors.py``)."""
 # The names this item added to src: after its revert order none of them may be left anywhere under src.
 MY_NAMES = ("_SourceWatch", "WARN_ON_CACHE_SPELL", "settings_status_reader", "_publish_settings_status", "_settings_source_status",
             "_settings_copy_clause", "settingsCell", "settings_status", "SPELL_WARN_AFTER_S")
@@ -175,9 +178,9 @@ def test_the_stated_revert_order_did_not_apply(tmp_path):
     for sha in (BASE, *shas):
         probe = _git(ROOT, "cat-file", "-e", f"{sha}^{{commit}}")
         assert probe.returncode == 0, f"{sha} is not a commit in this repository: the stated revert order cannot be applied"
-    last = _git(ROOT, "log", "-1", "--format=%H", "--", THIS_TEST)
+    last = _git(ROOT, "log", "-1", "--format=%H", ORDER_AT, "--", THIS_TEST)
     at = last.stdout.strip()
-    assert last.returncode == 0 and at, f"git log found no commit that edited {THIS_TEST}"
+    assert last.returncode == 0 and at.startswith(ORDER_AT), f"{ORDER_AT} is not a commit that edited {THIS_TEST} (git log found {at[:8]!r})"
     ancestors = _git(ROOT, "merge-base", "--is-ancestor", head, at)
     assert ancestors.returncode == 0, f"the build head {head} is not an ancestor of {at[:8]}, the commit that last edited this test"
     clone = tmp_path / "clone"

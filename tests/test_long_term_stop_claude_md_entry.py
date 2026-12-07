@@ -244,8 +244,11 @@ def test_the_files_named_in_the_entry_exist():
     block = ENTRY[ENTRY.index("Files: "):]
     paths = set(re.findall(r"`((?:src|tests)/[A-Za-z0-9_./]+\.py)`", block))
     assert len(paths) >= 12, paths
+    from tests._model_layer_removed import exists_or_removed
+
+    # 5 Dec 2026 (removal, group G1): a test file the entry names may have been deleted on purpose (the removed-names list).
     for path in sorted(paths):
-        assert (ROOT / path).is_file(), f"the entry names {path}, which does not exist"
+        assert (ROOT / path).is_file() or exists_or_removed(ROOT, path), f"the entry names {path}, which does not exist"
 
 
 def test_the_tests_named_in_the_entry_exist():
@@ -256,9 +259,12 @@ def test_the_tests_named_in_the_entry_exist():
     defined = ""
     for name in ("test_long_term_stop_count.py", "test_long_term_stop_pause.py", "test_long_term_stop_gate_config.py",
                  "test_the_signal_desk_line_was_hidden.py", "test_a_nan_commission_fell_back_to_free_trading.py"):
-        defined += (ROOT / "tests" / name).read_text()
+        if (ROOT / "tests" / name).exists():
+            defined += (ROOT / "tests" / name).read_text()
+    from tests._model_layer_removed import removed_test
+
     for test in sorted(names):
-        assert f"def {test}(" in defined, f"the entry names {test}, which no test file defines"
+        assert f"def {test}(" in defined or removed_test(test), f"the entry names {test}, which no test file defines"
 
 
 THIS = "tests/test_long_term_stop_claude_md_entry.py"

@@ -1,0 +1,162 @@
+test file	kept file it reads
+tests/_model_layer_removed.py	tests/fixtures/removed_with_*.json (the removed-names lists)
+tests/conftest.py	tests/test_pyth_is_gone.py
+tests/removal_review_gate/compare_reviews.py	src/tbot/research/paper_changes.py
+tests/test_bad_settings_copy_claude_md_entry.py	CLAUDE.md
+tests/test_bad_settings_copy_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_bad_settings_copy_claude_md_entry.py	tests/test_cache_boot_warning_claude_md_entry.py (a pinned test)
+tests/test_cache_boot_warning_claude_md_entry.py	CLAUDE.md
+tests/test_cache_boot_warning_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_cache_boot_warning_claude_md_entry.py	tests/test_cache_boot_warning_claude_md_entry.py (a pinned test)
+tests/test_cache_boot_warning_claude_md_entry.py	tests/test_the_entry_tests_pin_their_revert_anchors.py
+tests/test_capability_level_claude_md_entry.py	CLAUDE.md
+tests/test_capability_level_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_capability_level_claude_md_entry.py	tests/_model_layer_removed.py (the removed-names helper)
+tests/test_close_sale_holds_claude_md_entry.py	CLAUDE.md
+tests/test_close_sale_holds_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_close_sale_holds_claude_md_entry.py	tests/test_remove_pyth_claude_md_entry.py (a pinned test)
+tests/test_daily_invariants_claude_md_entry.py	CLAUDE.md
+tests/test_daily_invariants_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_daily_invariants_claude_md_entry.py	tests/test_daily_invariants_claude_md_entry.py (a pinned test)
+tests/test_daily_invariants_claude_md_entry.py	tests/test_the_entry_tests_pin_their_revert_anchors.py
+tests/test_daily_review_money_claude_md_entry.py	CLAUDE.md
+tests/test_daily_review_money_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_decision_rows_claude_md_entry.py	CLAUDE.md
+tests/test_decision_rows_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_decision_rows_claude_md_entry.py	tests/_model_layer_removed.py (the removed-names helper)
+tests/test_decision_rows_claude_md_entry.py	tests/test_decision_rows_claude_md_entry.py (a pinned test)
+tests/test_decision_rows_claude_md_entry.py	tests/test_the_entry_tests_pin_their_revert_anchors.py
+tests/test_evening_18_nov_claude_md_entries.py	CLAUDE.md
+tests/test_evening_18_nov_claude_md_entries.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_evening_20_nov_claude_md_entries.py	CLAUDE.md
+tests/test_evening_20_nov_claude_md_entries.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_evening_20_nov_claude_md_entries.py	tests/_model_layer_removed.py (the removed-names helper)
+tests/test_evening_20_nov_claude_md_entries.py	tests/test_evening_20_nov_claude_md_entries.py (keep-list row 15)
+tests/test_evening_arms_cannot_reach_the_live_desk.py	src/tbot/research/paper_changes.py
+tests/test_evening_arms_claude_md_entry.py	CLAUDE.md
+tests/test_evening_arms_claude_md_entry.py	src/tbot/research/paper_changes.py
+tests/test_evening_arms_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_evening_arms_claude_md_entry.py	tests/_paper_change_support.py
+tests/test_evening_arms_claude_md_entry.py	tests/test_evening_arms_claude_md_entry.py (a pinned test)
+tests/test_evening_arms_claude_md_entry.py	tests/test_evening_arms_fix_round_1_part_b.py
+tests/test_evening_arms_claude_md_entry.py	tests/test_paper_changes.py
+tests/test_evening_arms_claude_md_entry.py	tests/test_the_entry_tests_pin_their_revert_anchors.py
+tests/test_evening_arms_fix_round_1.py	src/tbot/research/paper_changes.py
+tests/test_evening_arms_fix_round_1_part_b.py	src/tbot/research/paper_changes.py
+tests/test_evening_arms_fix_round_1_part_b.py	tests/_paper_change_support.py
+tests/test_evening_arms_script.py	src/tbot/research/paper_changes.py
+tests/test_evening_before_after.py	src/tbot/research/paper_changes.py
+tests/test_half_day_rehearsal_claude_md_entry.py	CLAUDE.md
+tests/test_half_day_rehearsal_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_half_day_rehearsal_claude_md_entry.py	tests/_model_layer_removed.py (the removed-names helper)
+tests/test_held_keep_trying_claude_md_entry.py	CLAUDE.md
+tests/test_held_keep_trying_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_held_read_config.py	CLAUDE.md
+tests/test_host_clock_alarm_claude_md_entry.py	CLAUDE.md
+tests/test_host_clock_alarm_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_learning_loop_claude_md_entry.py	CLAUDE.md
+tests/test_learning_loop_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_learning_loop_claude_md_entry.py	tests/_model_layer_removed.py (the removed-names helper)
+tests/test_long_term_session_end_stale_claude_md_entry.py	CLAUDE.md
+tests/test_long_term_session_end_stale_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_long_term_stop_10_claude_md_entry.py	CLAUDE.md
+tests/test_long_term_stop_10_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_long_term_stop_claude_md_entry.py	CLAUDE.md
+tests/test_long_term_stop_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_long_term_stop_claude_md_entry.py	tests/_model_layer_removed.py (the removed-names helper)
+tests/test_long_term_stop_claude_md_entry.py	tests/test_long_term_stop_claude_md_entry.py (keep-list row 15)
+tests/test_monday_rules_claude_md_entry.py	CLAUDE.md
+tests/test_monday_rules_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_monday_rules_claude_md_entry.py	tests/test_monday_rules_claude_md_entry.py (a pinned test)
+tests/test_monday_rules_claude_md_entry.py	tests/test_the_entry_tests_pin_their_revert_anchors.py
+tests/test_money_figures_claude_md_entry.py	CLAUDE.md
+tests/test_money_figures_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_money_figures_claude_md_entry.py	tests/test_money_figures_claude_md_entry.py (a pinned test)
+tests/test_money_figures_claude_md_entry.py	tests/test_the_entry_tests_pin_their_revert_anchors.py
+tests/test_more_tesla_warm_batches_claude_md_entry.py	CLAUDE.md
+tests/test_more_tesla_warm_batches_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_more_tesla_warm_batches_claude_md_entry.py	tests/test_more_tesla_warm_batches_claude_md_entry.py (a pinned test)
+tests/test_more_tesla_warm_batches_claude_md_entry.py	tests/test_remove_pyth_claude_md_entry.py (a pinned test)
+tests/test_more_tesla_warm_batches_claude_md_entry.py	tests/test_the_entry_tests_pin_their_revert_anchors.py
+tests/test_night_21_nov_claude_md_entries.py	CLAUDE.md
+tests/test_night_21_nov_claude_md_entries.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_night_21_nov_claude_md_entries.py	tests/_model_layer_removed.py (the removed-names helper)
+tests/test_night_25_nov_claude_md_entry.py	CLAUDE.md
+tests/test_night_25_nov_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_night_quote_claude_md_entry.py	CLAUDE.md
+tests/test_night_quote_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_night_quote_claude_md_entry.py	tests/test_night_quote_claude_md_entry.py (a pinned test)
+tests/test_night_quote_claude_md_entry.py	tests/test_remove_pyth_claude_md_entry.py (a pinned test)
+tests/test_night_quote_claude_md_entry.py	tests/test_the_entry_tests_pin_their_revert_anchors.py
+tests/test_opening_drive_arms_claude_md_entry.py	CLAUDE.md
+tests/test_opening_drive_arms_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_operator_set_rows_claude_md_entry.py	CLAUDE.md
+tests/test_operator_set_rows_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_operator_set_rows_claude_md_entry.py	tests/_model_layer_removed.py (the removed-names helper)
+tests/test_paper_changes.py	src/tbot/research/paper_changes.py
+tests/test_paper_changes.py	tests/_paper_change_support.py
+tests/test_profit_floor_level_claude_md_entry.py	CLAUDE.md
+tests/test_profit_floor_level_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_profit_turn.py	CLAUDE.md
+tests/test_pyth_is_gone.py	tests/_model_layer_removed.py (the removed-names helper)
+tests/test_pyth_is_gone.py	tests/fixtures/removed_with_*.json (the removed-names lists)
+tests/test_quick_profit_config.py	CLAUDE.md
+tests/test_quick_profit_fix_config.py	CLAUDE.md
+tests/test_r4_claude_md_entry.py	CLAUDE.md
+tests/test_r4_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_reachable_range_claude_md_entry.py	CLAUDE.md
+tests/test_reachable_range_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_reachable_range_claude_md_entry.py	tests/test_reachable_range_claude_md_entry.py (a pinned test)
+tests/test_reachable_range_claude_md_entry.py	tests/test_the_entry_tests_pin_their_revert_anchors.py
+tests/test_remove_pyth_claude_md_entry.py	CLAUDE.md
+tests/test_remove_pyth_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_remove_pyth_claude_md_entry.py	tests/fixtures/removed_with_*.json (the removed-names lists)
+tests/test_remove_pyth_claude_md_entry.py	tests/test_pyth_is_gone.py
+tests/test_remove_pyth_claude_md_entry.py	tests/test_remove_pyth_claude_md_entry.py (a pinned test)
+tests/test_remove_pyth_claude_md_entry.py	tests/test_remove_spy_qqq_claude_md_entry.py (a pinned test)
+tests/test_remove_pyth_claude_md_entry.py	tests/test_the_entry_tests_pin_their_revert_anchors.py
+tests/test_remove_spy_qqq_claude_md_entry.py	CLAUDE.md
+tests/test_remove_spy_qqq_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_remove_spy_qqq_claude_md_entry.py	tests/_model_layer_removed.py (the removed-names helper)
+tests/test_remove_spy_qqq_claude_md_entry.py	tests/test_remove_spy_qqq_claude_md_entry.py (a pinned test)
+tests/test_remove_spy_qqq_claude_md_entry.py	tests/test_the_entry_tests_pin_their_revert_anchors.py
+tests/test_replay_r7_claude_md_entry.py	CLAUDE.md
+tests/test_replay_r7_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_replay_r7_claude_md_entry.py	tests/_model_layer_removed.py (the removed-names helper)
+tests/test_replay_r7_claude_md_entry.py	tests/test_replay_r7_claude_md_entry.py (a pinned test)
+tests/test_replay_r7_claude_md_entry.py	tests/test_the_entry_tests_pin_their_revert_anchors.py
+tests/test_review_compare_script.py	src/tbot/research/paper_changes.py
+tests/test_review_learns_claude_md_entry.py	CLAUDE.md
+tests/test_review_learns_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_review_learns_claude_md_entry.py	tests/_model_layer_removed.py (the removed-names helper)
+tests/test_review_learns_claude_md_entry.py	tests/test_review_learns_claude_md_entry.py (keep-list row 14)
+tests/test_rule_review_cannot_reach_the_live_desk.py	src/tbot/research/paper_changes.py
+tests/test_spy_and_qqq_are_gone.py	tests/_model_layer_removed.py (the removed-names helper)
+tests/test_spy_and_qqq_are_gone.py	tests/fixtures/removed_with_*.json (the removed-names lists)
+tests/test_spy_and_qqq_are_gone.py	tests/test_remove_spy_qqq_claude_md_entry.py (a pinned test)
+tests/test_stall_tracer_off_claude_md_entry.py	CLAUDE.md
+tests/test_stall_tracer_off_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_stall_tracer_off_claude_md_entry.py	tests/test_stall_tracer_off_claude_md_entry.py (a pinned test)
+tests/test_stall_tracer_off_claude_md_entry.py	tests/test_the_entry_tests_pin_their_revert_anchors.py
+tests/test_state_archive_claude_md_entry.py	CLAUDE.md
+tests/test_state_archive_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_state_archive_claude_md_entry.py	tests/_model_layer_removed.py (the removed-names helper)
+tests/test_take_profit_shadow_claude_md_entry.py	CLAUDE.md
+tests/test_take_profit_shadow_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_take_profit_shadow_claude_md_entry.py	tests/test_take_profit_shadow_claude_md_entry.py (a pinned test)
+tests/test_take_profit_shadow_claude_md_entry.py	tests/test_the_entry_tests_pin_their_revert_anchors.py
+tests/test_the_transcript_readers_met_a_record_with_no_timestamp.py	tests/test_long_term_stop_claude_md_entry.py (keep-list row 15)
+tests/test_the_transcript_readers_met_a_record_with_no_timestamp.py	tests/test_ui_steps_1_and_2_claude_md_entry.py (keep-list row 15)
+tests/test_the_two_settings_copies_are_equal.py	docs/rules-snapshot/
+tests/test_ui_layout_c_group1_claude_md_entry.py	CLAUDE.md
+tests/test_ui_layout_c_group1_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_ui_layout_c_group1_claude_md_entry.py	tests/_model_layer_removed.py (the removed-names helper)
+tests/test_ui_layout_c_group1_claude_md_entry.py	tests/test_the_entry_tests_pin_their_revert_anchors.py
+tests/test_ui_layout_c_group1_claude_md_entry.py	tests/test_ui_layout_c_group1_claude_md_entry.py (a pinned test)
+tests/test_ui_layout_c_group1_claude_md_entry.py	tests/test_ui_steps_1_and_2_claude_md_entry.py (keep-list row 15)
+tests/test_ui_steps_1_and_2_claude_md_entry.py	CLAUDE.md
+tests/test_ui_steps_1_and_2_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)
+tests/test_ui_steps_1_and_2_claude_md_entry.py	tests/_model_layer_removed.py (the removed-names helper)
+tests/test_ui_steps_1_and_2_claude_md_entry.py	tests/test_ui_steps_1_and_2_claude_md_entry.py (keep-list row 15)
+tests/test_what_if_ladder_claude_md_entry.py	CLAUDE.md
+tests/test_what_if_ladder_claude_md_entry.py	tests/*claude_md* (reads CLAUDE.md)

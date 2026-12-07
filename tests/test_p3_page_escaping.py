@@ -89,25 +89,6 @@ def _lab_payload(book: dict) -> dict:
     return {"available": True, "books": [{**base, **book}], "cycles": 1, "n_trials": 1}
 
 
-def test_the_lab_table_drew_a_server_string_unescaped(tmp_path):
-    for field, extra in (("book", {"book": H + "book"}),
-                         ("signal", {"signal": H + "signal"}),
-                         ("clock book", {"trigger": "clock", "scheduled_at": H + "at", "side": H + "side"}),
-                         ("verdict", {"verdict": H + "verdict"}),
-                         ("threshold", {"exploring": True, "act_threshold": H + "bar"})):
-        html = _draw(tmp_path, f"renderLab({js(_lab_payload(extra))}, null, {{lab_books:{{}}}}); "
-                               f"__out=__els['lab'].innerHTML;")
-        assert not raw(html), f"{field} reached the Lab table as a tag"
-
-
-def test_a_book_id_was_drawn_as_markup_in_the_lab_row(tmp_path):
-    """D12 (25 Nov 2026): a model-proposed book can no longer reach the Lab (the origin tag and the module went
-    with the model layer), but a book id is still server text and goes through ``esc()``."""
-    html = _draw(tmp_path, f"renderLab({js(_lab_payload({'book': H + 'id'}))}, "
-                           f"{{lab_books:{{}}}}); __out=__els['lab'].innerHTML;")
-    assert not raw(html) and shown_as_text(html), html
-
-
 # ========================================================================= the other sinks the hostile run found
 def test_the_features_table_drew_a_server_string_unescaped(tmp_path):
     body = {"features": [{"name": "chain routing", "state": "LIVE", "since": H + "2026-09-04"}]}
@@ -159,35 +140,3 @@ def test_the_watchlist_note_drew_a_server_string_unescaped(tmp_path):
     body = {"available": False, "note": H + "no watchlist"}
     html = _draw(tmp_path, f"renderWatchlist({js(body)}); __out=__els['watchlist'].innerHTML;")
     assert not raw(html) and shown_as_text(html), html
-
-
-def test_a_proposal_row_drew_a_setting_value_unescaped(tmp_path):
-    proposal = {"strategy": "macd_rsi", "key": "macd_rsi_rsi_low", "status": "proposed", "current_value": H + "1",
-                "proposed_value": H + "2", "measured_target": H + "3", "independent_n": H + "4"}
-    promo = {"strategy": "macd_rsi", "key": "macd_rsi_rsi_low", "old_value": H + "1", "new_value": H + "2",
-             "independent_n": H + "4", "applied_at": None}
-    out = _draw(tmp_path, f"""__out={{
-      proposals: parameterProposalsHtml({js({"available": True, "proposals": [proposal]})}),
-      promotions: shadowAutoPromotionsHtml({js({"available": True, "promotions": [promo]})}),
-      change: changeRowHtml({js(proposal)})}};""")
-    for where, html in out.items():
-        assert not raw(html), f"{where}: a setting value reached the markup as a tag"
-        assert shown_as_text(html), f"{where}: the value is not on the page as text"
-
-
-def test_a_proposal_row_drew_a_null_value_as_nothing(tmp_path):
-    """F6 of the review. `esc(null)` is "" where the code before P3-1 drew the word "null": a `proposed` row with no
-    current value read ` -> 0.5`, which is an unknown drawn as a blank. A dash is the honest word (`lcProposalRowHtml`
-    already drew one)."""
-    proposal = {"strategy": "macd_rsi", "key": "macd_rsi_rsi_low", "status": "proposed", "current_value": None,
-                "proposed_value": None, "measured_target": None, "independent_n": None}
-    promo = {"strategy": "macd_rsi", "key": "macd_rsi_rsi_low", "old_value": None, "new_value": None,
-             "independent_n": None, "applied_at": None}
-    out = _draw(tmp_path, f"""__out={{
-      proposals: parameterProposalsHtml({js({"available": True, "proposals": [proposal]})}),
-      promotions: shadowAutoPromotionsHtml({js({"available": True, "promotions": [promo]})}),
-      change: changeRowHtml({js(proposal)})}};""")
-    for where, html in out.items():
-        assert "—" in html and "&rarr;" in html, f"{where}: an unknown value was drawn as a blank: {html}"
-        assert "null" not in html and "undefined" not in html, (where, html)
-        assert "— &rarr; <b>—</b>" in html, f"{where}: both values should be dashes: {html}"
