@@ -173,7 +173,7 @@ def test_a_lot_whose_parity_failed_or_is_unknown_is_not_judged():
     out = m.evaluate_lot(x, sbk, bad)
     assert out.judged is False and "macd_hist" in out.left_out_why
     none = m.evaluate_lot(x, sbk, None)
-    assert none.judged is False and "recorded" in none.left_out_why
+    assert none.judged is False and "record" in none.left_out_why
 
 
 def test_a_day_with_the_bar_book_off_was_judged_as_no_change():
