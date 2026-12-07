@@ -139,6 +139,29 @@ def test_the_chart_was_built_once_for_each_request(tmp_path, monkeypatch):
     assert calls == {"core": 2, "ledger": 2}, "a new published view is a new computation"
 
 
+def test_the_chart_day_was_the_request_clock_and_not_the_tape(tmp_path, monkeypatch):
+    """The chart's day is the Eastern date of the newest bar of the published tape. A request the next evening, or on the weekend, for a view that has not changed
+    (the loop has not published a new one) is the same computation: keyed by the request's own market date the cache missed and the ledger was read again on
+    every day change (the first mutant run's survivor M29)."""
+    from tbot.paper_trading.web import tsla_chart_view as chart
+
+    calls = {"core": 0}
+    real_core = chart.chart_core
+
+    def core(*a, **k):
+        calls["core"] += 1
+        return real_core(*a, **k)
+
+    monkeypatch.setattr(chart, "chart_core", core)
+    state, _fin = _state(tmp_path)
+    c = _client(state)
+    _get(c, when=NOW)
+    for days in (1, 2, 4):
+        got = _get(c, when=NOW + dt.timedelta(days=days)).json()
+        assert got["available"] is True and got["session"]["date"] == DAY.isoformat(), "the session of the tape, whatever day it is asked on"
+    assert calls == {"core": 1}, "the chart was rebuilt because the request's date changed, though the published view did not"
+
+
 def test_a_failed_ledger_read_was_cached_as_a_good_one(tmp_path, monkeypatch):
     """A ledger that cannot be read is said (`read: false` with its reason), the chart still draws, and the failure is retried on the next request."""
     from tbot.paper_trading.web import tsla_chart_view as chart

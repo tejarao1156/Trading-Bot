@@ -388,3 +388,17 @@ __out={bad,good:__els["tsla-chart-body"].innerHTML};""", tmp_path, {"/api/tsla_c
     assert "the loop has not published the one-minute tape yet" in out["bad"]
     assert "tc-sw" not in out["bad"] and 'class="tcl' not in out["bad"], "a switch row was drawn above a chart that is not there"
     assert "tc-sw" in out["good"] and out["good"].count('class="tcl') >= 7, "the control: an available chart draws the switch"
+
+
+def test_the_browser_check_never_visited_the_chart_section():
+    """The first mutant run's survivor M16: `scripts/verify_ui.py` visits the groups it lists in `TABS`; a list without `sec-chart` opens no chart section and
+    checks none of its rows. The list must be the page's own section list, in the page's order, and the chart's rows must be in `PANELS`."""
+    import ast
+
+    tree = ast.parse(Path("scripts/verify_ui.py").read_text(encoding="utf-8"))
+    consts = {t.id: ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name) and t.id in ("TABS", "PANELS")}
+    sections = re.findall(r'"(sec-[a-z]+)"', re.search(r"const SECTIONS=\[([^\]]*)\]", PAGE).group(1))
+    assert list(consts["TABS"]) == sections, "TABS is not the page's SECTIONS"
+    assert "sec-chart" in consts["TABS"]
+    ids = {row[1] for row in consts["PANELS"]}
+    assert {"sum-chart", "sec-age-chart", "tsla-chart-body"} <= ids, ids
