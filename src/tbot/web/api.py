@@ -5443,6 +5443,34 @@ long_term buy**: the live ledger also holds R2, R9, R17 and NO_CANDIDATE refusal
 read; the page's heading says so (W6)."""
 
 
+F2_GATE_CODE = "LONG_TERM_F2_GATE"
+"""The rule code ``app._refusal_code`` writes for the notes of the F2 entry gate (G-W, 6 Dec 2026)."""
+
+LONG_TERM_GATE_ENTRY_CODES = (F2_GATE_CODE,)
+"""The entry gates that refuse a ``long_term`` buy before any risk rule sees it. They are not rules of ``risk.rules.RULES`` (the
+list above is checked against that), so they have their own list. The F2 gate (``long_term_entry_gate`` ``multi_tf``) decides
+first and refused once a cycle on 7 Dec 2026; the panel did not list it (U2, 7 Dec 2026)."""
+
+LONG_TERM_GATE_CODES = LONG_TERM_GATE_ENTRY_CODES + LONG_TERM_GATE_RULES
+"""Everything ``/api/blockers`` lists as a reason ``long_term`` was not bought, in the order they decide."""
+
+F2_PASS_PREFIX = "long_term: F2 gate: passed"
+"""A PASS of the F2 gate is written as a row of the same code (the engine records the gate's note, a refusal or a pass). It is not a
+refusal and is left out of the panel's count and newest line. Held equal to the gate module's own ``NOTE_PREFIX`` plus ``passed`` by
+``tests/test_the_f2_gate_was_missing_from_why_no_trade.py`` (this module may not import the gate)."""
+
+_GATE_PLAIN: dict[str, str] = {
+    F2_GATE_CODE: ("the F2 entry gate (his 1-, 5- and 15-minute rule) said no: one of its checks failed, or its inputs were not "
+                   "ready; the reason is in the note"),
+}
+"""The plain name this panel gives a code, where it is more exact than the shared one in ``_SYNTHETIC_REFUSALS`` (that text is
+also read by the refusals route and says "did not say buy" for a pass too)."""
+
+
+def _gate_plain(code: str) -> str | None:
+    return _GATE_PLAIN.get(code) or _refusal_plain(code)
+
+
 def _refusal_names_long_term(detail: object) -> bool:
     """Whether a recorded refusal says, in its own words, that it was about the long-term strategy.
 
@@ -5461,12 +5489,16 @@ def _read_long_term_gate(ro: sqlite3.Connection, today: dt.date) -> list[dict[st
     start_utc = dt.datetime.combine(today, dt.time(0), tzinfo=ET).astimezone(dt.UTC)
     margin = (start_utc.date() - dt.timedelta(days=1)).isoformat()
     out: list[dict[str, Any]] = []
-    for code in LONG_TERM_GATE_RULES:
-        newest = ro.execute("SELECT as_of, detail FROM rejection WHERE rule_code = ? "
-                            "ORDER BY rejection_id DESC LIMIT 1", (code,)).fetchone()
+    for code in LONG_TERM_GATE_CODES:
+        # A pass of the F2 gate is a row of its code and not a refusal: it is left out of both reads (U2, 7 Dec 2026).
+        skip_pass = code == F2_GATE_CODE
+        not_a_pass = " AND substr(COALESCE(detail, ''), 1, ?) <> ?" if skip_pass else ""
+        extra = (len(F2_PASS_PREFIX), F2_PASS_PREFIX) if skip_pass else ()
+        newest = ro.execute("SELECT as_of, detail FROM rejection WHERE rule_code = ?" + not_a_pass
+                            + " ORDER BY rejection_id DESC LIMIT 1", (code, *extra)).fetchone()
         n_today = n_named = 0
-        for row in ro.execute("SELECT as_of, detail FROM rejection WHERE rule_code = ? AND as_of >= ?",
-                              (code, margin)).fetchall():
+        for row in ro.execute("SELECT as_of, detail FROM rejection WHERE rule_code = ? AND as_of >= ?" + not_a_pass,
+                              (code, margin, *extra)).fetchall():
             when = _parse_instant(row["as_of"])
             if when is not None and market_date(when) == today:
                 n_today += 1
@@ -5500,7 +5532,7 @@ def _long_term_gate_payload(state: DashboardState, view: CycleView, now: dt.date
                    "age_s": (None if when is None else round(max(0.0, (now - when).total_seconds()), 1)),
                    "detail": _without_account_id(newest["detail"], account),
                    "names_long_term": _refusal_names_long_term(newest["detail"])}
-        shown.append({"rule_code": r["rule_code"], "plain": _refusal_plain(r["rule_code"]),
+        shown.append({"rule_code": r["rule_code"], "plain": _gate_plain(r["rule_code"]),
                       "today": r["today"], "today_naming_long_term": r["today_naming_long_term"],
                       "newest": row})
     return {"available": True, "market_date": today.isoformat(), "rules": shown, "note": None}

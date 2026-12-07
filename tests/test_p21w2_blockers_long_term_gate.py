@@ -33,7 +33,7 @@ from tbot.risk.rules import (
 )
 from tbot.storage.db import connect, migrate
 from tbot.storage.trades import record_rejection
-from tbot.web.api import LONG_TERM_GATE_RULES, DashboardState, _refusal_plain, create_app
+from tbot.web.api import LONG_TERM_GATE_CODES, LONG_TERM_GATE_RULES, DashboardState, _refusal_plain, create_app
 from tests.page_harness import js, run_page
 from tests.test_long_term_capital_envelope import _candidate
 from tests.test_risk_rules import account, ctx
@@ -104,7 +104,8 @@ def test_the_served_gate_carries_the_newest_refusal_of_every_rule(tmp_path):
     gate = _served(tmp_path, refusals)["long_term_gate"]
     assert gate["available"] is True
     by_rule = {r["rule_code"]: r for r in gate["rules"]}
-    assert set(by_rule) == set(LONG_TERM_GATE_RULES)
+    # U2 (7 Dec 2026): the F2 entry gate is listed too (its own list, first); a rule that has no row here has no newest line.
+    assert set(by_rule) == set(LONG_TERM_GATE_CODES)
     for code, detail in refusals.items():
         assert by_rule[code]["newest"]["detail"] == detail, code
         assert by_rule[code]["today"] == 1, code
@@ -116,7 +117,7 @@ def test_a_refusal_that_names_no_strategy_was_called_long_terms(tmp_path):
     text. The page says which is which: only the second kind is called a long_term refusal."""
     refusals = _real_refusals()
     gate = _served(tmp_path, refusals)["long_term_gate"]
-    named = {r["rule_code"]: r["newest"]["names_long_term"] for r in gate["rules"]}
+    named = {r["rule_code"]: r["newest"]["names_long_term"] for r in gate["rules"] if r["newest"] is not None}
     assert named == {"R6": True, "R14": False, "R15": False, "R20": True, "R21": True, "R22": True, "R23": True}, named
     html = _drawn(tmp_path, {"long_term_gate": gate, "factors": []})
     r15 = [ln for ln in html.split("</div>") if refusals["R15"] in ln]
@@ -197,7 +198,7 @@ def test_the_long_term_gate_panel_claimed_every_rule(tmp_path):
     html = _drawn(tmp_path, _served(tmp_path, refusals))
     assert "each risk rule it faces" not in html, "the heading claims every rule"
     head = html[:html.index("</div>")]
-    for code in LONG_TERM_GATE_RULES:
+    for code in LONG_TERM_GATE_CODES:
         assert code in head, f"{code} is listed on the panel and not named in its heading: {head}"
     assert "Other rules can refuse it too and are not listed here" in head, head
 
