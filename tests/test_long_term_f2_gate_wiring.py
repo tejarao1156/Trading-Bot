@@ -378,7 +378,11 @@ def test_the_f2_gate_change_row_was_shipped_with_a_placeholder():
     assert f2.keys == {"long_term_enabled": (False, True), "long_term_max_fires_per_day": (10, 1),
                        "long_term_entry_gate": ("legacy_1m", "multi_tf"), "long_term_max_cost_per_contract": (1000, 700)}
     assert rows["long-term-off"].keys == {"long_term_enabled": (True, False)} and not rows["long-term-off"].pending
-    assert pc.derive_live_from(f2, [dt.datetime(2026, 12, 8, 6, 0, tzinfo=ET)]) is None            # pending: no start row makes it live
+    # 7 Dec 2026 (the go-live commit): the row is live. Its instant is 06:16 ET, after the 06:00 launchd start, so the go-live boot loads it and that start does not.
+    assert not f2.pending and f2.commit == "0b1c048f" and f2.written_at == dt.datetime(2026, 12, 7, 6, 16, 0, tzinfo=ET)
+    assert pc.derive_live_from(f2, [dt.datetime(2026, 12, 7, 6, 0, tzinfo=ET)]) is None
+    live = pc.derive_live_from(f2, [dt.datetime(2026, 12, 7, 6, 0, tzinfo=ET), dt.datetime(2026, 12, 7, 6, 31, tzinfo=ET)])
+    assert live is not None and live.at == dt.datetime(2026, 12, 7, 6, 31, tzinfo=ET)
     assert pc.derive_live_from(rows["long-term-off"], [dt.datetime(2026, 12, 8, 6, 0, tzinfo=ET)]) is not None
 
 

@@ -373,7 +373,7 @@ def test_a_pending_change_was_called_live_by_a_start_row():
     starts = [dt.datetime(2026, 12, 1, 6, 0, 0, tzinfo=ET)]
     table = _pending_table(pc)
     pending = [c for c in table if c.pending]
-    assert {c.id for c in pending} == set(PENDING_IDS) | {"long-term-f2-gate"}   # 6 Dec 2026 (G-W): the F2 gate row is pending in the real table
+    assert {c.id for c in pending} == set(PENDING_IDS)   # 7 Dec 2026: the F2 gate row is live in the real table (its go-live commit)
     for change in pending:
         assert pc.derive_live_from(change, starts) is None, change.id
     periods = pc.group_periods(table, starts)
@@ -401,18 +401,20 @@ def test_a_pending_row_took_the_last_listed_commit():
     commit gives the rows their commit and clears the flag."""
     pc = _pc()
     table = _pending_table(pc)
-    last = next(c.commit for c in reversed(table) if c.commit)
+    # 7 Dec 2026: the F2 gate row (live, after the three) carries its own commit; this test is about the three, so it reads the rows before it.
+    last = next(c.commit for c in reversed(table) if c.commit and not c.id.startswith("long-term-"))
     assert last == "9c22ab19", last
     assert all(c.commit is None for c in table if c.pending)
-    assert next(c.commit for c in reversed(pc.PAPER_CHANGES) if c.commit) == GO_LIVE_COMMIT   # the real table after the go-live commit
+    assert next(c.commit for c in reversed(pc.PAPER_CHANGES) if c.commit and not c.id.startswith("long-term-")) == GO_LIVE_COMMIT   # the real table after the go-live commit
+    assert next(c.commit for c in reversed(pc.PAPER_CHANGES) if c.commit) == "0b1c048f"   # 7 Dec 2026: the F2 gate is the last listed build
 
 
 def test_a_pending_row_was_printed_as_a_period():
     """The log prints the pending rows apart, with the word PENDING and the reason, and prints no start for them."""
     pc = _pc()
-    # 6 Dec 2026 (G-W): the F2 gate row is the one pending row of the real table; the go-live commit of that build clears it.
+    # 7 Dec 2026: the go-live commit of the F2 gate cleared the last pending row of the real table.
     real = pc.pending_lines()
-    assert len(real) == 1 and "long-term-f2-gate" in real[0], real
+    assert real == [] or not real, real
     text = "\n".join(pc.pending_lines(_pending_table(pc)))
     assert text.count("PENDING") >= 3 and "stop-2readings" in text and "first-entry-20" in text and "build-id-token" in text
     assert "go-live" in text.lower()
