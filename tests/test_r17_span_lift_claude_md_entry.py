@@ -232,3 +232,39 @@ def test_the_stated_revert_order_did_not_apply():
             assert done.returncode == 0, f"{commit[:8]}: {done.stdout[-300:]}{done.stderr[-300:]}"
         assert _git(clone, "diff", "--stat", BASE).stdout.strip() == "", "the tree is not the tree of the base"
         assert _git(clone, "diff", "--cached", "--stat", BASE).stdout.strip() == ""
+
+
+def _stated_order(paragraph: str) -> list[str]:
+    """The commits the paragraph names after ``git revert --no-commit``, in the order written (hex words of 8 characters)."""
+    at = paragraph.find("`git revert --no-commit ")
+    if at == -1:
+        return []
+    return re.findall(r"\b[0-9a-f]{8}\b", paragraph[at:paragraph.index("`", at + 1)])
+
+
+def test_the_stated_order_left_a_commit_of_the_build_behind():
+    """Review of 7 Dec 2026 (F1): the paragraphs said the head is the commit that last edited this test and told the reader to revert ``git rev-list
+    --no-merges d8fd691d..<that commit>``. Two later commits did not edit this test, so applied at the branch head the order left a commit behind and stopped
+    with a conflict. Now each paragraph names every commit before the commit that last edited this test (which goes first), newest first, and this test holds
+    both lists equal to ``git rev-list --no-merges d8fd691d..<that commit>^`` and applies them, in a shared clone, at that commit. A commit missing from the
+    list, one that does not exist and a list in the wrong order all fail. With no ``.git`` it skips."""
+    if not (ROOT / ".git").exists():
+        pytest.skip("not a git checkout (no .git)")
+    last = _git(ROOT, "log", "-1", "--format=%H", "--", THIS).stdout.strip()
+    assert last, "this test has no commit yet"
+    truth = _git(ROOT, "rev-list", "--no-merges", f"{BASE}..{last}^").stdout.split()
+    assert len(truth) >= 5, truth
+    for name, paragraph in (("the top paragraph", _top()), ("the entry's Rollback paragraph", _paragraph("**Rollback.**"))):
+        stated = _stated_order(paragraph)
+        assert stated, f"{name} names no commit after `git revert --no-commit`"
+        assert [t[:8] for t in truth] == stated, f"{name} does not list every commit of the build, newest first"
+        assert "the commit that last edited `tests/test_r17_span_lift_claude_md_entry.py`" in paragraph, name
+        assert "`git revert --no-commit -m 1 <the join merge>`" in paragraph, f"{name} does not say how to take out a `--no-ff` join"
+    with tempfile.TemporaryDirectory(prefix="r17-order-all-") as tmp:
+        clone = pathlib.Path(tmp) / "clone"
+        assert _git(ROOT, "clone", "--shared", "--no-checkout", "--quiet", str(ROOT), str(clone)).returncode == 0
+        assert _git(clone, "checkout", "--quiet", last).returncode == 0
+        for commit in [last, *_stated_order(_top())]:
+            done = _git(clone, "revert", "--no-commit", commit)
+            assert done.returncode == 0, f"{commit[:8]}: {done.stdout[-300:]}{done.stderr[-300:]}"
+        assert _git(clone, "diff", "--cached", "--stat", BASE).stdout.strip() == "", "the tree is not the tree of the base"
