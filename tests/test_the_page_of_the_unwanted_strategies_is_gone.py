@@ -57,9 +57,9 @@ def test_a_panel_of_a_removed_strategy_was_still_on_the_page(element_id):
 
 
 def test_the_page_read_a_route_of_a_removed_strategy():
-    """The page reads 29 routes (42 before G1), and none of the 14 removed routes."""
+    """The page reads 30 routes (29 after G1 of the removal, 42 before it; the 30th is the Tesla chart's, 7 Dec 2026, part P2), and none of the 14 removed routes."""
     reads = set(re.findall(r'get\("(/api/[a-z_/]+)', HTML))
-    assert len(reads) == 29, (len(reads), sorted(reads))
+    assert len(reads) == 30, (len(reads), sorted(reads))
     for path in REMOVED_ROUTES:
         assert path not in API_NAMESPACE, path
         tail = path[len("/api"):]

@@ -654,11 +654,13 @@ def test_a_second_copy_of_macd_or_rsi_was_written():
 
 
 def test_the_route_was_served_before_the_page_read_it():
-    """Part S registers no route: ``create_app(DashboardState())`` serves nothing that names the chart (the route joins with the page that reads it)."""
+    """Part S registered no route; Part P2 (7 Dec 2026) joins the route with the page that reads it: it is served at both paths, and the page's one read names it."""
     from tbot.web.api import DashboardState, create_app
 
     paths = {getattr(r, "path", "") for r in create_app(DashboardState()).routes}
-    assert not any("tsla_chart" in p for p in paths), sorted(p for p in paths if "tsla" in p)
+    assert {"/api/tsla_chart", "/api/paper_trading/tsla_chart"} <= paths, sorted(p for p in paths if "tsla" in p)
+    page = (Path(__file__).resolve().parents[1] / "src" / "tbot" / "web" / "static" / "index.html").read_text(encoding="utf-8")
+    assert page.count('get("/api/paper_trading/tsla_chart")') == 1
 
 
 def test_the_warm_up_number_drifted_from_the_indicators():

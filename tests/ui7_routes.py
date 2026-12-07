@@ -12,8 +12,8 @@ shape they serve it -- and the file says so, here and in the tests that use it.
 from __future__ import annotations
 
 from tbot.research.pnl_summary import METHOD_SENTENCE
-from tests._tsla_chart_fixture import load_payload as tsla_chart_payload
 from tests import rule_loop_support as RL
+from tests._tsla_chart_fixture import load_payload as tsla_chart_payload
 from tests.ev2_support import event_study_missing
 from tests.ui2b_support import cost_alt_missing, exit_arms_off, switches_payload
 from tests.ui7_support import (

@@ -42,7 +42,7 @@ from tests.page_harness import legacy_path
 from tests.test_dashboard_render import READS_STOPPED_ON_PURPOSE, fetched_paths, script_code
 
 #: Pinned by name. Changing a route's bucket must change this file too.
-PAPER = {"/api/long_term", "/api/strategy_boxes"}
+PAPER = {"/api/long_term", "/api/strategy_boxes", "/api/tsla_chart"}      # 7 Dec 2026: the Tesla chart is the F2 gate's own display, so its route is paper trading's (part P2)
 # 5 Dec 2026 (removal of every strategy but long_term, group G1): the shadow bucket is empty; its routes were removed and
 # /api/strategy_boxes (rewritten for long_term) moved to the paper bucket.
 SHADOW: set[str] = set()

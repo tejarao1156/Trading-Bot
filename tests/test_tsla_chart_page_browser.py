@@ -121,7 +121,8 @@ def test_the_chart_section_was_open_on_a_first_visit(browser):
 def test_a_switch_link_scrolled_the_page_or_sent_a_request(browser):
     page, errors, requests = _open(browser, 1440, 900, _routes())
     n_before = sum(1 for p, _m in requests if p.endswith("/tsla_chart"))
-    page.evaluate("() => window.scrollTo(0, 120)")
+    # a click on a link that is off the screen makes Playwright scroll it into view; that is the tool's scroll and not the page's, so the link is brought into view first
+    page.locator("#tsla-chart-body a.tcl").first.scroll_into_view_if_needed()
     y0 = page.evaluate("() => window.scrollY")
     for name, k, style in (("tsla=15", "15", "line"), ("tsla=15c", "15", "candles"), ("tsla=1c", "1", "candles"), ("tsla=5c", "5", "candles"), ("tsla=5", "5", "line")):
         page.click(f'a.tcl[href="#{name}"]')

@@ -27,7 +27,7 @@ NOW = at(DAY, "10:15") + dt.timedelta(seconds=45)
 
 
 def _state(tmp_path, *, hhmm="10:15", with_ledger=True, with_inputs=True, config=None, notes=()):
-    view, tape, inp, fin = world(DAY, hhmm, with_inputs=with_inputs)
+    _view, tape, inp, fin = world(DAY, hhmm, with_inputs=with_inputs)
     Path(tmp_path).mkdir(parents=True, exist_ok=True)
     state = DashboardState()
     state.config = {"long_term_enabled": True, "long_term_entry_gate": "multi_tf", "cycle_seconds": 60} if config is None else config
@@ -87,7 +87,7 @@ def test_the_chart_route_was_not_classified_in_the_namespace():
 def test_the_route_payload_differed_from_the_server_builders_output(tmp_path):
     """The golden was made from this very input (the tape of 24 Nov up to 10:15, the gate's prepared inputs); every key the route adds to the builder's output is
     the cycle's clock, and the series are the builder's own."""
-    state, fin = _state(tmp_path)
+    state, _fin = _state(tmp_path)
     got = _get(_client(state)).json()
     gold = json.loads((ROOT / "tests" / "fixtures" / "tsla_chart_payload_2026_12_07.json").read_text())
     for key in ("timeframes", "session", "a_signal", "inputs", "verdict_now", "open_px", "trigger_up", "trigger_down", "window", "bars_mode", "newest_bar_end", "tape_at"):

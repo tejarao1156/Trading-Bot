@@ -14,7 +14,6 @@ from pathlib import Path
 
 from tests._tsla_chart_fixture import load_payload
 from tests.page_harness import js, run_page
-
 from tests.test_dashboard_render import script_source
 
 PAGE = (Path(__file__).resolve().parents[1] / "src" / "tbot" / "web" / "static" / "index.html").read_text(encoding="utf-8")

@@ -30,7 +30,7 @@ TABS = ("paper", "shadow", "data")
 # LAYOUT C, group 1 (26 Nov 2026): the tabs are gone. `TABS` is kept for the tests that ask what the page does when it is opened at an
 # OLD tab address (it must show every strip and every figure whatever the address says); `PLACES` is where a panel sits now: the nine
 # sections, the always-visible block and the header.
-PLACES = ("sec-trades", "sec-strategies", "sec-why", "sec-money", "sec-learning", "sec-health", "sec-market", "sec-switches", "sec-logs",
+PLACES = ("sec-chart", "sec-trades", "sec-strategies", "sec-why", "sec-money", "sec-learning", "sec-health", "sec-market", "sec-switches", "sec-logs",
           "attention")
 
 

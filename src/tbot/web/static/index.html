@@ -878,8 +878,8 @@
        the section holds no control: the page lock is unchanged. -->
   <details class="sec" id="sec-chart"><summary class="sech"><h2 class="big">Tesla chart (price, MACD, RSI)</h2> <span class="ss" id="sum-chart"></span></summary>
   <div class="pane-grid secbody">
-<div class="cap warn" id="sec-age-chart" hidden></div>
-<div id="tsla-chart-body"></div>
+<div class="cap warn s12" id="sec-age-chart" hidden></div>
+<section class="s12" id="tsla-chart-body"></section>
   </div></details>
   <details class="sec" id="sec-trades"><summary class="sech"><h2 class="big">Trades and results</h2> <span class="ss" id="sum-trades"></span></summary>
   <div class="pane-grid secbody">
@@ -6924,6 +6924,62 @@ function heldBlock(pos,acct){
     +(ageBits.length?`<div class="hrow muted" style="color:var(--warn)"><span>${ageBits.join(" · ")}</span></div>`:"")
     +`<div class="hrow muted"><span>not realised: in no total on this page</span></div></div>`;
 }
+// ===== tsla chart (wiring) =====
+// Part P2 (7 Dec 2026): the section, the switch and the read. The switch is the address key `tsla`: `#tsla=1|5|10|15|30` (a line) and the same
+// with a `c` (candles). It is a link to a place on THIS page, built by one function and nowhere else; `applyTab` keeps any pair it does not know, so
+// the address survives; the one listener of the page is still the browser's own `hashchange`, which repaints from the reads in hand, with no request.
+// When the dashboard of the address grammar joins (a later item), this key moves onto its `tf` key.
+const TSLA_PATH="/api/paper_trading/tsla_chart";      // the path `refresh` reads (one literal there, so the page-read guards count it); a failed read is looked up by it
+const TSLA_NAMES=["1","5","10","15","30","1c","5c","10c","15c","30c"];
+// "5" (the default as a link) and no key are the default; anything else is handed on and tcParseTf judges it.
+function tslaAddress(){
+  if(typeof window==="undefined"||!window.location) return null;
+  const h=String(window.location.hash||"").replace(/^#/,"");
+  for(const x of h.split("&")){
+    const m=/^tsla=([0-9a-z]*)$/.exec(x);
+    if(m) return m[1]==="5"?null:m[1];
+  }
+  return null;
+}
+// The ONLY place a chart link is built. Anything that is not one of the ten names gives no link.
+function tslaLinkHtml(k,style,label,on){
+  const kk=String(k), st=style==="candles"?"c":style==="line"?"":null;
+  if(st===null||TC_TFS.indexOf(kk)<0) return "";
+  const h="tsla="+kk+st;
+  if(TSLA_NAMES.indexOf(kk+st)<0) return "";
+  return `<a class="tcl${on?" on":""}" data-tab="${esc(h)}" href="#${esc(h)}">${esc(label==null?kk+"m":label)}</a>`;
+}
+function tslaSwitchHtml(parsed){
+  let tfs="";
+  for(const t of TC_TFS) tfs+=tslaLinkHtml(t,parsed.style,t+"m",t===parsed.tf);
+  const styles=tslaLinkHtml(parsed.tf,"line","line",parsed.style==="line")+tslaLinkHtml(parsed.tf,"candles","candles",parsed.style==="candles");
+  return `<div class="tc-sw"><span class="tc-swg">timeframe ${tfs}</span><span class="tc-swg">drawn as ${styles}</span></div>`;
+}
+// A read that gave nothing: a 404 is a page served before the restart that loads the route; any other failure is said as the failure it was.
+function tslaMissing(){
+  const f=readFail[TSLA_PATH];
+  return f&&f!=="http 404"?{notServed:false,why:"the chart could not be read ("+f+")"}:{notServed:true,why:"the running bot does not serve the chart yet; it appears after the next restart"};
+}
+let tslaKey=null;
+// The section's body is rebuilt only when its key changes (a poll that brings nothing new does not touch it: no flicker, the hover and the folds stay).
+function renderTslaChart(D){
+  const el=$("tsla-chart-body"); if(!el) return;
+  const p=D.tsla, parsed=tcParseTf(tslaAddress()), narrow=chNarrow();
+  const kept=SLOW_READS.get("tsla_chart"), readAt=kept?kept.readAt:D.at;
+  const miss=p==null||typeof p!=="object"?tslaMissing():null;
+  const key=miss?["missing",miss.why].join("|"):tcRedrawKey(p,parsed,narrow);
+  if(key===tslaKey){
+    const fig=typeof el.querySelector==="function"?el.querySelector("figure.chart"):null;
+    if(fig&&typeof fig.setAttribute==="function") fig.setAttribute("data-read-at",String(Math.round(readAt)));
+    return;
+  }
+  keepOpen("tsla-chart-body",()=>{
+    if(miss) el.innerHTML=miss.notServed?tcNotServed():`<div class="tc-ns">${esc(miss.why)}</div>`;
+    else el.innerHTML=(p.available===false?"":tslaSwitchHtml(parsed))+tcSectionHtml(p,{tf:tslaAddress(),narrow,readAt,nowMs:Date.now()});
+  });
+  tslaKey=key;
+}
+// ===== end of tsla chart (wiring) =====
 // ===== tsla chart (pure functions) =====
 // The Tesla chart (Mon 7 Dec 2026, part P1 of the chart plan). PURE functions of one served answer, the payload of the
 // route `tsla_chart`: they draw no element, read no address, send no request, add no listener and build no link. The
@@ -7380,62 +7436,6 @@ function tcSectionHtml(p,o){
   return tcHeadLines(p)+`<div class="tc-grid"><div class="tc-main">${fig}</div><div class="tc-side">${tcValuesBox(p)}</div></div>`+tcBarsHtml(p,tfo,k);
 }
 // ===== end of tsla chart =====
-// ===== tsla chart (wiring) =====
-// Part P2 (7 Dec 2026): the section, the switch and the read. The switch is the address key `tsla`: `#tsla=1|5|10|15|30` (a line) and the same
-// with a `c` (candles). It is a link to a place on THIS page, built by one function and nowhere else; `applyTab` keeps any pair it does not know, so
-// the address survives; the one listener of the page is still the browser's own `hashchange`, which repaints from the reads in hand, with no request.
-// When the dashboard of the address grammar joins (a later item), this key moves onto its `tf` key.
-const TSLA_PATH="/api/paper_trading/tsla_chart";      // the path `refresh` reads (one literal there, so the page-read guards count it); a failed read is looked up by it
-const TSLA_NAMES=["1","5","10","15","30","1c","5c","10c","15c","30c"];
-// "5" (the default as a link) and no key are the default; anything else is handed on and tcParseTf judges it.
-function tslaAddress(){
-  if(typeof window==="undefined"||!window.location) return null;
-  const h=String(window.location.hash||"").replace(/^#/,"");
-  for(const x of h.split("&")){
-    const m=/^tsla=([0-9a-z]*)$/.exec(x);
-    if(m) return m[1]==="5"?null:m[1];
-  }
-  return null;
-}
-// The ONLY place a chart link is built. Anything that is not one of the ten names gives no link.
-function tslaLinkHtml(k,style,label,on){
-  const kk=String(k), st=style==="candles"?"c":style==="line"?"":null;
-  if(st===null||TC_TFS.indexOf(kk)<0) return "";
-  const h="tsla="+kk+st;
-  if(TSLA_NAMES.indexOf(kk+st)<0) return "";
-  return `<a class="tcl${on?" on":""}" data-tab="${esc(h)}" href="#${esc(h)}">${esc(label==null?kk+"m":label)}</a>`;
-}
-function tslaSwitchHtml(parsed){
-  let tfs="";
-  for(const t of TC_TFS) tfs+=tslaLinkHtml(t,parsed.style,t+"m",t===parsed.tf);
-  const styles=tslaLinkHtml(parsed.tf,"line","line",parsed.style==="line")+tslaLinkHtml(parsed.tf,"candles","candles",parsed.style==="candles");
-  return `<div class="tc-sw"><span class="tc-swg">timeframe ${tfs}</span><span class="tc-swg">drawn as ${styles}</span></div>`;
-}
-// A read that gave nothing: a 404 is a page served before the restart that loads the route; any other failure is said as the failure it was.
-function tslaMissing(){
-  const f=readFail[TSLA_PATH];
-  return f&&f!=="http 404"?{notServed:false,why:"the chart could not be read ("+f+")"}:{notServed:true,why:"the running bot does not serve the chart yet; it appears after the next restart"};
-}
-let tslaKey=null;
-// The section's body is rebuilt only when its key changes (a poll that brings nothing new does not touch it: no flicker, the hover and the folds stay).
-function renderTslaChart(D){
-  const el=$("tsla-chart-body"); if(!el) return;
-  const p=D.tsla, parsed=tcParseTf(tslaAddress()), narrow=chNarrow();
-  const kept=SLOW_READS.get("tsla_chart"), readAt=kept?kept.readAt:D.at;
-  const miss=p==null||typeof p!=="object"?tslaMissing():null;
-  const key=miss?["missing",miss.why].join("|"):tcRedrawKey(p,parsed,narrow);
-  if(key===tslaKey){
-    const fig=typeof el.querySelector==="function"?el.querySelector("figure.chart"):null;
-    if(fig&&typeof fig.setAttribute==="function") fig.setAttribute("data-read-at",String(Math.round(readAt)));
-    return;
-  }
-  keepOpen("tsla-chart-body",()=>{
-    if(miss) el.innerHTML=miss.notServed?tcNotServed():`<div class="tc-ns">${esc(miss.why)}</div>`;
-    else el.innerHTML=(p.available===false?"":tslaSwitchHtml(parsed))+tcSectionHtml(p,{tf:tslaAddress(),narrow,readAt,nowMs:Date.now()});
-  });
-  tslaKey=key;
-}
-// ===== end of tsla chart (wiring) =====
 function renderGraphs(D){
   const put=(id,html)=>{ const el=$(id); if(el) el.innerHTML=html; };
   put("gr-equity",frameEquity(D,chFull(),false,"ch-equity"));

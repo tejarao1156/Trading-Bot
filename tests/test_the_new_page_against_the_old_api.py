@@ -275,7 +275,7 @@ await refresh();
 const made={{}};
 for(const k of Object.keys(__fetches)) made[k]=__fetches[k]-(before[k]||0);
 __out=made;""", tmp_path=tmp_path)
-    assert sum(fetches.values()) == 29, sorted(fetches.items())
+    assert sum(fetches.values()) == 30, sorted(fetches.items())      # 7 Dec 2026: the Tesla chart's one read (part P2); 29 before it
     assert all(v == 1 for v in fetches.values()), sorted(fetches.items())
     for stopped in ("/api/contracts", "/api/regime", "/api/forecast", "/api/watchlist", "/api/precedent", "/api/cost_alternatives",
                     "/api/event_study", "/api/research_daily", "/api/exit_arms", "/api/premarket", "/api/macd_rsi",

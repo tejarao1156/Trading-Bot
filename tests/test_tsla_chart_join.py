@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import copy
 import datetime as dt
-import json
 import re
 
 from tests._tsla_chart_fixture import load_payload
@@ -90,7 +89,8 @@ def test_the_gate_ticks_sat_on_the_candle_the_gate_judged(tmp_path):
 const geo=tcGeo(false), xf=tcXFn(P.session,geo);
 const html=tcSectionHtml(P,{tf:"1"});
 const ticks=[...html.matchAll(/<rect class="tc-g tc-g-([a-z]+)" x="([\\d.]+)"/g)].map(m=>({kind:m[1],x:Number(m[2])+1}));
-const want=P.gate.marks.map(m=>chR(xf(Date.parse(m.t)))), wrong=P.gate.marks.map(m=>chR(xf(Math.floor(Date.parse(m.at)/60000)*60000)));
+const iso=P.gate.marks.filter(m=>typeof m.t==="string");
+const want=iso.map(m=>chR(xf(Date.parse(m.t)))), wrong=iso.map(m=>chR(xf(Math.floor(Date.parse(m.at)/60000)*60000)));
 __out={ticks,want,wrong};""", tmp_path)
     xs = [round(t["x"], 2) for t in out["ticks"]]
     for w in out["want"]:
