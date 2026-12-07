@@ -9,7 +9,7 @@ import json
 import pytest
 
 from tbot.market_calendar import session_for
-from tests._daily_invariants_support import OCC_A, _event, contract, lot, stop_order
+from tests._daily_invariants_support import OCC_A, _event, contract, lot
 from tests._tsla_chart_support import DAY, at, ledger, read_only, view_mod, world
 from tests.test_tsla_chart_page_wiring import run
 
