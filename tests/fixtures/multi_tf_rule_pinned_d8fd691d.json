@@ -1,0 +1,22 @@
+{
+ "functions": {
+  "_evaluate": "1cb9e8ca926b929a60b1857d5430bf1f35f8fb3154e8dd3db46ee6202c10db2c",
+  "_fill": "8fad78d0acd3f6391ea7d537a7d04dad8b8648229d681134217ffb720724e0ec",
+  "_good": "9297822b0c2795c9e3373a4642420247af4e977a26c6e9bf0a53ac2d9ddd8a86",
+  "_mins": "74023e54cd6bacb2059010f2d783dc72583ad1f3fe13e529ad6c1cb3580f7c4f",
+  "_n_slots": "c410a10383ae6d4b536643f04c822fbbe41c8a0a45f8ebe39ab7bdcad3458478",
+  "_prior_data": "69eb0af87d38a83f144249f01ba7580cf7474848f5bf9d72faf0a59d0ce9b359",
+  "_reading": "51cc4c4d19337abdeb506a8b63ed70095f2e86e8f07030b9c2ca47a36268f8b2",
+  "_slots": "718471d9d75bb5beabbcf1108815fc1b40f45a5770dd422e1368fefacc21733c",
+  "_tf_closes": "70b0ed443b9f0d4ec7e84879e495e9016426723c3dd3bda7ac87395c8cde3f94",
+  "_today_vwap": "98e61c0ccd71fcc66133851c8516e476cc70147575d7afdb7560d095d005ff68",
+  "a_signal": "acb483dd0d4b4051ca4d43a8bac2c7470122487d73a5c9ca34cfe7bdcd432320",
+  "d5a_label": "9ba0eba063869ab19aaecda0093bedd5e83dc3b9f2efd54a6841327cbd25d3cc",
+  "evaluate": "8d741da6b5f930b3f3c88a93f0b39df1f5d85619bed8b272c3b4f9b8a0781db9",
+  "first20_range": "8bf0ce87647eef3a7a6b0241e65cebdcb37aa1d601e2b928b54e67edd6ba80c2",
+  "tf_bars": "87a6924fbf84bd8cbfdc84ab44fca07aaa7978f0e295c82c9e34b5856abe7be0",
+  "timeframe_readings": "81b2df4ba33268a460392bdcb37ce29cceac9399c36dea899079a42e92f52864"
+ },
+ "python": "ast.dump sha256 of each FunctionDef",
+ "source": "src/tbot/paper_trading/compute/multi_tf_rule.py at d8fd691d (the live base_tsla)"
+}
