@@ -98,6 +98,8 @@ class DayRecord:
     arms: Any | None = None
     """The evening arms table (W3, 27 Nov 2026: ``scripts/daily_rule_review.py`` ``ArmsReport``): the lines of sections 5b and 5c and their JSON keys; ``None`` = not built.
     It replaces F14's 15%-against-20% table, which stays importable and is no longer drawn."""
+    gap_max: Any | None = None
+    """The gap-max practice copy (7 Dec 2026: :class:`tbot.research.gap_max_shadow.GapMaxReport`): section 5e and the JSON key ``gap_max``; ``None`` = not built."""
     kill3_lines: tuple[str, ...] = ()
     """The Kill-3 report (MONEY-FIGURES, 25 Nov 2026): the lines of :func:`tbot.research.eod_review.kill3_lines`, the SAME lines the
     end-of-day review prints. A report: it stops nothing."""
@@ -409,6 +411,18 @@ def progress_text(strategy: str, snap: Any, entry: Any = None, reason: str | Non
             "the review never freezes by itself (`scripts/review_freeze.py`, with your words).")
 
 
+def render_gap_max_section(report: Any | None) -> list[str]:
+    """Section 5e: the practice exit at the gap's maximum (watch only). ``None``: not built (unknown, not zero)."""
+    head = "## 5e. Practice exit: sell at the gap's maximum (watch only)"
+    if report is None:
+        return [head, "The gap-max practice copy was not built for this record (unknown, not zero).", ""]
+    return [head, "", *report.lines, ""]
+
+
+def gap_max_json(report: Any | None) -> dict[str, Any] | None:
+    return None if report is None else report.json
+
+
 def render_markdown(rec: DayRecord) -> str:
     out: list[str] = []
     w = out.append
@@ -610,6 +624,8 @@ def render_markdown(rec: DayRecord) -> str:
         for line in rec.arms.change_lines:
             w(line)
     w("")
+    for line in render_gap_max_section(rec.gap_max):
+        w(line)
     if rec.stop_pair is not None:
         w("## 5d. The 15% and the 20% stop on the same lots (F14, kept for a caller that builds it; the arms table above supersedes it)")
         w("")
@@ -710,6 +726,7 @@ def record_json(rec: DayRecord) -> dict[str, Any]:
         "target": None if rec.arms is None else rec.arms.json["target"],
         "judging": None if rec.arms is None else rec.arms.json["judging"],
         "arms_history": None if rec.arms is None else rec.arms.json["history"],
+        "gap_max": gap_max_json(rec.gap_max),
         "kill3": list(rec.kill3_lines),
     }
 

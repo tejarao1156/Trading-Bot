@@ -391,14 +391,19 @@ def _stop_memory_applies(values: Mapping[str, Any], profile: Any) -> bool:
     return values.get(P2_SECOND_KEY) is True and values.get("profile") == "paper" and bool(getattr(profile, "stop_second_reading", False))
 
 
-def replay(lot: ArmLot, *, overrides: Mapping[str, Any] | None = None, soft: str | None = None, soft_line: float | None = None) -> Replay:
+def replay(lot: ArmLot, *, overrides: Mapping[str, Any] | None = None, soft: str | None = None, soft_line: float | None = None,
+           extra_rung: Callable[..., Any] | None = None) -> Replay:
     """Walk the lot's fresh bids through the live ``decide`` with the dials of its entry (plus ``overrides``), and, when ``soft`` is ``p4``, the watch-only soft layer.
 
     **The stop's second reading is the live rule, not a copy (LONG-TERM-STOP-2READINGS).** The walk keeps the engine's memory of the lot: ``stop_prev`` is the
     previous fresh printed bid (a fresh memory for each lot and each arm; ``None`` at the fill), handed to ``decide`` as ``stop_previous_bid`` with ``stop_memory`` only
     where the engine's own gate holds (:func:`_stop_memory_applies`), and moved on AFTER the decision by :func:`long_term_exits.next_stop_reading` with the point's own bid
     and age: a stale point neither counts nor resets. At a ``process start`` inside the hold the engine forgets the lot's memory and the lot, opened before that process, has
-    no reading path: the plain stop for the rest of its hold (``Engine._stop_reading``), and so has the walk. The floor's memory and P4's zone reset there too."""
+    no reading path: the plain stop for the rest of its hold (``Engine._stop_reading``), and so has the walk. The floor's memory and P4's zone reset there too.
+
+    ``extra_rung`` (7 Dec 2026, the gap-max practice copy): ``None`` is the replay exactly as it was. A callable ``extra_rung(now=, entry_price=, printed_bid=, quote_age_s=)`` is asked
+    AFTER the live ``decide`` and ONLY when it holds (mode ADD: every live exit stays and the earlier one wins); it returns an object with a ``reason`` (a text that never starts
+    ``long_term_``) or ``None``. The evening arms table never passes one: ``arms_version()`` is unmoved."""
     if soft not in (None, "p4"):
         raise ValueError(f"soft must be None or 'p4', not {soft!r}: the second reading is the live rule (decide with the stop's memory), not a soft layer")
     if lot.path_why:
@@ -451,6 +456,11 @@ def replay(lot: ArmLot, *, overrides: Mapping[str, Any] | None = None, soft: str
         if not _is_hold(decision.reason):
             decided = (point, _reason_text(decision.reason))
             break
+        if extra_rung is not None:
+            extra = extra_rung(now=point.at, entry_price=lot.paid, printed_bid=bid, quote_age_s=point.age_s)
+            if extra is not None and not _is_hold(extra.reason):
+                decided = (point, _reason_text(extra.reason))
+                break
         gain = bid / lot.paid - 1.0
         under = gain <= -line + EDGE_TOLERANCE
         if soft == "p4":

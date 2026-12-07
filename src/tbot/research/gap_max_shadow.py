@@ -45,7 +45,17 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
-from dataclasses import dataclass
+import math
+import re
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from tbot.data.bars import Bar
+from tbot.market_calendar import ET
+from tbot.paper_trading.compute import multi_tf_rule as _rule
+from tbot.research import evening_arms as ea
+from tbot.risk.long_term_take_profit import TAKE_PROFIT_KEY
 
 __all__ = [
     "ALPHA",
@@ -57,6 +67,7 @@ __all__ = [
     "FIRST_COUNTED_DAY",
     "FRESH_AGE_S",
     "GATE_TIMEFRAMES",
+    "LABEL",
     "LOOKS",
     "MIN_CLEAN_SESSIONS",
     "PARITY_TOLERANCE",
@@ -64,6 +75,7 @@ __all__ = [
     "RULE_TAG",
     "RUNGS",
     "TIMEFRAMES",
+    "TITLE",
     "TP_CUTS",
     "TP_DESCRIPTIVE",
     "TP_FAMILY",
@@ -72,11 +84,51 @@ __all__ = [
     "TP_TARGETS",
     "TP_T_MAX",
     "TP_T_MIN",
+    "FinalBar",
+    "GapMaxReport",
+    "GapPeakRung",
+    "HistSeries",
+    "Move",
+    "Parity",
+    "Peak",
+    "PracticeLot",
+    "RungOutcome",
     "RungSpec",
+    "SeriesPoint",
+    "SpotLine",
+    "TargetLot",
+    "TargetOutcome",
     "TargetSpec",
+    "atr14",
+    "bars_known_at",
+    "build_report",
+    "buy_readings",
+    "check_parity",
+    "check_target",
+    "evaluate_day",
+    "evaluate_lot",
+    "evaluate_target",
+    "fill_given_up",
+    "fill_lines",
     "gm_version",
+    "holm_p",
+    "judge",
+    "load_entry_rules",
+    "load_fills",
+    "load_finals",
+    "load_prior",
+    "overnight_move",
+    "paired_lots",
+    "paired_targets",
+    "parse_spot_lines",
+    "peaks",
+    "read_log_tail",
     "rung",
+    "rung_instants",
+    "side_of",
+    "target_for",
     "target_spec",
+    "tercile",
     "tp_version",
 ]
 
@@ -242,3 +294,740 @@ def tp_version() -> str:
         "looks": list(LOOKS), "sessions": MIN_CLEAN_SESSIONS, "alpha": ALPHA, "first": FIRST_COUNTED_DAY.isoformat(),
     }
     return "tp" + hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()[:8]
+
+
+# ================================================================================================================ point-in-time bars and the histogram series
+@dataclass(frozen=True, slots=True)
+class FinalBar:
+    """One version of a one-minute bar and the instant it became final in the bot's bar book (``first_seen`` is when the bot first saw this version)."""
+
+    bar: Bar
+    final_at: dt.datetime
+    first_seen: dt.datetime | None = None
+
+
+def bars_known_at(finals: Sequence[FinalBar], instant: dt.datetime, *, before: dt.datetime | None = None) -> list[Bar]:
+    """The minute bars the bot HAD at ``instant``: for each minute the newest version whose ``final_at`` is not after it, oldest first. ``before`` keeps only bars that open before it."""
+    best: dict[dt.datetime, FinalBar] = {}
+    for f in finals:
+        if f.final_at > instant or (before is not None and f.bar.ts >= before):
+            continue
+        cur = best.get(f.bar.ts)
+        if cur is None or f.final_at >= cur.final_at:
+            best[f.bar.ts] = f
+    return [best[ts].bar for ts in sorted(best)]
+
+
+@dataclass(frozen=True, slots=True)
+class SeriesPoint:
+    """One k-minute bar of today: its index ``j`` (0 = the 09:30 bar), its END, the instant the bot had it (``known_at``), and its MACD histogram, RSI, ATR14 and close (``None`` = unknown)."""
+
+    j: int
+    bar_end: dt.datetime
+    known_at: dt.datetime
+    hist: float | None
+    rsi: float | None = None
+    atr: float | None = None
+    close: float | None = None
+
+
+class HistSeries:
+    """The k-minute series of one session, point in time. Built lazily from the recorded final bars (``build``) or handed explicit points (``from_points``, for tests)."""
+
+    __slots__ = ("_compute", "_n", "_open", "_points", "k")
+
+    def __init__(self, k: int, n: int, points: dict[int, SeriesPoint] | None = None, compute: Callable[[int], SeriesPoint | None] | None = None,
+                 session_open: dt.datetime | None = None) -> None:
+        self.k, self._n, self._points, self._compute, self._open = k, n, points if points is not None else {}, compute, session_open
+
+    @classmethod
+    def from_points(cls, k: int, points: Sequence[SeriesPoint]) -> HistSeries:
+        return cls(k, len(points), {p.j: p for p in points})
+
+    @classmethod
+    def build(cls, finals: Sequence[FinalBar], prior: Sequence[Any], session_open: dt.datetime, session_close: dt.datetime, k: int) -> HistSeries:
+        prior = tuple(prior)                 # one tuple object for the whole series: the gate's prior-data cache is keyed on it
+        minutes = max(0, int((session_close - session_open).total_seconds() // 60))
+        first_final: dict[dt.datetime, dt.datetime] = {}
+        for f in finals:
+            cur = first_final.get(f.bar.ts)
+            if cur is None or f.final_at < cur:
+                first_final[f.bar.ts] = f.final_at
+
+        def compute(j: int) -> SeriesPoint | None:
+            start = session_open + dt.timedelta(minutes=j * k)
+            end = session_open + dt.timedelta(minutes=(j + 1) * k)
+            stamps = [start + dt.timedelta(minutes=i) for i in range(k)]
+            if any(s not in first_final for s in stamps):
+                return SeriesPoint(j, end, end, None)              # a minute of this bar never arrived: unknown, never a made-up bar
+            known = max(end, *(first_final[s] for s in stamps))
+            bars = bars_known_at(finals, known)
+            try:
+                got = _rule.timeframe_readings(bars, prior, session_open, session_close, end, 0, ks=(k,))[0]
+            except ValueError:
+                return SeriesPoint(j, end, known, None)
+            if got.bar_end != end:
+                return SeriesPoint(j, end, known, None)
+            return SeriesPoint(j, end, known, got.macd_hist, got.rsi, None, got.close)
+
+        return cls(k, minutes // k, None, compute, session_open)
+
+    @property
+    def n(self) -> int:
+        return self._n
+
+    def point(self, j: int) -> SeriesPoint | None:
+        if j < 0 or j >= self._n:
+            return None
+        if j not in self._points:
+            self._points[j] = self._compute(j) if self._compute is not None else None            # type: ignore[assignment]
+        return self._points[j]
+
+    def by_end(self, bar_end: dt.datetime) -> SeriesPoint | None:
+        if self._open is not None:
+            delta = (bar_end - self._open).total_seconds() / 60.0
+            if delta <= 0 or delta % self.k:
+                return None
+            return self.point(int(delta // self.k) - 1)
+        for p in self._points.values():
+            if p.bar_end == bar_end:
+                return p
+        return None
+
+
+def side_of(occ_symbol: str) -> int | None:
+    """+1 for a call, -1 for a put, ``None`` for a symbol that is neither."""
+    m = re.fullmatch(r"[A-Z]{1,6}\d{6}([CP])\d{8}", str(occ_symbol or ""))
+    return None if m is None else (1 if m.group(1) == "C" else -1)
+
+
+@dataclass(frozen=True, slots=True)
+class Peak:
+    """A first-peak confirmation: the decision bar ``j``, its END, and the instant the bot had all three bars the peak reads."""
+
+    j: int
+    bar_end: dt.datetime
+    instant: dt.datetime
+
+
+def peaks(series: HistSeries, side: int, fill: dt.datetime, *, first_only: bool = True) -> list[Peak]:
+    """P1 on ``x = side x histogram``: decision bars are those that END after the fill; ``x_t < x_(t-1)`` and ``x_(t-1) >= x_(t-2)``; all three read within today's bars
+    (``t >= 2``); an unknown histogram never fires."""
+    out: list[Peak] = []
+    for t in range(2, series.n):
+        cur = series.point(t)
+        if cur is None or cur.bar_end <= fill:
+            continue
+        a, b = series.point(t - 1), series.point(t - 2)
+        if a is None or b is None or cur.hist is None or a.hist is None or b.hist is None:
+            continue
+        xt, x1, x2 = side * cur.hist, side * a.hist, side * b.hist
+        if xt < x1 and x1 >= x2:
+            out.append(Peak(t, cur.bar_end, max(cur.known_at, a.known_at, b.known_at)))
+            if first_only:
+                break
+    return out
+
+
+def rung_instants(spec: RungSpec, series_by_k: Mapping[int, HistSeries] | None, side: int, fill: dt.datetime) -> tuple[dt.datetime, ...]:
+    """The instants at which ``spec`` may fire (sorted). ``all``: the LATEST first peak, and none when any timeframe has no series or no peak."""
+    if not series_by_k:
+        return ()
+    if spec.kind == "all":
+        inst = []
+        for k in spec.ks:
+            s = series_by_k.get(k)
+            found = [] if s is None else peaks(s, side, fill)
+            if not found:
+                return ()
+            inst.append(found[0].instant)
+        return (max(inst),)
+    s = series_by_k.get(spec.ks[0])
+    if s is None:
+        return ()
+    return tuple(p.instant for p in peaks(s, side, fill, first_only=not spec.require_profit))
+
+
+@dataclass(frozen=True, slots=True)
+class RungDecision:
+    reason: str
+    detail: str
+
+
+class GapPeakRung:
+    """The extra exit handed to ``evening_arms.replay(extra_rung=)``. It fires at the first FRESH, two-sided point at or after an instant, once for each instant; a stale, unaged,
+    one-sided or non-finite bid is not a point and does not use up the instant."""
+
+    def __init__(self, instants: Sequence[dt.datetime], *, name: str, require_profit: bool = False) -> None:
+        self._pending = sorted(instants)
+        self.name = name
+        self.require_profit = require_profit
+        self.reason = REASON_PREFIX + name.lower()
+
+    def __call__(self, *, now: dt.datetime, entry_price: float, printed_bid: float | None, quote_age_s: float | None) -> RungDecision | None:
+        if not self._pending or self._pending[0] > now:
+            return None
+        bid, age = printed_bid, quote_age_s
+        if bid is None or age is None or not (math.isfinite(bid) and math.isfinite(age)) or bid <= 0.0 or age < 0.0 or age > FRESH_AGE_S:
+            return None
+        self._pending = [i for i in self._pending if i > now]
+        if self.require_profit and not bid > entry_price:
+            return None
+        return RungDecision(self.reason, f"the MACD gap's first peak ({self.name}) was confirmed; a practice sale at a fresh bid of ${bid:.2f}")
+
+
+@dataclass(frozen=True, slots=True)
+class Parity:
+    ok: bool | None
+    checked: int
+    why: str | None
+
+
+def check_parity(series_by_k: Mapping[int, HistSeries] | None, rule_record: Mapping[str, Any] | None) -> Parity:
+    """The recomputed histogram and RSI against the readings the gate wrote on the order. ``ok`` None: no record to hold the series to (unknown, never a pass)."""
+    readings = rule_record.get("readings") if isinstance(rule_record, Mapping) else None
+    if not readings or not isinstance(readings, (list, tuple)):
+        return Parity(None, 0, "the order has no record of the gate's readings (rule.readings): parity cannot be checked")
+    checked = 0
+    for r in readings:
+        k = r.get("k")
+        s = (series_by_k or {}).get(k)
+        try:
+            end = dt.datetime.fromisoformat(str(r.get("bar_end")))
+        except ValueError:
+            return Parity(False, checked, f"k={k}: the recorded bar_end {r.get('bar_end')!r} is not a time")
+        pt = None if s is None or end.tzinfo is None else s.by_end(end)
+        if pt is None:
+            return Parity(False, checked, f"k={k}: no bar of ours ends at the recorded bar_end {r.get('bar_end')}")
+        for name, ours, scale in (("macd_hist", pt.hist, 1.0), ("rsi", pt.rsi, 1e3)):
+            rec = r.get(name)
+            if rec is None:
+                continue
+            if ours is None or abs(float(rec) - ours) > PARITY_TOLERANCE * max(1.0, abs(float(rec))) * scale:
+                return Parity(False, checked, f"k={k}: {name} recorded {rec} against ours {ours}")
+        checked += 1
+    return Parity(True, checked, None)
+
+
+# ================================================================================================================ one lot
+@dataclass(frozen=True, slots=True)
+class RungOutcome:
+    name: str
+    fired: bool
+    instants: tuple[dt.datetime, ...]
+    replay: ea.Replay | None
+    d_next: float
+    d_same: float
+
+
+@dataclass(frozen=True, slots=True)
+class PracticeLot:
+    lot: ea.ArmLot
+    side: int | None
+    live: ea.Replay | None
+    rungs: dict[str, RungOutcome] | None
+    judged: bool
+    left_out_why: str | None
+    parity: Parity | None = None
+
+
+def _delta(lot: ea.ArmLot, live: ea.Replay, arm: ea.Replay, model: str) -> float:
+    a, b = arm.dollars(lot, model), live.dollars(lot, model)
+    return 0.0 if a is None or b is None else round(a - b, 2)
+
+
+def evaluate_lot(lot: ea.ArmLot, series_by_k: Mapping[int, HistSeries] | None, rule_record: Mapping[str, Any] | None) -> PracticeLot:
+    """Replay the lot through the live exit (the control) and through the live exit plus each practice rung. The lot is JUDGED only when the live replay is complete, the series exist and
+    the recomputed readings equal the order's record. The rungs are computed whenever the live replay is complete and a series exists (descriptive use)."""
+    side = side_of(lot.occ_symbol)
+    live = ea.replay(lot)
+    if side is None:
+        return PracticeLot(lot, None, live, None, False, "the contract's right (call or put) cannot be read")
+    if not series_by_k:
+        return PracticeLot(lot, side, live, None, False, "no bar series: the bar book has no bar of the day after the fill (unknown, not 'no change')")
+    why = None if live.complete else f"the live replay is incomplete: {live.why}"
+    rungs: dict[str, RungOutcome] = {}
+    for spec in RUNGS:
+        inst = rung_instants(spec, series_by_k, side, lot.opened_at)
+        if not live.complete or not inst:
+            rungs[spec.name] = RungOutcome(spec.name, False, inst, live, 0.0, 0.0)
+            continue
+        arm = ea.replay(lot, extra_rung=GapPeakRung(inst, name=spec.name, require_profit=spec.require_profit))
+        fired = bool(arm.complete and arm.exit is not None and str(arm.exit.reason).startswith(REASON_PREFIX))
+        if not fired:
+            arm = live
+        rungs[spec.name] = RungOutcome(spec.name, fired, inst, arm, _delta(lot, live, arm, "next") if fired else 0.0,
+                                       _delta(lot, live, arm, "same") if fired else 0.0)
+    parity = check_parity(series_by_k, rule_record)
+    if why is None and parity.ok is not True:
+        why = parity.why or "parity with the order's record is not shown"
+    return PracticeLot(lot, side, live, rungs, why is None, why, parity)
+
+
+def paired_lots(outcomes: Sequence[PracticeLot], name: str) -> list[ea.PairedLot]:
+    """``ea.PairedLot`` rows of the JUDGED lots for rung ``name`` (``live_*`` without the rung, ``arm_*`` with it); a lot the rung did not touch is paired with itself (d = 0)."""
+    out = []
+    for o in outcomes:
+        if not o.judged or o.rungs is None or o.live is None:
+            continue
+        r = o.rungs.get(name)
+        if r is None or r.replay is None:
+            continue
+        ln, an = o.live.dollars(o.lot, "next"), r.replay.dollars(o.lot, "next")
+        ls, as_ = o.live.dollars(o.lot, "same"), r.replay.dollars(o.lot, "same")
+        if None in (ln, an, ls, as_):
+            continue
+        out.append(ea.PairedLot(o.lot.day, o.lot.opened_at, o.lot.closed_at, ln, an, ls, as_, o.lot.hand_sale))   # type: ignore[arg-type]
+    return out
+
+
+# ================================================================================================================ the judging rule
+def holm_p(pvalues: Mapping[str, float | None], *, alpha: float, family: Sequence[str] = FAMILY) -> set[str]:
+    """Holm over the whole family: a member with no p-value (``None`` or missing) counts at p = 1."""
+    return ea.holm_reject({n: (1.0 if pvalues.get(n) is None else float(pvalues[n])) for n in family}, alpha=alpha)   # type: ignore[arg-type]
+
+
+def judge(lots_by_name: Mapping[str, Sequence[ea.PairedLot]], *, clean_days: set[dt.date], first_day: dt.date | None = None,
+          family: Sequence[str] = FAMILY) -> dict[str, ea.Judgement]:
+    """The pre-registered read of this family (own count, K = len(family)): the same steps as ``evening_arms.judge_family`` with this module's constants.
+    Lots opened before the LATER of ``first_day`` and ``FIRST_COUNTED_DAY`` never count; days outside ``clean_days`` are excluded and counted."""
+    cutoff = max(first_day, FIRST_COUNTED_DAY) if first_day is not None else FIRST_COUNTED_DAY
+    prepared: dict[str, tuple[list[ea.PairedLot], int]] = {}
+    for name in family:
+        eligible = [x for x in lots_by_name.get(name, ()) if x.day >= cutoff]
+        excluded = len({x.day for x in eligible if x.day not in clean_days})
+        prepared[name] = ([x for x in eligible if x.day in clean_days], excluded)
+    stats: dict[str, dict[str, Any]] = {}
+    p_help: dict[str, float | None] = {}
+    p_hurt: dict[str, float | None] = {}
+    for name, (lots, _) in prepared.items():
+        wins = ea._windows(lots)
+        n_win = len(wins)
+        sessions = len({x.day for x in lots})
+        read = 2 if n_win >= LOOKS[1] else 1 if n_win >= LOOKS[0] else None
+        stats[name] = {"windows": n_win, "sessions": sessions, "read": read}
+        if read is None:
+            continue
+        keep = LOOKS[read - 1]
+        ordered = sorted(wins, key=lambda g: min(x.opened_at for x in g))[:keep]
+        judged = [x for g in ordered for x in g]
+        js = len({x.day for x in judged})
+        if js < MIN_CLEAN_SESSIONS:
+            stats[name].update(read=None, judged_sessions=js, judged_windows=keep)
+            continue
+        stats[name]["judged"] = judged
+        mean, se, sess = ea._stats(ea._window_effects(judged, "next"))
+        if mean is not None and se is not None and se > 0 and sess >= 2:
+            t = mean / se
+            stats[name].update(mean=mean, t=t)
+            ph, pu = ea._t_sf(t, sess - 1), ea._t_sf(-t, sess - 1)
+            if ph is not None and pu is not None:
+                p_help[name], p_hurt[name] = ph, pu
+                stats[name].update(p_help=ph, p_hurt=pu)
+        elif mean is not None:
+            stats[name].update(mean=mean)
+    rej_help, rej_hurt = holm_p(p_help, alpha=ALPHA, family=family), holm_p(p_hurt, alpha=ALPHA, family=family)
+    out: dict[str, ea.Judgement] = {}
+    for name, (_, excluded) in prepared.items():
+        s = stats[name]
+        if s["read"] is None:
+            if "judged_sessions" in s:
+                note = (f"the first {s['judged_windows']} windows lie on only {s['judged_sessions']} clean session(s) ({s['windows']} window(s) and "
+                        f"{s['sessions']} clean session(s) in all); a read needs those windows on {MIN_CLEAN_SESSIONS} sessions")
+            else:
+                note = f"{s['windows']} window(s) and {s['sessions']} clean session(s); a read needs {LOOKS[0]} windows and {MIN_CLEAN_SESSIONS} sessions"
+            out[name] = ea.Judgement(name, "not read yet", s["windows"], s["sessions"], excluded, None, {}, note=note)
+            continue
+        verdict, conds = "no pass", {}
+        for sign, rejected, word in ((1, rej_help, "helps"), (-1, rej_hurt, "hurts")):
+            tried = ea._conditions(s["judged"], sign, name in rejected)
+            if name in rejected and all(ok for ok, _ in tried.values()):
+                verdict, conds = word, tried
+                break
+            if not conds:
+                conds = tried if sign > 0 else conds
+        if verdict == "no pass" and not conds:
+            conds = ea._conditions(s["judged"], 1, False)
+        out[name] = ea.Judgement(name, verdict, s["windows"], s["sessions"], excluded, s["read"], conds, mean=s.get("mean"), t=s.get("t"),
+                                 p_help=s.get("p_help"), p_hurt=s.get("p_hurt"), holm_help=name in rej_help, holm_hurt=name in rej_hurt)
+    return out
+
+
+# ================================================================================================================ Part E: his custom sell price
+def atr14(bars: Sequence[Bar]) -> float | None:
+    """R-D's ``rd_lib.atr14`` at the newest bar: the mean true range of the last 14 bars of ONE continuous series (the first bar's true range is ``high - low``). Fewer than
+    14 bars, or a non-finite value among the last 15, is unknown (``None``), never a short mean and never zero."""
+    if len(bars) < 14:
+        return None
+    window = bars[-15:]
+    if any(not all(isinstance(x, (int, float)) and math.isfinite(x) for x in (b.high, b.low, b.close)) for b in window):
+        return None
+    trs = []
+    for i, b in enumerate(bars):
+        if i == 0:
+            trs.append(b.high - b.low)
+        else:
+            c = bars[i - 1].close
+            trs.append(max(b.high - b.low, abs(b.high - c), abs(b.low - c)))
+    return sum(trs[-14:]) / 14.0
+
+
+def tercile(name: str, value: float | None) -> int | None:
+    """0 (low), 1 (mid) or 2 (high) by the pinned cut points of ``name`` (``<=`` the first cut is low, ``<=`` the second mid); ``None`` for an unknown value."""
+    if value is None or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    lo, hi = TP_CUTS[name]
+    return 0 if value <= lo else 1 if value <= hi else 2
+
+
+def check_target(t: float) -> float:
+    """A target outside the setting's range would be read by the live reader as 0.15 without a word: it is refused here."""
+    if isinstance(t, bool) or not isinstance(t, (int, float)) or not (TP_T_MIN <= t <= TP_T_MAX):
+        raise ValueError(f"take-profit {t!r} is outside {TP_T_MIN} to {TP_T_MAX}: the live reader would silently read 0.15")
+    return float(t)
+
+
+def target_for(spec: TargetSpec, readings: Mapping[str, float | None]) -> tuple[float, bool]:
+    """``(T, known)``: the target of ``spec`` for these readings and whether every reading it needs was known. An unknown reading sets the control's 15% and is counted."""
+    if spec.measure == "FIXED":
+        return float(spec.fixed), True            # type: ignore[arg-type]
+    if spec.measure == "BOTH":
+        a, b = tercile(f"HG{spec.k}", readings.get(f"HG{spec.k}")), tercile(f"RG{spec.k}", readings.get(f"RG{spec.k}"))
+        if a is None or b is None:
+            return CONTROL_T, False
+        return (BOTH_HIGH_T if a == 2 and b == 2 else BOTH_LOW_T if a == 0 and b == 0 else CONTROL_T), True
+    cell = tercile(f"{spec.measure}{spec.k}", readings.get(f"{spec.measure}{spec.k}"))
+    if cell is None:
+        return CONTROL_T, False
+    return TP_MAPS[spec.map][cell], True          # type: ignore[index]
+
+
+def buy_readings(finals: Sequence[FinalBar], prior: Sequence[Any], session_open: dt.datetime, session_close: dt.datetime, fill: dt.datetime, side: int,
+                 ks: Sequence[int] = TIMEFRAMES) -> dict[str, float | None]:
+    """HG_k, RG_k and HP_k on the newest k-bar the bot HAD at the buy (known by the fill). ATR14 runs over one continuous k-bar series: the last three usable prior sessions, then today."""
+    prior = tuple(prior)
+    out: dict[str, float | None] = {}
+    today = session_open.astimezone(ET).date()
+    earlier = sorted((s for s in prior if s.date < today), key=lambda s: s.date)[-3:]
+    for k in ks:
+        for name in (f"HG{k}", f"RG{k}", f"HP{k}"):
+            out[name] = None
+        series = HistSeries.build(finals, prior, session_open, session_close, k)
+        j = int((fill - session_open).total_seconds() // 60) // k - 1
+        while j >= 0:
+            p = series.point(j)
+            if p is not None and p.known_at <= fill:
+                break
+            j -= 1
+        p = series.point(j) if j >= 0 else None
+        if p is None or p.hist is None:
+            continue
+        if p.rsi is not None:
+            out[f"RG{k}"] = side * (p.rsi - 50.0)
+        if p.close is not None and p.close > 0:
+            out[f"HP{k}"] = side * p.hist / p.close
+        todays = _rule.tf_bars(bars_known_at(finals, p.known_at), session_open, session_close, k, p.bar_end)
+        chain: list[Bar] = []
+        for s in earlier:
+            chain.extend(_rule.tf_bars(s.bars, s.session_open, s.session_close, k, None))
+        atr = atr14(chain + todays)
+        if atr is not None and atr > 0:
+            out[f"HG{k}"] = side * p.hist / atr
+    return out
+
+
+@dataclass(frozen=True, slots=True)
+class TargetOutcome:
+    name: str
+    t: float
+    known: bool
+    replay: ea.Replay | None
+    complete: bool
+    d_next: float
+    d_same: float
+
+
+def evaluate_target(lot: ea.ArmLot, spec: TargetSpec, readings: Mapping[str, float | None]) -> TargetOutcome:
+    """Replay the lot with ONLY the take-profit changed (``overrides``): the stop, the floor and the same-day sale are the live ones. The live reader must read T back as T."""
+    t, known = target_for(spec, readings)
+    check_target(t)
+    if lot.dials is not None and getattr(lot.dials, "values", None):
+        from tbot.paper_trading.compute.long_term import profile_from_config
+
+        if profile_from_config({**dict(lot.dials.values), TAKE_PROFIT_KEY: t}).take_profit_fraction != t:
+            raise ValueError(f"the live reader did not read take-profit {t} back as {t}")
+    live = ea.replay(lot)
+    arm = live if t == CONTROL_T else ea.replay(lot, overrides={TAKE_PROFIT_KEY: t})
+    ok = live.complete and arm.complete
+    return TargetOutcome(spec.name, t, known, arm, ok, _delta(lot, live, arm, "next") if ok else 0.0, _delta(lot, live, arm, "same") if ok else 0.0)
+
+
+@dataclass(frozen=True, slots=True)
+class TargetLot:
+    lot: ea.ArmLot
+    outcomes: dict[str, TargetOutcome]
+    judged: bool
+    why: str | None
+
+
+def paired_targets(tlots: Sequence[TargetLot], name: str) -> list[ea.PairedLot]:
+    out = []
+    for x in tlots:
+        o = x.outcomes.get(name)
+        if not x.judged or o is None or not o.complete or o.replay is None:
+            continue
+        live = ea.replay(x.lot)
+        vals = (live.dollars(x.lot, "next"), o.replay.dollars(x.lot, "next"), live.dollars(x.lot, "same"), o.replay.dollars(x.lot, "same"))
+        if None in vals:
+            continue
+        out.append(ea.PairedLot(x.lot.day, x.lot.opened_at, x.lot.closed_at, vals[0], vals[1], vals[2], vals[3], x.lot.hand_sale))   # type: ignore[arg-type]
+    return out
+
+
+# ---------------------------------------------------------------------------------------------------------- E3: what the spread cost on the real fills
+def fill_given_up(rec: Mapping[str, Any]) -> dict[str, Any]:
+    """What one paper fill gave up against the middle of the market, and its concession against the touch. Unknown (``None``, with the reason) when the touch, the spread or the price
+    is missing: never a zero. ``spread_at_fill`` is in premium units."""
+    side = str(rec.get("side") or "").upper()
+    price, touch, spread, qty = rec.get("price"), rec.get("touch_price"), rec.get("spread_at_fill"), rec.get("qty") or 1
+    need = {"price": price, "touch_price": touch, "spread_at_fill": spread}
+    missing = [n for n, v in need.items() if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v)]
+    if side not in ("BUY", "SELL") or missing:
+        return {"given_up_usd": None, "concession_usd": None, "why": "unknown: " + (", ".join(missing) if missing else f"side {side!r}") + " not recorded"}
+    half = spread / 2.0
+    if side == "BUY":
+        given, conc = (price - (touch - half)) * 100.0 * qty, (price - touch) * 100.0 * qty
+    else:
+        given, conc = ((touch + half) - price) * 100.0 * qty, (touch - price) * 100.0 * qty
+    return {"given_up_usd": round(given, 2), "concession_usd": round(conc, 2), "why": None}
+
+
+def fill_lines(fills: Sequence[Mapping[str, Any]]) -> list[str]:
+    """The day file's fill-quality line (descriptive only)."""
+    rows = [fill_given_up(f) for f in fills]
+    known = [r["given_up_usd"] for r in rows if r["given_up_usd"] is not None]
+    head = ("Paper fills at the touch: this is what the spread cost, not a saving. Whether a mid limit would fill is not measured; this line changes no order and "
+            "is never ranked.")
+    if not rows:
+        return [head, "No fill of a `long_term` lot is on record for this session (unknown, not zero)."]
+    total = f"${sum(known):,.2f} given up to the half spread on {len(known)} fill(s)" if known else "no fill has a touch and a spread on record"
+    return [head, f"{len(rows)} fill(s): {total}; {len(rows) - len(known)} unknown (no touch record)."]
+
+
+# ================================================================================================================ the bot's own log of the second price
+@dataclass(frozen=True, slots=True)
+class SpotLine:
+    at: dt.datetime
+    price: float
+
+
+_SPOT = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) ET\s+INFO\s+spot: \S+ \$([0-9][0-9,]*\.?[0-9]*) \((?:uncorroborated, one source|agree to \$[0-9.]+)\)")
+
+
+def parse_spot_lines(text: str) -> list[SpotLine]:
+    """The bot's ``spot:`` log lines (the producer is ``RotatingSpot.describe``). A line in another shape is skipped, never read as a price."""
+    out = []
+    for line in str(text or "").splitlines():
+        m = _SPOT.match(line.strip())
+        if m:
+            out.append(SpotLine(dt.datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=ET), float(m.group(2).replace(",", ""))))
+    return out
+
+
+@dataclass(frozen=True, slots=True)
+class Move:
+    pct: float | None
+    why: str | None
+
+
+def overnight_move(spots: Sequence[SpotLine], *, prev_close_at: dt.datetime | None, prev_close: float | None, until: dt.datetime, max_age_s: float = 600.0) -> Move:
+    """The move from yesterday's close to the last quote of the bot's own log within ``max_age_s`` before ``until``. The bot asks the second price only from 04:00 to 20:00 ET: with no
+    quote near ``until`` the move is unknown with that reason, never zero."""
+    if prev_close is None or prev_close_at is None or not prev_close > 0:
+        return Move(None, "not read: yesterday's close is not known")
+    near = [s for s in spots if until - dt.timedelta(seconds=max_age_s) <= s.at <= until]
+    if not near:
+        return Move(None, "not read: the bot asks nothing from 20:00 to 04:00 and no quote of its own log lies within "
+                          f"{max_age_s / 60:.0f} minutes before {until.astimezone(ET):%H:%M} ET")
+    return Move(100.0 * (near[-1].price / prev_close - 1.0), None)
+
+
+def read_log_tail(path: Any, *, max_bytes: int = 4_000_000) -> str:
+    """The last ``max_bytes`` of a log file as text ('' for a file that cannot be read). Read only."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            fh.seek(max(0, size - max_bytes))
+            return fh.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+# ================================================================================================================ the day file
+TITLE = "Practice exit: sell at the gap's maximum (watch only)"
+LABEL = ("Hindsight on recorded fresh bids, one a cycle: a replay is not a fill model, and nothing here sells anything. Every lot is replayed by the live exit function; the practice "
+         "adds ONE more exit (the first peak of the MACD gap, the earlier exit wins) and the table prints what it would have made beside what the live exit made. Practice dollars "
+         "are never added to real dollars. A pass is a proposal for his word.")
+
+
+@dataclass(frozen=True, slots=True)
+class GapMaxReport:
+    lines: tuple[str, ...]
+    json: dict
+    notes: tuple[str, ...] = field(default=())
+
+
+def _money(v: float | None) -> str:
+    return "n/a" if v is None else f"{'-' if v < 0 else '+'}${abs(v):,.2f}"
+
+
+def _lot_json(o: PracticeLot) -> dict[str, Any]:
+    return {"day": o.lot.day.isoformat(), "occ": o.lot.occ_symbol, "opened_at": o.lot.opened_at.isoformat(), "judged": o.judged, "left_out_why": o.left_out_why,
+            "hand_sale": o.lot.hand_sale,
+            "rungs": None if o.rungs is None else {n: {"fired": r.fired, "instants": [i.isoformat() for i in r.instants], "d_next": r.d_next, "d_same": r.d_same}
+                                                    for n, r in o.rungs.items()}}
+
+
+def _judgement_json(j: ea.Judgement) -> dict[str, Any]:
+    return {"verdict": j.verdict, "read": j.read, "windows": j.windows, "sessions": j.sessions, "excluded_sessions": j.excluded_sessions, "mean": j.mean, "t": j.t,
+            "p_help": j.p_help, "p_hurt": j.p_hurt, "holm_help": j.holm_help, "holm_hurt": j.holm_hurt, "note": j.note,
+            "conditions": {k: {"ok": ok, "text": text} for k, (ok, text) in j.conditions.items()}}
+
+
+def build_report(days: Mapping[dt.date, Sequence[PracticeLot]], *, clean_days: set[dt.date], first_day: dt.date | None = None, version_start: dt.date | None = None,
+                 targets: Mapping[dt.date, Sequence[TargetLot]] | None = None, fills: Sequence[Mapping[str, Any]] | None = None,
+                 context: Mapping[str, Any] | None = None) -> GapMaxReport:
+    """Section 5e of the day file and its JSON. The judged members are ``GM_ALL`` and ``GM_5`` (K = 2) and, as a second family with its own count, ``TG_HG5`` and ``TG_BOTH5``;
+    everything else is descriptive and never ranked. A lot that could not be read says why and is never counted as 'no change'."""
+    start = version_start or first_day
+    every = [o for d in sorted(days) for o in days[d]]
+    paired = {name: paired_lots(every, name) for name in RUNGS_NAMES}
+    judging = judge({n: paired[n] for n in FAMILY}, clean_days=clean_days, first_day=start)
+    t_every = [x for d in sorted(targets or {}) for x in (targets or {})[d]]
+    t_judging = judge({n: paired_targets(t_every, n) for n in TP_FAMILY}, clean_days=clean_days, first_day=start, family=TP_FAMILY) if t_every or targets is not None else {}
+    lines = [f"**{TITLE}.** Version {gm_version()}, tag {RULE_TAG}; counted from {max(start, FIRST_COUNTED_DAY) if start else FIRST_COUNTED_DAY:%a %d %b %Y}.", "", LABEL, "",
+             f"Judged (K = {len(FAMILY)}): {', '.join(FAMILY)}. Descriptive, never ranked: {', '.join(DESCRIPTIVE)}.", ""]
+    n_lots = len(every)
+    n_judged = sum(1 for o in every if o.judged)
+    lines.append(f"{n_lots} lot(s) read, {n_judged} judged, {n_lots - n_judged} not judged.")
+    for o in every:
+        if not o.judged:
+            lines.append(f"- {o.lot.occ_symbol} {o.lot.opened_at.astimezone(ET):%a %H:%M}: not judged: {o.left_out_why}")
+    lines += ["", "| Rung | Judged lots | Fired | Mean change, next fill | Mean change, deciding bid | Sum, next fill (practice dollars, apart from real) |", "|---|---|---|---|---|---|"]
+    rung_json: dict[str, Any] = {}
+    for spec in RUNGS:
+        rows = [(o, o.rungs[spec.name]) for o in every if o.judged and o.rungs is not None]
+        fired = [r for _, r in rows if r.fired]
+        sn, ss = sum(r.d_next for _, r in rows), sum(r.d_same for _, r in rows)
+        mean_n = None if not rows else sn / len(rows)
+        mean_s = None if not rows else ss / len(rows)
+        tag = "judged" if spec.judged else "descriptive"
+        lines.append(f"| {spec.name} ({tag}) | {len(rows)} | {len(fired)} | {_money(mean_n)} | {_money(mean_s)} | {_money(sn if rows else None)} |")
+        rung_json[spec.name] = {"judged": spec.judged, "lots": len(rows), "fired": len(fired), "sum_next": sn if rows else None, "sum_same": ss if rows else None}
+    lines += ["", "**The judging read (own count, never pooled with the evening arms):**", *ea.render_judging_lines(judging)]
+    if t_judging:
+        lines += ["", f"**His custom sell price ({TP_TAG}, version {tp_version()}; own count, K = {len(TP_FAMILY)}):** the take-profit target set at the buy from the size of the MACD gap; "
+                  "the stop, the floor and the same-day sale are the live ones.", *ea.render_judging_lines(t_judging)]
+    lines += ["", *fill_lines(list(fills or []))]
+    ctx = dict(context or {})
+    if ctx:
+        lines += ["", "Context (descriptive): " + "; ".join(f"{k}: {v}" for k, v in ctx.items())]
+    js = {"version": gm_version(), "tag": RULE_TAG, "tp_version": tp_version(), "tp_tag": TP_TAG, "family": list(FAMILY), "descriptive": list(DESCRIPTIVE),
+          "tp_family": list(TP_FAMILY), "first_counted_day": FIRST_COUNTED_DAY.isoformat(), "version_start": None if start is None else start.isoformat(),
+          "judging": {n: _judgement_json(j) for n, j in judging.items()}, "tp_judging": {n: _judgement_json(j) for n, j in t_judging.items()},
+          "rungs": rung_json, "lots": [_lot_json(o) for o in every],
+          "targets": [{"day": x.lot.day.isoformat(), "occ": x.lot.occ_symbol, "judged": x.judged, "why": x.why,
+                       "arms": {n: {"t": o.t, "known": o.known, "d_next": o.d_next, "d_same": o.d_same} for n, o in x.outcomes.items()}} for x in t_every],
+          "fills": [dict(f, **fill_given_up(f)) for f in (fills or [])], "context": ctx}
+    return GapMaxReport(tuple(lines), js)
+
+
+RUNGS_NAMES = tuple(r.name for r in RUNGS)
+
+
+# ================================================================================================================ read-only loaders (the review script hands them its own connection and folder)
+def load_finals(data_dir: Any, last_day: dt.date, *, sessions: int = 45) -> dict[dt.date, tuple[FinalBar, ...]]:
+    """Every one-minute bar version of the bot's own Webull record that was ever served final (``final_at`` set, the real-time tier), by Eastern day, through ``last_day``. Read only."""
+    from tbot.storage.bar_book import BarBook
+
+    end = dt.datetime.combine(last_day, dt.time(23, 59), tzinfo=ET)
+    out: dict[dt.date, list[FinalBar]] = {}
+    for v in BarBook(data_dir).load_versions("TSLA", "webull", as_of=end, sessions=sessions):
+        if v.final_at is None or v.delay_minutes != 0:
+            continue
+        out.setdefault(v.bar.ts.astimezone(ET).date(), []).append(FinalBar(v.bar, v.final_at, v.first_seen))
+    return {d: tuple(v) for d, v in out.items()}
+
+
+def load_prior(data_dir: Any, day: dt.date, session_open: dt.datetime) -> tuple[Any, ...]:
+    """The prior sessions as the gate had them at the open of ``day`` (the gate's recipe: the union of the usable and the first-20 sets, as of the open)."""
+    from tbot.market_calendar import session_for
+    from tbot.paper_trading.data.multi_tf_inputs import PriorSessionLoader
+    from tbot.storage.bar_book import BarBook
+
+    found = PriorSessionLoader(BarBook(data_dir)).prior_sessions(session_open, as_of=session_open)
+    union: dict[dt.date, Any] = {}
+    for rec in (*found.usable, *found.first20):
+        union.setdefault(rec.day, rec)
+    built = []
+    for d in sorted(union):
+        s = session_for(d)
+        if s is not None:
+            built.append(_rule.SessionBars(s.open, s.close, union[d].bars))
+    return tuple(built)
+
+
+def load_entry_rules(conn: Any, day: dt.date) -> dict[str, dict[str, Any]]:
+    """``{order id: meta.long_term.rule}`` of the ``long_term`` ENTRY orders of the Eastern ``day`` (SELECT only; the newest event of an order that carried a rule)."""
+    lo = (dt.datetime.combine(day, dt.time(0, 0), tzinfo=ET) - dt.timedelta(days=1)).astimezone(dt.UTC).isoformat()
+    hi = dt.datetime.combine(day + dt.timedelta(days=2), dt.time(0, 0), tzinfo=ET).astimezone(dt.UTC).isoformat()
+    out: dict[str, dict[str, Any]] = {}
+    for row in conn.execute("SELECT order_id, payload_json, venue FROM order_events WHERE recorded_at >= ? AND recorded_at < ? ORDER BY event_id", (lo, hi)):
+        if row["venue"] != "webull":
+            continue
+        try:
+            meta = (json.loads(row["payload_json"]) or {}).get("meta") or {}
+        except (TypeError, ValueError, AttributeError):
+            continue
+        detail = meta.get("long_term") if isinstance(meta, dict) else None
+        if not isinstance(meta, dict) or meta.get("exit") or meta.get("strategy") != "long_term" or not isinstance(detail, dict):
+            continue
+        if isinstance(detail.get("rule"), dict):
+            out[str(row["order_id"])] = detail["rule"]
+    return out
+
+
+def load_fills(conn: Any, day: dt.date) -> list[dict[str, Any]]:
+    """The Webull fills of the Eastern ``day`` with the touch and the spread the ledger recorded (SELECT only). An ESTIMATED spread is read as unknown."""
+    out = []
+    for row in conn.execute("SELECT order_id, qty, price, spread_at_fill, spread_estimated, touch_price, limit_price, filled_at FROM fill WHERE venue = 'webull'"):
+        try:
+            at = dt.datetime.fromisoformat(str(row["filled_at"]))
+        except ValueError:
+            continue
+        if at.tzinfo is None or at.astimezone(ET).date() != day or not row["qty"]:
+            continue
+        out.append({"order_id": str(row["order_id"]), "side": "BUY" if row["qty"] > 0 else "SELL", "qty": abs(int(row["qty"])), "price": row["price"],
+                    "spread_at_fill": None if row["spread_estimated"] else row["spread_at_fill"], "touch_price": row["touch_price"], "limit_price": row["limit_price"]})
+    return out
+
+
+def evaluate_day(lots: Sequence[tuple[ea.ArmLot, str | None]], finals: Sequence[FinalBar], prior: Sequence[Any], session_open: dt.datetime, session_close: dt.datetime,
+                 rules: Mapping[str, Mapping[str, Any]]) -> tuple[list[PracticeLot], list[TargetLot]]:
+    """One session: the practice replay and the target arms of every lot, sharing one series for each timeframe."""
+    prior = tuple(prior)
+    series = {k: HistSeries.build(finals, prior, session_open, session_close, k) for k in TIMEFRAMES} if finals else {}
+    practice: list[PracticeLot] = []
+    tlots: list[TargetLot] = []
+    for lot, order_id in lots:
+        rec = rules.get(order_id) if order_id else None
+        out = evaluate_lot(lot, series, rec)
+        practice.append(out)
+        side = out.side
+        if side is None or not out.judged:
+            tlots.append(TargetLot(lot, {}, False, out.left_out_why))
+            continue
+        readings = buy_readings(finals, prior, session_open, session_close, lot.opened_at, side)
+        tlots.append(TargetLot(lot, {s.name: evaluate_target(lot, s, readings) for s in TP_TARGETS}, True, None))
+    return practice, tlots

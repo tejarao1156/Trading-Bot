@@ -16,12 +16,18 @@ ARMS_VERSION_AT_THE_BASE = "wa425bfd0d"
 """``arms_version()`` at ``0b1c048f``, the head this build started from. A change to the evening arms' constants moves it on purpose and moves this pin with it."""
 
 
-def _sbk(*, peak5=True, peak15=True, peak1=True, hists=None):
-    """Series of 1, 5 and 15 minutes whose first peaks (fill 10:20) are confirmed at 10:25 (k5), 10:45 (k15) and 10:22 (k1)."""
-    s1 = [0.0] * 52 + [1.0, 2.0, 1.0] if peak1 else [0.0] * 52 + [1.0, 2.0, 3.0]     # j52 = 10:23?  see below: bars end 09:31 + j
-    s5 = [0, 0, 0, 0, 1.0, 2.0, 1.0, 0.5, 0.2, 0.0] if peak5 else [0, 0, 0, 0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
-    s15 = [0, 0, 1.0, 2.0, 1.0, 0.5] if peak15 else [0, 0, 1.0, 2.0, 3.0, 4.0]
-    return {1: series(1, s1), 5: series(5, s5), 15: series(15, s15)}
+def _sbk(*, peak5=True, peak15=True, peak1=True, sign=1):
+    """Series of 1, 5 and 15 minutes for a fill at 10:20. First peaks: k1 confirmed by the bar ending 10:21 (known 10:21:40), k5 by the bar ending 10:25 (known 10:25:40),
+    k15 by the bar ending 10:30 (known 10:30:40). ``sign`` -1 gives the mirror (a put's falling histogram)."""
+    s1 = [0.0] * 49 + ([1.0, 2.0, 1.5] if peak1 else [1.0, 2.0, 3.0])
+    s5 = [0.0] * 9 + ([1.0, 2.0, 1.5, 1.0, 0.5, 0.2] if peak5 else [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    s15 = [0.0, 1.0, 2.0, 1.5, 1.0] if peak15 else [0.0, 1.0, 2.0, 3.0, 4.0]
+    return {1: series(1, [sign * x for x in s1]), 5: series(5, [sign * x for x in s5]), 15: series(15, [sign * x for x in s15])}
+
+
+def _good(sbk):
+    """The order's record of the gate's readings, equal to the series at bar 5 of each timeframe."""
+    return {"readings": [{"k": k, "bar_end": sbk[k].point(5).bar_end.isoformat(), "macd_hist": sbk[k].point(5).hist, "rsi": None} for k in (1, 5, 15)]}
 
 
 # ---------------------------------------------------------------------------- the keyword on the live replay
@@ -71,9 +77,9 @@ def test_the_extra_rung_is_asked_only_when_the_live_exit_holds_and_with_the_poin
 def test_the_practice_exit_sold_a_lot_the_live_exit_had_already_sold():
     """The rung never overrides a live sale: a lot that reached its target at 10:40 sells there, practice or not; d is zero and the rung did not fire."""
     m = gm()
-    x = lot(held=path_from(("10:21", "10:39", 8.0), ("10:40", "15:45", 9.5)))
+    x = lot(held=path_from(("10:21", "10:22", 8.0), ("10:23", "15:45", 9.5)))       # +18.75% at 10:23: before the rung's first instant (10:25:40)
     out = m.evaluate_lot(x, _sbk(), None)
-    for name in ("GM_5", "GM_1"):
+    for name in ("GM_5", "GM_ALL"):
         r = out.rungs[name]
         assert r.fired is False
         assert r.d_next == 0.0 and r.d_same == 0.0
@@ -108,9 +114,10 @@ def test_a_restart_inside_the_hold_changed_the_practice_exit():
 
 def test_the_all_timeframes_rung_fires_at_the_latest_peak_and_a_missing_one_means_no_rung():
     m = gm()
-    x = lot(held=path_from(("10:21", "10:44", 8.0), ("10:45", "10:45", 8.6), ("10:46", "15:45", 8.2)))
+    x = lot(held=path_from(("10:21", "10:30", 8.0), ("10:31", "10:31", 8.6), ("10:32", "15:45", 8.5)))
     all_ = m.evaluate_lot(x, _sbk(), None).rungs["GM_ALL"]
-    assert all_.fired is True and all_.replay.exit.decided_at == at("10:45")          # k15's peak is the latest (10:45:40 known)... first fresh point at/after it is 10:46?
+    assert all_.instants == (at("10:30:40"),)            # the latest of 10:21:40, 10:25:40 and 10:30:40
+    assert all_.fired is True and all_.replay.exit.decided_at == at("10:31")
     none = m.evaluate_lot(x, _sbk(peak15=False), None).rungs["GM_ALL"]
     assert none.fired is False and none.d_next == 0.0 and none.instants == ()
 
@@ -129,7 +136,7 @@ def test_the_practice_lot_changes_nothing_on_the_live_replay():
 def test_a_put_lot_reads_the_put_side_through_the_whole_evaluation():
     """A put with a falling histogram peaks; the same series for a call does not. The side is read from the contract."""
     m = gm()
-    falling = {1: series(1, [0.0] * 52 + [-1.0, -2.0, -1.0]), 5: series(5, [0, 0, 0, 0, -1.0, -2.0, -1.0, -0.5]), 15: series(15, [0, 0, -1.0, -2.0, -1.0, -0.5])}
+    falling = _sbk(sign=-1)
     held = path_from(("10:21", "10:26", 8.0), ("10:27", "10:27", 8.4), ("10:28", "15:45", 8.2))
     put = m.evaluate_lot(lot(held=held, occ="TSLA261218P00400000"), falling, None)
     call = m.evaluate_lot(lot(held=held, occ="TSLA261218C00400000"), falling, None)
@@ -141,7 +148,8 @@ def test_a_hand_sold_lot_counted_as_the_rules_exit():
     """A lot he sold by hand is replayed by the rules' exit (the replay ignores his Sell), labelled, and flagged for the 'rules-sold lots alone' condition."""
     m = gm()
     x = lot(held=path_from(("10:21", "15:45", 8.0)), reason="operator_manual")
-    out = m.evaluate_lot(x, _sbk(), None)
+    sbk = _sbk()
+    out = m.evaluate_lot(x, sbk, _good(sbk))
     assert out.lot.hand_sale is True
     pl = m.paired_lots([out], "GM_5")
     assert pl and pl[0].hand_sale is True
@@ -159,7 +167,7 @@ def test_a_lot_whose_parity_failed_or_is_unknown_is_not_judged():
     m = gm()
     sbk = _sbk()
     x = lot(held=path_from(("10:21", "10:26", 8.0), ("10:27", "10:27", 8.4), ("10:28", "15:45", 8.2)))
-    good = {"readings": [{"k": k, "bar_end": sbk[k].point(5).bar_end.isoformat(), "macd_hist": sbk[k].point(5).hist, "rsi": None} for k in (1, 5, 15)]}
+    good = _good(sbk)
     assert m.evaluate_lot(x, sbk, good).judged is True
     bad = {"readings": [dict(r, macd_hist=(r["macd_hist"] or 0.0) + 1.0) for r in good["readings"]]}
     out = m.evaluate_lot(x, sbk, bad)

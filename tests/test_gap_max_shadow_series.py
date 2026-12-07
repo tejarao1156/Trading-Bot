@@ -119,9 +119,9 @@ def test_the_all_timeframes_rung_waited_for_the_wrong_instant():
     spec = m.rung("GM_ALL")
     s1 = series(1, [0.0] * 40 + [1.0, 2.0, 1.0])          # decision bars after the fill (10:03 = j 33): peak confirmed at j42, ends 10:12, known 10:12:40
     s5 = series(5, [0, 0, 0, 0, 1.0, 2.0, 1.5])           # j6 ends 10:05, known 10:05:40
-    s15 = series(15, [0, 0, 1.0, 2.0, 1.0])               # j4 ends 10:30, known 10:30:40
+    s15 = series(15, [0, 0, 1.0, 2.0, 1.0])               # j4 ends 10:45, known 10:45:40
     ins = m.rung_instants(spec, {1: s1, 5: s5, 15: s15}, 1, FILL)
-    assert ins == (at("10:30") + dt.timedelta(seconds=40),)
+    assert ins == (at("10:45") + dt.timedelta(seconds=40),)
     # one timeframe never peaks: no rung at all (never the others' instants alone)
     flat15 = series(15, [0, 0, 1.0, 2.0, 3.0])
     assert m.rung_instants(spec, {1: s1, 5: s5, 15: flat15}, 1, FILL) == ()

@@ -29,19 +29,24 @@ def _bars(n: int = 30, k: int = 5):
 
 
 def _atr_by_the_formula(bars, n=14):
+    """R-D's ``rd_lib.atr14`` restated: ``pc`` of the first bar is NaN, so its true range is ``high - low`` (``nanmax`` ignores the NaN); the value at index i >= 13 is the mean of 14 true ranges."""
     trs = []
-    for i in range(1, len(bars)):
-        b, p = bars[i], bars[i - 1]
-        trs.append(max(b.high - b.low, abs(b.high - p.close), abs(b.low - p.close)))
+    for i, b in enumerate(bars):
+        if i == 0:
+            trs.append(b.high - b.low)
+        else:
+            p = bars[i - 1]
+            trs.append(max(b.high - b.low, abs(b.high - p.close), abs(b.low - p.close)))
     return sum(trs[-n:]) / n
 
 
 def test_atr14_equals_the_research_formula_on_a_fixture():
-    """R-D's ``rd_lib.atr14``: the mean true range of the last 14 bars of one continuous series. A mean of fewer than 14 true ranges is unknown, never a short mean."""
+    """R-D's ``rd_lib.atr14``: the mean true range of the last 14 bars of one continuous series. Fewer than 14 bars is unknown, never a short mean."""
     bars = _bars(30)
     assert math.isclose(gm().atr14(bars), _atr_by_the_formula(bars), rel_tol=1e-12)
-    assert gm().atr14(bars[:14]) is None          # 13 true ranges
-    assert math.isclose(gm().atr14(bars[:15]), _atr_by_the_formula(bars[:15]), rel_tol=1e-12)
+    assert gm().atr14(bars[:13]) is None
+    assert math.isclose(gm().atr14(bars[:14]), _atr_by_the_formula(bars[:14]), rel_tol=1e-12)
+    assert math.isclose(gm().atr14(bars[:21]), _atr_by_the_formula(bars[:21]), rel_tol=1e-12)
 
 
 def test_atr_with_a_zero_or_bad_bar_is_unknown_and_never_zero():
