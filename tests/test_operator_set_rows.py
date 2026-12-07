@@ -42,11 +42,45 @@ OLD_TRIAL = 0.15
 FLOOR_KEY = "long_term_profit_floor_level"
 """The second row of the list (E2, 25 Nov 2026): the profit floor's sell level 0.05, set after his yes of 14:19:41 ET."""
 BOTH = {KEY: STOP, FLOOR_KEY: 0.05}
-STAMPS = {KEY: "2026-11-26 20:40:38", FLOOR_KEY: "2026-11-25 14:19:41"}
+COST_KEY = "long_term_max_cost_per_contract"
+"""The third row of the list (G-W, 6 Dec 2026): the per-contract cap of long_term at $700, his answer "Cap at $700 a contract (Recommended)" of
+Sun 6 Dec 2026, 20:26:33 ET, because the Webull paper account shows $776 of buying power and R15 refuses a buy over 95% of it."""
+COST = 700.0
+STAMPS = {KEY: "2026-11-26 20:40:38", FLOOR_KEY: "2026-11-25 14:19:41", COST_KEY: "2026-12-06 20:26:33"}
 """The Eastern time of the message each entry quotes: ONE time for each key. The first build of the list held one hard-coded
 time for every entry, so a second entry quoted at another time failed the transcript check (E2, 25 Nov 2026)."""
+DIALOG_KEYS = {COST_KEY}
+"""The entries whose quotation is the label of an option he chose in a dialog (a user record whose ``toolUseResult`` holds ``answers``), not
+a message he typed. The check reads that record at its stamp; any other entry is still checked as a typed message."""
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BREAKING_PHRASES = ("--apply", "Clear it with", "To clear")
+
+
+def _found_as_a_dialog_answer(mm, words: str, stamp: str) -> bool:
+    """True when ``words`` is one of the answers of a dialog he answered, in a record stamped ``stamp`` (Eastern)."""
+    import json as _json
+
+    from tests._transcript_stamp import eastern_stamp
+
+    needle = _json.dumps(words, ensure_ascii=False)[1:-1].encode()
+    at = mm.find(needle)
+    seen: set[int] = set()
+    while at != -1:
+        start = mm.rfind(b"\n", 0, at) + 1
+        end = mm.find(b"\n", at)
+        end = len(mm) if end == -1 else end
+        if start not in seen:
+            seen.add(start)
+            try:
+                record = _json.loads(mm[start:end])
+            except ValueError:
+                record = {}
+            result = record.get("toolUseResult") if record.get("type") == "user" else None
+            answers = result.get("answers") if isinstance(result, dict) else None
+            if isinstance(answers, dict) and words in answers.values() and eastern_stamp(record) == stamp:
+                return True
+        at = mm.find(needle, end)
+    return False
 
 
 @pytest.fixture(autouse=True)
@@ -389,7 +423,17 @@ def test_the_operator_list_and_another_list_named_one_key():
     assert not operator & set(cfg.OLD_KEY_ROLLBACKS)
     for name, value in vars(cfg).items():
         if name != "OPERATOR_SET_ROWS" and name.endswith("_ROLLBACK") and isinstance(value, dict):
-            assert not operator & set(value), f"{name} also names an operator-set key"
+            shared = operator & set(value)
+            # G-W (6 Dec 2026): ONE named exception. `long_term_max_cost_per_contract` is a rollback row of LONG_TERM_ROLLBACK at 10.0 (the
+            # floor: "the cap at the floor, moot once disabled") and, since his answer of 6 Dec 2026, an operator-set row at 700.0. The two lists
+            # judge the row by EXACT value, so they never name the same row: the key is on both lists, the rows are never the same row.
+            # The exception is exact (this key, this list, this rollback value, a listed value that DIFFERS) and nothing else is allowed.
+            allowed = {COST_KEY} if name == "LONG_TERM_ROLLBACK" else set()
+            for key in shared - allowed:
+                raise AssertionError(f"{name} also names an operator-set key: {key}")
+            for key in shared & allowed:
+                assert cfg.OPERATOR_SET_ROWS[key][0] != value[key], f"{key}: the listed value equals the rollback value in {name}"
+                assert key == COST_KEY and value[key] == 10.0 and cfg.OPERATOR_SET_ROWS[key][0] == COST
 
 
 def test_the_rule_loop_support_kept_a_second_copy_of_the_trial_row(monkeypatch):
@@ -398,7 +442,8 @@ def test_the_rule_loop_support_kept_a_second_copy_of_the_trial_row(monkeypatch):
     from tests import _rule_loop_support as support
 
     assert not hasattr(support, "PAPER_TRIAL_ROWS"), "the second copy of the trial row is back"
-    assert support.trial_rows() == {key: value for key, (value, _why) in cfg.OPERATOR_SET_ROWS.items()}
+    assert support.trial_rows() == {key: value for key, (value, _why) in cfg.OPERATOR_SET_ROWS.items()
+                                    if key not in support.SEED_ROWS_NOT_APPLIED}
     assert support.live_seed_rows()[KEY] == STOP
     monkeypatch.setattr(cfg, "OPERATOR_SET_ROWS", {"some_other_key": (7, "a reason")})
     assert support.trial_rows() == {"some_other_key": 7}, "the support module holds its own copy of the row"
@@ -443,7 +488,10 @@ def test_a_quotation_of_his_in_the_list_is_not_in_the_transcript():
             assert found, f"{key}: no quotation to check"
             stamp = STAMPS[key]
             for words in found:
-                assert _found_in_transcript(mm, words, stamp), f"{key}: {words!r} is not his message of {stamp} ET"
+                if key in DIALOG_KEYS:
+                    assert _found_as_a_dialog_answer(mm, words, stamp), f"{key}: {words!r} is not his dialog answer of {stamp} ET"
+                else:
+                    assert _found_in_transcript(mm, words, stamp), f"{key}: {words!r} is not his message of {stamp} ET"
 
 
 def test_the_transcript_check_held_one_time_for_every_entry():
@@ -613,9 +661,66 @@ def test_the_describe_line_promised_a_learning_window_for_a_key_that_bumps_none(
 
 
 def test_the_list_named_one_row_where_it_holds_two():
-    """The list holds the stop trial and the floor's level, and nothing else; the support module's seed rows hold both."""
-    assert set(cfg.OPERATOR_SET_ROWS) == {KEY, FLOOR_KEY}
+    """(G-W, 6 Dec 2026: three rows now: the per-contract cap of $700 joined; the name says two for history.) The list holds the stop,
+    the floor's level and the per-contract cap, and nothing else; the support module's seed rows hold both."""
+    assert set(cfg.OPERATOR_SET_ROWS) == {KEY, FLOOR_KEY, COST_KEY}
     from tests import _rule_loop_support as support
 
-    assert support.trial_rows() == {KEY: STOP, FLOOR_KEY: 0.05}
+    assert support.trial_rows() == {KEY: STOP, FLOOR_KEY: 0.05}, "the cap is left out until the seeds are re-based (SEED_ROWS_NOT_APPLIED)"
     assert support.live_seed_rows()[FLOOR_KEY] == 0.05
+    assert COST_KEY not in support.live_seed_rows(), "the seeds are held against the cap only after they are re-based (see SEED_ROWS_NOT_APPLIED)"
+
+
+# ----------------------------------------------------------------- the third row: the per-contract cap (G-W, 6 Dec 2026)
+def test_a_bare_apply_deleted_the_per_contract_cap_row(capsys):
+    """The cap of $700 is the operator's own row of 6 Dec 2026 (the built-in cap is $1,000): a bare --apply must leave it."""
+    code, out, mirror = _main(["--apply"], {COST_KEY: COST}, capsys)
+    assert mirror.deleted == [], f"a bare --apply deleted the operator's per-contract cap: {out}"
+    assert code == 0, out
+    assert COST_KEY in out
+
+
+def test_the_per_contract_cap_row_at_the_rollback_value_was_taken_for_the_operators():
+    """The same key is a LONG_TERM_ROLLBACK row at 10.0. Each list judges the row by its exact value: 700 is the operator's and not
+    the rollback; 10.0 is the rollback and not the operator's."""
+    base = load_config({})
+    assert cfg.operator_set_rows({COST_KEY: COST}) == {COST_KEY: cfg.OPERATOR_SET_ROWS[COST_KEY][1]}
+    assert cfg.operator_set_rows({COST_KEY: 10.0}) == {}
+    assert COST_KEY in standing_rollback_rows(base, {COST_KEY: COST}), "kept: the operator's row"
+    assert COST_KEY in standing_rollback_rows(base, {COST_KEY: 10.0}), "kept: the documented rollback"
+    assert COST_KEY not in standing_rollback_rows(base, {COST_KEY: 650.0}), "any other value is a stale row"
+
+
+def test_the_per_contract_cap_reason_quotes_his_option_and_gives_the_way_back():
+    value, reason = cfg.OPERATOR_SET_ROWS[COST_KEY]
+    assert value == COST and type(value) is float
+    assert "Sun 6 Dec 2026" in reason and "20:26:33 ET" in reason
+    assert '"Cap at $700 a contract (Recommended)"' in reason
+    assert reason.count('"') == 2, "one quotation: the transcript check reads every quoted passage at one time"
+    assert "$776" in reason and "R15" in reason
+    assert f"--set {COST_KEY}=1000" in reason, "the way back is a --set to the built-in cap"
+    assert "review" in reason.lower() and "11 Dec 2026" in reason, "the review date"
+    assert "reading" in reason and "not his sentence about the key" in reason
+
+
+def test_a_set_of_the_per_contract_cap_to_another_value_said_nothing(capsys):
+    code, out, _pg = _run(capsys, "--set", f"{COST_KEY}=650", "--dry-run")
+    assert code == 0, out
+    assert "update OPERATOR_SET_ROWS in tbot.config" in out, out
+    code, out, _pg = _run(capsys, "--set", f"{COST_KEY}=700", "--dry-run")
+    assert code == 0, out
+    assert "update OPERATOR_SET_ROWS" not in out, out
+
+
+def test_the_seed_files_held_the_old_cap_while_the_operator_row_said_700():
+    """G-W (6 Dec 2026), a known conflict, said so in a test. The ten long_term seeds hold ``instrument.cost_cap`` 1000; the live row is 700.
+    The validator would refuse the control under the live row (``long_term_max_cost_per_contract`` is not in the strategy's blocks as 1000).
+    The exemption is ONE key, and this test fails the day the seeds are re-based (so the exemption must go with it)."""
+    import json
+
+    from tests import _rule_loop_support as support
+
+    assert support.SEED_ROWS_NOT_APPLIED == {COST_KEY}
+    caps = {p.name: json.loads(p.read_text())["instrument"]["cost_cap"] for p in sorted((ROOT / "rules" / "seed").glob("long_term@*.json"))}
+    assert caps and set(caps.values()) == {1000.0}, caps
+    assert cfg.OPERATOR_SET_ROWS[COST_KEY][0] == COST

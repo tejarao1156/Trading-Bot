@@ -186,12 +186,20 @@ def trial_rows() -> dict[str, Any]:
     frozen with)."""
     from tbot.config import OPERATOR_SET_ROWS
 
-    return {key: value for key, (value, _why) in OPERATOR_SET_ROWS.items()}
+    return {key: value for key, (value, _why) in OPERATOR_SET_ROWS.items() if key not in SEED_ROWS_NOT_APPLIED}
+
+
+SEED_ROWS_NOT_APPLIED = frozenset({"long_term_max_cost_per_contract"})
+"""G-W (6 Dec 2026): operator-set rows that the seed files are NOT yet held against. The per-contract cap of $700 (his choice of
+6 Dec 2026, 20:26:33 ET) differs from ``instrument.cost_cap`` 1000 in the ten ``long_term`` seed files. Re-basing them means ten
+sealed files, their hashes and the arms pre-registration, which is not part of the F2 gate build. Nothing is registered and the
+nightly loop is not installed, so no result depends on it: BEFORE any registration the seeds are re-based (the way LONG-TERM-STOP-10 did
+for the stop) and this exemption is removed. ``tests/test_operator_set_rows.py`` pins that this is the only exemption."""
 
 
 def live_seed_rows() -> dict[str, Any]:
     """The rows a live seed is held against: the paper default ``long_term_same_day_only`` True, every acknowledged shadow
-    row and every deliberate paper trial row (the stop of 10%)."""
+    row and every deliberate paper trial row (the stop of 10%); :func:`trial_rows` leaves out :data:`SEED_ROWS_NOT_APPLIED`."""
     return {"long_term_same_day_only": True, **acknowledged_rows(), **trial_rows()}
 
 

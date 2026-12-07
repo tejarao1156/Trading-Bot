@@ -4590,9 +4590,23 @@ _DECIDED_25_NOV_1419 = (
     "is the price paid itself (evidence: hindsight on 29 real lots of 19 to 25 Nov, +$120 on 3 lots, far below the 30-window "
     "floor: section 3 of the research brief of 25 Nov 2026); he can set it back to 0.0 at any time")
 
+_DECIDED_6_DEC_2026 = (
+    "set by the operator's choice of Sun 6 Dec 2026, 20:26:33 ET, in a dialog: \"Cap at $700 a contract (Recommended)\" (to the bot's "
+    "question of 20:24:18 ET: the Webull paper account shows $776.06 of buying power, R15 refuses a buy over 95% of it, about $737, and "
+    "the picker's picks of about $950 were refused about 300 times a day on 1 to 3 Dec 2026; the option text, the bot's words, said that "
+    "the picker then picks only a contract the account can pay for, a shorter expiry or one a little further from the money; a reading, "
+    "not his sentence about the key: his choice names no key); the row is written by the coordinator with config_sync --set at the "
+    "go-live of the F2 entry gate, before the restart that loads this list (CLAUDE.md LONG-TERM-F2-GATE); the cap follows the buying "
+    "power: if he adds paper money in the Webull app, or after the review on Fri 11 Dec 2026 (the first week of the gate), the way back "
+    "is config_sync --set long_term_max_cost_per_contract=1000 (the built-in cap), then clear the row by name, with this entry removed in "
+    "the same change; his rule is unchanged by the cap, which only limits which contract the picker may take")
+
 OPERATOR_SET_ROWS: dict[str, tuple[Any, str]] = {
     "long_term_stop_fraction": (0.10, _DECIDED_26_NOV_2040),
     "long_term_profit_floor_level": (0.05, _DECIDED_25_NOV_1419),
+    # G-W (6 Dec 2026): the per-contract cap at $700. The key is ALSO a row of LONG_TERM_ROLLBACK (10.0, the floor): the two lists judge the
+    # row by its exact value, so 700.0 is only this list's and 10.0 only the rollback's (`tests/test_operator_set_rows.py`, one named exception).
+    "long_term_max_cost_per_contract": (700.0, _DECIDED_6_DEC_2026),
 }
 """Settings rows the operator set by hand ON PURPOSE, each at exactly the value he set, with the dated reason
 (OPERATOR-SET-ROWS, 24 Nov 2026; the research brief of that night, box G2 of the night plan).
