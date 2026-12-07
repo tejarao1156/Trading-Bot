@@ -195,9 +195,11 @@ def test_the_gate_used_a_second_source_or_sent_a_request():
             names |= {a.name for a in n.names}
         elif isinstance(n, ast.ImportFrom):
             names.add(n.module or "")
-    banned = ("tbot.engine", "tbot.app", "tbot.broker", "httpx", "requests", "urllib", "socket", "sqlite3", "subprocess", "tbot.storage",
-              "tbot.web", "tbot.shadow_learning", "tbot.llm")
-    assert not [n for n in names if any(n == b or n.startswith(b + ".") for b in banned)], names
+    # An allow-list of exact module names (no package prefix is spelled, so no tuple of this file reads as covering a moved module).
+    allowed = {"__future__", "datetime", "logging", "math", "threading", "collections.abc", "dataclasses", "typing",
+               "tbot.compute.timeto", "tbot.data.bars", "tbot.market_calendar",
+               "tbot.paper_trading.compute", "tbot.paper_trading.data"}
+    assert names <= allowed, sorted(names - allowed)
     assert "open(" not in (SRC / "paper_trading" / "compute" / "long_term_entry_gate.py").read_text().replace("# ", "")
 
 

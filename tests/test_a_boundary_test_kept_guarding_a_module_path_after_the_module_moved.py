@@ -60,6 +60,9 @@ BORN_UNDER_PAPER_TRADING = (
     # Read only: it imports the bar book, the bar type and the calendar, never a shadow module or an order path
     # (`tests/test_multi_tf_inputs.py` pins its imports).
     "tbot.paper_trading.data.multi_tf_inputs",
+    # LONG-TERM F2 GATE (G-W, 6 Dec 2026): the gate on long_term's own buy. It imports the two modules above, the calendar and the bar type;
+    # no engine, broker, app, storage, web or shadow module (`tests/test_long_term_f2_gate_wiring.py` pins its imports).
+    "tbot.paper_trading.compute.long_term_entry_gate",
 )
 
 # Group A's own test places a SYNTHETIC module at the old name to unit-test its import
