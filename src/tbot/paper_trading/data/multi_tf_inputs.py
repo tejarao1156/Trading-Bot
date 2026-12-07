@@ -6,26 +6,36 @@ Written 6 Dec 2026 for the Monday build (group G-B). The rule itself is group G-
 order. Nothing calls it until the wiring group (G-W) lands.
 
 **1. The prior sessions** (``PriorSessionLoader.prior_sessions``). For the Eastern date of
-``now``, the 20 most recent COMPLETE prior sessions, as the final 1-minute regular-session
-bars the bot held at ``now``. A session is complete when its 09:30 bar is there and at most
-``MAX_MISSING_MINUTES`` (10) of its minutes are missing, counted against the exchange
-calendar's own open and close (a 13:00 half day has 210 minutes, not 390). This is the
-operator's answer "Skip days with holes" (Q1, F2-d of the plan): a session that fails is
-skipped and named, and the next older complete session takes its place. R-D's exact rule asks
-for the 20 sessions right before today, all complete; this one is a labelled deviation.
+``now``, TWO sets of prior sessions, each the 20 most recent that qualify, as the final
+1-minute regular-session bars the bot held at ``as_of``:
+
+* ``usable``: R-D's rule. The session's 09:30 bar is there and at most
+  ``MAX_MISSING_MINUTES`` (10) of its minutes are missing, counted against the exchange
+  calendar's own open and close (a 13:00 half day has 210 minutes, not 390). The indicator
+  series (MACD, RSI) are built from these.
+* ``first20``: the operator's "Skip days with holes" (Q1, F2-d of the plan): the 20 most
+  recent prior sessions whose 09:30-09:49 minutes are ALL present, whatever the rest of the
+  day holds. D5a (the median first-20-minute range) reads these. It is a labelled deviation
+  from R-D's exact rule (the 20 sessions right before today, all usable). A session with a
+  hole at 15:06 is out of ``usable`` and in ``first20``; a session with one minute missing at
+  09:35 is in ``usable`` (one missing is at most 10) and out of ``first20``.
+
+A session that fails a set is skipped for that set and named with its reason; the next older
+session takes its place. Each set says plainly when it holds fewer than 20.
 
 *Point in time.* The bars come from ``BarBook.load_bars`` (``tbot.storage.bar_book``): for each
-minute the newest version whose ``final_at`` is at or before ``now``. A version served after
-``now`` is never read. A session whose bars were all final only after ``now`` is not complete.
+minute the newest version whose ``final_at`` is at or before ``as_of``. A version served after
+``as_of`` is never read. ``as_of`` defaults to ``now``; the wiring passes ``min(now, today's
+open)`` so that the day's sets are fixed from the open: a restart in the middle of the day
+reads the same sets, and a hole that the bot's first 1,200-bar request refills at 09:31 is not
+used that day.
 
 *The market date is the Eastern date* of ``now``, never the UTC date. Today's session is
 never a prior session, even after the close and even if its file is complete.
 
-*Cache.* One read for each Eastern date. A result that holds fewer than 20 sessions is read
-again, at most once in ``REREAD_EVERY_S`` (300 s). A result made before ``SETTLE_AFTER_OPEN_S``
-(5 minutes) after the open is also read again once: the bar book's first 1,200-bar request of
-the day (at 09:30) can fill a hole in the last session, and a read made at 07:00 would not
-have seen it.
+*Cache.* One read for each (Eastern date, ``as_of``). From the open on, ``as_of`` is fixed by
+the caller and the sets are read once for the day. Before the open the sets can still change,
+so a read is kept for up to ``REREAD_EVERY_S`` (300 s) of ``as_of`` and then read again.
 
 **2. The D2 label** (``d2_label``). A pure function. R-D's definition (``RD/PREREG.md``,
 section 1, D2): ``rv20`` is the sample standard deviation (n - 1) of the 20 daily log
@@ -46,8 +56,8 @@ The closes come from the stockanalysis daily history that the bot already reads 
 15:59 bar. The plan says how far the two agree is measured on 2019 to 2025 (that fixture is not
 part of this group).
 
-Not claimed: that the 20 most recent complete sessions are the sessions R-D's rule would have
-used on every day (it is the F2-d deviation); that a bar file is true (it is what the bot
+Not claimed: that the ``first20`` set is the set R-D's rule would have used on every day (it is
+the F2-d deviation); that a bar file is true (it is what the bot
 recorded); that the daily history is current (``dated_closes`` is as stale as the last hourly
 read, and a stale series is refused by ``closes``).
 """
@@ -57,7 +67,7 @@ import datetime as dt
 import hashlib
 import logging
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from tbot.data.bars import Bar
 from tbot.market_calendar import ET, session_for
@@ -85,8 +95,8 @@ LOW, MIDDLE, HIGH, UNKNOWN = "low", "middle", "high", "unknown"
 PRIOR_SESSIONS_NEEDED = 20        # D5a: the median of the 20 prior sessions
 MAX_MISSING_MINUTES = 10          # R-A's s3 rule: a session is usable at <= 10 missing minutes
 LOOKBACK_SESSIONS = 40            # how far back the loader looks for 20 complete ones
-SETTLE_AFTER_OPEN_S = 300.0       # a read before open + 5 minutes is read once more
-REREAD_EVERY_S = 300.0            # a short result is read again at most this often
+REREAD_EVERY_S = 300.0            # before the open, a read is kept for up to this long
+FIRST_MINUTES = 20                # D5a: the minutes 09:30 to 09:49
 
 D2_RV_WINDOW = 20                 # returns in one rv20
 D2_HISTORY = 250                  # rv20 values the two cuts are taken over
@@ -99,10 +109,11 @@ _ONE_MINUTE = dt.timedelta(minutes=1)
 # ------------------------------------------------------------ prior sessions
 @dataclass(frozen=True, slots=True)
 class PriorSession:
-    """One complete prior session: its final 1-minute bars, oldest first.
+    """One prior session: its final 1-minute regular-session bars, oldest first.
 
     Only the minutes that were present are in ``bars`` (no flat fill: the rule's own builder
-    fills holes). ``missing_minutes`` is counted against the calendar.
+    fills holes). ``missing_minutes`` is counted against the calendar. ``bars`` holds the whole
+    session as the bar files had it at ``as_of``, whatever the set it was chosen for.
     """
 
     day: dt.date
@@ -119,32 +130,50 @@ class SkippedSession:
 
 @dataclass(frozen=True, slots=True)
 class PriorSessions:
-    """What the loader found at ``as_of``.
+    """The two prior sets the rule reads, as the bar files stood at ``as_of``.
 
-    ``sessions`` are the most recent complete prior sessions, oldest first (at most 20).
-    ``skipped`` are the sessions it passed on the way, newest first, each with its reason.
-    ``enough`` is False when fewer than 20 were found: the rule then reads D5a as unknown.
+    * ``usable``: the 20 most recent USABLE prior sessions (R-D's rule: the 09:30 bar is
+      there and at most 10 minutes of the session are missing), oldest first. The indicator
+      series (MACD, RSI) are built from these.
+    * ``first20``: the 20 most recent prior sessions whose 09:30-09:49 minutes are ALL
+      present, whatever the rest of the day holds, oldest first. D5a (the median of the
+      first-20-minute range) reads these. This is the operator's "Skip days with holes".
+
+    A session can be in one set and not the other (4 Dec 2026: 44 minutes missing at 15:06,
+    so out of ``usable``; its 09:30-09:49 minutes are present, so in ``first20``).
+    ``skipped_*`` are the sessions passed on the way to each set, newest first, with a
+    reason. ``usable_reason`` / ``first20_reason`` are None when the set holds 20.
     """
 
     today: dt.date
     as_of: dt.datetime
-    sessions: tuple[PriorSession, ...]
-    skipped: tuple[SkippedSession, ...]
-    enough: bool
-    reason: str | None
+    usable: tuple[PriorSession, ...]
+    skipped_usable: tuple[SkippedSession, ...]
+    usable_reason: str | None
+    first20: tuple[PriorSession, ...]
+    skipped_first20: tuple[SkippedSession, ...]
+    first20_reason: str | None
 
     @property
-    def session_bars(self) -> list[list[Bar]]:
-        """The sessions as lists of bars, oldest session first."""
-        return [list(s.bars) for s in self.sessions]
+    def enough_usable(self) -> bool:
+        return len(self.usable) >= PRIOR_SESSIONS_NEEDED
+
+    @property
+    def enough_first20(self) -> bool:
+        return len(self.first20) >= PRIOR_SESSIONS_NEEDED
+
+    @property
+    def usable_bars(self) -> list[list[Bar]]:
+        """The usable sessions as lists of bars, oldest session first."""
+        return [list(s.bars) for s in self.usable]
 
 
 @dataclass(slots=True)
 class _Entry:
     today: dt.date
-    built_at: dt.datetime
+    as_of: dt.datetime
+    pre_open: bool
     result: PriorSessions
-    final: bool = field(default=False)
 
 
 def _require_aware(ts: dt.datetime, what: str) -> dt.datetime:
@@ -174,50 +203,56 @@ class PriorSessionLoader:
         """A loader over ``<data_dir>/bars``. The bar book is only read."""
         return cls(BarBook(data_dir), **kw)
 
-    def prior_sessions(self, now: dt.datetime) -> PriorSessions:
-        """The 20 most recent complete prior sessions as they stood at ``now``. Never raises
-        on bad data; a naive ``now`` is an error."""
+    def prior_sessions(self, now: dt.datetime, *, as_of: dt.datetime | None = None
+                       ) -> PriorSessions:
+        """The two prior sets for the Eastern date of ``now``, point in time at ``as_of``.
+
+        ``as_of`` defaults to ``now``. The wiring passes ``min(now, today's open)``, so the
+        day's sets are fixed from the open and a restart in the middle of the day reads the
+        same sets: a version that became final after ``as_of`` (a hole refilled at 09:31) is
+        not used that day. ``as_of`` after ``now`` is an error. Never raises on bad data; a
+        naive time is an error.
+        """
         _require_aware(now, "now")
+        if as_of is None:
+            as_of = now
+        _require_aware(as_of, "as_of")
+        if as_of > now:
+            raise ValueError("as_of must not be later than now")
         today = now.astimezone(ET).date()
+        pre_open = self._before_open(today, as_of)
         entry = self._entry
-        if entry is not None and entry.today == today and not self._read_again(entry, now):
-            return entry.result
-        result = self._read(now, today)
-        self._entry = _Entry(today, now, result, final=self._is_final(result, now, today))
+        if entry is not None and entry.today == today:
+            if entry.as_of == as_of:
+                return entry.result
+            # Before the open the sets still move, so a read is kept for up to
+            # REREAD_EVERY_S. From the open on, only an equal ``as_of`` is a repeat.
+            if (pre_open and entry.pre_open
+                    and 0.0 <= (as_of - entry.as_of).total_seconds() < REREAD_EVERY_S):
+                return entry.result
+        result = self._read(as_of, today)
+        self._entry = _Entry(today, as_of, pre_open, result)
         return result
 
-    # -------------------------------------------------------------- cache
     @staticmethod
-    def _is_final(result: PriorSessions, now: dt.datetime, today: dt.date) -> bool:
-        """Kept for the whole date: 20 found, and read after the open had settled."""
-        if not result.enough:
-            return False
+    def _before_open(today: dt.date, as_of: dt.datetime) -> bool:
         try:
             session = session_for(today)
         except Exception:
             return False
-        if session is None:
-            return True
-        return now >= session.open + dt.timedelta(seconds=SETTLE_AFTER_OPEN_S)
-
-    @staticmethod
-    def _read_again(entry: _Entry, now: dt.datetime) -> bool:
-        if entry.final:
-            return False
-        age = (now - entry.built_at).total_seconds()
-        return age >= REREAD_EVERY_S or age < 0.0
+        return session is not None and as_of < session.open
 
     # --------------------------------------------------------------- read
-    def _read(self, now: dt.datetime, today: dt.date) -> PriorSessions:
+    def _read(self, as_of: dt.datetime, today: dt.date) -> PriorSessions:
         try:
-            return self._read_unchecked(now, today)
+            return self._read_unchecked(as_of, today)
         except Exception as exc:        # a read that fails is "not enough", never a crash
             log.warning("multi_tf inputs: the prior sessions could not be read (%s: %s)",
                         type(exc).__name__, exc)
-            return PriorSessions(today, now, (), (), False,
-                                 f"the prior sessions could not be read ({type(exc).__name__})")
+            why = f"the prior sessions could not be read ({type(exc).__name__})"
+            return PriorSessions(today, as_of, (), (), why, (), (), why)
 
-    def _read_unchecked(self, now: dt.datetime, today: dt.date) -> PriorSessions:
+    def _read_unchecked(self, as_of: dt.datetime, today: dt.date) -> PriorSessions:
         days: list[tuple[dt.date, object]] = []          # newest first, with their sessions
         day = today
         while len(days) < LOOKBACK_SESSIONS:
@@ -227,44 +262,68 @@ class PriorSessionLoader:
             session = session_for(day)
             if session is not None:
                 days.append((day, session))
-        bars = self._book.load_bars(self._symbol, "1m", self._source, as_of=now,
+        bars = self._book.load_bars(self._symbol, "1m", self._source, as_of=as_of,
                                     sessions=LOOKBACK_SESSIONS + 1)
         by_day: dict[dt.date, list[Bar]] = {}
         for b in bars:
             by_day.setdefault(b.ts.astimezone(ET).date(), []).append(b)
 
-        found: list[PriorSession] = []
-        skipped: list[SkippedSession] = []
+        usable: list[PriorSession] = []
+        first20: list[PriorSession] = []
+        skipped_u: list[SkippedSession] = []
+        skipped_f: list[SkippedSession] = []
         for day, session in days:
-            if len(found) >= PRIOR_SESSIONS_NEEDED:
+            need_u = len(usable) < PRIOR_SESSIONS_NEEDED
+            need_f = len(first20) < PRIOR_SESSIONS_NEEDED
+            if not (need_u or need_f):
                 break
             expected = session.minutes
-            mine = by_day.get(day)
-            if not mine:
-                skipped.append(SkippedSession(day, "no final bars in the bar files at this time"))
-                continue
             kept: dict[dt.datetime, Bar] = {}
-            for b in mine:
+            for b in by_day.get(day, ()):
                 if session.open <= b.ts < session.close and _present(b):
                     kept[b.ts] = b
-            missing = expected - len(kept)
-            problems = []
-            if session.open not in kept:
-                problems.append("no 09:30 bar")
-            if missing > MAX_MISSING_MINUTES:
-                problems.append(f"{missing} of {expected} minutes missing "
-                                f"(more than {MAX_MISSING_MINUTES})")
-            if problems:
-                skipped.append(SkippedSession(day, "; ".join(problems)))
+            if not kept:
+                why = "no final bars in the bar files at this time"
+                if need_u:
+                    skipped_u.append(SkippedSession(day, why))
+                if need_f:
+                    skipped_f.append(SkippedSession(day, why))
                 continue
-            found.append(PriorSession(day, tuple(kept[k] for k in sorted(kept)),
-                                      expected, missing))
-        found.reverse()                                   # oldest first
-        enough = len(found) >= PRIOR_SESSIONS_NEEDED
-        reason = None if enough else (
-            f"only {len(found)} complete prior sessions in the last {LOOKBACK_SESSIONS} "
-            f"sessions (needs {PRIOR_SESSIONS_NEEDED})")
-        return PriorSessions(today, now, tuple(found), tuple(skipped), enough, reason)
+            missing = expected - len(kept)
+            record = PriorSession(day, tuple(kept[k] for k in sorted(kept)), expected, missing)
+            if need_u:
+                problems = []
+                if session.open not in kept:
+                    problems.append("no 09:30 bar")
+                if missing > MAX_MISSING_MINUTES:
+                    problems.append(f"{missing} of {expected} minutes missing "
+                                    f"(more than {MAX_MISSING_MINUTES})")
+                if problems:
+                    skipped_u.append(SkippedSession(day, "; ".join(problems)))
+                else:
+                    usable.append(record)
+            if need_f:
+                lacking = [k for k in range(FIRST_MINUTES)
+                           if session.open + k * _ONE_MINUTE not in kept]
+                if lacking:
+                    skipped_f.append(SkippedSession(
+                        day, f"{len(lacking)} of the {FIRST_MINUTES} minutes 09:30-09:49 "
+                             f"missing"))
+                else:
+                    first20.append(record)
+        usable.reverse()                                   # oldest first
+        first20.reverse()
+        return PriorSessions(
+            today, as_of,
+            tuple(usable), tuple(skipped_u), self._short(usable, "usable"),
+            tuple(first20), tuple(skipped_f), self._short(first20, "first-20-minute"))
+
+    @staticmethod
+    def _short(found: list[PriorSession], kind: str) -> str | None:
+        if len(found) >= PRIOR_SESSIONS_NEEDED:
+            return None
+        return (f"only {len(found)} {kind} prior sessions in the last {LOOKBACK_SESSIONS} "
+                f"sessions (needs {PRIOR_SESSIONS_NEEDED})")
 
 
 # ------------------------------------------------------------------ D2 label
