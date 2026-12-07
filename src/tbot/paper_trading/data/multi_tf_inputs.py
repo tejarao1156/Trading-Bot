@@ -66,16 +66,16 @@ from tbot.storage.bar_book import BarBook
 log = logging.getLogger(__name__)
 
 __all__ = [
-    "D2Result",
     "HIGH",
     "LOW",
     "MIDDLE",
     "PRIOR_SESSIONS_NEEDED",
+    "UNKNOWN",
+    "D2Result",
     "PriorSession",
     "PriorSessionLoader",
     "PriorSessions",
     "SkippedSession",
-    "UNKNOWN",
     "d2_label",
 ]
 

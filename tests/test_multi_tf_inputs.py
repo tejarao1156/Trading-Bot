@@ -390,7 +390,7 @@ def _closes_for(today: dt.date, rets: list[float], *, start: float = 200.0):
     days = sorted(_sessions_before(today, len(rets) + 1))
     px = start
     rows = [(days[0], px)]
-    for d, r in zip(days[1:], rets):
+    for d, r in zip(days[1:], rets, strict=True):
         px = px * math.exp(r)
         rows.append((d, px))
     return rows
