@@ -378,6 +378,21 @@ def _timeframe(sr: rule.TfSeries, has_inputs: bool, why_missing: str | None, che
     return out
 
 
+def chart_window(view: Any) -> tuple[dt.date, dt.datetime, dt.datetime] | None:
+    """The session the published tape belongs to: (its Eastern date, its open, its close), or None when the tape says nothing the chart can use. The route reads the
+    ledger for exactly this window, so the ledger read and the chart are of one session. Never raises."""
+    try:
+        tape = getattr(view, "minute_tape", None)
+        bars = [b for b in (getattr(tape, "bars", None) or ()) if isinstance(b, Bar) and b.is_regular_session]
+        if not bars:
+            return None
+        day = max(b.ts.astimezone(ET).date() for b in bars)
+        session = session_for(day)
+        return None if session is None else (day, session.open, session.close)
+    except Exception:
+        return None
+
+
 def chart_core(view: Any, reads: ChartLedger | None, *, long_term_enabled: bool = True, gate_mode: str = "multi_tf") -> dict[str, Any]:
     """Everything in the payload that depends on the published view alone (not on the clock of the request). Never raises."""
     try:
@@ -427,10 +442,12 @@ def _chart_core(view: Any, reads: ChartLedger | None, long_term_enabled: bool, g
         kind, words = gate_code_info(v.reason)
         verdict = {"reason": v.reason, "kind": kind, "words": words, "side": v.side_name}
         inputs_out = {"available": True, "why": None, "day": day.isoformat(), "d2": inputs.d2.label, "d2_reason": inputs.d2.reason,
-                      "n_prior_sessions": len(prior), "indicator_dates": [d.isoformat() for d in v.indicator_dates]}
+                      "n_prior_sessions": len(prior), "indicator_dates": [d.isoformat() for d in v.indicator_dates],
+                      "d5a": v.d5a_label, "r20": _num(v.r20), "r20_median": _num(v.r20_median), "d5a_dates": [d.isoformat() for d in v.prior_dates]}
     else:
         verdict = {"reason": "inputs_unavailable", "kind": "data", "words": why_missing, "side": None}
-        inputs_out = {"available": False, "why": why_missing, "day": day.isoformat(), "d2": None, "d2_reason": None, "n_prior_sessions": 0, "indicator_dates": []}
+        inputs_out = {"available": False, "why": why_missing, "day": day.isoformat(), "d2": None, "d2_reason": None, "n_prior_sessions": 0, "indicator_dates": [],
+                      "d5a": None, "r20": None, "r20_median": None, "d5a_dates": []}
     open_px = _num(a.open_px)
     return {
         "available": True, "why": None,
@@ -468,7 +485,8 @@ def tsla_chart_payload(view: Any, now: dt.datetime, reads: ChartLedger | None, *
         out["session"] = session
         bar_age = round((now - dt.datetime.fromisoformat(base["newest_bar_end"])).total_seconds(), 1)
         cycle_age = round((now - dt.datetime.fromisoformat(base["tape_at"])).total_seconds(), 1)
-        out.update(newest_bar_age_s=bar_age, tape_age_s=cycle_age, cycle_age_s=cycle_age, stale=False, stale_why=None)
+        out.update(newest_bar_age_s=bar_age, tape_age_s=cycle_age, cycle_at=base["tape_at"], cycle_seconds=_num(cycle_seconds), cycle_age_s=cycle_age,
+                   stale=False, stale_why=None)
         if in_session:
             why = []
             if bar_age > rule.STALE_S:

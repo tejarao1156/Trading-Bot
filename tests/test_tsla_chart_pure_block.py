@@ -226,7 +226,8 @@ __out={ax,evening:tcHM(Date.parse("2026-12-08T01:30:00Z")),midnight:tcHM(Date.pa
     assert out["ax"][:2] == ["09:30", "10:30"], out["ax"]
     assert out["evening"] == "20:30" and out["midnight"] == "00:00"
     assert out["asof"] == "10:42"
-    assert "14:30" not in out["ax"] and "20:30" not in out["ax"], out["ax"]
+    # 14:30 is a real Eastern hour tick of a full session (09:30 to 16:00); 14:30 UTC would be the FIRST tick, and Tokyo's first tick would be 23:30
+    assert "23:30" not in out["ax"] and "20:30" not in out["ax"], out["ax"]
 
 
 def test_a_half_day_chart_ran_to_1600(tmp_path):

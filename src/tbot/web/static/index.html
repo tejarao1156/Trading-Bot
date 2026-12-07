@@ -7016,13 +7016,42 @@ function tcDomain(vals,opts){
   return f.length?chDomain(Math.min(...f),Math.max(...f),opts):null;
 }
 const tcDec=step=>step>=1?0:step>=0.1?1:step>=0.01?2:3;
+// A label the server wrote (D2: low, middle, high; D5a: narrow, normal, wide) is drawn as text; a number (an older payload) as a number; nothing is "unknown".
+function tcLabel(v,d){
+  if(typeof v==="string"&&v!=="") return v;
+  const x=chN(v);
+  return x==null?"unknown":x.toFixed(d);
+}
+// The record the gate stored on a buy (`meta.long_term.rule`): a table, drawn as words. A string passes as it is; anything else that is not a table is not drawn.
+function tcRuleText(r){
+  if(typeof r==="string") return r;
+  if(r==null||typeof r!=="object"||Array.isArray(r)) return "";
+  const bits=[];
+  if(r.version!=null) bits.push(String(r.version));
+  if(r.reason!=null) bits.push(String(r.reason));
+  if(r.side!=null) bits.push(String(r.side));
+  const mv=chN(r.move);
+  if(mv!=null) bits.push((mv>=0?"+":"")+(mv*100).toFixed(2)+"% from the open");
+  const rd=Array.isArray(r.readings)?r.readings:[];
+  for(const x of rd){
+    if(x==null||typeof x!=="object") continue;
+    bits.push(String(x.k)+"m hist "+tcNum(x.macd_hist,3)+" RSI "+tcNum(x.rsi,1));
+  }
+  return bits.join(", ");
+}
 function tcGateKind(kind){
   return kind==="pass"?"pass":kind==="fault"?"fault":(kind==="data"||kind==="unknown")?"data":"no";
 }
 // The bar a gate decision judged ends at `t` (HH:MM, Eastern, the session's own clock); with no `t` the decision is placed at its cycle.
 function tcMarkMs(m,session){
   const o=tcMs(session&&session.open), at=tcMs(m&&m.at);
-  const t=m&&typeof m.t==="string"?/^(\d{2}):(\d{2})$/.exec(m.t):null;
+  const raw=m&&typeof m.t==="string"?m.t:null;
+  if(raw&&/^\d{4}-\d{2}-\d{2}T/.test(raw)){
+    // The server writes the bar END as an ISO instant; an instant that does not parse puts the decision at its cycle.
+    const iso=tcMs(raw);
+    return iso==null?at:iso;
+  }
+  const t=raw?/^(\d{2}):(\d{2})$/.exec(raw):null;
   const oh=o==null?null:tcHM(o);
   if(t&&oh){
     const dm=(Number(t[1])*60+Number(t[2]))-(Number(oh.slice(0,2))*60+Number(oh.slice(3,5)));
@@ -7085,7 +7114,7 @@ function tcFillMarks(p,tfo,k,xf,sy){
     const tip=(sell?"Sell":"Buy")+" "+(tcHM(at)||"—")+" ET · "+String(m.contract_words!=null?m.contract_words:m.occ!=null?m.occ:"")
       +" · fill "+(chN(m.price)==null?"price unknown":money(m.price))
       +(m.reason!=null&&m.reason!==""?" · "+m.reason:"")
-      +(m.rule!=null&&m.rule!==""?" · F2 readings: "+m.rule:"")
+      +(tcRuleText(m.rule)!==""?" · F2 readings: "+tcRuleText(m.rule):"")
       +(sell?(net==null?" · net unknown":" · net "+money(net)):"")
       +(cy==null?" · the TSLA price at that time is not known, so the mark is not on the line":"");
     out+=`<text class="${cls}" x="${chR(x)}" y="${chR(y)}" text-anchor="middle"><title>${esc(tip)}</title>${sell?"▼":"▲"}</text>`;
@@ -7251,7 +7280,7 @@ function tcHeadLines(p){
   const mv=chN(a.move);
   const sd=a.side===1||a.side==="call"?"call side":a.side===-1||a.side==="put"?"put side":"no side";
   let out=`<div class="tc-hd">The move from the 09:30 open: ${mv==null?"unknown":esc((mv>=0?"+":"")+(mv*100).toFixed(2)+"%")} · ${esc(sd)}</div>`;
-  out+=`<div class="tc-hd">${inp.available===false?"The rule's inputs: "+esc(inp.why||"not served"):"D2 "+esc(tcNum(inp.d2,3))+" · D5a "+esc(inp.d5a==null?"—":inp.d5a)}</div>`;
+  out+=`<div class="tc-hd">${inp.available===false?"The rule's inputs: "+esc(inp.why||"not served"):"D2 "+esc(tcLabel(inp.d2,3))+" · D5a "+esc(tcLabel(inp.d5a,3))}</div>`;
   if(vn.words!=null) out+=`<div class="tc-hd">The gate's last reading: ${esc(vn.words)}</div>`;
   return out;
 }
