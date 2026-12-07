@@ -12,9 +12,9 @@ from __future__ import annotations
 import datetime as dt
 import json
 
-from tests import _long_term_f2_gate_support as sup
 from tbot.market_calendar import session_for
 from tbot.paper_trading.compute import multi_tf_rule as rule
+from tests import _long_term_f2_gate_support as sup
 
 PINNED = {dt.date.fromisoformat(d): tuple(v) for d, v in json.loads((sup.sup.FIX / "fires.json").read_text())["pit_f2d"].items()}
 

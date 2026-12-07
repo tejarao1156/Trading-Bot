@@ -369,7 +369,11 @@ def report_long_term_entry_gate(config: Mapping[str, Any], built_in: Mapping[str
     that the D2 label and the prior sessions are prepared in memory once a day (a restart prepares them again from the same sets), and the
     way to stop buying. Arguments are those of ``report_long_term_same_day``. Returns the lines it logged. Never raises."""
     try:
-        from tbot.paper_trading.compute.long_term_entry_gate import ENTRY_GATE_KEY, GATE_LEGACY_1M, entry_gate_mode
+        from tbot.paper_trading.compute.long_term_entry_gate import (
+            ENTRY_GATE_KEY,
+            GATE_LEGACY_1M,
+            entry_gate_mode,
+        )
 
         mode = entry_gate_mode(config)
         source = _source(ENTRY_GATE_KEY, config, built_in, rows, env)

@@ -327,7 +327,7 @@ def test_the_boot_never_said_which_rule_decides_the_buy(caplog):
         off = report_long_term_entry_gate({"long_term_entry_gate": "legacy_1m"}, {"long_term_entry_gate": "multi_tf"},
                                           {"long_term_entry_gate": "legacy_1m"}, {})
     assert len(on) == 1 and on[0].startswith("long_term entry gate: ON (multi_tf") and "long_term_mode to shadow" in on[0]
-    assert "kept in memory only" in on[0] or "in memory only" in on[0] and "a restart in session" in on[0]
+    assert "kept in memory only" in on[0] or ("in memory only" in on[0] and "a restart in session" in on[0])
     assert len(off) == 1 and off[0].startswith("long_term entry gate: OFF (legacy_1m") and "settings row" in off[0]
     assert report_long_term_entry_gate(None, None, None, None) == []                     # never raises
     assert [r for r in caplog.records if r.getMessage().startswith("long_term entry gate:")]
@@ -349,7 +349,7 @@ def test_the_log_inputs_line_matched_a_monitor_pattern(pass_cycle, caplog):
     ``cycle_late:``, a ``Timeout`` dump)."""
     import logging
 
-    rt, loader = sup.runtime_for(PASS_DAY)
+    rt, _loader = sup.runtime_for(PASS_DAY)
     with caplog.at_level(logging.INFO):
         rt.prepare(session_for(PASS_DAY).open + dt.timedelta(seconds=5))
     lines = [r.getMessage() for r in caplog.records if "multi_tf gate inputs" in r.getMessage()]

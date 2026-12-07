@@ -12,11 +12,11 @@ import logging
 
 import pytest
 
-from tests import _long_term_f2_gate_support as sup
 from tbot.market_calendar import ET, session_for
 from tbot.paper_trading.compute import long_term_entry_gate as gate
 from tbot.paper_trading.compute import multi_tf_rule as rule
 from tbot.paper_trading.data import multi_tf_inputs as inputs
+from tests import _long_term_f2_gate_support as sup
 
 PASS_DAY = dt.date(2026, 11, 24)      # the pinned fire of F2-d: 10:15, a put
 PASS_SIDE = "down"
@@ -29,7 +29,7 @@ def passing():
     rt, loader = sup.runtime_for(PASS_DAY)
     hits = sup.run_day(PASS_DAY, rt=rt, loader=loader, direction_for=(PASS_SIDE,))
     assert hits, "the pinned fire of 24 Nov was not found by the gate"
-    t, decision, direction, fin, tape = hits[0]
+    t, _decision, direction, fin, tape = hits[0]
     assert t == "10:15" and direction == PASS_SIDE
     return rt, fin, tape
 
@@ -127,7 +127,7 @@ def test_the_gate_read_bars_in_shadow_mode(passing):
 def test_the_gate_used_a_second_tape(passing):
     """The gate reads the series it is handed (the one ``long_term``'s own direction read was made from) and nothing else: no tape, an empty
     tape, a series with no ``bars``: refused, with a reason."""
-    rt, fin, tape = passing
+    rt, fin, _tape = passing
     for bad in (None, sup.series_of([]), object()):
         d = _call(rt, bad, fin, PASS_SIDE)
         assert d.buy is False and d.reason == "bars_unusable"
@@ -135,7 +135,7 @@ def test_the_gate_used_a_second_tape(passing):
 
 def test_the_gate_passed_on_inputs_for_another_day(passing):
     """S3: a runtime prepared for one Eastern date does not decide another (a step that never ran today is not today's inputs)."""
-    rt, fin, tape = passing
+    rt, _fin, _tape = passing
     tomorrow = sup.sup.days()[sup.sup.days().index(PASS_DAY) + 1]
     s = session_for(tomorrow)
     at = s.open + dt.timedelta(hours=1)
@@ -144,7 +144,7 @@ def test_the_gate_passed_on_inputs_for_another_day(passing):
 
 
 def test_the_gate_said_nothing_outside_the_session(passing):
-    rt, fin, tape = passing
+    rt, _fin, tape = passing
     s = session_for(PASS_DAY)
     for at in (s.open - dt.timedelta(hours=2), s.open - dt.timedelta(seconds=1), s.close, s.close + dt.timedelta(hours=1)):
         d = _call(rt, tape, at, PASS_SIDE)
@@ -330,7 +330,7 @@ def test_the_prior_sessions_were_chosen_by_the_loader_and_not_by_the_rule():
     indicators from sessions WITHOUT 4 Dec and D5a from sessions WITH it; the verdict reports the same dates the loader chose, and the tuple the
     gate builds is the one object reused every cycle (the rule's memo is keyed by identity)."""
     monday = dt.date(2026, 12, 7)
-    rt, loader = sup.runtime_for(monday)
+    rt, _loader = sup.runtime_for(monday)
     s = session_for(monday)
     rt.prepare(s.open + dt.timedelta(seconds=5))
     inp = rt.inputs_for(monday)

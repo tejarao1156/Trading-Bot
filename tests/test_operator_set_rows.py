@@ -720,7 +720,7 @@ def test_the_seed_files_held_the_old_cap_while_the_operator_row_said_700():
 
     from tests import _rule_loop_support as support
 
-    assert support.SEED_ROWS_NOT_APPLIED == {COST_KEY}
+    assert {COST_KEY} == support.SEED_ROWS_NOT_APPLIED
     caps = {p.name: json.loads(p.read_text())["instrument"]["cost_cap"] for p in sorted((ROOT / "rules" / "seed").glob("long_term@*.json"))}
     assert caps and set(caps.values()) == {1000.0}, caps
     assert cfg.OPERATOR_SET_ROWS[COST_KEY][0] == COST

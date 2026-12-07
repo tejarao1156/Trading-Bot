@@ -176,8 +176,8 @@ from tbot.learning.desk_shadow_bar_boot import report_desk_shadow_bar
 from tbot.learning.drive_lock_boot import report_drive_lock
 from tbot.learning.earned import earned_confidence
 from tbot.learning.long_term_entry_boot import (
-    report_long_term_entry_read,
     report_long_term_entry_gate,
+    report_long_term_entry_read,
     report_long_term_first_entry,
     report_long_term_gate_first,
     report_long_term_one_side,

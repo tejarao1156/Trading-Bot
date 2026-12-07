@@ -11,11 +11,11 @@ from __future__ import annotations
 import datetime as dt
 import math
 
-from tests import _multi_tf_support as sup
 from tbot.data.bars import BarSeries
 from tbot.market_calendar import ET, session_for
 from tbot.paper_trading.compute import long_term_entry_gate as gate
 from tbot.paper_trading.data import multi_tf_inputs as inputs
+from tests import _multi_tf_support as sup
 
 MIN = dt.timedelta(minutes=1)
 CONFIG = {"long_term_entry_gate": "multi_tf"}
@@ -38,7 +38,7 @@ class FakeBook:
         return out
 
 
-def FakeLoader(day: dt.date) -> inputs.PriorSessionLoader:     # noqa: N802 - a constructor-shaped helper
+def FakeLoader(day: dt.date) -> inputs.PriorSessionLoader:
     loader = inputs.PriorSessionLoader(FakeBook(day))
     loader.book = loader._book                                  # for the tests that count reads
     return loader
@@ -89,7 +89,7 @@ def run_day(day: dt.date, *, config=CONFIG, rt=None, loader=None, direction_for=
     cycle of G-A's pinned fires). Returns ``[(t_hhmm, GateDecision, direction, fin, tape)]`` of the FIRST buy (empty when none)."""
     s = session_for(day)
     if rt is None:
-        rt, loader = runtime_for(day)
+        rt, _loader = runtime_for(day)
     rt.prepare(s.open + dt.timedelta(seconds=5))
     out = []
     cycles = sup.fixture()[0][day]
