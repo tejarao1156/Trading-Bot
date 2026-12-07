@@ -14,12 +14,11 @@ from pathlib import Path
 
 import pytest
 
-import tbot.research.evening_arms as ea
-from tbot.market_calendar import ET, session_for
+from tbot.market_calendar import ET
 from tests import _evening_arms_support as S
 from tests import _multi_tf_support as H
 from tests._evening_arms_support import lot as arm_lot
-from tests._gap_max_support import D7, at, gm, lot, path_from, series
+from tests._gap_max_support import D7, at, gm, lot, path_from
 from tests.test_gap_max_shadow_rung import _good, _sbk
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -162,7 +161,7 @@ def test_an_unclean_day_entered_the_target_judging():
 def test_a_puts_readings_kept_the_calls_sign():
     """S03: for a put the gap, the RSI and the gap over the price are side-signed; and TG_BOTH5 reads the put's own readings."""
     m = gm()
-    day, o, c, finals, prior = _fixture_day()
+    _day, o, c, finals, prior = _fixture_day()
     fill = o + dt.timedelta(minutes=95)
     call, put = m.buy_readings(finals, prior, o, c, fill, 1), m.buy_readings(finals, prior, o, c, fill, -1)
     for name in ("HG5", "RG5", "HP5", "RG15", "HP15"):
@@ -202,7 +201,8 @@ def test_a_lot_whose_bars_stopped_after_the_buy_was_judged_as_no_change():
 
 
 def test_a_session_end_before_the_exit_is_the_limit_of_the_bars_needed():
-    """A lot held past the close needs bars to the end of its session only, never to a next day's exit instant."""
+    """A lot held past the close needs bars to the end of its session only, never to a next day's exit instant. (Under the same-day sale a lot is sold on its opening day, so this
+    only pins that a fully covered session is judged: the overnight branch of the cap cannot be reached with the shipped dials and is NOT tested; said in HANDOFF-GM.md.)"""
     m = gm()
     sbk = _sbk()
     x = lot(held=path_from(("10:21", "15:45", 8.0)))
@@ -213,18 +213,19 @@ def test_a_session_end_before_the_exit_is_the_limit_of_the_bars_needed():
 def test_a_recorded_session_with_bars_that_stopped_was_judged():
     day, o, c, finals, prior = _fixture_day()
     m = gm()
-    x = arm_lot(day=day, opened="10:20", closed="15:41", held=S.minutes("10:21", "15:45", lambda i: 8.0, day=day))
+    x = arm_lot(day=day, opened="10:20", closed="15:41", held=S.minutes("10:21", "15:45", lambda i: 8.0, day=day), dials=arm_lot(day=D7).dials)
     cut = tuple(f for f in finals if f.bar.ts <= o + dt.timedelta(minutes=60))
-    practice, _ = m.evaluate_day([(x, "no-order")], cut, prior, o, c, {})
-    assert practice[0].judged is False
-    assert "bars" in practice[0].left_out_why or "record" in practice[0].left_out_why
+    rec = {"readings": [{"k": 5, "bar_end": (o + dt.timedelta(minutes=45)).isoformat(), "macd_hist": None, "rsi": None}]}
+    practice, _ = m.evaluate_day([(x, "order")], cut, prior, o, c, {"order": rec})
+    assert practice[0].live.complete is True
+    assert practice[0].judged is False and "bars missing after the fill" in practice[0].left_out_why
 
 
 # ================================================================================================================ 8: parity with nothing to compare
 def test_a_parity_with_nothing_compared_was_ok():
     m = gm()
     sbk = _sbk()
-    only_rsi = {"readings": [{"k": 5, "bar_end": sbk[5].point(3).bar_end.isoformat(), "macd_hist": None, "rsi": 55.0}]}
+    only_rsi = {"readings": [{"k": 5, "bar_end": sbk[5].point(3).bar_end.isoformat(), "macd_hist": None, "rsi": None}]}
     out = m.check_parity(sbk, only_rsi)
     assert out.ok is None and out.checked == 0 and "no reading to compare" in out.why
     x = lot(held=path_from(("10:21", "10:26", 8.0), ("10:27", "10:27", 8.4), ("10:28", "15:45", 8.2)))

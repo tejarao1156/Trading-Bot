@@ -88,6 +88,7 @@ __all__ = [
     "GapMaxReport",
     "GapPeakRung",
     "HistSeries",
+    "LogRead",
     "Move",
     "Parity",
     "Peak",
@@ -122,7 +123,7 @@ __all__ = [
     "paired_targets",
     "parse_spot_lines",
     "peaks",
-    "read_log_tail",
+    "read_log_since",
     "rung",
     "rung_instants",
     "side_of",
@@ -153,6 +154,13 @@ ALPHA = 0.025
 """One-sided alpha at each look; Holm runs over the K = 2 family."""
 FIRST_COUNTED_DAY = dt.date(2026, 12, 7)
 """Lots opened before this day are history: never counted."""
+BARS_SLACK_MIN = 2.0
+"""The bar record may end this many minutes before the live exit (the last bar's end, the exit's own lag) and the lot is still read. Not part of any version: it is a data-check bound, not a rule."""
+TOUCH_MAX_GAP_S = 15.0
+"""A recorded touch counts for a fill only when the option-book snapshot it came from lies within this many seconds of the fill (``fill.touch_gap_s``, either sign). A descriptive bound of the fill
+line (E3), not a rule: it is in no version."""
+LOG_MAX_BYTES = 400_000_000
+"""The most of the bot's log that is read, backwards from its end, to reach the pre-market."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -508,6 +516,8 @@ def check_parity(series_by_k: Mapping[int, HistSeries] | None, rule_record: Mapp
                 return Parity(False, checked, f"k={k}: {name} recorded {rec} against ours {ours}")
             compared = compared or name == "macd_hist"
         checked += 1 if compared else 0
+    if checked == 0:
+        return Parity(None, 0, "no reading to compare: the order's record holds no histogram value to hold our series to (unknown, never a pass)")
     return Parity(True, checked, None)
 
 
@@ -538,9 +548,13 @@ def _delta(lot: ea.ArmLot, live: ea.Replay, arm: ea.Replay, model: str) -> float
     return 0.0 if a is None or b is None else round(a - b, 2)
 
 
-def evaluate_lot(lot: ea.ArmLot, series_by_k: Mapping[int, HistSeries] | None, rule_record: Mapping[str, Any] | None) -> PracticeLot:
+def evaluate_lot(lot: ea.ArmLot, series_by_k: Mapping[int, HistSeries] | None, rule_record: Mapping[str, Any] | None, *, coverage_end: dt.datetime | None = None,
+                 session_close: dt.datetime | None = None) -> PracticeLot:
     """Replay the lot through the live exit (the control) and through the live exit plus each practice rung. The lot is JUDGED only when the live replay is complete, the series exist and
-    the recomputed readings equal the order's record. The rungs are computed whenever the live replay is complete and a series exists (descriptive use)."""
+    the recomputed readings equal the order's record. The rungs are computed whenever the live replay is complete and a series exists (descriptive use).
+
+    ``coverage_end`` is the end of the newest one-minute bar the bot recorded that day (``None``: not checked). A lot whose bars stop before the live exit (or before the end of its
+    session, when it is held longer) is NOT judged: 'the rung did not fire' is not known there, and a lot with d = 0.00 would say it was."""
     side = side_of(lot.occ_symbol)
     live = ea.replay(lot)
     if side is None:
@@ -548,6 +562,11 @@ def evaluate_lot(lot: ea.ArmLot, series_by_k: Mapping[int, HistSeries] | None, r
     if not series_by_k:
         return PracticeLot(lot, side, live, None, False, "no bar series: the bar book has no bar of the day after the fill (unknown, not 'no change')")
     why = None if live.complete else f"the live replay is incomplete: {live.why}"
+    if why is None and coverage_end is not None and live.exit is not None:
+        needed = live.exit.decided_at if session_close is None else min(live.exit.decided_at, session_close)
+        if coverage_end < needed - dt.timedelta(minutes=BARS_SLACK_MIN):
+            why = (f"bars missing after the fill: the bot's bar record ends at {coverage_end.astimezone(ET):%H:%M} ET and the live exit was decided at "
+                   f"{live.exit.decided_at.astimezone(ET):%H:%M} ET (unknown, not 'no change')")
     rungs: dict[str, RungOutcome] = {}
     for spec in RUNGS:
         inst = rung_instants(spec, series_by_k, side, lot.opened_at)
@@ -788,14 +807,22 @@ def paired_targets(tlots: Sequence[TargetLot], name: str) -> list[ea.PairedLot]:
 
 # ---------------------------------------------------------------------------------------------------------- E3: what the spread cost on the real fills
 def fill_given_up(rec: Mapping[str, Any]) -> dict[str, Any]:
-    """What one paper fill gave up against the middle of the market, and its concession against the touch. Unknown (``None``, with the reason) when the touch, the spread or the price
-    is missing: never a zero. ``spread_at_fill`` is in premium units."""
+    """What one paper fill gave up against the mid, and its concession against the touch. Unknown (``None``, with the reason) when the touch, the spread or the price is missing, or
+    when the touch is not close to the fill (``touch_gap_s`` missing or beyond ``TOUCH_MAX_GAP_S``): never a zero.
+
+    The mid is an ESTIMATE from two books: the touch (the recorded option book's ask for a buy, bid for a sell, at the fill) less or plus half of ``spread_at_fill`` (the spread of the book the
+    decision was priced from). ``spread_at_fill`` is in premium units."""
     side = str(rec.get("side") or "").upper()
     price, touch, spread, qty = rec.get("price"), rec.get("touch_price"), rec.get("spread_at_fill"), rec.get("qty") or 1
     need = {"price": price, "touch_price": touch, "spread_at_fill": spread}
     missing = [n for n, v in need.items() if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v)]
     if side not in ("BUY", "SELL") or missing:
         return {"given_up_usd": None, "concession_usd": None, "why": "unknown: " + (", ".join(missing) if missing else f"side {side!r}") + " not recorded"}
+    gap = rec.get("touch_gap_s")
+    if not isinstance(gap, (int, float)) or isinstance(gap, bool) or not math.isfinite(gap):
+        return {"given_up_usd": None, "concession_usd": None, "why": "unknown: the touch's distance from the fill (touch_gap_s) is not recorded"}
+    if abs(gap) > TOUCH_MAX_GAP_S:
+        return {"given_up_usd": None, "concession_usd": None, "why": f"unknown: the touch is {abs(gap):.0f} s from the fill (bound {TOUCH_MAX_GAP_S:.0f} s): not the touch of this fill"}
     half = spread / 2.0
     if side == "BUY":
         given, conc = (price - (touch - half)) * 100.0 * qty, (price - touch) * 100.0 * qty
@@ -804,16 +831,36 @@ def fill_given_up(rec: Mapping[str, Any]) -> dict[str, Any]:
     return {"given_up_usd": round(given, 2), "concession_usd": round(conc, 2), "why": None}
 
 
-def fill_lines(fills: Sequence[Mapping[str, Any]]) -> list[str]:
-    """The day file's fill-quality line (descriptive only)."""
+def _fill_day(f: Mapping[str, Any]) -> dt.date | None:
+    d = f.get("day")
+    if isinstance(d, dt.datetime):
+        return d.astimezone(ET).date()
+    if isinstance(d, dt.date):
+        return d
+    try:
+        return dt.date.fromisoformat(str(d)) if d else None
+    except ValueError:
+        return None
+
+
+def _fill_total(fills: Sequence[Mapping[str, Any]]) -> str:
     rows = [fill_given_up(f) for f in fills]
     known = [r["given_up_usd"] for r in rows if r["given_up_usd"] is not None]
-    head = ("Paper fills at the touch: this is what the spread cost, not a saving. Whether a mid limit would fill is not measured; this line changes no order and "
+    total = f"${sum(known):,.2f} given up against the mid on {len(known)} with a usable touch" if known else "no fill has a usable touch and a spread on record"
+    return f"{len(rows)} fill(s): {total}; {len(rows) - len(known)} unknown (no touch record, or a touch too far from the fill)"
+
+
+def fill_lines(fills: Sequence[Mapping[str, Any]], *, day: dt.date | None = None) -> list[str]:
+    """The day file's fill-quality line (descriptive only; ``long_term`` fills only, which the loader guarantees): the day's fills and the running total since ``FIRST_COUNTED_DAY``.
+    ``fills`` carries a ``day`` for each fill; with ``day`` None every fill is the day's."""
+    head = ("Paper fills at the touch: this is what a fill at the touch gave up against the mid (an estimate from two books: the touch is the recorded option book's quote at the fill, "
+            "the mid is the touch less (a buy) or plus (a sell) half of `spread_at_fill`, the decision book's spread), not a saving. Whether a mid limit would fill is not measured; this line changes no order and "
             "is never ranked.")
-    if not rows:
-        return [head, "No fill of a `long_term` lot is on record for this session (unknown, not zero)."]
-    total = f"${sum(known):,.2f} given up to the half spread on {len(known)} fill(s)" if known else "no fill has a touch and a spread on record"
-    return [head, f"{len(rows)} fill(s): {total}; {len(rows) - len(known)} unknown (no touch record)."]
+    since = f"since {FIRST_COUNTED_DAY:%a %d %b %Y}"
+    every = [f for f in fills if (_fill_day(f) is None or _fill_day(f) >= FIRST_COUNTED_DAY)]
+    todays = every if day is None else [f for f in every if _fill_day(f) == day]
+    first = "No fill of a `long_term` lot is on record for this session (unknown, not zero)." if not todays else f"This session: {_fill_total(todays)}."
+    return [head, first, f"Running total {since}: {_fill_total(every)}." if every else f"Running total {since}: no fill on record (unknown, not zero)."]
 
 
 # ================================================================================================================ the bot's own log of the second price
@@ -842,28 +889,65 @@ class Move:
     why: str | None
 
 
-def overnight_move(spots: Sequence[SpotLine], *, prev_close_at: dt.datetime | None, prev_close: float | None, until: dt.datetime, max_age_s: float = 600.0) -> Move:
-    """The move from yesterday's close to the last quote of the bot's own log within ``max_age_s`` before ``until``. The bot asks the second price only from 04:00 to 20:00 ET: with no
-    quote near ``until`` the move is unknown with that reason, never zero."""
+def overnight_move(spots: Sequence[SpotLine], *, prev_close_at: dt.datetime | None, prev_close: float | None, until: dt.datetime, max_age_s: float = 600.0,
+                   coverage: str = "reaches") -> Move:
+    """The move from yesterday's close to the last quote of the bot's own log within ``max_age_s`` before ``until`` (a quote after ``until`` is never read). With no quote the move is
+    unknown, never zero, and the reason is the TRUE one: the log could not be read (``coverage`` ``unreadable``); the log read does not reach back that far (``cut``); the log
+    reaches it and holds no ``spot:`` line there (``reaches``); and the bot's own gap, 20:00 to 04:00, only when ``until`` falls inside it (the bot asks the second price from 04:00 to 20:00)."""
     if prev_close is None or prev_close_at is None or not prev_close > 0:
         return Move(None, "not read: yesterday's close is not known")
-    near = [s for s in spots if until - dt.timedelta(seconds=max_age_s) <= s.at <= until]
-    if not near:
-        return Move(None, "not read: the bot asks nothing from 20:00 to 04:00 and no quote of its own log lies within "
-                          f"{max_age_s / 60:.0f} minutes before {until.astimezone(ET):%H:%M} ET")
-    return Move(100.0 * (near[-1].price / prev_close - 1.0), None)
+    lo = until - dt.timedelta(seconds=max_age_s)
+    near = [s for s in spots if lo <= s.at <= until]
+    if near:
+        return Move(100.0 * (near[-1].price / prev_close - 1.0), None)
+    window = f"{max_age_s / 60:.0f} minutes before {until.astimezone(ET):%H:%M} ET"
+    if coverage == "unreadable":
+        return Move(None, f"not read: the bot's log could not be read, so the quote within {window} is unknown")
+    if coverage == "cut":
+        return Move(None, f"not read: the log that was read does not reach back to {lo.astimezone(ET):%H:%M} ET (it was cut or rotated), so the quote within {window} is unknown")
+    local = until.astimezone(ET).time()
+    if local >= dt.time(20, 0) or local < dt.time(4, 0):
+        return Move(None, f"not read: the bot asks nothing from 20:00 to 04:00 and no quote of its own log lies within {window}")
+    return Move(None, f"not read: the log was read back to {lo.astimezone(ET):%H:%M} ET and holds no `spot:` line within {window} (the quote was not asked or not logged)")
 
 
-def read_log_tail(path: Any, *, max_bytes: int = 4_000_000) -> str:
-    """The last ``max_bytes`` of a log file as text ('' for a file that cannot be read). Read only."""
+_LOG_STAMP = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) ET ", re.MULTILINE)
+
+
+@dataclass(frozen=True, slots=True)
+class LogRead:
+    text: str
+    coverage: str            # "reaches" | "cut" | "unreadable"
+
+
+def read_log_since(path: Any, *, since: dt.datetime, max_bytes: int = LOG_MAX_BYTES, chunk: int = 1_000_000) -> LogRead:
+    """The bot's log from ``since`` to its end, read backwards in chunks until a dated line at or before ``since`` is in hand (read only; ``max_bytes`` caps the read).
+    ``coverage``: ``reaches`` when such a line was found; ``cut`` when the file or the cap ended first; ``unreadable`` for a file that cannot be read."""
+
+    def first_stamp(raw: bytes) -> dt.datetime | None:
+        m = _LOG_STAMP.search(raw[:65536].decode("utf-8", "ignore"))
+        return None if m is None else dt.datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=ET)
+
     try:
         with open(path, "rb") as fh:
             fh.seek(0, 2)
             size = fh.tell()
-            fh.seek(max(0, size - max_bytes))
-            return fh.read().decode("utf-8", "ignore")
+            pos = size
+            parts: list[bytes] = []
+            head = b""
+            while pos > 0 and size - pos < max_bytes:
+                step = min(chunk, pos, max_bytes - (size - pos))
+                pos -= step
+                fh.seek(pos)
+                piece = fh.read(step)
+                parts.append(piece)
+                head = piece + head[:65536]
+                stamp = first_stamp(head)
+                if stamp is not None and stamp <= since:
+                    return LogRead(b"".join(reversed(parts)).decode("utf-8", "ignore"), "reaches")
+            return LogRead(b"".join(reversed(parts)).decode("utf-8", "ignore"), "cut")
     except OSError:
-        return ""
+        return LogRead("", "unreadable")
 
 
 # ================================================================================================================ the day file
@@ -898,8 +982,8 @@ def _judgement_json(j: ea.Judgement) -> dict[str, Any]:
 
 
 def build_report(days: Mapping[dt.date, Sequence[PracticeLot]], *, clean_days: set[dt.date], first_day: dt.date | None = None, version_start: dt.date | None = None,
-                 targets: Mapping[dt.date, Sequence[TargetLot]] | None = None, fills: Sequence[Mapping[str, Any]] | None = None,
-                 context: Mapping[str, Any] | None = None) -> GapMaxReport:
+                 tp_version_start: dt.date | None = None, targets: Mapping[dt.date, Sequence[TargetLot]] | None = None, fills: Sequence[Mapping[str, Any]] | None = None,
+                 context: Mapping[str, Any] | None = None, day: dt.date | None = None) -> GapMaxReport:
     """Section 5e of the day file and its JSON. The judged members are ``GM_ALL`` and ``GM_5`` (K = 2) and, as a second family with its own count, ``TG_HG5`` and ``TG_BOTH5``;
     everything else is descriptive and never ranked. A lot that could not be read says why and is never counted as 'no change'."""
     start = version_start or first_day
@@ -907,7 +991,8 @@ def build_report(days: Mapping[dt.date, Sequence[PracticeLot]], *, clean_days: s
     paired = {name: paired_lots(every, name) for name in RUNGS_NAMES}
     judging = judge({n: paired[n] for n in FAMILY}, clean_days=clean_days, first_day=start)
     t_every = [x for d in sorted(targets or {}) for x in (targets or {})[d]]
-    t_judging = judge({n: paired_targets(t_every, n) for n in TP_FAMILY}, clean_days=clean_days, first_day=start, family=TP_FAMILY) if t_every or targets is not None else {}
+    tp_start = tp_version_start or start
+    t_judging = judge({n: paired_targets(t_every, n) for n in TP_FAMILY}, clean_days=clean_days, first_day=tp_start, family=TP_FAMILY) if t_every or targets is not None else {}
     lines = [f"**{TITLE}.** Version {gm_version()}, tag {RULE_TAG}; counted from {max(start, FIRST_COUNTED_DAY) if start else FIRST_COUNTED_DAY:%a %d %b %Y}.", "", LABEL, "",
              f"Judged (K = {len(FAMILY)}): {', '.join(FAMILY)}. Descriptive, never ranked: {', '.join(DESCRIPTIVE)}.", ""]
     n_lots = len(every)
@@ -929,14 +1014,15 @@ def build_report(days: Mapping[dt.date, Sequence[PracticeLot]], *, clean_days: s
         rung_json[spec.name] = {"judged": spec.judged, "lots": len(rows), "fired": len(fired), "sum_next": sn if rows else None, "sum_same": ss if rows else None}
     lines += ["", "**The judging read (own count, never pooled with the evening arms):**", *ea.render_judging_lines(judging)]
     if t_judging:
-        lines += ["", f"**His custom sell price ({TP_TAG}, version {tp_version()}; own count, K = {len(TP_FAMILY)}):** the take-profit target set at the buy from the size of the MACD gap; "
-                  "the stop, the floor and the same-day sale are the live ones.", *ea.render_judging_lines(t_judging)]
-    lines += ["", *fill_lines(list(fills or []))]
+        lines += ["", f"**His custom sell price ({TP_TAG}, version {tp_version()}; own count, K = {len(TP_FAMILY)}; counted from {max(tp_start, FIRST_COUNTED_DAY) if tp_start else FIRST_COUNTED_DAY:%a %d %b %Y}):** "
+                  "the take-profit target set at the buy from the size of the MACD gap; the stop, the floor and the same-day sale are the live ones.", *ea.render_judging_lines(t_judging)]
+    lines += ["", *fill_lines(list(fills or []), day=day)]
     ctx = dict(context or {})
     if ctx:
         lines += ["", "Context (descriptive): " + "; ".join(f"{k}: {v}" for k, v in ctx.items())]
     js = {"version": gm_version(), "tag": RULE_TAG, "tp_version": tp_version(), "tp_tag": TP_TAG, "family": list(FAMILY), "descriptive": list(DESCRIPTIVE),
           "tp_family": list(TP_FAMILY), "first_counted_day": FIRST_COUNTED_DAY.isoformat(), "version_start": None if start is None else start.isoformat(),
+          "tp_version_start": None if tp_start is None else tp_start.isoformat(),
           "judging": {n: _judgement_json(j) for n, j in judging.items()}, "tp_judging": {n: _judgement_json(j) for n, j in t_judging.items()},
           "rungs": rung_json, "lots": [_lot_json(o) for o in every],
           "targets": [{"day": x.lot.day.isoformat(), "occ": x.lot.occ_symbol, "judged": x.judged, "why": x.why,
@@ -949,16 +1035,27 @@ RUNGS_NAMES = tuple(r.name for r in RUNGS)
 
 
 # ================================================================================================================ read-only loaders (the review script hands them its own connection and folder)
-def load_finals(data_dir: Any, last_day: dt.date, *, sessions: int = 45) -> dict[dt.date, tuple[FinalBar, ...]]:
-    """Every one-minute bar version of the bot's own Webull record that was ever served final (``final_at`` set, the real-time tier), by Eastern day, through ``last_day``. Read only."""
+def load_finals(data_dir: Any, last_day: dt.date, *, first_day: dt.date | None = None) -> dict[dt.date, tuple[FinalBar, ...]]:
+    """Every one-minute bar version of the bot's own Webull record that was ever served final (``final_at`` set, the real-time tier), by Eastern day, for each session from
+    ``first_day`` (default: ``FIRST_COUNTED_DAY``) through ``last_day``. Read only.
+
+    Each session is read on its own (``sessions=1`` at the end of that day): the bar book's own look-back is a fixed number of sessions and calendar days, so a lot of 7 Dec would
+    have lost its bars from about 5 Feb 2027 and been 'not judged' weeks before the first look. A delayed tier and a version that was never served final are never read."""
+    from tbot.market_calendar import session_for
     from tbot.storage.bar_book import BarBook
 
-    end = dt.datetime.combine(last_day, dt.time(23, 59), tzinfo=ET)
+    start = FIRST_COUNTED_DAY if first_day is None else first_day
+    book = BarBook(data_dir)
     out: dict[dt.date, list[FinalBar]] = {}
-    for v in BarBook(data_dir).load_versions("TSLA", "webull", as_of=end, sessions=sessions):
-        if v.final_at is None or v.delay_minutes != 0:
-            continue
-        out.setdefault(v.bar.ts.astimezone(ET).date(), []).append(FinalBar(v.bar, v.final_at, v.first_seen))
+    day = start
+    while day <= last_day:
+        if session_for(day) is not None:
+            end = dt.datetime.combine(day, dt.time(23, 59), tzinfo=ET)
+            for v in book.load_versions("TSLA", "webull", as_of=end, sessions=1):
+                if v.final_at is None or v.delay_minutes != 0:
+                    continue
+                out.setdefault(v.bar.ts.astimezone(ET).date(), []).append(FinalBar(v.bar, v.final_at, v.first_seen))
+        day += dt.timedelta(days=1)
     return {d: tuple(v) for d, v in out.items()}
 
 
@@ -1001,18 +1098,36 @@ def load_entry_rules(conn: Any, day: dt.date) -> dict[str, dict[str, Any]]:
 
 
 def load_fills(conn: Any, day: dt.date) -> list[dict[str, Any]]:
-    """The Webull fills of the Eastern ``day`` with the touch and the spread the ledger recorded (SELECT only). An ESTIMATED spread is read as unknown."""
+    """The fills of the ``long_term`` lots on the Webull venue on the Eastern ``day``, with the touch and the spread the ledger recorded (SELECT only, through the ledger's own
+    ``long_term_fills`` view: a fill of another strategy is not in it). An ESTIMATED spread is read as unknown. Each record carries the touch's provenance (``touch_gap_s``,
+    ``touch_source``) and its ``day``."""
     out = []
-    for row in conn.execute("SELECT order_id, qty, price, spread_at_fill, spread_estimated, touch_price, limit_price, filled_at FROM fill WHERE venue = 'webull'"):
+    for row in conn.execute("SELECT order_id, qty, price, spread_at_fill, spread_estimated, touch_price, touch_gap_s, touch_source, limit_price, filled_at "
+                            "FROM long_term_fills WHERE venue = 'webull' ORDER BY fill_id"):
         try:
             at = dt.datetime.fromisoformat(str(row["filled_at"]))
         except ValueError:
             continue
         if at.tzinfo is None or at.astimezone(ET).date() != day or not row["qty"]:
             continue
-        out.append({"order_id": str(row["order_id"]), "side": "BUY" if row["qty"] > 0 else "SELL", "qty": abs(int(row["qty"])), "price": row["price"],
-                    "spread_at_fill": None if row["spread_estimated"] else row["spread_at_fill"], "touch_price": row["touch_price"], "limit_price": row["limit_price"]})
+        out.append({"order_id": str(row["order_id"]), "day": day, "side": "BUY" if row["qty"] > 0 else "SELL", "qty": abs(int(row["qty"])), "price": row["price"],
+                    "spread_at_fill": None if row["spread_estimated"] else row["spread_at_fill"], "touch_price": row["touch_price"], "touch_gap_s": row["touch_gap_s"],
+                    "touch_source": row["touch_source"], "limit_price": row["limit_price"]})
     return out
+
+
+def group_by_opening_day(arm_lots: Mapping[dt.date, Sequence[tuple[ea.ArmLot, str | None]]], *, first_day: dt.date | None = None
+                         ) -> dict[dt.date, list[tuple[ea.ArmLot, str | None]]]:
+    """``arm_lots`` is keyed by the day a lot CLOSED; a lot is read on the bars and the parity of the day it was OPENED (its Eastern date). A lot opened before ``first_day``
+    (default ``FIRST_COUNTED_DAY``) is history and is left out."""
+    floor = FIRST_COUNTED_DAY if first_day is None else first_day
+    out: dict[dt.date, list[tuple[ea.ArmLot, str | None]]] = {}
+    for closed in sorted(arm_lots):
+        for lot, order_id in arm_lots[closed]:
+            opened = lot.opened_at.astimezone(ET).date()
+            if opened >= floor:
+                out.setdefault(opened, []).append((lot, order_id))
+    return {d: out[d] for d in sorted(out)}
 
 
 def evaluate_day(lots: Sequence[tuple[ea.ArmLot, str | None]], finals: Sequence[FinalBar], prior: Sequence[Any], session_open: dt.datetime, session_close: dt.datetime,
@@ -1020,11 +1135,14 @@ def evaluate_day(lots: Sequence[tuple[ea.ArmLot, str | None]], finals: Sequence[
     """One session: the practice replay and the target arms of every lot, sharing one series for each timeframe."""
     prior = tuple(prior)
     series = {k: HistSeries.build(finals, prior, session_open, session_close, k) for k in TIMEFRAMES} if finals else {}
+    coverage_end = max((f.bar.ts for f in finals), default=None)
+    if coverage_end is not None:
+        coverage_end += dt.timedelta(minutes=1)                       # the end of the newest bar the bot recorded
     practice: list[PracticeLot] = []
     tlots: list[TargetLot] = []
     for lot, order_id in lots:
         rec = rules.get(order_id) if order_id else None
-        out = evaluate_lot(lot, series, rec)
+        out = evaluate_lot(lot, series, rec, coverage_end=coverage_end, session_close=session_close)
         practice.append(out)
         side = out.side
         if side is None or not out.judged:

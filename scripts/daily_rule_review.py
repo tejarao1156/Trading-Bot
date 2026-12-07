@@ -591,8 +591,10 @@ def _arms_report(day: dt.date, *, trips: Sequence | None, lot_paths: dict | None
 
 
 # ------------------------------------------------------------------------------------------------ the gap-max practice copy (7 Dec 2026)
-def _previous_gm_versions(out_dir: Path, day: dt.date) -> dict:
-    """``{date: gap_max.version}`` of every EARLIER day file (``None`` for a file that cannot be read or has no ``gap_max`` key)."""
+def _previous_gm_versions(out_dir: Path, day: dt.date, *, key: str = "version", short: str = "gm") -> dict:
+    """``{date: version}`` of every EARLIER day file that SAYS its version of the practice copy (the family's ``gap_max.<key>``, or the ``gap_max_versions.<short>`` that the evening
+    writes even when its block faulted). A file that cannot be read, a file from before this build and an evening whose block faulted say nothing: they are left out (no
+    information, never a change of version)."""
     out: dict = {}
     try:
         names = sorted(out_dir.glob("????-??-??.json"))
@@ -604,49 +606,84 @@ def _previous_gm_versions(out_dir: Path, day: dt.date) -> dict:
             if when >= day:
                 continue
             loaded = json.loads(path.read_text(encoding="utf-8"))
-            version = (loaded.get("gap_max") or {}).get("version") if isinstance(loaded, dict) else None
         except (OSError, ValueError, AttributeError):
-            version = None
-        out[when] = version if isinstance(version, str) and version else None
+            continue
+        if not isinstance(loaded, dict):
+            continue
+        block = loaded.get("gap_max")
+        named = loaded.get("gap_max_versions")
+        version = block.get(key) if isinstance(block, dict) else None
+        if not (isinstance(version, str) and version):
+            version = named.get(short) if isinstance(named, dict) else None
+        if isinstance(version, str) and version:
+            out[when] = version
     return out
 
 
-def _gap_max_inputs(conn, days: Sequence[dt.date]) -> dict:
-    """The practice copy's ledger reads (made while the connection is open): the gate's record on each entry order and the day's fills."""
+def _gap_max_starts(out_dir: Path, day: dt.date) -> tuple[dt.date, dt.date]:
+    """``(the day the practice exit's count starts, the day the target family's count starts)``: the first day of the run of day files that carry the CURRENT version of each family.
+    A changed constant of one family restarts only that family's count."""
+    from tbot.research import gap_max_shadow as gm
+
+    _, gm_start = _arms_version_start(_previous_gm_versions(out_dir, day), gm.gm_version(), day)
+    _, tp_start = _arms_version_start(_previous_gm_versions(out_dir, day, key="tp_version", short="tp"), gm.tp_version(), day)
+    return gm_start, tp_start
+
+
+def _counted_days(day: dt.date) -> list[dt.date]:
+    """The sessions from the first counted day of the practice copy through ``day`` (the exchange calendar's)."""
+    from tbot.research import gap_max_shadow as gm
+
+    out: list[dt.date] = []
+    cursor = gm.FIRST_COUNTED_DAY
+    while cursor <= day:
+        if session_for(cursor) is not None:
+            out.append(cursor)
+        cursor += dt.timedelta(days=1)
+    return out
+
+
+def _gap_max_inputs(conn, day: dt.date) -> dict:
+    """The practice copy's ledger reads (made while the connection is open): the gate's record on each entry order and the fills of the ``long_term`` lots, for the sessions from
+    the first counted day through ``day`` (earlier days are history and are not read)."""
     from tbot.research import gap_max_shadow as gm
 
     rules: dict = {}
     fills: dict = {}
-    for d in days:
+    for d in _counted_days(day):
         rules.update(gm.load_entry_rules(conn, d))
         fills[d] = gm.load_fills(conn, d)
     return {"rules": rules, "fills": fills}
 
 
 def _gap_max_report(day: dt.date, arms: ArmsReport, inputs: dict, *, data_dir: Path, out_dir: Path, log_path: Path | None = None, previous_close: float | None = None):
-    """Section 5e: every lot of the era replayed with the practice exit and with the target arms (own counts), judged by the pre-registered rule. One fault is the caller's note."""
+    """Section 5e: every lot opened from the first counted day on, replayed with the practice exit and with the target arms (own counts), judged by the pre-registered rule. A lot is read
+    on the bars and the parity of the day it was OPENED. One fault is the caller's note."""
     from tbot.research import gap_max_shadow as gm
 
     if not arms.arm_lots:
         raise RuntimeError("the arms table holds no lot to replay")
-    _, start = _arms_version_start(_previous_gm_versions(out_dir, day), gm.gm_version(), day)
-    finals = gm.load_finals(data_dir, day)
+    gm_start, tp_start = _gap_max_starts(out_dir, day)
+    by_open = gm.group_by_opening_day(arms.arm_lots)
+    finals = gm.load_finals(data_dir, day) if by_open else {}
     practice: dict[dt.date, list] = {}
     targets: dict[dt.date, list] = {}
-    for d, lots in sorted(arms.arm_lots.items()):
+    for d, lots in by_open.items():
         session = session_for(d)
         if session is None or not lots:
             continue
         practice[d], targets[d] = gm.evaluate_day(lots, finals.get(d, ()), gm.load_prior(data_dir, d, session.open), session.open, session.close, inputs["rules"])
     context: dict = {}
-    if log_path is not None and previous_close:
-        s = session_for(day)
-        spots = gm.parse_spot_lines(gm.read_log_tail(log_path))
-        if s is not None:
-            move = gm.overnight_move(spots, prev_close_at=dt.datetime.combine(day - dt.timedelta(days=1), dt.time(16, 0), tzinfo=ET), prev_close=previous_close, until=s.open)
-            context["overnight move"] = f"{move.pct:+.2f}%" if move.pct is not None else f"unknown ({move.why})"
-    return gm.build_report(practice, clean_days=set(arms.clean_days), first_day=start, version_start=start, targets=targets,
-                           fills=inputs["fills"].get(day, []), context=context)
+    s = session_for(day)
+    if log_path is not None and previous_close and s is not None:
+        read = gm.read_log_since(log_path, since=s.open - dt.timedelta(minutes=30))
+        spots = gm.parse_spot_lines(read.text)
+        move = gm.overnight_move(spots, prev_close_at=dt.datetime.combine(day - dt.timedelta(days=1), dt.time(16, 0), tzinfo=ET), prev_close=previous_close, until=s.open,
+                                 coverage=read.coverage)
+        context["overnight move"] = f"{move.pct:+.2f}%" if move.pct is not None else f"unknown ({move.why})"
+    fills = [dict(f, day=d) for d in sorted(inputs["fills"]) if gm.FIRST_COUNTED_DAY <= d <= day for f in inputs["fills"][d]]
+    return gm.build_report(practice, clean_days=set(arms.clean_days), first_day=gm_start, version_start=gm_start, tp_version_start=tp_start, targets=targets,
+                           fills=fills, context=context, day=day)
 
 
 def _load_starts(conn, since: dt.datetime) -> list[pcs.StartRow] | None:
@@ -944,7 +981,7 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
         gm_inputs: dict | None = None
         gm_inputs_error: str | None = None
         try:
-            gm_inputs = _gap_max_inputs(conn, era_days)
+            gm_inputs = _gap_max_inputs(conn, day)
         except Exception as exc:
             gm_inputs_error = f"{type(exc).__name__}: {str(exc)[:160]}"
         # MONEY-FIGURES: long_term's parameter version, for the Kill-3 report. Read HERE: the connection is closed below, and a read on a
@@ -1129,6 +1166,13 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
         notes.append(f"the arms table could not be built ({type(exc).__name__}: {str(exc)[:160]}): no line is printed (unknown, not 'no lot')")
     # The gap-max practice copy (7 Dec 2026): its own guarded block. A fault is one note and the day file is still written.
     gap_max = None
+    gap_max_versions = None
+    try:                                          # the versions are written even when the block below faults: a faulted evening still says which rule it ran under
+        from tbot.research import gap_max_shadow as _gm_names
+
+        gap_max_versions = {"gm": _gm_names.gm_version(), "tp": _gm_names.tp_version()}
+    except Exception:
+        gap_max_versions = None
     try:
         if arms is None or gm_inputs is None:
             raise RuntimeError(f"the inputs are not there ({gm_inputs_error or 'the arms table was not built'})")
@@ -1161,7 +1205,7 @@ def run_day(day: dt.date, *, clock: dt.datetime, data_dir: Path, out_dir: Path, 
         verdicts=verdicts, paper_lines=paper, notes=tuple(notes), week=tuple(_week_lines(day, practice, rows, verdicts, money)),
         events_written=tuple(events_written), code_items=tuple(dict.fromkeys(code_items)), money=money, book=book,
         paper_results=paper_results, paper_proposals=proposals, paper_notes=tuple(paper_notes), freeze_lines=freeze_lines,
-        splits_k=sum(ps.splits_tested(r) for r in split_results.values()), fair_price=fair, stop_pair=pair, arms=arms, gap_max=gap_max, kill3_lines=kill3)
+        splits_k=sum(ps.splits_tested(r) for r in split_results.values()), fair_price=fair, stop_pair=pair, arms=arms, gap_max=gap_max, gap_max_versions=gap_max_versions, kill3_lines=kill3)
     md = out_dir / f"{day.isoformat()}.md"
     js = out_dir / f"{day.isoformat()}.json"
     _write_atomic(md, rec.render_markdown(record))

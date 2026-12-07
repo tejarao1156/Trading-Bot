@@ -5,7 +5,6 @@ import datetime as dt
 
 import pytest
 
-from tbot.market_calendar import ET
 from tests._gap_max_support import D7, at, gm
 
 SPOT = "{d} {t} ET INFO    spot: stockanalysis ${p} (uncorroborated, one source)"

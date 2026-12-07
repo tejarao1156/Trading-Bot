@@ -100,6 +100,8 @@ class DayRecord:
     It replaces F14's 15%-against-20% table, which stays importable and is no longer drawn."""
     gap_max: Any | None = None
     """The gap-max practice copy (7 Dec 2026: :class:`tbot.research.gap_max_shadow.GapMaxReport`): section 5e and the JSON key ``gap_max``; ``None`` = not built."""
+    gap_max_versions: Mapping[str, str] | None = None
+    """The versions of the gap-max practice copy the evening ran under (``{"gm": ..., "tp": ...}``), written even when its block faulted; ``None`` = not known."""
     kill3_lines: tuple[str, ...] = ()
     """The Kill-3 report (MONEY-FIGURES, 25 Nov 2026): the lines of :func:`tbot.research.eod_review.kill3_lines`, the SAME lines the
     end-of-day review prints. A report: it stops nothing."""
@@ -727,6 +729,7 @@ def record_json(rec: DayRecord) -> dict[str, Any]:
         "judging": None if rec.arms is None else rec.arms.json["judging"],
         "arms_history": None if rec.arms is None else rec.arms.json["history"],
         "gap_max": gap_max_json(rec.gap_max),
+        "gap_max_versions": None if rec.gap_max_versions is None else dict(rec.gap_max_versions),
         "kill3": list(rec.kill3_lines),
     }
 
