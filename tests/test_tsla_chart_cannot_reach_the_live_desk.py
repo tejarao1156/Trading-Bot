@@ -134,5 +134,4 @@ def test_the_chart_view_imported_the_shadow_series_or_a_fixture():
     """The chart must not read the shadow practice copy's series (`HistSeries`): the two are held equal by a test, not by an import. No test or fixture is named in `src`."""
     for m, line in _imports(FILE):
         assert "gap_max_shadow" not in m and not m.startswith("tests"), f"{FILE.name}:{line} imports {m}"
-    text = FILE.read_text(encoding="utf-8")
-    assert "HistSeries" not in text.replace("HistSeries", "", 0) or "import" not in [l for l in text.splitlines() if "HistSeries" in l and "import" in l]
+    assert not [l for l in FILE.read_text(encoding="utf-8").splitlines() if "HistSeries" in l and "import" in l]
