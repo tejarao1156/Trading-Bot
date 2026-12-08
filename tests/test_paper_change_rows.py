@@ -20,17 +20,17 @@ from tests._paper_change_support import SEED_IDS
 
 EXPECTED_IDS = (*SEED_IDS, "long-term-off", "long-term-f2-gate",      # 7 Dec 2026: the two rows G-W wrote on 6 Dec 2026 (the removal's own rows are appended after them)
                 "long-term-r17-span-lift",                         # 7 Dec 2026 (night join): the R17 spanning lift's row (R17-SPAN-LIFT)
-                "tsla-chart")                                      # 7 Dec 2026 (evening): the Tesla chart's row (pending until its go-live commit)
+                "tsla-chart")                                      # 7 Dec 2026 (evening): the Tesla chart's row (stamped by its go-live commit, 19:15 ET)
 """The exact id set of the real table, in order. A group that adds a row appends its id here (the removal's rows come last)."""
 
-EXPECTED_PENDING: frozenset[str] = frozenset({"tsla-chart"})      # 7 Dec 2026 (evening): the Tesla chart, built, live only at its go-live commit
+EXPECTED_PENDING: frozenset[str] = frozenset()      # 7 Dec 2026 (chart go-live): the go-live commit stamped the Tesla chart's row, so none is pending
 """The ids of the real table that are PENDING (no time, no commit). Today none (the J28 go-live commit of 29 Nov 2026 cleared the three). A group adds
 its row as pending and lists it here; the go-live commit stamps the removal's rows and empties this set again."""
 
-LAST_LISTED_COMMIT = "5c13cfe7"      # 7 Dec 2026 (night join): the R17 spanning lift's row, stamped by the go-live commit, is the last listed build (it was "0b1c048f", the F2 gate)
+LAST_LISTED_COMMIT = "7985a2dc"      # 7 Dec 2026 (chart go-live): the Tesla chart's row is the last listed build (it was "5c13cfe7", the R17 spanning lift, and before that "0b1c048f", the F2 gate)
 """The commit of the last row of the real table that carries one. The go-live commit stamps the removal's rows with the pre-go-live commit and edits this."""
 
-LAST_COMMIT_WITH_THREE_SEEDS_PENDING = "5c13cfe7"      # 7 Dec 2026 (night join): the R17 spanning lift's row (after the three seeds) carries a commit, so it is the last one
+LAST_COMMIT_WITH_THREE_SEEDS_PENDING = "7985a2dc"      # 7 Dec 2026 (chart go-live): the Tesla chart's row (after the three seeds) carries a commit, so it is the last one (it was "5c13cfe7")
 """The last commit among the rows when the three seed rows ``PENDING_SEEDS`` are turned back into pending rows (the table before the J28 go-live commit)."""
 PENDING_SEEDS = ("stop-2readings", "first-entry-20", "build-id-token")
 

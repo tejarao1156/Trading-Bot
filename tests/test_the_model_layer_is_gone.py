@@ -354,13 +354,17 @@ def test_the_page_names_no_model_panel_or_action(needle):
 
 def test_the_page_has_three_tabs_and_the_llm_one_is_not_among_them():
     """Layout C, group 1 (26 Nov 2026): the page has no tabs; it has nine sections, and the model layer is none of them (the LLM tab was
-    removed on 25 Nov 2026 and is not back as a section)."""
+    removed on 25 Nov 2026 and is not back as a section).
+
+    7 Dec 2026 (the Tesla chart's go-live): the page has ten sections; the tenth is the Tesla chart (`sec-chart`, first in `#cwide`), which is
+    not the model layer. The whole suite on the chart's go-live head found this pin at nine (the chart builder's runs did not include this file)."""
     import re
 
     assert not re.findall(r'<a class="tab" data-tab="([\w-]+)" href="#', PAGE_TEXT), "a tab link is back"
     sections = re.findall(r'<details class="sec" id="(sec-[a-z]+)"', PAGE_TEXT)
-    assert sorted(sections) == sorted(["sec-trades", "sec-strategies", "sec-why", "sec-money", "sec-learning", "sec-health", "sec-market",
-                                       "sec-switches", "sec-logs"]), sections
+    assert sorted(sections) == sorted(["sec-chart", "sec-trades", "sec-strategies", "sec-why", "sec-money", "sec-learning", "sec-health",
+                                       "sec-market", "sec-switches", "sec-logs"]), sections
+    assert not any("llm" in s or "model" in s or "council" in s for s in sections), sections
     assert not [s for s in sections if re.search(r"llm|council|model|jev", s)], sections
 
 

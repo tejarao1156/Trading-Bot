@@ -229,14 +229,19 @@ def test_the_chart_publish_read_the_wall_clock_or_asked_a_provider():
 
 
 def test_the_chart_row_was_shipped_without_a_pending_row():
-    """``app.py`` is on the paper path: without a row in the paper-change table the evening review prints UNLISTED PAPER CHANGE. The row is PENDING (built, not live)."""
+    """``app.py`` is on the paper path: without a row in the paper-change table the evening review prints UNLISTED PAPER CHANGE.
+
+    7 Dec 2026 (chart go-live): the row was PENDING (built, not live) until the go-live commit, which stamps it with the verified chart head
+    ``7985a2dc`` and the instant the change was on disk (19:15 ET); the row is then live from the first start that follows that instant."""
     from tbot.research import paper_changes as pc
 
     rows = {c.id: c for c in pc.PAPER_CHANGES}
     row = rows["tsla-chart"]
-    assert row.pending and row.commit is None and row.written_at == pc.PENDING_WRITTEN_AT and row.kind == "build"
+    assert not row.pending and row.commit == "7985a2dc" and row.kind == "build"
+    assert row.written_at == dt.datetime(2026, 12, 7, 19, 15, tzinfo=ET) and row.written_at != pc.PENDING_WRITTEN_AT
     assert "display" in row.aim.lower() or "record" in row.aim.lower()
-    assert pc.derive_live_from(row, [dt.datetime(2026, 12, 9, 6, 0, tzinfo=ET)]) is None
+    assert pc.derive_live_from(row, [dt.datetime(2026, 12, 7, 17, 0, tzinfo=ET)]) is None, "the night join's restart came before the chart was on disk"
+    assert pc.derive_live_from(row, [dt.datetime(2026, 12, 7, 17, 0, tzinfo=ET), dt.datetime(2026, 12, 7, 21, 30, tzinfo=ET)]) is not None
 
 
 # --------------------------------------------------------------------------- a fault of any class (7 Dec 2026, the coordinator's survivor `app_tape_publish_may_raise`)

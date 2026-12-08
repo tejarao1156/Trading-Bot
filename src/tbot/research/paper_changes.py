@@ -262,11 +262,13 @@ PAPER_CHANGES: tuple[PaperChange, ...] = (
     PaperChange(
         id="tsla-chart", kind="build",
         summary="the loop copies its one-minute tape and the F2 gate's prepared inputs for the dashboard (the Tesla chart, Part S); a display and a record, no decision",
-        entry="The Tesla chart: bars, MACD and RSI for every bar, with the gate's verdicts and the lots' fills (TSLA-CHART, 7 Dec 2026)", commit=None,
-        written_at=PENDING_WRITTEN_AT, written_source="a placeholder: the go-live commit sets the instant the change was on disk",
+        entry="The Tesla chart: bars, MACD and RSI for every bar, with the gate's verdicts and the lots' fills (TSLA-CHART, 7 Dec 2026)", commit="7985a2dc",
+        written_at=_t(2026, 12, 7, 19, 15, 0),
+        written_source="the go-live commit on ll/p07-chart-join (the verified chart head 7985a2dc plus this commit): the go-live sitting of the chart starts at 19:15 ET "
+                       "on Mon 7 Dec 2026, after the last start row of the day (the restart of the night join, about 17:00 ET), and before the fast-forward of "
+                       "base_tsla and the restart that loads it (no settings row; the go-live record holds the exact instants)",
         aim="a record, not a rule: no paper decision changes (the row exists because app.py is on the paper path; it only displays what the rule already read)",
-        measure="net_per_lot", kill="revert the chart commits, then a restart",
-        pending="built, not live: the go-live commit sets its commit, its instant and its source"),
+        measure="net_per_lot", kill="revert the chart commits, then a restart"),
 )
 """The changes of 18 to 27 Nov 2026 and the pending ones, oldest first. Every ``written_at`` of a live row is the instant the change was on disk; the start that
 loaded each is DERIVED. A pending row's ``written_at`` is a placeholder and is read by nothing. It is NOT every paper change (the module says which are missing)."""
